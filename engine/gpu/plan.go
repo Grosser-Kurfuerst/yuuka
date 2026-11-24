@@ -42,11 +42,11 @@ func (m *Model) prefillMatmulPath(plan *hip.Plan, w weight, x *hip.Buffer, xOff 
 	}
 }
 
-// decodeMatmul appends one decode matvec. The channel-parallel kernel serves
-// every shape the decode graph dispatches except the 32-output recurrent
-// projections, where the per-row GEMV stays; within that set the K-quants and
-// Q8_0 dot the Q8_1 activation with int8 v_dot4 and the other dtypes keep FP32
-// (docs/kernels.md section 5.3).
+// decodeMatmul appends one decode matvec. The streaming family serves every
+// shape the decode graph dispatches except the shapes below its output-width
+// crossover (the 32-output recurrent projections and the MoE router), which keep
+// the per-row GEMV. The FP32 streaming kernel is the selected route; the int8
+// variant runs only when Options.Int8Matvec is set (docs/kernels.md section 5.1).
 //
 // The int8 route reads digits that decodeActGroup quantized for this group of
 // matvecs, so a matvec on a row that was not prepared is a planning error and
@@ -111,10 +111,13 @@ func (m *Model) decodeMatmulPair(plan *hip.Plan, a, b weight, x, outA, outB *hip
 	// A narrow equal-shape pair (the recurrent beta/alpha rank projection) takes
 	// the same fused launch even though each matrix alone is below the streaming
 	// crossover: one launch over both rows is what pays, and the pair kernel
-	// covers the shape when the K step is a multiple of 512.
-	narrow := epilogue == hip.PairWriteBoth && nOutA == nOutB && nIn%512 == 0 &&
-		a.dtype == b.dtype && (a.dtype == tensor.Q4_K || a.dtype == tensor.Q5_K ||
-		a.dtype == tensor.Q6_K || a.dtype == tensor.Q8_0)
+	// covers the shape when the K step is a multiple of 512 for the packed
+	// dtypes, or 256 for the FP32 rank projection.
+	quantNarrow := nIn%512 == 0 && (a.dtype == tensor.Q4_K ||
+		a.dtype == tensor.Q5_K || a.dtype == tensor.Q6_K || a.dtype == tensor.Q8_0)
+	floatNarrow := a.dtype == tensor.F32 && nOutA == 32 && nIn%256 == 0
+	narrow := epilogue == hip.PairWriteBoth && nOutA == nOutB && a.dtype == b.dtype &&
+		(quantNarrow || floatNarrow)
 	usable := !m.noPairFusion && !m.forceDecodeGemv && !m.int8Matvec &&
 		a.dtype == b.dtype && (streaming || narrow) &&
 		(epilogue != hip.PairSwiglu || nOutA == nOutB)
@@ -354,11 +357,22 @@ func (m *Model) addFullAttention(plan *hip.Plan, s *Session, layerIndex int, att
 	if err := m.decodeMatmul(plan, q, m.act.norm, m.act.q, hidden, qDim); err != nil {
 		return err
 	}
-	if err := m.decodeMatmul(plan, k, m.act.norm, m.act.k, hidden, kvDim); err != nil {
-		return err
-	}
-	if err := m.decodeMatmul(plan, v, m.act.norm, m.act.v, hidden, kvDim); err != nil {
-		return err
+	// K and V are the same Q5_K shape at 2048->512 in the target model, so one
+	// pair launch reads the activation row once for both. Q stays separate: its
+	// 8192-output matrix is four times wider and pairing it with K was measured
+	// slower. Other models keep the two launches.
+	if k.dtype == tensor.Q5_K && v.dtype == tensor.Q5_K && hidden == 2048 && kvDim == 512 {
+		if err := m.decodeMatmulPair(plan, k, v, m.act.norm, m.act.k, m.act.v,
+			hidden, kvDim, kvDim, hip.PairWriteBoth); err != nil {
+			return err
+		}
+	} else {
+		if err := m.decodeMatmul(plan, k, m.act.norm, m.act.k, hidden, kvDim); err != nil {
+			return err
+		}
+		if err := m.decodeMatmul(plan, v, m.act.norm, m.act.v, hidden, kvDim); err != nil {
+			return err
+		}
 	}
 	if err := plan.AddRMSNormHeadsAt(m.act.q, 0, qNorm.buf, m.act.q, 0,
 		cfg.HeadCount, headDim, 2*headDim, cfg.RMSNormEps); err != nil {
@@ -526,6 +540,9 @@ func (m *Model) addRecurrent(plan *hip.Plan, s *Session, layerIndex int, attnNor
 
 func (m *Model) addFFN(plan *hip.Plan, prefix string, postNorm weight) error {
 	cfg := m.config
+	if cfg.IsMoE() {
+		return m.addMoEDecodeFFN(plan, prefix, postNorm)
+	}
 	gate, err := m.weight(prefix + "ffn_gate.weight")
 	if err != nil {
 		return err
@@ -555,6 +572,106 @@ func (m *Model) addFFN(plan *hip.Plan, prefix string, postNorm weight) error {
 	}
 	// The projection that ends the sub-layer adds the residual itself.
 	return m.decodeMatmulResidual(plan, down, m.act.ffnGate, m.act.x, m.act.x, ffn, hidden)
+}
+
+// addMoEDecodeFFN builds one MoE sub-layer for a single token. The router picks
+// cfg.ExpertUsedCount experts, the selected-expert kernels compute only those
+// expert rows, the routing weights accumulate into the residual stream, and the
+// shared expert adds its sigmoid-gated result. The grouped kernels stay on the
+// prefill path: their grid is (experts, ffn) blocks, which would schedule every
+// unselected expert row for one token.
+func (m *Model) addMoEDecodeFFN(plan *hip.Plan, prefix string, postNorm weight) error {
+	cfg := m.config
+	router, err := m.weight(prefix + "ffn_gate_inp.weight")
+	if err != nil {
+		return err
+	}
+	sharedGateVec, err := m.weight(prefix + "ffn_gate_inp_shexp.weight")
+	if err != nil {
+		return err
+	}
+	sharedGate, err := m.weight(prefix + "ffn_gate_shexp.weight")
+	if err != nil {
+		return err
+	}
+	sharedUp, err := m.weight(prefix + "ffn_up_shexp.weight")
+	if err != nil {
+		return err
+	}
+	sharedDown, err := m.weight(prefix + "ffn_down_shexp.weight")
+	if err != nil {
+		return err
+	}
+	gate, err := m.weight(prefix + "ffn_gate_exps.weight")
+	if err != nil {
+		return err
+	}
+	up, err := m.weight(prefix + "ffn_up_exps.weight")
+	if err != nil {
+		return err
+	}
+	down, err := m.weight(prefix + "ffn_down_exps.weight")
+	if err != nil {
+		return err
+	}
+	hidden := int64(cfg.HiddenSize)
+	experts := int64(cfg.ExpertCount)
+	used := int64(cfg.ExpertUsedCount)
+	ffn := int64(cfg.ExpertFFNSize)
+	sharedFFN := int64(cfg.SharedFFNSize)
+	// One selected-expert launch decodes the gate and the up matrix with the
+	// same dtype instantiation; a mixed pair would need two grids per row.
+	if gate.dtype != up.dtype {
+		return fmt.Errorf("gpu: %s expert gate dtype %s differs from up dtype %s",
+			prefix, gate.dtype, up.dtype)
+	}
+	if err := plan.AddRMSNorm(m.act.x, postNorm.buf, m.act.norm, hidden, cfg.RMSNormEps); err != nil {
+		return err
+	}
+	if err := m.decodeActGroup(plan, m.act.norm, hidden, router.dtype,
+		sharedGate.dtype, sharedUp.dtype); err != nil {
+		return err
+	}
+	// The router is one dense row over the experts; every MoE model in the
+	// supported set stores it as F32, which keeps the per-row GEMV.
+	if err := m.decodeMatmul(plan, router, m.act.norm, m.act.moeLogits, hidden, experts); err != nil {
+		return err
+	}
+	if m.moeDecodeUsesSelectedRoute() {
+		// The selected-expert kernels read only the ids and weights, so the
+		// one-row form skips the count memset and assignment atomics.
+		if err := plan.AddMoERouteSelected(m.act.moeLogits, m.act.moeIDs,
+			m.act.moeWeights, experts, used); err != nil {
+			return err
+		}
+	} else if err := plan.AddMoERoute(m.act.moeLogits, m.act.moeIDs,
+		m.act.moeWeights, m.act.moeCounts, m.act.moeAssignRows,
+		m.act.moeAssignSlots, m.act.moeAssignWeights, 1, experts, used); err != nil {
+		return err
+	}
+	if err := plan.AddMoEGateUpSelected(m.act.norm, m.act.moeIDs, gate.buf, up.buf,
+		m.act.moeAct, hidden, ffn, 1, used, experts, gate.dtype); err != nil {
+		return err
+	}
+	if err := plan.AddMoEDownSelected(m.act.moeAct, m.act.moeIDs, down.buf,
+		m.act.moeOut, ffn, hidden, 1, used, experts, down.dtype); err != nil {
+		return err
+	}
+	if err := plan.AddMoEReduceAdd(m.act.x, m.act.moeOut, m.act.moeWeights,
+		hidden, 1, used); err != nil {
+		return err
+	}
+	// The shared expert is a dense SwiGLU FFN over the same normalized row.
+	if err := m.decodeMatmulSwiglu(plan, sharedGate, sharedUp, m.act.norm,
+		m.act.ffnGate, hidden, sharedFFN); err != nil {
+		return err
+	}
+	if err := m.decodeMatmul(plan, sharedDown, m.act.ffnGate, m.act.tmp,
+		sharedFFN, hidden); err != nil {
+		return err
+	}
+	return plan.AddMoESharedAdd(m.act.x, m.act.tmp, sharedGateVec.buf, m.act.norm,
+		hidden, 1)
 }
 
 type prefillOutput uint8
@@ -875,10 +992,20 @@ func (m *Model) addPrefillRecurrent(plan *hip.Plan, s *Session, layerIndex int, 
 	qScale := float32(1.0 / math.Sqrt(float64(stateSize)))
 	var prepared *hip.Buffer
 	preparedWidth := uint64(convDim - inner + 2*rank)
-	if arch == "gfx1151" && stateSize == 128 && rows >= gdnPreparedMinRows &&
-		preparedWidth <= p.ffnGate.Bytes()/4/uint64(rows) {
-		// The FFN writes this buffer after the recurrent op on the same stream.
-		prepared = p.ffnGate
+	if arch == "gfx1151" && stateSize == 128 && rows >= gdnPreparedMinRows {
+		// The preparation span fits the FFN gate buffer on the dense model.
+		// The MoE gate buffer is only one expert width, so the recurrent chunk
+		// falls back to the wider attention Q buffer, which the next
+		// full-attention layer overwrites on the same stream. Both buffers are
+		// dead until then, and neither aliases a recurrent operand.
+		fits := func(buf *hip.Buffer) bool {
+			return buf != nil && preparedWidth <= buf.Bytes()/4/uint64(rows)
+		}
+		if fits(p.ffnGate) {
+			prepared = p.ffnGate
+		} else if fits(p.q) {
+			prepared = p.q
+		}
 	}
 	if err := plan.AddRecurrentChunkAt(hip.RecurrentChunkArgs{
 		ConvState:   s.conv[layerIndex],
@@ -914,6 +1041,9 @@ func (m *Model) addPrefillRecurrent(plan *hip.Plan, s *Session, layerIndex int, 
 
 func (m *Model) addPrefillFFN(plan *hip.Plan, prefix string, postNorm weight, rows, dispatchRows int64) error {
 	cfg := m.config
+	if cfg.IsMoE() {
+		return m.addMoEPrefillFFN(plan, prefix, postNorm, rows, dispatchRows)
+	}
 	p := &m.prefill
 	gate, err := m.weight(prefix + "ffn_gate.weight")
 	if err != nil {
@@ -933,6 +1063,22 @@ func (m *Model) addPrefillFFN(plan *hip.Plan, prefix string, postNorm weight, ro
 		rows, hidden, hidden, hidden, cfg.RMSNormEps); err != nil {
 		return err
 	}
+	if err := m.addPrefillSwiGLU(plan, gate, up, down, p.norm, rows, dispatchRows,
+		hidden, ffn, false); err != nil {
+		return err
+	}
+	return plan.Add(p.x, p.tmp, rows*hidden)
+}
+
+// addPrefillSwiGLU runs one gate/up/down feed-forward block over the activation
+// tile norm and leaves the result in m.prefill.tmp. It does not touch the
+// residual stream, so both the dense FFN and the MoE shared expert call it
+// before adding their own contributions. normQ8Ready reports that the Q8_1
+// form of norm is already in p.xQ8/p.xDS from the immediately preceding routed
+// expert quantizer.
+func (m *Model) addPrefillSwiGLU(plan *hip.Plan, gate, up, down weight, norm *hip.Buffer,
+	rows, dispatchRows, hidden, ffn int64, normQ8Ready bool) error {
+	p := &m.prefill
 	// Fuse the gate/up pair when both matmuls select the custom WMMA path.
 	// The fused kernel shares one activation tile and applies SwiGLU in the
 	// epilogue, so neither intermediate is written.
@@ -941,15 +1087,18 @@ func (m *Model) addPrefillFFN(plan *hip.Plan, prefix string, postNorm weight, ro
 	downPath := hip.SelectPrefillPath(down.dtype, dispatchRows, ffn, hidden)
 	fused := gate.dtype == up.dtype && gatePath == hip.PrefillWMMA
 	if fused {
-		if err := plan.AddGemmSwigluAt(gate.buf, 0, up.buf, 0, p.norm, 0,
+		if err := plan.AddGemmSwigluAt(gate.buf, 0, up.buf, 0, norm, 0,
 			p.ffnGate, 0, hidden, ffn, rows, gate.dtype); err != nil {
 			return err
 		}
 	} else if gatePath == hip.PrefillMMQ && upPath == hip.PrefillMMQ {
-		// The two projections read exactly the same normalized activation, so
-		// the Q8_1 quantization runs once for the pair.
-		if err := plan.AddQuantizeQ8_1At(p.norm, 0, p.xQ8, p.xDS, hidden, rows); err != nil {
-			return err
+		// The two projections read exactly the same activation tile, so the
+		// Q8_1 quantization runs once for the pair. The MoE shared expert
+		// already has that tile from the routed expert quantizer.
+		if !normQ8Ready {
+			if err := plan.AddQuantizeQ8_1At(norm, 0, p.xQ8, p.xDS, hidden, rows); err != nil {
+				return err
+			}
 		}
 		if err := plan.AddGemmMmqAt(gate.buf, 0, p.xQ8, p.xDS, p.ffnGate, 0, hidden, ffn, rows, gate.dtype); err != nil {
 			return err
@@ -958,21 +1107,18 @@ func (m *Model) addPrefillFFN(plan *hip.Plan, prefix string, postNorm weight, ro
 			return err
 		}
 		if downPath == hip.PrefillMMQ {
-			// Both projections have consumed the normalized input. Reuse its
+			// Both projections have consumed the activation tile. Reuse its
 			// Q8_1 scratch for the down projection on the same stream.
 			if err := plan.AddSiluMulQuantQ8_1At(p.ffnGate, 0, p.ffnUp, 0, p.xQ8, 0, p.xDS, 0, ffn, rows); err != nil {
 				return err
 			}
-			if err := plan.AddGemmMmqAt(down.buf, 0, p.xQ8, p.xDS, p.tmp, 0, ffn, hidden, rows, down.dtype); err != nil {
-				return err
-			}
-			return plan.Add(p.x, p.tmp, rows*hidden)
+			return plan.AddGemmMmqAt(down.buf, 0, p.xQ8, p.xDS, p.tmp, 0, ffn, hidden, rows, down.dtype)
 		}
 	} else {
-		if err := m.prefillMatmulPath(plan, gate, p.norm, 0, p.ffnGate, 0, hidden, ffn, rows, gatePath); err != nil {
+		if err := m.prefillMatmulPath(plan, gate, norm, 0, p.ffnGate, 0, hidden, ffn, rows, gatePath); err != nil {
 			return err
 		}
-		if err := m.prefillMatmulPath(plan, up, p.norm, 0, p.ffnUp, 0, hidden, ffn, rows, upPath); err != nil {
+		if err := m.prefillMatmulPath(plan, up, norm, 0, p.ffnUp, 0, hidden, ffn, rows, upPath); err != nil {
 			return err
 		}
 	}
@@ -981,8 +1127,149 @@ func (m *Model) addPrefillFFN(plan *hip.Plan, prefix string, postNorm weight, ro
 			return err
 		}
 	}
-	if err := m.prefillMatmulPath(plan, down, p.ffnGate, 0, p.tmp, 0, ffn, hidden, rows, downPath); err != nil {
+	return m.prefillMatmulPath(plan, down, p.ffnGate, 0, p.tmp, 0, ffn, hidden, rows, downPath)
+}
+
+// addMoEPrefillFFN builds one MoE sub-layer for a prompt chunk. The routed
+// experts use the grouped kernels, which schedule one grid over all experts and
+// let each expert read its binned assignment range; SelectMoEPrefillPath picks
+// the quantized or FP32 form. The shared expert reuses the dense prefill
+// SwiGLU and its sigmoid gate.
+func (m *Model) addMoEPrefillFFN(plan *hip.Plan, prefix string, postNorm weight, rows, dispatchRows int64) error {
+	cfg := m.config
+	p := &m.prefill
+	router, err := m.weight(prefix + "ffn_gate_inp.weight")
+	if err != nil {
 		return err
 	}
-	return plan.Add(p.x, p.tmp, rows*hidden)
+	sharedGateVec, err := m.weight(prefix + "ffn_gate_inp_shexp.weight")
+	if err != nil {
+		return err
+	}
+	sharedGate, err := m.weight(prefix + "ffn_gate_shexp.weight")
+	if err != nil {
+		return err
+	}
+	sharedUp, err := m.weight(prefix + "ffn_up_shexp.weight")
+	if err != nil {
+		return err
+	}
+	sharedDown, err := m.weight(prefix + "ffn_down_shexp.weight")
+	if err != nil {
+		return err
+	}
+	gate, err := m.weight(prefix + "ffn_gate_exps.weight")
+	if err != nil {
+		return err
+	}
+	up, err := m.weight(prefix + "ffn_up_exps.weight")
+	if err != nil {
+		return err
+	}
+	down, err := m.weight(prefix + "ffn_down_exps.weight")
+	if err != nil {
+		return err
+	}
+	hidden := int64(cfg.HiddenSize)
+	experts := int64(cfg.ExpertCount)
+	used := int64(cfg.ExpertUsedCount)
+	ffn := int64(cfg.ExpertFFNSize)
+	sharedFFN := int64(cfg.SharedFFNSize)
+	if gate.dtype != up.dtype {
+		return fmt.Errorf("gpu: %s expert gate dtype %s differs from up dtype %s",
+			prefix, gate.dtype, up.dtype)
+	}
+	if err := plan.AddRMSNormBatchAt(p.x, 0, postNorm.buf, p.norm, 0,
+		rows, hidden, hidden, hidden, cfg.RMSNormEps); err != nil {
+		return err
+	}
+	routerPath := hip.SelectPrefillPath(router.dtype, dispatchRows, hidden, experts)
+	if router.dtype == tensor.F32 {
+		// The router decides which experts run, and this model is routing
+		// sensitive: perturbing its router weights by 1e-4 relative moves the
+		// first-token logits by 0.6, because a perturbation flips near-tie
+		// expert selections. The FP16 activation staging of the WMMA tile is
+		// that much noise, so an F32 router takes the FP32 batched GEMM, which
+		// keeps the activations at full width. Other router dtypes keep the
+		// measured prefill dispatch.
+		if err := plan.AddGemmPathAt(router.buf, 0, p.norm, 0, p.moeLogits, 0,
+			hidden, experts, rows, tensor.F32, hip.GemmAuto); err != nil {
+			return err
+		}
+	} else if err := m.prefillMatmulPath(plan, router, p.norm, 0, p.moeLogits, 0,
+		hidden, experts, rows, routerPath); err != nil {
+		return err
+	}
+	if err := plan.AddMoERoute(p.moeLogits, p.moeIDs, p.moeWeights, p.moeCounts,
+		p.moeAssignRows, p.moeAssignSlots, p.moeAssignWeights, rows, experts, used); err != nil {
+		return err
+	}
+	// Both quantized expert routes need a Q8_1 activation tile and one whole
+	// activation tile per K step; the int8 WMMA route additionally needs an
+	// assignment tile width, which SelectMoEPrefillPath takes from its measured
+	// table. The two ends of the FFN select their route independently, but the
+	// plan keeps them on the same quantized form: a mixed pair (one end
+	// quantized, the other not) has no measured plan and keeps the FP32 grouped
+	// path.
+	gatePath, gateTile := hip.SelectMoEPrefillPath(gate.dtype, rows, used, experts,
+		hidden, ffn, m.forceMoEQ8)
+	downPath, downTile := hip.SelectMoEPrefillPath(down.dtype, rows, used, experts,
+		ffn, hidden, m.forceMoEQ8)
+	quantized := gatePath == downPath &&
+		(gatePath == hip.MoEPrefillMMQ || gatePath == hip.MoEPrefillQ8)
+	if quantized {
+		if err := plan.AddQuantizeQ8_1At(p.norm, 0, p.xQ8, p.xDS, hidden, rows); err != nil {
+			return err
+		}
+		if gatePath == hip.MoEPrefillMMQ {
+			if err := plan.AddMoEGateUpMMQ(p.xQ8, p.xDS, gate.buf, up.buf, p.moeCounts,
+				p.moeAssignRows, p.moeAssignSlots, p.moeGate, p.moeUp, hidden, ffn,
+				rows, experts, used, gateTile, gate.dtype); err != nil {
+				return err
+			}
+		} else if err := plan.AddMoEGateUpQ8(p.xQ8, p.xDS, gate.buf, up.buf, p.moeCounts,
+			p.moeAssignRows, p.moeAssignSlots, p.moeGate, p.moeUp, hidden, ffn,
+			rows, experts, used, gate.dtype); err != nil {
+			return err
+		}
+		if err := plan.AddSiluMulQuantQ8_1At(p.moeGate, 0, p.moeUp, 0, p.moeQ8, 0,
+			p.moeDS, 0, ffn, rows*used); err != nil {
+			return err
+		}
+		if downPath == hip.MoEPrefillMMQ {
+			if err := plan.AddMoEDownMMQ(p.moeQ8, p.moeDS, down.buf, p.moeCounts,
+				p.moeAssignRows, p.moeAssignSlots, p.moeOut, ffn, hidden, rows,
+				experts, used, downTile, down.dtype); err != nil {
+				return err
+			}
+		} else if err := plan.AddMoEDownQ8(p.moeQ8, p.moeDS, down.buf, p.moeCounts,
+			p.moeAssignRows, p.moeAssignSlots, p.moeOut, ffn, hidden, rows,
+			experts, used, down.dtype); err != nil {
+			return err
+		}
+	} else {
+		if err := plan.AddMoEGateUpGrouped(p.norm, gate.buf, up.buf, p.moeCounts,
+			p.moeAssignRows, p.moeAssignSlots, p.moeGate, p.moeUp, hidden, ffn, rows,
+			experts, used, gate.dtype); err != nil {
+			return err
+		}
+		if err := plan.AddSiluMul(p.moeGate, p.moeUp, p.moeGate, rows*used*ffn); err != nil {
+			return err
+		}
+		if err := plan.AddMoEDownGrouped(p.moeGate, down.buf, p.moeCounts,
+			p.moeAssignRows, p.moeAssignSlots, p.moeOut, ffn, hidden, rows, experts,
+			used, down.dtype); err != nil {
+			return err
+		}
+	}
+	if err := plan.AddMoEReduceAdd(p.x, p.moeOut, p.moeWeights, hidden, rows, used); err != nil {
+		return err
+	}
+	// The shared expert reads the normalized tile, which none of the routed
+	// expert operations write.
+	if err := m.addPrefillSwiGLU(plan, sharedGate, sharedUp, sharedDown, p.norm,
+		rows, dispatchRows, hidden, sharedFFN, quantized); err != nil {
+		return err
+	}
+	return plan.AddMoESharedAdd(p.x, p.tmp, sharedGateVec.buf, p.norm, hidden, rows)
 }

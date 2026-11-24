@@ -46,7 +46,7 @@ type Device struct {
 }
 
 // RequiredABI is the shared-library ABI this package was compiled against.
-const RequiredABI = 10
+const RequiredABI = 14
 
 // Open opens a HIP device by index after checking the library ABI version.
 func Open(index int) (*Device, error) {
@@ -436,6 +436,36 @@ func checkGemvDType(dtype tensor.DType, nIn int64) error {
 	}
 	if _, err := dtype.RowBytes(nIn); err != nil {
 		return fmt.Errorf("hip: GEMV shape: %w", err)
+	}
+	return nil
+}
+
+// checkMoEDType is the expert-tensor form of checkGemvDType. The MoE kernels
+// decode the IQ2/IQ3 codebooks as well, so this accepts a wider dtype set while
+// keeping the same row-width check; every other kernel family keeps rejecting
+// those dtypes.
+func checkMoEDType(dtype tensor.DType, nIn int64) error {
+	if !dtype.HIPMoESupported() {
+		return fmt.Errorf("hip: MoE dtype %s is not supported", dtype)
+	}
+	if _, err := dtype.RowBytes(nIn); err != nil {
+		return fmt.Errorf("hip: MoE shape: %w", err)
+	}
+	return nil
+}
+
+// checkMoEQ8DType is the narrower rule of the Q8_1 expert route. The int8 dots
+// decode only the IQ codebooks, and the kernels require both the K width and the
+// output width of the op to be multiples of 256 so a 256-value K step and a
+// whole int8 tile always fit.
+func checkMoEQ8DType(dtype tensor.DType, width int64) error {
+	switch dtype {
+	case tensor.IQ2XXS, tensor.IQ2S, tensor.IQ3S:
+	default:
+		return fmt.Errorf("hip: Q8_1 expert route serves IQ codebooks only, got %s", dtype)
+	}
+	if width%256 != 0 {
+		return fmt.Errorf("hip: Q8_1 expert width %d is not a multiple of 256", width)
 	}
 	return nil
 }
@@ -1077,6 +1107,9 @@ func (p *Plan) AddSiluMulQuantQ8_1At(gate *Buffer, gateOff uint64, up *Buffer, u
 	if width <= 0 || rows <= 0 {
 		return errors.New("hip: SwiGLU Q8_1 dimensions must be positive")
 	}
+	if width%128 != 0 {
+		return fmt.Errorf("hip: SwiGLU Q8_1 width %d is not a multiple of 128", width)
+	}
 	if err := p.check(gate, up, qs, ds); err != nil {
 		return err
 	}
@@ -1606,6 +1639,28 @@ func (p *Plan) AddMoERoute(logits, ids, weights, counts, assignRows, assignSlots
 	return p.add(op)
 }
 
+// AddMoERouteSelected appends the one-row decode router. It computes the same
+// top-k ids and normalized weights as AddMoERoute, but the selected-expert
+// kernels consume only those two buffers, so this form skips the expert counts
+// and assignment bins. logits is [experts], ids and weights are [used]; the
+// operation serves exactly one row and at most one wave of slots.
+func (p *Plan) AddMoERouteSelected(logits, ids, weights *Buffer, experts, used int64) error {
+	if experts <= 0 || experts > 1024 || used <= 0 || used > experts || used > 32 {
+		return errors.New("hip: invalid selected MoE route dimensions")
+	}
+	if err := p.check(logits, ids, weights); err != nil {
+		return err
+	}
+	op := C.yuuka_op{code: C.YUUKA_OP_MOE_ROUTE_SELECTED}
+	op.buf[0] = logits.ptr
+	op.buf[1] = ids.ptr
+	op.buf[2] = weights.ptr
+	op.n[0] = 1
+	op.n[1] = C.uint64_t(experts)
+	op.n[2] = C.uint64_t(used)
+	return p.add(op)
+}
+
 // AddMoEGateUpGrouped appends grouped gate/up expert projections. norm is
 // [rows, hidden], counts and assignments come from AddMoERoute, and gateOut and
 // upOut are [rows*used, ffn].
@@ -1613,7 +1668,7 @@ func (p *Plan) AddMoEGateUpGrouped(norm, gateExps, upExps, counts, assignRows, a
 	if hidden <= 0 || ffn <= 0 || rows <= 0 || experts <= 0 || used <= 0 || used > experts {
 		return errors.New("hip: invalid MoE gate/up dimensions")
 	}
-	if err := checkGemvDType(dtype, hidden); err != nil {
+	if err := checkMoEDType(dtype, hidden); err != nil {
 		return err
 	}
 	if err := p.check(norm, gateExps, upExps, counts, assignRows, assignSlots, gateOut, upOut); err != nil {
@@ -1643,7 +1698,7 @@ func (p *Plan) AddMoEDownGrouped(act, downExps, counts, assignRows, assignSlots,
 	if ffn <= 0 || hidden <= 0 || rows <= 0 || experts <= 0 || used <= 0 || used > experts {
 		return errors.New("hip: invalid MoE down dimensions")
 	}
-	if err := checkGemvDType(dtype, ffn); err != nil {
+	if err := checkMoEDType(dtype, ffn); err != nil {
 		return err
 	}
 	if err := p.check(act, downExps, counts, assignRows, assignSlots, out); err != nil {
@@ -1665,6 +1720,224 @@ func (p *Plan) AddMoEDownGrouped(act, downExps, counts, assignRows, assignSlots,
 	return p.add(op)
 }
 
+// AddMoEGateUpQ8 appends the grouped gate/up expert projections over a Q8_1
+// activation tile. normQ8 holds the int8 digits of [rows, hidden] and normDS
+// their float2 block scales; counts and assignments come from AddMoERoute, and
+// gateOut and upOut are [rows*used, ffn]. Both expert matrices must share dtype,
+// which the kernel decodes with one instantiation. Only IQ2_XXS, IQ2_S, and
+// IQ3_S are accepted, and hidden and ffn must be multiples of 256.
+func (p *Plan) AddMoEGateUpQ8(normQ8, normDS, gateExps, upExps, counts, assignRows, assignSlots, gateOut, upOut *Buffer, hidden, ffn, rows, experts, used int64, dtype tensor.DType) error {
+	if hidden <= 0 || ffn <= 0 || rows <= 0 || experts <= 0 || used <= 0 || used > experts {
+		return errors.New("hip: invalid Q8 MoE gate/up dimensions")
+	}
+	if err := checkMoEQ8DType(dtype, hidden); err != nil {
+		return err
+	}
+	if err := checkMoEQ8DType(dtype, ffn); err != nil {
+		return err
+	}
+	if err := p.check(normQ8, normDS, gateExps, upExps, counts, assignRows, assignSlots, gateOut, upOut); err != nil {
+		return err
+	}
+	if want := rows * hidden; int64(normQ8.bytes) < want {
+		return fmt.Errorf("hip: Q8 norm tile holds %d bytes, want %d", normQ8.bytes, want)
+	}
+	if want := rows * (hidden / 32) * 8; int64(normDS.bytes) < want {
+		return fmt.Errorf("hip: Q8 norm scales hold %d bytes, want %d", normDS.bytes, want)
+	}
+	op := C.yuuka_op{code: C.YUUKA_OP_MOE_GATE_UP_Q8}
+	op.buf[0] = normQ8.ptr
+	op.buf[1] = normDS.ptr
+	op.buf[2] = gateExps.ptr
+	op.buf[3] = upExps.ptr
+	op.buf[4] = counts.ptr
+	op.buf[5] = assignRows.ptr
+	op.buf[6] = assignSlots.ptr
+	op.buf[7] = gateOut.ptr
+	op.buf[8] = upOut.ptr
+	op.n[0] = C.uint64_t(hidden)
+	op.n[1] = C.uint64_t(ffn)
+	op.n[2] = C.uint64_t(rows)
+	op.n[3] = C.uint64_t(experts)
+	op.n[4] = C.uint64_t(used)
+	op.u[0] = C.uint32_t(dtype)
+	return p.add(op)
+}
+
+// AddMoEDownQ8 appends the grouped expert down projections over the Q8_1
+// SwiGLU tile. actQ8 holds the int8 digits of [rows*used, ffn] and actDS their
+// float2 block scales; out is [rows*used, hidden].
+func (p *Plan) AddMoEDownQ8(actQ8, actDS, downExps, counts, assignRows, assignSlots, out *Buffer, ffn, hidden, rows, experts, used int64, dtype tensor.DType) error {
+	if ffn <= 0 || hidden <= 0 || rows <= 0 || experts <= 0 || used <= 0 || used > experts {
+		return errors.New("hip: invalid Q8 MoE down dimensions")
+	}
+	if err := checkMoEQ8DType(dtype, ffn); err != nil {
+		return err
+	}
+	if err := checkMoEQ8DType(dtype, hidden); err != nil {
+		return err
+	}
+	if err := p.check(actQ8, actDS, downExps, counts, assignRows, assignSlots, out); err != nil {
+		return err
+	}
+	slots := rows * used
+	if want := slots * ffn; int64(actQ8.bytes) < want {
+		return fmt.Errorf("hip: Q8 down activation tile holds %d bytes, want %d", actQ8.bytes, want)
+	}
+	if want := slots * (ffn / 32) * 8; int64(actDS.bytes) < want {
+		return fmt.Errorf("hip: Q8 down activation scales hold %d bytes, want %d", actDS.bytes, want)
+	}
+	op := C.yuuka_op{code: C.YUUKA_OP_MOE_DOWN_Q8}
+	op.buf[0] = actQ8.ptr
+	op.buf[1] = actDS.ptr
+	op.buf[2] = downExps.ptr
+	op.buf[3] = counts.ptr
+	op.buf[4] = assignRows.ptr
+	op.buf[5] = assignSlots.ptr
+	op.buf[6] = out.ptr
+	op.n[0] = C.uint64_t(ffn)
+	op.n[1] = C.uint64_t(hidden)
+	op.n[2] = C.uint64_t(rows)
+	op.n[3] = C.uint64_t(experts)
+	op.n[4] = C.uint64_t(used)
+	op.u[0] = C.uint32_t(dtype)
+	return p.add(op)
+}
+
+// checkMoEMMQWeight reports whether the int8 WMMA expert route decodes the
+// expert dtype and can stage a whole row. The route stages the K-quants through
+// the shared MMQ tile staging and the IQ codebooks through the dot8 decoders of
+// kernels/hip/iq_decode.cuh; both pack 256-value blocks, so a K width that is
+// not a whole number of blocks has no decoder in this layout and must keep the
+// Q8_1 or FP32 grouped route.
+func checkMoEMMQWeight(dtype tensor.DType, nIn int64) error {
+	switch dtype {
+	case tensor.Q4_K, tensor.Q5_K, tensor.Q6_K,
+		tensor.IQ2XXS, tensor.IQ2S, tensor.IQ3S:
+	default:
+		return fmt.Errorf("hip: MMQ expert route serves K-quant and IQ2_XXS/IQ2_S/IQ3_S experts, got %s", dtype)
+	}
+	if nIn%256 != 0 {
+		return fmt.Errorf("hip: MMQ expert K width %d is not a multiple of 256", nIn)
+	}
+	return nil
+}
+
+// checkMoEMMQOutput reports whether the output width fills the 128-channel tile
+// the route stages. A narrower tail has no staged channel tile, so such a shape
+// keeps the Q8_1 or FP32 grouped route instead of running a partial tile.
+func checkMoEMMQOutput(nOut int64) error {
+	if nOut%128 != 0 {
+		return fmt.Errorf("hip: MMQ expert output width %d is not a multiple of 128", nOut)
+	}
+	return nil
+}
+
+// MoEMMQTile reports whether tileJ is one of the measured assignment tile
+// widths of the int8 WMMA expert route. The route is selected from a measured
+// table, so a width outside this set is a planning error.
+func MoEMMQTile(tileJ int64) bool {
+	switch tileJ {
+	case 16, 32, 64, 128:
+		return true
+	default:
+		return false
+	}
+}
+
+// AddMoEGateUpMMQ appends the grouped gate/up expert projections over a Q8_1
+// activation tile with the int8 WMMA route. normQ8 holds the int8 digits of
+// [rows, hidden] and normDS their float2 block scales; counts and assignments
+// come from AddMoERoute, and gateOut and upOut are [rows*used, ffn]. Both expert
+// matrices must share dtype. tileJ is the assignment tile width the kernel
+// walks the bucket with; it must be one of the measured widths.
+func (p *Plan) AddMoEGateUpMMQ(normQ8, normDS, gateExps, upExps, counts, assignRows, assignSlots, gateOut, upOut *Buffer, hidden, ffn, rows, experts, used, tileJ int64, dtype tensor.DType) error {
+	if hidden <= 0 || ffn <= 0 || rows <= 0 || experts <= 0 || used <= 0 || used > experts {
+		return errors.New("hip: invalid MMQ MoE gate/up dimensions")
+	}
+	if !MoEMMQTile(tileJ) {
+		return fmt.Errorf("hip: MMQ assignment tile %d is not a measured width", tileJ)
+	}
+	if err := checkMoEMMQWeight(dtype, hidden); err != nil {
+		return err
+	}
+	if err := checkMoEMMQOutput(ffn); err != nil {
+		return err
+	}
+	if err := p.check(normQ8, normDS, gateExps, upExps, counts, assignRows, assignSlots, gateOut, upOut); err != nil {
+		return err
+	}
+	if want := rows * hidden; int64(normQ8.bytes) < want {
+		return fmt.Errorf("hip: MMQ norm tile holds %d bytes, want %d", normQ8.bytes, want)
+	}
+	if want := rows * (hidden / 32) * 8; int64(normDS.bytes) < want {
+		return fmt.Errorf("hip: MMQ norm scales hold %d bytes, want %d", normDS.bytes, want)
+	}
+	op := C.yuuka_op{code: C.YUUKA_OP_MOE_GATE_UP_MMQ}
+	op.buf[0] = normQ8.ptr
+	op.buf[1] = normDS.ptr
+	op.buf[2] = gateExps.ptr
+	op.buf[3] = upExps.ptr
+	op.buf[4] = counts.ptr
+	op.buf[5] = assignRows.ptr
+	op.buf[6] = assignSlots.ptr
+	op.buf[7] = gateOut.ptr
+	op.buf[8] = upOut.ptr
+	op.n[0] = C.uint64_t(hidden)
+	op.n[1] = C.uint64_t(ffn)
+	op.n[2] = C.uint64_t(rows)
+	op.n[3] = C.uint64_t(experts)
+	op.n[4] = C.uint64_t(used)
+	op.n[5] = C.uint64_t(tileJ)
+	op.u[0] = C.uint32_t(dtype)
+	return p.add(op)
+}
+
+// AddMoEDownMMQ appends the grouped expert down projections over the Q8_1
+// SwiGLU tile with the int8 WMMA route. actQ8 holds the int8 digits of
+// [rows*used, ffn] and actDS their float2 block scales; out is
+// [rows*used, hidden]. The activation row of an assignment is its slot.
+func (p *Plan) AddMoEDownMMQ(actQ8, actDS, downExps, counts, assignRows, assignSlots, out *Buffer, ffn, hidden, rows, experts, used, tileJ int64, dtype tensor.DType) error {
+	if ffn <= 0 || hidden <= 0 || rows <= 0 || experts <= 0 || used <= 0 || used > experts {
+		return errors.New("hip: invalid MMQ MoE down dimensions")
+	}
+	if !MoEMMQTile(tileJ) {
+		return fmt.Errorf("hip: MMQ assignment tile %d is not a measured width", tileJ)
+	}
+	if err := checkMoEMMQWeight(dtype, ffn); err != nil {
+		return err
+	}
+	if err := checkMoEMMQOutput(hidden); err != nil {
+		return err
+	}
+	if err := p.check(actQ8, actDS, downExps, counts, assignRows, assignSlots, out); err != nil {
+		return err
+	}
+	slots := rows * used
+	if want := slots * ffn; int64(actQ8.bytes) < want {
+		return fmt.Errorf("hip: MMQ down activation tile holds %d bytes, want %d", actQ8.bytes, want)
+	}
+	if want := slots * (ffn / 32) * 8; int64(actDS.bytes) < want {
+		return fmt.Errorf("hip: MMQ down activation scales hold %d bytes, want %d", actDS.bytes, want)
+	}
+	op := C.yuuka_op{code: C.YUUKA_OP_MOE_DOWN_MMQ}
+	op.buf[0] = actQ8.ptr
+	op.buf[1] = actDS.ptr
+	op.buf[2] = downExps.ptr
+	op.buf[3] = counts.ptr
+	op.buf[4] = assignRows.ptr
+	op.buf[5] = assignSlots.ptr
+	op.buf[6] = out.ptr
+	op.n[0] = C.uint64_t(ffn)
+	op.n[1] = C.uint64_t(hidden)
+	op.n[2] = C.uint64_t(rows)
+	op.n[3] = C.uint64_t(experts)
+	op.n[4] = C.uint64_t(used)
+	op.n[5] = C.uint64_t(tileJ)
+	op.u[0] = C.uint32_t(dtype)
+	return p.add(op)
+}
+
 // AddMoEReduceAdd appends weighted accumulation of per-slot expert outputs into
 // the residual stream x. expertOut is [rows*used, hidden] and weights is
 // [rows, used].
@@ -1682,6 +1955,81 @@ func (p *Plan) AddMoEReduceAdd(x, expertOut, weights *Buffer, hidden, rows, used
 	op.n[0] = C.uint64_t(hidden)
 	op.n[1] = C.uint64_t(rows)
 	op.n[2] = C.uint64_t(used)
+	return p.add(op)
+}
+
+// AddMoESharedAdd appends the sigmoid-gated shared expert accumulation:
+// x[row,i] += sigmoid(dot(gate, norm[row])) * src[row,i]. gate is the FP32
+// [hidden] shared-expert gate vector.
+func (p *Plan) AddMoESharedAdd(x, src, gate, norm *Buffer, hidden, rows int64) error {
+	if hidden <= 0 || rows <= 0 {
+		return errors.New("hip: invalid MoE shared add dimensions")
+	}
+	if err := p.check(x, src, gate, norm); err != nil {
+		return err
+	}
+	op := C.yuuka_op{code: C.YUUKA_OP_MOE_SHARED_ADD}
+	op.buf[0] = x.ptr
+	op.buf[1] = src.ptr
+	op.buf[2] = gate.ptr
+	op.buf[3] = norm.ptr
+	op.n[0] = C.uint64_t(hidden)
+	op.n[1] = C.uint64_t(rows)
+	return p.add(op)
+}
+
+// AddMoEGateUpSelected appends the selected-expert gate and up projections:
+// one block per (expert-FFN row, routing slot). ids is int32[rows*used] from
+// AddMoERoute and act receives silu(gate)*up as [rows*used, ffn]. Both expert
+// matrices must share dtype, which the kernel decodes with one instantiation.
+func (p *Plan) AddMoEGateUpSelected(norm, ids, gateExps, upExps, act *Buffer, hidden, ffn, rows, used, experts int64, dtype tensor.DType) error {
+	if hidden <= 0 || ffn <= 0 || rows <= 0 || experts <= 0 || used <= 0 || used > experts {
+		return errors.New("hip: invalid MoE selected gate/up dimensions")
+	}
+	if err := checkMoEDType(dtype, hidden); err != nil {
+		return err
+	}
+	if err := p.check(norm, ids, gateExps, upExps, act); err != nil {
+		return err
+	}
+	op := C.yuuka_op{code: C.YUUKA_OP_MOE_GATE_UP_SELECTED}
+	op.buf[0] = norm.ptr
+	op.buf[1] = ids.ptr
+	op.buf[2] = gateExps.ptr
+	op.buf[3] = upExps.ptr
+	op.buf[4] = act.ptr
+	op.n[0] = C.uint64_t(hidden)
+	op.n[1] = C.uint64_t(ffn)
+	op.n[2] = C.uint64_t(rows)
+	op.n[3] = C.uint64_t(used)
+	op.n[4] = C.uint64_t(experts)
+	op.u[0] = C.uint32_t(dtype)
+	return p.add(op)
+}
+
+// AddMoEDownSelected appends the selected-expert down projection. act is
+// [rows*used, ffn] and out receives [rows*used, hidden].
+func (p *Plan) AddMoEDownSelected(act, ids, downExps, out *Buffer, ffn, hidden, rows, used, experts int64, dtype tensor.DType) error {
+	if ffn <= 0 || hidden <= 0 || rows <= 0 || experts <= 0 || used <= 0 || used > experts {
+		return errors.New("hip: invalid MoE selected down dimensions")
+	}
+	if err := checkMoEDType(dtype, ffn); err != nil {
+		return err
+	}
+	if err := p.check(act, ids, downExps, out); err != nil {
+		return err
+	}
+	op := C.yuuka_op{code: C.YUUKA_OP_MOE_DOWN_SELECTED}
+	op.buf[0] = act.ptr
+	op.buf[1] = ids.ptr
+	op.buf[2] = downExps.ptr
+	op.buf[3] = out.ptr
+	op.n[0] = C.uint64_t(ffn)
+	op.n[1] = C.uint64_t(hidden)
+	op.n[2] = C.uint64_t(rows)
+	op.n[3] = C.uint64_t(used)
+	op.n[4] = C.uint64_t(experts)
+	op.u[0] = C.uint32_t(dtype)
 	return p.add(op)
 }
 

@@ -108,6 +108,54 @@ bool checked_row_bytes(uint64_t n_in, uint32_t dtype, uint64_t * out) {
     }
 }
 
+// check_moe_iq_dtype reports whether a dtype is one of the IQ codebooks the MoE
+// kernels decode, whose rows hold 256-value blocks. The Q8_1 expert route
+// serves these alone.
+bool check_moe_iq_dtype(uint64_t n_in, uint32_t dtype) {
+    switch (dtype) {
+        case YUUKA_DTYPE_IQ2_XXS:
+        case YUUKA_DTYPE_IQ2_S:
+        case YUUKA_DTYPE_IQ3_S:
+            return n_in % 256 == 0;
+        default:
+            return false;
+    }
+}
+
+// check_moe_dtype reports whether the MoE expert kernels decode a dtype. It
+// accepts the general matvec dtypes plus the IQ2/IQ3 codebooks, which only the
+// MoE kernels and yuuka_dequant_f16 read; general GEMV, GEMM, and LM-head
+// validation keeps using check_gemv_shapes so those paths stay closed.
+bool check_moe_dtype(uint64_t n_in, uint32_t dtype) {
+    switch (dtype) {
+        case YUUKA_DTYPE_IQ2_XXS:
+        case YUUKA_DTYPE_IQ2_S:
+        case YUUKA_DTYPE_IQ3_S:
+            return check_moe_iq_dtype(n_in, dtype);
+        default:
+            return check_gemv_shapes(n_in, dtype);
+    }
+}
+
+// moe_row_bytes returns the packed byte stride of one expert weight row. It
+// mirrors checked_row_bytes and adds the 66, 82, and 110 byte IQ blocks.
+bool moe_row_bytes(uint64_t n_in, uint32_t dtype, uint64_t * out) {
+    uint64_t blocks = 0;
+    switch (dtype) {
+        case YUUKA_DTYPE_IQ2_XXS:
+            blocks = n_in / 256;
+            return !__builtin_mul_overflow(blocks, uint64_t(66), out);
+        case YUUKA_DTYPE_IQ2_S:
+            blocks = n_in / 256;
+            return !__builtin_mul_overflow(blocks, uint64_t(82), out);
+        case YUUKA_DTYPE_IQ3_S:
+            blocks = n_in / 256;
+            return !__builtin_mul_overflow(blocks, uint64_t(110), out);
+        default:
+            return checked_row_bytes(n_in, dtype, out);
+    }
+}
+
 bool kv_dtype_ok(uint32_t dtype) {
     return dtype == YUUKA_DTYPE_F32 || dtype == YUUKA_DTYPE_F16 ||
            dtype == YUUKA_DTYPE_Q8_0;
@@ -1063,8 +1111,8 @@ yuuka_status validate_cast_plan_op(const yuuka_op & op) {
 }
 
 // validate_dequant_plan_op checks an FP16 weight dequantization. Only the
-// K-quant dtypes with a dequant kernel are accepted; the destination is an FP16
-// scratch sized from the unpacked shape.
+// K-quant and IQ2/IQ3 dtypes with a dequant kernel are accepted; the
+// destination is an FP16 scratch sized from the unpacked shape.
 yuuka_status validate_dequant_plan_op(const yuuka_op & op) {
     if (op.buf[0] == nullptr || op.buf[1] == nullptr) {
         return fail(YUUKA_ERR_INVALID_ARGUMENT, "dequant op buffers are null");
@@ -1072,15 +1120,17 @@ yuuka_status validate_dequant_plan_op(const yuuka_op & op) {
     const uint64_t n_in = op.n[0];
     const uint64_t n_out = op.n[1];
     const uint32_t dtype = op.u[0];
-    if (dtype != YUUKA_DTYPE_Q4_K && dtype != YUUKA_DTYPE_Q5_K &&
+    const bool iq = dtype == YUUKA_DTYPE_IQ2_XXS || dtype == YUUKA_DTYPE_IQ2_S ||
+                    dtype == YUUKA_DTYPE_IQ3_S;
+    if (!iq && dtype != YUUKA_DTYPE_Q4_K && dtype != YUUKA_DTYPE_Q5_K &&
         dtype != YUUKA_DTYPE_Q6_K) {
-        return fail(YUUKA_ERR_UNSUPPORTED, "dequant supports K-quants only, got %u",
-                    dtype);
+        return fail(YUUKA_ERR_UNSUPPORTED,
+                    "dequant supports K-quants and IQ2/IQ3 only, got %u", dtype);
     }
     if (n_in == 0 || n_out == 0) {
         return fail(YUUKA_ERR_INVALID_ARGUMENT, "dequant dimensions must be positive");
     }
-    if (!check_gemv_shapes(n_in, dtype)) {
+    if (!check_moe_dtype(n_in, dtype)) {
         return fail(YUUKA_ERR_UNSUPPORTED,
                     "dequant input width %llu is not a multiple of 256",
                     static_cast<unsigned long long>(n_in));
@@ -1089,7 +1139,7 @@ yuuka_status validate_dequant_plan_op(const yuuka_op & op) {
     uint64_t src_bytes = 0;
     uint64_t elements = 0;
     uint64_t dst_bytes = 0;
-    if (!checked_row_bytes(n_in, dtype, &row_bytes) ||
+    if (!moe_row_bytes(n_in, dtype, &row_bytes) ||
         __builtin_mul_overflow(row_bytes, n_out, &src_bytes) ||
         __builtin_mul_overflow(n_in, n_out, &elements) ||
         __builtin_mul_overflow(elements, uint64_t(2), &dst_bytes)) {
@@ -1717,6 +1767,13 @@ yuuka_status validate_moe_route_plan_op(const yuuka_op & op) {
     if (rows == 0 || experts == 0 || used == 0 || used > experts) {
         return fail(YUUKA_ERR_INVALID_ARGUMENT, "invalid MoE route dimensions");
     }
+    // moe_route_kernel keeps one expert candidate per 32-lane wave in registers
+    // and is instantiated up to 32 candidates per lane. A larger expert count
+    // would silently drop candidates, so it is rejected here.
+    if (experts > 32 * 32) {
+        return fail(YUUKA_ERR_UNSUPPORTED, "MoE expert count %llu exceeds 1024",
+                    static_cast<unsigned long long>(experts));
+    }
     for (int i = 0; i < 7; ++i) {
         if (op.buf[i] == nullptr) {
             return fail(YUUKA_ERR_INVALID_ARGUMENT, "MoE route buffer %d is null", i);
@@ -1752,6 +1809,48 @@ yuuka_status validate_moe_route_plan_op(const yuuka_op & op) {
     return YUUKA_OK;
 }
 
+// validate_moe_route_selected_plan_op checks the one-row decode router. The
+// kernel keeps the top-k body of the binned route but has no counts or bucket
+// buffers, so the batch is exactly one row and the selected count is bounded by
+// one wave (32 lanes).
+yuuka_status validate_moe_route_selected_plan_op(const yuuka_op & op) {
+    const uint64_t rows = op.n[0];
+    const uint64_t experts = op.n[1];
+    const uint64_t used = op.n[2];
+    if (rows != 1 || experts == 0 || used == 0 || used > experts) {
+        return fail(YUUKA_ERR_INVALID_ARGUMENT,
+                    "invalid selected MoE route dimensions");
+    }
+    if (experts > 32 * 32 || used > 32) {
+        return fail(YUUKA_ERR_UNSUPPORTED,
+                    "selected MoE route supports at most 1024 experts and 32 slots");
+    }
+    if (op.off[0] != 0 || op.off[1] != 0 || op.off[2] != 0) {
+        return fail(YUUKA_ERR_INVALID_ARGUMENT,
+                    "selected MoE route requires zero offsets");
+    }
+    for (int i = 0; i < 3; ++i) {
+        if (op.buf[i] == nullptr) {
+            return fail(YUUKA_ERR_INVALID_ARGUMENT,
+                        "selected MoE route buffer %d is null", i);
+        }
+    }
+    uint64_t logits_bytes = 0;
+    uint64_t row_bytes = 0;
+    if (__builtin_mul_overflow(experts, uint64_t(4), &logits_bytes) ||
+        __builtin_mul_overflow(used, uint64_t(4), &row_bytes)) {
+        return fail(YUUKA_ERR_INVALID_ARGUMENT,
+                    "selected MoE route dimensions overflow");
+    }
+    if (!buffer_range_ok(op.buf[0], 0, logits_bytes) ||
+        !buffer_range_ok(op.buf[1], 0, row_bytes) ||
+        !buffer_range_ok(op.buf[2], 0, row_bytes)) {
+        return fail(YUUKA_ERR_INVALID_ARGUMENT,
+                    "selected MoE route buffer is too small");
+    }
+    return YUUKA_OK;
+}
+
 yuuka_status validate_moe_gate_up_plan_op(const yuuka_op & op) {
     const uint64_t hidden = op.n[0];
     const uint64_t ffn = op.n[1];
@@ -1760,7 +1859,7 @@ yuuka_status validate_moe_gate_up_plan_op(const yuuka_op & op) {
     const uint64_t used = op.n[4];
     const uint32_t dtype = op.u[0];
     if (hidden == 0 || ffn == 0 || rows == 0 || experts == 0 || used == 0 ||
-        used > experts || !check_gemv_shapes(hidden, dtype)) {
+        used > experts || !check_moe_dtype(hidden, dtype)) {
         return fail(YUUKA_ERR_UNSUPPORTED, "invalid MoE gate/up dimensions or dtype");
     }
     for (int i = 0; i < 8; ++i) {
@@ -1779,7 +1878,7 @@ yuuka_status validate_moe_gate_up_plan_op(const yuuka_op & op) {
     uint64_t bucket_rows = 0;
     uint64_t bucket_bytes = 0;
     uint64_t count_bytes = 0;
-    if (!checked_row_bytes(hidden, dtype, &hidden_row) ||
+    if (!moe_row_bytes(hidden, dtype, &hidden_row) ||
         __builtin_mul_overflow(ffn, experts, &weight_rows) ||
         __builtin_mul_overflow(weight_rows, hidden_row, &weight_bytes) ||
         __builtin_mul_overflow(rows, hidden, &norm_elements) ||
@@ -1813,7 +1912,7 @@ yuuka_status validate_moe_down_plan_op(const yuuka_op & op) {
     const uint64_t used = op.n[4];
     const uint32_t dtype = op.u[0];
     if (ffn == 0 || hidden == 0 || rows == 0 || experts == 0 || used == 0 ||
-        used > experts || !check_gemv_shapes(ffn, dtype)) {
+        used > experts || !check_moe_dtype(ffn, dtype)) {
         return fail(YUUKA_ERR_UNSUPPORTED, "invalid MoE down dimensions or dtype");
     }
     for (int i = 0; i < 6; ++i) {
@@ -1832,7 +1931,7 @@ yuuka_status validate_moe_down_plan_op(const yuuka_op & op) {
     uint64_t bucket_rows = 0;
     uint64_t bucket_bytes = 0;
     uint64_t count_bytes = 0;
-    if (!checked_row_bytes(ffn, dtype, &ffn_row) ||
+    if (!moe_row_bytes(ffn, dtype, &ffn_row) ||
         __builtin_mul_overflow(hidden, experts, &weight_rows) ||
         __builtin_mul_overflow(weight_rows, ffn_row, &weight_bytes) ||
         __builtin_mul_overflow(rows, used, &row_used) ||
@@ -1852,6 +1951,265 @@ yuuka_status validate_moe_down_plan_op(const yuuka_op & op) {
         !buffer_range_ok(op.buf[4], 0, bucket_bytes) ||
         !buffer_range_ok(op.buf[5], 0, out_bytes)) {
         return fail(YUUKA_ERR_INVALID_ARGUMENT, "MoE down buffer is too small");
+    }
+    return YUUKA_OK;
+}
+
+// validate_moe_gate_up_q8_plan_op checks the grouped gate/up projection over a
+// Q8_1 activation tile. It mirrors validate_moe_gate_up_plan_op and adds the
+// int8 activation and scale spans plus the IQ-only dtype and 256-value width
+// rules the dp4a kernels require.
+yuuka_status validate_moe_gate_up_q8_plan_op(const yuuka_op & op) {
+    const uint64_t hidden = op.n[0];
+    const uint64_t ffn = op.n[1];
+    const uint64_t rows = op.n[2];
+    const uint64_t experts = op.n[3];
+    const uint64_t used = op.n[4];
+    const uint32_t dtype = op.u[0];
+    if (hidden == 0 || ffn == 0 || rows == 0 || experts == 0 || used == 0 ||
+        used > experts || hidden % 256 != 0 || ffn % 256 != 0 ||
+        !check_moe_iq_dtype(hidden, dtype)) {
+        return fail(YUUKA_ERR_UNSUPPORTED,
+                    "invalid Q8 MoE gate/up dimensions or dtype");
+    }
+    for (int i = 0; i < 9; ++i) {
+        if (op.buf[i] == nullptr) {
+            return fail(YUUKA_ERR_INVALID_ARGUMENT, "Q8 MoE gate/up buffer %d is null", i);
+        }
+    }
+    uint64_t hidden_row = 0;
+    uint64_t weight_rows = 0;
+    uint64_t weight_bytes = 0;
+    uint64_t norm_qs_bytes = 0;
+    uint64_t norm_ds_bytes = 0;
+    uint64_t row_used = 0;
+    uint64_t out_elems = 0;
+    uint64_t out_bytes = 0;
+    uint64_t bucket_rows = 0;
+    uint64_t bucket_bytes = 0;
+    uint64_t count_bytes = 0;
+    if (!moe_row_bytes(hidden, dtype, &hidden_row) ||
+        __builtin_mul_overflow(ffn, experts, &weight_rows) ||
+        __builtin_mul_overflow(weight_rows, hidden_row, &weight_bytes) ||
+        __builtin_mul_overflow(rows, hidden, &norm_qs_bytes) ||
+        __builtin_mul_overflow(rows * (hidden / 32), uint64_t(8), &norm_ds_bytes) ||
+        __builtin_mul_overflow(rows, used, &row_used) ||
+        __builtin_mul_overflow(row_used, ffn, &out_elems) ||
+        !checked_float_bytes(out_elems, &out_bytes) ||
+        __builtin_mul_overflow(row_used, experts, &bucket_rows) ||
+        !checked_float_bytes(bucket_rows, &bucket_bytes) ||
+        !checked_float_bytes(experts, &count_bytes)) {
+        return fail(YUUKA_ERR_INVALID_ARGUMENT, "Q8 MoE gate/up dimensions overflow");
+    }
+    if (!buffer_range_ok(op.buf[0], 0, norm_qs_bytes) ||
+        !buffer_range_ok(op.buf[1], 0, norm_ds_bytes) ||
+        !buffer_range_ok(op.buf[2], 0, weight_bytes) ||
+        !buffer_range_ok(op.buf[3], 0, weight_bytes) ||
+        !buffer_range_ok(op.buf[4], 0, count_bytes) ||
+        !buffer_range_ok(op.buf[5], 0, bucket_bytes) ||
+        !buffer_range_ok(op.buf[6], 0, bucket_bytes) ||
+        !buffer_range_ok(op.buf[7], 0, out_bytes) ||
+        !buffer_range_ok(op.buf[8], 0, out_bytes)) {
+        return fail(YUUKA_ERR_INVALID_ARGUMENT, "Q8 MoE gate/up buffer is too small");
+    }
+    return YUUKA_OK;
+}
+
+// check_moe_mmq_dtype reports whether the int8 WMMA expert kernels decode the
+// dtype. They stage the K-quants through the shared MMQ tile staging and the IQ
+// codebooks through the dot8 decoders of kernels/hip/iq_decode.cuh, so the
+// served set is the union of both decode families. Every codebook packs
+// 256-value blocks, which is why the K width must be a whole number of them.
+bool check_moe_mmq_dtype(uint64_t n_in, uint32_t dtype) {
+    switch (dtype) {
+        case YUUKA_DTYPE_Q4_K:
+        case YUUKA_DTYPE_Q5_K:
+        case YUUKA_DTYPE_Q6_K:
+        case YUUKA_DTYPE_IQ2_XXS:
+        case YUUKA_DTYPE_IQ2_S:
+        case YUUKA_DTYPE_IQ3_S:
+            return n_in % 256 == 0;
+        default:
+            return false;
+    }
+}
+
+// check_moe_mmq_tile reports whether the assignment tile width is one of the
+// measured instantiations. A width outside this set is a planning error, not a
+// reason to silently run another tile.
+bool check_moe_mmq_tile(uint64_t tile_j) {
+    return tile_j == 16 || tile_j == 32 || tile_j == 64 || tile_j == 128;
+}
+
+// validate_moe_gate_up_mmq_plan_op checks the grouped gate/up projection over a
+// Q8_1 activation tile with the int8 WMMA expert kernels. It mirrors
+// validate_moe_gate_up_q8_plan_op with the K-quant and IQ dtype set, 128-value K
+// steps, and the assignment tile width in n[5].
+yuuka_status validate_moe_gate_up_mmq_plan_op(const yuuka_op & op) {
+    const uint64_t hidden = op.n[0];
+    const uint64_t ffn = op.n[1];
+    const uint64_t rows = op.n[2];
+    const uint64_t experts = op.n[3];
+    const uint64_t used = op.n[4];
+    const uint64_t tile_j = op.n[5];
+    const uint32_t dtype = op.u[0];
+    if (hidden == 0 || ffn == 0 || rows == 0 || experts == 0 || used == 0 ||
+        used > experts || hidden % 128 != 0 || ffn % 128 != 0 ||
+        !check_moe_mmq_dtype(hidden, dtype) || !check_moe_mmq_tile(tile_j)) {
+        return fail(YUUKA_ERR_UNSUPPORTED,
+                    "invalid MMQ MoE gate/up dimensions, dtype, or tile width");
+    }
+    for (int i = 0; i < 9; ++i) {
+        if (op.buf[i] == nullptr) {
+            return fail(YUUKA_ERR_INVALID_ARGUMENT, "MMQ MoE gate/up buffer %d is null", i);
+        }
+    }
+    uint64_t hidden_row = 0;
+    uint64_t weight_rows = 0;
+    uint64_t weight_bytes = 0;
+    uint64_t norm_qs_bytes = 0;
+    uint64_t norm_ds_bytes = 0;
+    uint64_t row_used = 0;
+    uint64_t out_elems = 0;
+    uint64_t out_bytes = 0;
+    uint64_t bucket_rows = 0;
+    uint64_t bucket_bytes = 0;
+    uint64_t count_bytes = 0;
+    if (!moe_row_bytes(hidden, dtype, &hidden_row) ||
+        __builtin_mul_overflow(ffn, experts, &weight_rows) ||
+        __builtin_mul_overflow(weight_rows, hidden_row, &weight_bytes) ||
+        __builtin_mul_overflow(rows, hidden, &norm_qs_bytes) ||
+        __builtin_mul_overflow(rows * (hidden / 32), uint64_t(8), &norm_ds_bytes) ||
+        __builtin_mul_overflow(rows, used, &row_used) ||
+        __builtin_mul_overflow(row_used, ffn, &out_elems) ||
+        !checked_float_bytes(out_elems, &out_bytes) ||
+        __builtin_mul_overflow(row_used, experts, &bucket_rows) ||
+        !checked_float_bytes(bucket_rows, &bucket_bytes) ||
+        !checked_float_bytes(experts, &count_bytes)) {
+        return fail(YUUKA_ERR_INVALID_ARGUMENT, "MMQ MoE gate/up dimensions overflow");
+    }
+    if (!buffer_range_ok(op.buf[0], 0, norm_qs_bytes) ||
+        !buffer_range_ok(op.buf[1], 0, norm_ds_bytes) ||
+        !buffer_range_ok(op.buf[2], 0, weight_bytes) ||
+        !buffer_range_ok(op.buf[3], 0, weight_bytes) ||
+        !buffer_range_ok(op.buf[4], 0, count_bytes) ||
+        !buffer_range_ok(op.buf[5], 0, bucket_bytes) ||
+        !buffer_range_ok(op.buf[6], 0, bucket_bytes) ||
+        !buffer_range_ok(op.buf[7], 0, out_bytes) ||
+        !buffer_range_ok(op.buf[8], 0, out_bytes)) {
+        return fail(YUUKA_ERR_INVALID_ARGUMENT, "MMQ MoE gate/up buffer is too small");
+    }
+    return YUUKA_OK;
+}
+
+// validate_moe_down_mmq_plan_op checks the grouped down projection over the
+// Q8_1 SwiGLU activations, with the same dtype, width, and tile rules.
+yuuka_status validate_moe_down_mmq_plan_op(const yuuka_op & op) {
+    const uint64_t ffn = op.n[0];
+    const uint64_t hidden = op.n[1];
+    const uint64_t rows = op.n[2];
+    const uint64_t experts = op.n[3];
+    const uint64_t used = op.n[4];
+    const uint64_t tile_j = op.n[5];
+    const uint32_t dtype = op.u[0];
+    if (ffn == 0 || hidden == 0 || rows == 0 || experts == 0 || used == 0 ||
+        used > experts || ffn % 128 != 0 || hidden % 128 != 0 ||
+        !check_moe_mmq_dtype(ffn, dtype) || !check_moe_mmq_tile(tile_j)) {
+        return fail(YUUKA_ERR_UNSUPPORTED,
+                    "invalid MMQ MoE down dimensions, dtype, or tile width");
+    }
+    for (int i = 0; i < 7; ++i) {
+        if (op.buf[i] == nullptr) {
+            return fail(YUUKA_ERR_INVALID_ARGUMENT, "MMQ MoE down buffer %d is null", i);
+        }
+    }
+    uint64_t ffn_row = 0;
+    uint64_t weight_rows = 0;
+    uint64_t weight_bytes = 0;
+    uint64_t row_used = 0;
+    uint64_t act_bytes = 0;
+    uint64_t act_ds_bytes = 0;
+    uint64_t out_elems = 0;
+    uint64_t out_bytes = 0;
+    uint64_t bucket_rows = 0;
+    uint64_t bucket_bytes = 0;
+    uint64_t count_bytes = 0;
+    if (!moe_row_bytes(ffn, dtype, &ffn_row) ||
+        __builtin_mul_overflow(hidden, experts, &weight_rows) ||
+        __builtin_mul_overflow(weight_rows, ffn_row, &weight_bytes) ||
+        __builtin_mul_overflow(rows, used, &row_used) ||
+        __builtin_mul_overflow(row_used, ffn, &act_bytes) ||
+        __builtin_mul_overflow(row_used * (ffn / 32), uint64_t(8), &act_ds_bytes) ||
+        __builtin_mul_overflow(row_used, hidden, &out_elems) ||
+        !checked_float_bytes(out_elems, &out_bytes) ||
+        __builtin_mul_overflow(row_used, experts, &bucket_rows) ||
+        !checked_float_bytes(bucket_rows, &bucket_bytes) ||
+        !checked_float_bytes(experts, &count_bytes)) {
+        return fail(YUUKA_ERR_INVALID_ARGUMENT, "MMQ MoE down dimensions overflow");
+    }
+    if (!buffer_range_ok(op.buf[0], 0, act_bytes) ||
+        !buffer_range_ok(op.buf[1], 0, act_ds_bytes) ||
+        !buffer_range_ok(op.buf[2], 0, weight_bytes) ||
+        !buffer_range_ok(op.buf[3], 0, count_bytes) ||
+        !buffer_range_ok(op.buf[4], 0, bucket_bytes) ||
+        !buffer_range_ok(op.buf[5], 0, bucket_bytes) ||
+        !buffer_range_ok(op.buf[6], 0, out_bytes)) {
+        return fail(YUUKA_ERR_INVALID_ARGUMENT, "MMQ MoE down buffer is too small");
+    }
+    return YUUKA_OK;
+}
+
+// validate_moe_down_q8_plan_op checks the grouped down projection over the Q8_1
+// SwiGLU activations, with the same dtype and width rules.
+yuuka_status validate_moe_down_q8_plan_op(const yuuka_op & op) {
+    const uint64_t ffn = op.n[0];
+    const uint64_t hidden = op.n[1];
+    const uint64_t rows = op.n[2];
+    const uint64_t experts = op.n[3];
+    const uint64_t used = op.n[4];
+    const uint32_t dtype = op.u[0];
+    if (ffn == 0 || hidden == 0 || rows == 0 || experts == 0 || used == 0 ||
+        used > experts || ffn % 256 != 0 || hidden % 256 != 0 ||
+        !check_moe_iq_dtype(ffn, dtype)) {
+        return fail(YUUKA_ERR_UNSUPPORTED, "invalid Q8 MoE down dimensions or dtype");
+    }
+    for (int i = 0; i < 7; ++i) {
+        if (op.buf[i] == nullptr) {
+            return fail(YUUKA_ERR_INVALID_ARGUMENT, "Q8 MoE down buffer %d is null", i);
+        }
+    }
+    uint64_t ffn_row = 0;
+    uint64_t weight_rows = 0;
+    uint64_t weight_bytes = 0;
+    uint64_t row_used = 0;
+    uint64_t act_bytes = 0;
+    uint64_t act_ds_bytes = 0;
+    uint64_t out_elems = 0;
+    uint64_t out_bytes = 0;
+    uint64_t bucket_rows = 0;
+    uint64_t bucket_bytes = 0;
+    uint64_t count_bytes = 0;
+    if (!moe_row_bytes(ffn, dtype, &ffn_row) ||
+        __builtin_mul_overflow(hidden, experts, &weight_rows) ||
+        __builtin_mul_overflow(weight_rows, ffn_row, &weight_bytes) ||
+        __builtin_mul_overflow(rows, used, &row_used) ||
+        __builtin_mul_overflow(row_used, ffn, &act_bytes) ||
+        __builtin_mul_overflow(row_used * (ffn / 32), uint64_t(8), &act_ds_bytes) ||
+        __builtin_mul_overflow(row_used, hidden, &out_elems) ||
+        !checked_float_bytes(out_elems, &out_bytes) ||
+        __builtin_mul_overflow(row_used, experts, &bucket_rows) ||
+        !checked_float_bytes(bucket_rows, &bucket_bytes) ||
+        !checked_float_bytes(experts, &count_bytes)) {
+        return fail(YUUKA_ERR_INVALID_ARGUMENT, "Q8 MoE down dimensions overflow");
+    }
+    if (!buffer_range_ok(op.buf[0], 0, act_bytes) ||
+        !buffer_range_ok(op.buf[1], 0, act_ds_bytes) ||
+        !buffer_range_ok(op.buf[2], 0, weight_bytes) ||
+        !buffer_range_ok(op.buf[3], 0, count_bytes) ||
+        !buffer_range_ok(op.buf[4], 0, bucket_bytes) ||
+        !buffer_range_ok(op.buf[5], 0, bucket_bytes) ||
+        !buffer_range_ok(op.buf[6], 0, out_bytes)) {
+        return fail(YUUKA_ERR_INVALID_ARGUMENT, "Q8 MoE down buffer is too small");
     }
     return YUUKA_OK;
 }
@@ -1886,6 +2244,144 @@ yuuka_status validate_moe_reduce_plan_op(const yuuka_op & op) {
         !buffer_range_ok(op.buf[1], 0, out_bytes) ||
         !buffer_range_ok(op.buf[2], 0, weight_bytes)) {
         return fail(YUUKA_ERR_INVALID_ARGUMENT, "MoE reduce buffer is too small");
+    }
+    return YUUKA_OK;
+}
+
+// validate_moe_gate_up_selected_plan_op checks the decode-form expert gate and
+// up projections. Blocks are indexed by (expert-FFN row, routing slot), so the
+// act buffer is [rows*used, ffn] and ids is [rows*used].
+yuuka_status validate_moe_gate_up_selected_plan_op(const yuuka_op & op) {
+    const uint64_t hidden = op.n[0];
+    const uint64_t ffn = op.n[1];
+    const uint64_t rows = op.n[2];
+    const uint64_t used = op.n[3];
+    const uint64_t experts = op.n[4];
+    const uint32_t dtype = op.u[0];
+    if (hidden == 0 || ffn == 0 || rows == 0 || experts == 0 || used == 0 ||
+        used > experts || !check_moe_dtype(hidden, dtype)) {
+        return fail(YUUKA_ERR_UNSUPPORTED,
+                    "invalid MoE selected gate/up dimensions or dtype");
+    }
+    for (int i = 0; i < 5; ++i) {
+        if (op.buf[i] == nullptr) {
+            return fail(YUUKA_ERR_INVALID_ARGUMENT,
+                        "MoE selected gate/up buffer %d is null", i);
+        }
+    }
+    uint64_t hidden_row = 0;
+    uint64_t weight_rows = 0;
+    uint64_t weight_bytes = 0;
+    uint64_t norm_elements = 0;
+    uint64_t norm_bytes = 0;
+    uint64_t slots = 0;
+    uint64_t ids_bytes = 0;
+    uint64_t act_elements = 0;
+    uint64_t act_bytes = 0;
+    if (!moe_row_bytes(hidden, dtype, &hidden_row) ||
+        __builtin_mul_overflow(ffn, experts, &weight_rows) ||
+        __builtin_mul_overflow(weight_rows, hidden_row, &weight_bytes) ||
+        __builtin_mul_overflow(rows, hidden, &norm_elements) ||
+        !checked_float_bytes(norm_elements, &norm_bytes) ||
+        __builtin_mul_overflow(rows, used, &slots) ||
+        !checked_float_bytes(slots, &ids_bytes) ||
+        __builtin_mul_overflow(slots, ffn, &act_elements) ||
+        !checked_float_bytes(act_elements, &act_bytes)) {
+        return fail(YUUKA_ERR_INVALID_ARGUMENT,
+                    "MoE selected gate/up dimensions overflow");
+    }
+    if (!buffer_range_ok(op.buf[0], 0, norm_bytes) ||
+        !buffer_range_ok(op.buf[1], 0, ids_bytes) ||
+        !buffer_range_ok(op.buf[2], 0, weight_bytes) ||
+        !buffer_range_ok(op.buf[3], 0, weight_bytes) ||
+        !buffer_range_ok(op.buf[4], 0, act_bytes)) {
+        return fail(YUUKA_ERR_INVALID_ARGUMENT,
+                    "MoE selected gate/up buffer is too small");
+    }
+    return YUUKA_OK;
+}
+
+// validate_moe_down_selected_plan_op checks the decode-form expert down
+// projection.
+yuuka_status validate_moe_down_selected_plan_op(const yuuka_op & op) {
+    const uint64_t ffn = op.n[0];
+    const uint64_t hidden = op.n[1];
+    const uint64_t rows = op.n[2];
+    const uint64_t used = op.n[3];
+    const uint64_t experts = op.n[4];
+    const uint32_t dtype = op.u[0];
+    if (ffn == 0 || hidden == 0 || rows == 0 || experts == 0 || used == 0 ||
+        used > experts || !check_moe_dtype(ffn, dtype)) {
+        return fail(YUUKA_ERR_UNSUPPORTED,
+                    "invalid MoE selected down dimensions or dtype");
+    }
+    for (int i = 0; i < 4; ++i) {
+        if (op.buf[i] == nullptr) {
+            return fail(YUUKA_ERR_INVALID_ARGUMENT,
+                        "MoE selected down buffer %d is null", i);
+        }
+    }
+    uint64_t ffn_row = 0;
+    uint64_t weight_rows = 0;
+    uint64_t weight_bytes = 0;
+    uint64_t slots = 0;
+    uint64_t ids_bytes = 0;
+    uint64_t act_elements = 0;
+    uint64_t act_bytes = 0;
+    uint64_t out_elements = 0;
+    uint64_t out_bytes = 0;
+    if (!moe_row_bytes(ffn, dtype, &ffn_row) ||
+        __builtin_mul_overflow(hidden, experts, &weight_rows) ||
+        __builtin_mul_overflow(weight_rows, ffn_row, &weight_bytes) ||
+        __builtin_mul_overflow(rows, used, &slots) ||
+        !checked_float_bytes(slots, &ids_bytes) ||
+        __builtin_mul_overflow(slots, ffn, &act_elements) ||
+        !checked_float_bytes(act_elements, &act_bytes) ||
+        __builtin_mul_overflow(slots, hidden, &out_elements) ||
+        !checked_float_bytes(out_elements, &out_bytes)) {
+        return fail(YUUKA_ERR_INVALID_ARGUMENT,
+                    "MoE selected down dimensions overflow");
+    }
+    if (!buffer_range_ok(op.buf[0], 0, act_bytes) ||
+        !buffer_range_ok(op.buf[1], 0, ids_bytes) ||
+        !buffer_range_ok(op.buf[2], 0, weight_bytes) ||
+        !buffer_range_ok(op.buf[3], 0, out_bytes)) {
+        return fail(YUUKA_ERR_INVALID_ARGUMENT,
+                    "MoE selected down buffer is too small");
+    }
+    return YUUKA_OK;
+}
+
+// validate_moe_shared_add_plan_op checks the sigmoid-gated shared expert
+// accumulation. The gate is one FP32 vector of hidden values.
+yuuka_status validate_moe_shared_add_plan_op(const yuuka_op & op) {
+    const uint64_t hidden = op.n[0];
+    const uint64_t rows = op.n[1];
+    if (hidden == 0 || rows == 0) {
+        return fail(YUUKA_ERR_INVALID_ARGUMENT,
+                    "invalid MoE shared add dimensions");
+    }
+    for (int i = 0; i < 4; ++i) {
+        if (op.buf[i] == nullptr) {
+            return fail(YUUKA_ERR_INVALID_ARGUMENT,
+                        "MoE shared add buffer %d is null", i);
+        }
+    }
+    uint64_t elements = 0;
+    uint64_t row_bytes = 0;
+    uint64_t gate_bytes = 0;
+    if (__builtin_mul_overflow(rows, hidden, &elements) ||
+        !checked_float_bytes(elements, &row_bytes) ||
+        !checked_float_bytes(hidden, &gate_bytes)) {
+        return fail(YUUKA_ERR_INVALID_ARGUMENT,
+                    "MoE shared add dimensions overflow");
+    }
+    if (!buffer_range_ok(op.buf[0], 0, row_bytes) ||
+        !buffer_range_ok(op.buf[1], 0, row_bytes) ||
+        !buffer_range_ok(op.buf[2], 0, gate_bytes) ||
+        !buffer_range_ok(op.buf[3], 0, row_bytes)) {
+        return fail(YUUKA_ERR_INVALID_ARGUMENT,
+                    "MoE shared add buffer is too small");
     }
     return YUUKA_OK;
 }
@@ -2488,6 +2984,18 @@ yuuka_status execute_op(yuuka_op const & op, int32_t token, uint32_t position,
             }
             break;
         }
+        case YUUKA_OP_MOE_ROUTE_SELECTED: {
+            const int experts = int(op.n[1]);
+            const int used = int(op.n[2]);
+            const yuuka_status route_status = static_cast<yuuka_status>(
+                yuuka::launch_moe_route_selected(
+                    op_ptr<const float>(op, 0), experts, used,
+                    op_ptr<int32_t>(op, 1), op_ptr<float>(op, 2), stream));
+            if (route_status != YUUKA_OK) {
+                return fail(route_status, "selected MoE route launch failed");
+            }
+            break;
+        }
         case YUUKA_OP_MOE_GATE_UP: {
             const int hidden = int(op.n[0]);
             const int ffn = int(op.n[1]);
@@ -2495,7 +3003,7 @@ yuuka_status execute_op(yuuka_op const & op, int32_t token, uint32_t position,
             const int experts = int(op.n[3]);
             const int used = int(op.n[4]);
             uint64_t hidden_row_bytes = 0;
-            if (!checked_row_bytes(uint64_t(hidden), op.u[0], &hidden_row_bytes)) {
+            if (!moe_row_bytes(uint64_t(hidden), op.u[0], &hidden_row_bytes)) {
                 return fail(YUUKA_ERR_INVALID_ARGUMENT, "MoE gate/up row size overflow");
             }
             yuuka::launch_moe_gate_up_grouped(
@@ -2513,7 +3021,7 @@ yuuka_status execute_op(yuuka_op const & op, int32_t token, uint32_t position,
             const int experts = int(op.n[3]);
             const int used = int(op.n[4]);
             uint64_t ffn_row_bytes = 0;
-            if (!checked_row_bytes(uint64_t(ffn), op.u[0], &ffn_row_bytes)) {
+            if (!moe_row_bytes(uint64_t(ffn), op.u[0], &ffn_row_bytes)) {
                 return fail(YUUKA_ERR_INVALID_ARGUMENT, "MoE down row size overflow");
             }
             yuuka::launch_moe_down_grouped(
@@ -2528,6 +3036,138 @@ yuuka_status execute_op(yuuka_op const & op, int32_t token, uint32_t position,
                 op_ptr<float>(op, 0), op_ptr<const float>(op, 1),
                 op_ptr<const float>(op, 2), int(op.n[1]), int(op.n[2]),
                 int(op.n[0]), stream);
+            break;
+        }
+        case YUUKA_OP_MOE_GATE_UP_SELECTED: {
+            const int hidden = int(op.n[0]);
+            const int ffn = int(op.n[1]);
+            const int rows = int(op.n[2]);
+            const int used = int(op.n[3]);
+            uint64_t hidden_row_bytes = 0;
+            if (!moe_row_bytes(uint64_t(hidden), op.u[0], &hidden_row_bytes)) {
+                return fail(YUUKA_ERR_INVALID_ARGUMENT,
+                            "MoE selected gate/up row size overflow");
+            }
+            yuuka::launch_moe_gate_up_selected(
+                op_ptr<const float>(op, 0), op_ptr<const int32_t>(op, 1),
+                op_ptr<const void>(op, 2), op_ptr<const void>(op, 3),
+                op_ptr<float>(op, 4), rows, used, hidden, ffn, hidden_row_bytes,
+                op.u[0], stream);
+            break;
+        }
+        case YUUKA_OP_MOE_DOWN_SELECTED: {
+            const int ffn = int(op.n[0]);
+            const int hidden = int(op.n[1]);
+            const int rows = int(op.n[2]);
+            const int used = int(op.n[3]);
+            uint64_t ffn_row_bytes = 0;
+            if (!moe_row_bytes(uint64_t(ffn), op.u[0], &ffn_row_bytes)) {
+                return fail(YUUKA_ERR_INVALID_ARGUMENT,
+                            "MoE selected down row size overflow");
+            }
+            yuuka::launch_moe_down_selected(
+                op_ptr<const float>(op, 0), op_ptr<const int32_t>(op, 1),
+                op_ptr<const void>(op, 2), op_ptr<float>(op, 3), rows, used,
+                hidden, ffn, ffn_row_bytes, op.u[0], stream);
+            break;
+        }
+        case YUUKA_OP_MOE_SHARED_ADD: {
+            yuuka::launch_moe_shared_add(
+                op_ptr<float>(op, 0), op_ptr<const float>(op, 1),
+                op_ptr<const float>(op, 2), op_ptr<const float>(op, 3),
+                int(op.n[1]), int(op.n[0]), stream);
+            break;
+        }
+        case YUUKA_OP_MOE_GATE_UP_Q8: {
+            const int hidden = int(op.n[0]);
+            const int ffn = int(op.n[1]);
+            const int rows = int(op.n[2]);
+            const int experts = int(op.n[3]);
+            const int used = int(op.n[4]);
+            uint64_t hidden_row_bytes = 0;
+            if (!moe_row_bytes(uint64_t(hidden), op.u[0], &hidden_row_bytes)) {
+                return fail(YUUKA_ERR_INVALID_ARGUMENT,
+                            "Q8 MoE gate/up row size overflow");
+            }
+            yuuka::launch_moe_gate_up_grouped_q8(
+                op_ptr<const int8_t>(op, 0),
+                reinterpret_cast<const float2 *>(op_ptr<const void>(op, 1)),
+                op_ptr<const void>(op, 2), op_ptr<const void>(op, 3),
+                op_ptr<const int32_t>(op, 4), op_ptr<const int32_t>(op, 5),
+                op_ptr<const int32_t>(op, 6), op_ptr<float>(op, 7),
+                op_ptr<float>(op, 8), rows, experts, used, hidden, ffn,
+                hidden_row_bytes, op.u[0], stream);
+            break;
+        }
+        case YUUKA_OP_MOE_DOWN_Q8: {
+            const int ffn = int(op.n[0]);
+            const int hidden = int(op.n[1]);
+            const int rows = int(op.n[2]);
+            const int experts = int(op.n[3]);
+            const int used = int(op.n[4]);
+            uint64_t ffn_row_bytes = 0;
+            if (!moe_row_bytes(uint64_t(ffn), op.u[0], &ffn_row_bytes)) {
+                return fail(YUUKA_ERR_INVALID_ARGUMENT, "Q8 MoE down row size overflow");
+            }
+            yuuka::launch_moe_down_grouped_q8(
+                op_ptr<const int8_t>(op, 0),
+                reinterpret_cast<const float2 *>(op_ptr<const void>(op, 1)),
+                op_ptr<const void>(op, 2), op_ptr<const int32_t>(op, 3),
+                op_ptr<const int32_t>(op, 4), op_ptr<const int32_t>(op, 5),
+                op_ptr<float>(op, 6), rows, experts, used, hidden, ffn,
+                ffn_row_bytes, op.u[0], stream);
+            break;
+        }
+
+        case YUUKA_OP_MOE_GATE_UP_MMQ: {
+            const int hidden = int(op.n[0]);
+            const int ffn = int(op.n[1]);
+            const int rows = int(op.n[2]);
+            const int experts = int(op.n[3]);
+            const int used = int(op.n[4]);
+            const int tile_j = int(op.n[5]);
+            uint64_t hidden_row_bytes = 0;
+            if (!moe_row_bytes(uint64_t(hidden), op.u[0], &hidden_row_bytes)) {
+                return fail(YUUKA_ERR_INVALID_ARGUMENT,
+                            "MMQ MoE gate/up row size overflow");
+            }
+            const int status = yuuka::launch_moe_gate_up_mmq(
+                op_ptr<const int8_t>(op, 0),
+                reinterpret_cast<const float2 *>(op_ptr<const void>(op, 1)),
+                op_ptr<const void>(op, 2), op_ptr<const void>(op, 3),
+                op_ptr<const int32_t>(op, 4), op_ptr<const int32_t>(op, 5),
+                op_ptr<const int32_t>(op, 6), op_ptr<float>(op, 7),
+                op_ptr<float>(op, 8), rows, experts, used, hidden, ffn,
+                hidden_row_bytes, op.u[0], tile_j, stream);
+            if (status != YUUKA_OK) {
+                return fail(YUUKA_ERR_UNSUPPORTED,
+                            "MMQ MoE gate/up route is not instantiated");
+            }
+            break;
+        }
+        case YUUKA_OP_MOE_DOWN_MMQ: {
+            const int ffn = int(op.n[0]);
+            const int hidden = int(op.n[1]);
+            const int rows = int(op.n[2]);
+            const int experts = int(op.n[3]);
+            const int used = int(op.n[4]);
+            const int tile_j = int(op.n[5]);
+            uint64_t ffn_row_bytes = 0;
+            if (!moe_row_bytes(uint64_t(ffn), op.u[0], &ffn_row_bytes)) {
+                return fail(YUUKA_ERR_INVALID_ARGUMENT,
+                            "MMQ MoE down row size overflow");
+            }
+            const int status = yuuka::launch_moe_down_mmq(
+                op_ptr<const int8_t>(op, 0),
+                reinterpret_cast<const float2 *>(op_ptr<const void>(op, 1)),
+                op_ptr<const void>(op, 2), op_ptr<const int32_t>(op, 3),
+                op_ptr<const int32_t>(op, 4), op_ptr<const int32_t>(op, 5),
+                op_ptr<float>(op, 6), rows, experts, used, hidden, ffn,
+                ffn_row_bytes, op.u[0], tile_j, stream);
+            if (status != YUUKA_OK) {
+                return fail(YUUKA_ERR_UNSUPPORTED,
+                            "MMQ MoE down route is not instantiated");
+            }
             break;
         }
         default:
@@ -3673,6 +4313,9 @@ YUUKA_API yuuka_status yuuka_plan_add(yuuka_plan * plan, const yuuka_op * op) {
             case YUUKA_OP_MOE_ROUTE:
                 status = validate_moe_route_plan_op(*op);
                 break;
+            case YUUKA_OP_MOE_ROUTE_SELECTED:
+                status = validate_moe_route_selected_plan_op(*op);
+                break;
             case YUUKA_OP_MOE_GATE_UP:
                 status = validate_moe_gate_up_plan_op(*op);
                 break;
@@ -3681,6 +4324,27 @@ YUUKA_API yuuka_status yuuka_plan_add(yuuka_plan * plan, const yuuka_op * op) {
                 break;
             case YUUKA_OP_MOE_REDUCE_ADD:
                 status = validate_moe_reduce_plan_op(*op);
+                break;
+            case YUUKA_OP_MOE_GATE_UP_SELECTED:
+                status = validate_moe_gate_up_selected_plan_op(*op);
+                break;
+            case YUUKA_OP_MOE_DOWN_SELECTED:
+                status = validate_moe_down_selected_plan_op(*op);
+                break;
+            case YUUKA_OP_MOE_SHARED_ADD:
+                status = validate_moe_shared_add_plan_op(*op);
+                break;
+            case YUUKA_OP_MOE_GATE_UP_Q8:
+                status = validate_moe_gate_up_q8_plan_op(*op);
+                break;
+            case YUUKA_OP_MOE_DOWN_Q8:
+                status = validate_moe_down_q8_plan_op(*op);
+                break;
+            case YUUKA_OP_MOE_GATE_UP_MMQ:
+                status = validate_moe_gate_up_mmq_plan_op(*op);
+                break;
+            case YUUKA_OP_MOE_DOWN_MMQ:
+                status = validate_moe_down_mmq_plan_op(*op);
                 break;
             case YUUKA_OP_RMSNORM:
                 status = validate_rmsnorm_plan_op(*op);

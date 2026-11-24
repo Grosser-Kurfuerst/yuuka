@@ -8,7 +8,7 @@
 extern "C" {
 #endif
 
-#define YUUKA_HIP_ABI_VERSION 10
+#define YUUKA_HIP_ABI_VERSION 14
 
 #if defined(_WIN32)
 #define YUUKA_API __declspec(dllexport)
@@ -145,7 +145,15 @@ typedef enum yuuka_op_code {
     YUUKA_OP_GEMV_RESIDUAL = 41,
     YUUKA_OP_GEMV_PAIR = 42,
     YUUKA_OP_SILU_MUL_QUANT_Q8_1 = 43,
-    YUUKA_OP_PREFILL_Q8_0_PAIR = 44
+    YUUKA_OP_MOE_GATE_UP_SELECTED = 44,
+    YUUKA_OP_MOE_DOWN_SELECTED = 45,
+    YUUKA_OP_MOE_SHARED_ADD = 46,
+    YUUKA_OP_MOE_GATE_UP_Q8 = 47,
+    YUUKA_OP_MOE_DOWN_Q8 = 48,
+    YUUKA_OP_MOE_GATE_UP_MMQ = 49,
+    YUUKA_OP_MOE_DOWN_MMQ = 50,
+    YUUKA_OP_MOE_ROUTE_SELECTED = 51,
+    YUUKA_OP_PREFILL_Q8_0_PAIR = 52
 } yuuka_op_code;
 
 #define YUUKA_OP_FLAG_TAIL 0x1u
@@ -203,7 +211,13 @@ typedef enum yuuka_dtype {
     YUUKA_DTYPE_Q8_0 = 8,
     YUUKA_DTYPE_Q4_K = 12,
     YUUKA_DTYPE_Q5_K = 13,
-    YUUKA_DTYPE_Q6_K = 14
+    YUUKA_DTYPE_Q6_K = 14,
+    /* IQ2_XXS, IQ2_S, and IQ3_S are decode-supported only by the MoE expert
+     * kernels and by yuuka_dequant_f16; every other kernel family rejects
+     * them so a general matvec cannot read them as zero. */
+    YUUKA_DTYPE_IQ2_XXS = 16,
+    YUUKA_DTYPE_IQ3_S = 21,
+    YUUKA_DTYPE_IQ2_S = 22
 } yuuka_dtype;
 
 YUUKA_API yuuka_status yuuka_gemv(yuuka_stream * stream, yuuka_buffer * out,
@@ -288,14 +302,15 @@ YUUKA_API yuuka_status yuuka_lm_head(yuuka_stream * stream, yuuka_buffer * out,
                         uint64_t n_in, uint64_t n_out, uint64_t rows,
                         uint32_t dtype, yuuka_event * completion);
 
-/* Dequantizes a packed K-quant weight matrix into an FP16 scratch:
+/* Dequantizes a packed quantized weight matrix into an FP16 scratch:
  *
  * dst[n_out, n_in] = dequant(src[n_out, n_in])
  *
- * src is a packed Q4_K, Q5_K, or Q6_K matrix with dtype row strides; dst must
- * hold n_in*n_out*2 bytes. The decoded values are the FP16 values the rocWMMA
- * prefill path stages, so feeding dst to yuuka_gemm_blas isolates the
- * accumulation from the dequantization.
+ * src is a packed Q4_K, Q5_K, Q6_K, IQ2_XXS, IQ2_S, or IQ3_S matrix with dtype
+ * row strides; n_in must be a multiple of 256 and dst must hold n_in*n_out*2
+ * bytes. The decoded values are the FP16 values the prefill and MoE paths
+ * decode, so feeding dst to yuuka_gemm_blas isolates the accumulation from the
+ * dequantization.
  */
 YUUKA_API yuuka_status yuuka_dequant_f16(yuuka_stream * stream, yuuka_buffer * dst,
                         const yuuka_buffer * src, uint64_t n_in, uint64_t n_out,
@@ -456,10 +471,21 @@ YUUKA_API yuuka_status yuuka_gemv_batch(yuuka_stream * stream, yuuka_buffer * ou
  *
  * MoE family. ids and weights are [rows, used]. counts is [experts] and each of
  * the three assignment buffers is [experts, rows*used]. The grouped kernels bin
- * assignments by expert at runtime.
+ * assignments by expert at runtime and are the prefill form; the selected
+ * kernels launch one grid over the rows*used routing slots and are the decode
+ * form, which must not schedule the grouped experts-by-FFN grid for one token.
+ * Expert tensors accept the eight packed dtypes of the general matvec families
+ * plus IQ2_XXS, IQ2_S, and IQ3_S, whose 256-value blocks the MoE kernels decode
+ * on the device.
  *   MOE_ROUTE:      buf0 logits [rows,experts], buf1 ids, buf2 weights,
  *                   buf3 counts, buf4 assign_rows, buf5 assign_slots,
  *                   buf6 assign_weights; n={rows,experts,used}
+ *   MOE_ROUTE_SELECTED: buf0 logits [1,experts], buf1 ids int32[used],
+ *                   buf2 weights F32[used]; n={1,experts,used}; offsets are zero.
+ *                   One wave computes the same top-k ids and normalized weights
+ *                   as MOE_ROUTE without the count memset or assignment bins.
+ *                   It serves one-row decode; a prefill tail that consumes the
+ *                   bins keeps MOE_ROUTE.
  *   MOE_GATE_UP:    buf0 norm, buf1 gate_exps, buf2 up_exps, buf3 counts,
  *                   buf4 assign_rows, buf5 assign_slots, buf6 gate_out,
  *                   buf7 up_out; n={hidden,ffn,rows,experts,used}; u[0]=dtype
@@ -468,6 +494,52 @@ YUUKA_API yuuka_status yuuka_gemv_batch(yuuka_stream * stream, yuuka_buffer * ou
  *                   u[0]=dtype
  *   MOE_REDUCE_ADD: buf0 x, buf1 expert_out, buf2 weights;
  *                   n={hidden,rows,used}
+ *   MOE_GATE_UP_SELECTED: buf0 norm [rows,hidden], buf1 ids int32[rows*used],
+ *                   buf2 gate_exps, buf3 up_exps, buf4 act [rows*used,ffn]
+ *                   holding silu(gate)*up; n={hidden,ffn,rows,used,experts};
+ *                   u[0] is the single dtype of both expert matrices
+ *   MOE_DOWN_SELECTED:    buf0 act [rows*used,ffn], buf1 ids int32[rows*used],
+ *                   buf2 down_exps, buf3 out [rows*used,hidden];
+ *                   n={ffn,hidden,rows,used,experts}; u[0]=dtype
+ *   MOE_SHARED_ADD: buf0 x [rows,hidden], buf1 src [rows,hidden], buf2 gate
+ *                   weight [hidden] F32, buf3 norm [rows,hidden];
+ *                   n={hidden,rows}. Computes s = sigmoid(dot(gate, norm[row]))
+ *                   and x[row,i] += s * src[row,i].
+ *
+ * Q8_1 expert family. These are the grouped kernels over an int8 activation
+ * tile: QUANT_Q8_1 produces norm_qs/norm_ds from the normalized rows, and
+ * SILU_MUL_QUANT_Q8_1 produces act_qs/act_ds from the gate and up outputs. Only
+ * IQ2_XXS, IQ2_S, and IQ3_S weights are accepted, hidden and ffn must be
+ * multiples of 256, and the K width of each op must be a multiple of 256. The
+ * grouped assignment inputs are the MOE_ROUTE outputs.
+ *   MOE_GATE_UP_Q8: buf0 norm_qs int8[rows,hidden], buf1 norm_ds
+ *                   float2[rows,hidden/32], buf2 gate_exps, buf3 up_exps,
+ *                   buf4 counts, buf5 assign_rows, buf6 assign_slots,
+ *                   buf7 gate_out [rows*used,ffn], buf8 up_out [rows*used,ffn];
+ *                   n={hidden,ffn,rows,experts,used}; u[0]=dtype
+ *   MOE_DOWN_Q8: buf0 act_qs int8[rows*used,ffn], buf1 act_ds
+ *                float2[rows*used,ffn/32], buf2 down_exps, buf3 counts,
+ *                buf4 assign_rows, buf5 assign_slots, buf6 out [rows*used,hidden];
+ *                n={ffn,hidden,rows,experts,used}; u[0]=dtype
+ *
+ * Int8 WMMA expert family. These are the grouped kernels over the same Q8_1
+ * activation tile, with the assignment bucket walked in tiles of n[5] rows and
+ * the int8 weights dotted by 16x16x16 WMMA instead of dp4a. They accept the
+ * K-quant expert dtypes (Q4_K, Q5_K, Q6_K) and the IQ2_XXS, IQ2_S, and IQ3_S
+ * codebooks, and require the K width to be a whole number of 256-value blocks
+ * and the output width to be a multiple of 128, which covers the K step and the
+ * 16-128 channel tile. The assignment inputs are the MOE_ROUTE outputs; n[5] is
+ * the assignment tile width, one of 16, 32, 64, 128, and it is a plan-build-time
+ * dispatch decision, not a runtime option.
+ *   MOE_GATE_UP_MMQ: buf0 norm_qs int8[rows,hidden], buf1 norm_ds
+ *                    float2[rows,hidden/32], buf2 gate_exps, buf3 up_exps,
+ *                    buf4 counts, buf5 assign_rows, buf6 assign_slots,
+ *                    buf7 gate_out [rows*used,ffn], buf8 up_out [rows*used,ffn];
+ *                    n={hidden,ffn,rows,experts,used,tile_j}; u[0]=dtype
+ *   MOE_DOWN_MMQ: buf0 act_qs int8[rows*used,ffn], buf1 act_ds
+ *                 float2[rows*used,ffn/32], buf2 down_exps, buf3 counts,
+ *                 buf4 assign_rows, buf5 assign_slots, buf6 out [rows*used,hidden];
+ *                 n={ffn,hidden,rows,experts,used,tile_j}; u[0]=dtype
  *
  * Graph capture executes a plan with device-resident dynamic parameters.
  * Position-dependent ops must have a dynamic-parameter kernel; plans containing

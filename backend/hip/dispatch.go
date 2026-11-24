@@ -45,7 +45,7 @@ func (p PrefillPath) String() string {
 // shape. Small K-quant row blocks can use FP32 streaming. Wider blocks
 // retain FP16-operand WMMA until the Q8_1 MMQ threshold at 128 rows.
 // F16 weights also use rocBLAS for the shape classes measured in
-// docs/benchmarks.md.
+// docs/benchmarks/qwen3.5_4b.md.
 func SelectPrefillPath(dtype tensor.DType, rows, nIn, nOut int64) PrefillPath {
 	if rows <= 0 {
 		return PrefillBatchedGemv
@@ -85,11 +85,136 @@ func SelectPrefillPath(dtype tensor.DType, rows, nIn, nOut int64) PrefillPath {
 	return PrefillWMMA
 }
 
+// MoEPrefillPath is the selected routed-expert prefill implementation.
+type MoEPrefillPath int
+
+const (
+	// MoEPrefillF32Grouped is the grouped kernel over FP32 activations. It
+	// serves every dtype the MoE kernels decode but pays the scalar decode and
+	// dot per weight value, so it is the fallback for shapes the quantized
+	// routes do not cover.
+	MoEPrefillF32Grouped MoEPrefillPath = iota
+	// MoEPrefillQ8 is the grouped Q8_1 dp4a route. It serves the IQ codebooks
+	// and the shapes whose K or output width does not fit the WMMA tile.
+	MoEPrefillQ8
+	// MoEPrefillMMQ is the grouped int8 WMMA route: the same Q8_1 activation
+	// tile dotted by 16x16x16 int8 WMMA over an assignment tile of TileJ rows,
+	// so one decoded weight tile serves the whole assignment tile. It decodes
+	// the K-quants and the IQ2_XXS/IQ2_S/IQ3_S codebooks.
+	MoEPrefillMMQ
+)
+
+// String returns the diagnostic name of a MoE prefill path.
+func (p MoEPrefillPath) String() string {
+	switch p {
+	case MoEPrefillF32Grouped:
+		return "fp32-grouped"
+	case MoEPrefillQ8:
+		return "q8-dp4a"
+	case MoEPrefillMMQ:
+		return "mmq"
+	default:
+		return "unknown"
+	}
+}
+
+// MoEMMQMaxTileJ is the widest measured assignment tile of the int8 WMMA
+// expert route.
+const MoEMMQMaxTileJ = 128
+
+// SelectMoEPrefillPath returns the routed-expert prefill route and, for the
+// int8 WMMA route, its assignment tile width.
+//
+// The int8 WMMA route serves the K-quant and the IQ expert dtypes when every
+// weight row is a whole number of 256-value blocks and the output width fills
+// the 128-channel tile; its assignment tile width comes from the measured table
+// in moeAssignmentTile. Both quantized routes require at least
+// MoEPrefillMinRows rows: below that the Q8_1 activation pass and the grouped
+// tile cost more than they save, which is also why the one-row FFN of the last
+// prefill chunk stays on the FP32 grouped route. Everything else falls back to
+// the Q8_1 dp4a route for the IQ codebooks and to the FP32 grouped route
+// otherwise. These are plan-build-time decisions; the measured stage times that
+// motivate them are in docs/benchmarks/qwen3.5_4b.md and
+// docs/benchmarks/qwen3.6_35b_a3b.md.
+//
+// forceQ8 keeps the Q8_1 dp4a route for the routed experts (Options.ForceMoEQ8).
+// It exists so the two routes can be compared on identical plan inputs and does
+// not change what a production session runs.
+func SelectMoEPrefillPath(dtype tensor.DType, rows, used, experts, nIn, nOut int64, forceQ8 bool) (MoEPrefillPath, int64) {
+	if rows <= 0 || used <= 0 || experts <= 0 || nIn <= 0 || nOut <= 0 {
+		return MoEPrefillF32Grouped, 0
+	}
+	if rows < MoEPrefillMinRows {
+		return MoEPrefillF32Grouped, 0
+	}
+	if !forceQ8 && MoEMMQDType(dtype) && nIn%256 == 0 && nOut%128 == 0 {
+		return MoEPrefillMMQ, moeAssignmentTile(rows)
+	}
+	switch dtype {
+	case tensor.IQ2XXS, tensor.IQ2S, tensor.IQ3S:
+		if nIn%256 == 0 && nOut%256 == 0 {
+			return MoEPrefillQ8, 0
+		}
+	}
+	return MoEPrefillF32Grouped, 0
+}
+
+// MoEMMQDType reports whether the int8 WMMA expert route decodes a weight
+// dtype: the K-quants through the shared MMQ tile staging and the IQ codebooks
+// through its IQ span decoder. The shape rules are separate; see
+// SelectMoEPrefillPath.
+func MoEMMQDType(dtype tensor.DType) bool {
+	switch dtype {
+	case tensor.Q4_K, tensor.Q5_K, tensor.Q6_K,
+		tensor.IQ2XXS, tensor.IQ2S, tensor.IQ3S:
+		return true
+	default:
+		return false
+	}
+}
+
+// MoEPrefillMinRows is the smallest chunk either quantized expert route serves.
+// Below it the 16-row assignment tile and the Q8_1 activation pass waste more
+// work than they save, and the FP32 grouped route is the measured choice.
+const MoEPrefillMinRows = 16
+
+// moeTileTable is the measured assignment-tile table of the int8 WMMA expert
+// route: a chunk of at least minRows rows stages tileJ assignments per weight
+// pass. Each entry is the smallest width that won its row class in the sweep of
+// docs/benchmarks/qwen3.6_35b_a3b.md at the qwen35moe shape (256 experts, top-8,
+// hidden 2048, expert FFN 512, IQ2_XXS gate/up): 16 through 384 rows, 32 from
+// 512 to 2048, and 64 from 4096. A wider tile than the bucket mean needs costs
+// one weight pass per expert, which is cheap; a tile narrower than the bucket
+// costs one more pass, which is not, so the table sits at the measured size
+// rather than at the bucket mean.
+var moeTileTable = [...]struct {
+	minRows int64
+	tileJ   int64
+}{
+	{1, 16},
+	{512, 32},
+	{4096, 64},
+}
+
+// moeAssignmentTile returns the measured assignment tile for a chunk of rows.
+// The table is measured at the shape the benchmark record covers; a model whose
+// bucket mean differs by more than 2x keeps the smallest measured width, which
+// costs extra passes, never correctness.
+func moeAssignmentTile(rows int64) int64 {
+	tileJ := moeTileTable[0].tileJ
+	for _, entry := range moeTileTable {
+		if rows >= entry.minRows {
+			tileJ = entry.tileJ
+		}
+	}
+	return tileJ
+}
+
 // SelectLMHeadPath reports whether the streaming LM head kernel is selected for
 // an output projection. The kernel serves 1..16 rows and streams every packed
 // weight row once, which is what makes both output tails bandwidth bound
 // instead of latency bound; it is measured against the per-row GEMV in
-// docs/benchmarks.md. The prefill tail and the decode tail use it directly, and
+// docs/benchmarks/qwen3.5_4b.md. The prefill tail and the decode tail use it directly, and
 // SelectDecodeGemvPath uses it for the whole decode matvec family; any shape it
 // does not cover keeps the per-row GEMV, which stays the documented fallback
 // rather than a silent substitution.
@@ -97,7 +222,7 @@ func SelectLMHeadPath(dtype tensor.DType, rows, nIn, nOut int64) bool {
 	if rows <= 0 || rows > MaxLMHeadRows {
 		return false
 	}
-	if nIn <= 0 || nOut < lmHeadMinOutputs || nIn%256 != 0 {
+	if nIn <= 0 || nOut < lmHeadMinOutputsFor(dtype) || nIn%256 != 0 {
 		return false
 	}
 	switch dtype {
@@ -109,18 +234,26 @@ func SelectLMHeadPath(dtype tensor.DType, rows, nIn, nOut int64) bool {
 	}
 }
 
-// lmHeadMinOutputs is the measured crossover below which the per-row GEMV is
+// lmHeadMinOutputsFor is the measured crossover below which the per-row GEMV is
 // still the better route. The threshold is shared by the one-row decode matvec
-// and the 1-16-row prefill tail, so it stays at the value measured for the
+// and the 1-16-row prefill tail, so it uses the value measured for the
 // multi-row channel-parallel form: at 2560 input values that form wins from 512
 // outputs upward for Q4_K, Q5_K, and Q6_K and from 1536 upward for Q8_0 and F16.
-// After the one-row remap (gemv_row_kernel) the decode sweep measures the
-// streaming route ahead from 256 outputs for every dtype, but the shared
-// predicate cannot use that without a multi-row measurement for the same
-// widths; no supported model has an output projection between 512 and 1536, so
-// the difference is not reachable today. Sweeps: build/yuuka_prefill_sweep
-// (LMHEAD cells) and build/yuuka_gemv_decode_sweep --threshold.
-const lmHeadMinOutputs = 1024
+// The 1024-output cell of Q8_0 and F16 is level with the per-row form and 1536
+// is the measured win, so they keep the higher threshold. After the one-row
+// remap (gemv_row_kernel) the decode sweep measures the streaming route ahead
+// from 256 outputs for every dtype, but the shared predicate cannot use that
+// without a multi-row measurement for the same widths. Sweeps:
+// build/yuuka_prefill_sweep (LMHEAD cells) and
+// build/yuuka_gemv_decode_sweep --threshold.
+func lmHeadMinOutputsFor(dtype tensor.DType) int64 {
+	switch dtype {
+	case tensor.Q4_K, tensor.Q5_K, tensor.Q6_K:
+		return 512
+	default:
+		return 1024
+	}
+}
 
 // DecodeGemvPath is the selected decode matvec implementation.
 type DecodeGemvPath int
@@ -182,13 +315,13 @@ func (p DecodeGemvPath) String() string {
 // cannot serve (a K step that is not 512 values, an unsupported dtype, or more
 // than one row). Sharing one predicate keeps the two tails and the layer
 // matvecs from drifting apart; the crossover measurement is in
-// docs/benchmarks.md.
+// docs/benchmarks/qwen3.5_4b.md.
 //
 // The FP32 streaming kernel is the selected route for every dtype. The int8
 // route is implemented and reachable through int8Matvec, and it is measured
 // slower end to end on gfx1151: the decode step reads one row of weights per
 // matvec and is not instruction bound, so the ALU saving does not pay for the
-// activation quantization the route needs (docs/benchmarks.md).
+// activation quantization the route needs (docs/benchmarks/qwen3.5_4b.md).
 // It stays available so that measurement is reproducible and so a device or a
 // later fusion can be re-evaluated against it.
 //
@@ -213,10 +346,18 @@ func SelectDecodeGemvPath(dtype tensor.DType, nIn, nOut int64, int8Matvec bool) 
 // 64, 128 or 256. The short-prefix policy keeps Q8_0 tiled until position
 // 512, or 2048 for a 1024-row parent. Other formats use the shared crossover.
 func PrefillAttentionMMA(heads, kvHeads, headDim, rows, position int, dtype tensor.DType) bool {
-	if kvHeads <= 0 || heads != 4*kvHeads || headDim <= 0 || rows <= 0 {
+	if kvHeads <= 0 || headDim <= 0 || rows <= 0 {
 		return false
 	}
 	if dtype != tensor.F32 && dtype != tensor.F16 && dtype != tensor.Q8_0 {
+		return false
+	}
+	ratio4 := heads == 4*kvHeads
+	// The 8:1 GQA geometry is supported only with F16 KV and width 256, the
+	// shape qwen35moe uses; its two workgroups per KV head are wired in the
+	// native grouped-head kernel.
+	ratio8 := dtype == tensor.F16 && headDim == 256 && heads == 8*kvHeads
+	if !ratio4 && !ratio8 {
 		return false
 	}
 	if headDim != 64 && headDim != 128 && headDim != 256 {

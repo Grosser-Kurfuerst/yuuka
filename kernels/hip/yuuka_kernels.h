@@ -341,6 +341,11 @@ int launch_moe_route(const float * logits, int rows, int experts, int used,
                      int32_t * counts, int32_t * assign_rows,
                      int32_t * assign_slots, float * assign_weights,
                      hipStream_t stream);
+/* One-row decode routing: one wave computes the top-k ids and normalized
+ * weights without the count memset or the assignment-bin atomics. */
+int launch_moe_route_selected(const float * logits, int experts, int used,
+                              int32_t * ids, float * weights,
+                              hipStream_t stream);
 void launch_moe_gate_up_grouped(const float * norm, const void * gate_exps,
                                 const void * up_exps, const int32_t * counts,
                                 const int32_t * assign_rows,
@@ -356,6 +361,66 @@ void launch_moe_down_grouped(const float * act, const void * down_exps,
                              hipStream_t stream);
 void launch_moe_reduce_add(float * x, const float * expert_out,
                            const float * weights, int rows, int used, int hidden,
+                           hipStream_t stream);
+
+/* Q8_1 expert kernels. The activation tile is quantized to int8 with one FP32
+ * scale per 32 values in norm_qs/norm_ds (gate and up) and act_qs/act_ds (down);
+ * the packed IQ weight digits are decoded to int8 and dotted with dp4a. Both
+ * require the K width and the output width to be multiples of 256 and serve only
+ * IQ2_XXS, IQ2_S, and IQ3_S. */
+void launch_moe_gate_up_grouped_q8(const int8_t * norm_qs,
+                                   const float2 * norm_ds, const void * gate_exps,
+                                   const void * up_exps, const int32_t * counts,
+                                   const int32_t * assign_rows,
+                                   const int32_t * assign_slots, float * gate_out,
+                                   float * up_out, int rows, int experts, int used,
+                                   int hidden, int ffn, uint64_t hidden_row_bytes,
+                                   uint32_t dtype, hipStream_t stream);
+void launch_moe_down_grouped_q8(const int8_t * act_qs, const float2 * act_ds,
+                                const void * down_exps, const int32_t * counts,
+                                const int32_t * assign_rows,
+                                const int32_t * assign_slots, float * out, int rows,
+                                int experts, int used, int hidden, int ffn,
+                                uint64_t ffn_row_bytes, uint32_t dtype,
+                                hipStream_t stream);
+
+/* Int8 WMMA (MMQ) expert kernels. Same Q8_1 activation tile and assignment
+ * bucket as the dp4a family, but the expert rows are dotted by 16x16x16 int8
+ * WMMA over an assignment tile of tile_j rows (16, 32, 64, or 128), so one
+ * decoded weight tile serves the whole assignment tile. They serve the K-quant
+ * expert dtypes and require hidden/ffn to be multiples of 128. Both return
+ * YUUKA_OK or an error; an unsupported dtype/tile combination is an error, not
+ * a silent fallback. */
+int launch_moe_gate_up_mmq(const int8_t * norm_qs, const float2 * norm_ds,
+                           const void * gate_exps, const void * up_exps,
+                           const int32_t * counts, const int32_t * assign_rows,
+                           const int32_t * assign_slots, float * gate_out,
+                           float * up_out, int rows, int experts, int used,
+                           int hidden, int ffn, uint64_t hidden_row_bytes,
+                           uint32_t dtype, int tile_j, hipStream_t stream);
+int launch_moe_down_mmq(const int8_t * act_qs, const float2 * act_ds,
+                        const void * down_exps, const int32_t * counts,
+                        const int32_t * assign_rows,
+                        const int32_t * assign_slots, float * out, int rows,
+                        int experts, int used, int hidden, int ffn,
+                        uint64_t ffn_row_bytes, uint32_t dtype, int tile_j,
+                        hipStream_t stream);
+
+/* Selected-expert MoE kernels. The decode path reads the routing ids and
+ * launches one grid over the rows*used selected slots, so an expert row is only
+ * scheduled for a token that selected it. */
+void launch_moe_gate_up_selected(const float * norm, const int32_t * ids,
+                                 const void * gate_exps, const void * up_exps,
+                                 float * act, int rows, int used, int hidden,
+                                 int ffn, uint64_t hidden_row_bytes,
+                                 uint32_t dtype, hipStream_t stream);
+void launch_moe_down_selected(const float * act, const int32_t * ids,
+                              const void * down_exps, float * out, int rows,
+                              int used, int hidden, int ffn,
+                              uint64_t ffn_row_bytes, uint32_t dtype,
+                              hipStream_t stream);
+void launch_moe_shared_add(float * x, const float * src, const float * gate,
+                           const float * norm, int rows, int hidden,
                            hipStream_t stream);
 
 // launch_gdn_chunked_f32 runs the chunkwise gated delta rule, normalization,

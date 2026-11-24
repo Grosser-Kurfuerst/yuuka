@@ -53,6 +53,14 @@ const (
 	OpGemvResidual          uint32 = uint32(C.YUUKA_OP_GEMV_RESIDUAL)
 	OpGemvPair              uint32 = uint32(C.YUUKA_OP_GEMV_PAIR)
 	OpSiluMulQuantQ8_1      uint32 = uint32(C.YUUKA_OP_SILU_MUL_QUANT_Q8_1)
+	OpMoEGateUpSelected     uint32 = uint32(C.YUUKA_OP_MOE_GATE_UP_SELECTED)
+	OpMoEDownSelected       uint32 = uint32(C.YUUKA_OP_MOE_DOWN_SELECTED)
+	OpMoESharedAdd          uint32 = uint32(C.YUUKA_OP_MOE_SHARED_ADD)
+	OpMoEGateUpQ8           uint32 = uint32(C.YUUKA_OP_MOE_GATE_UP_Q8)
+	OpMoEDownQ8             uint32 = uint32(C.YUUKA_OP_MOE_DOWN_Q8)
+	OpMoEGateUpMMQ          uint32 = uint32(C.YUUKA_OP_MOE_GATE_UP_MMQ)
+	OpMoEDownMMQ            uint32 = uint32(C.YUUKA_OP_MOE_DOWN_MMQ)
+	OpMoERouteSelected      uint32 = uint32(C.YUUKA_OP_MOE_ROUTE_SELECTED)
 	OpPrefillQ8Pair         uint32 = uint32(C.YUUKA_OP_PREFILL_Q8_0_PAIR)
 )
 
@@ -125,7 +133,7 @@ func (o OpInfo) Name() string { return OpName(o.Code) }
 func (o OpInfo) Tail() bool { return o.Flags&opFlagTail != 0 }
 
 // OpName returns the short ABI name of an op code. The names match the columns
-// of the attribution tables in docs/benchmarks.md.
+// of the attribution tables in docs/benchmarks/qwen3.5_4b.md.
 func OpName(code uint32) string {
 	switch code {
 	case OpGemv:
@@ -214,6 +222,22 @@ func OpName(code uint32) string {
 		return "gemv_pair"
 	case OpSiluMulQuantQ8_1:
 		return "silu_mul_quant_q8_1"
+	case OpMoEGateUpSelected:
+		return "moe_gate_up_selected"
+	case OpMoEDownSelected:
+		return "moe_down_selected"
+	case OpMoESharedAdd:
+		return "moe_shared_add"
+	case OpMoEGateUpQ8:
+		return "moe_gate_up_q8"
+	case OpMoEDownQ8:
+		return "moe_down_q8"
+	case OpMoEGateUpMMQ:
+		return "moe_gate_up_mmq"
+	case OpMoEDownMMQ:
+		return "moe_down_mmq"
+	case OpMoERouteSelected:
+		return "moe_route_selected"
 	case OpPrefillQ8Pair:
 		return "prefill_q8_0_pair"
 	default:
@@ -290,11 +314,34 @@ func opRoles(code uint32) [3]OpRole {
 	case OpMoERoute, OpMoEGateUp:
 		// activation first, then the expert weights.
 		return [3]OpRole{RoleActivation, RoleWeight, RoleWeight}
+	case OpMoERouteSelected:
+		// logits, then the selected ids and normalized weights.
+		return [3]OpRole{RoleActivation, RoleControl, RoleOutput}
 	case OpMoEDown:
 		// activation, weights, counts, assignment, out.
 		return [3]OpRole{RoleActivation, RoleWeight, RoleControl}
 	case OpMoEReduceAdd:
 		return [3]OpRole{RoleAccumulator, RoleOutput, RoleWeight}
+	case OpMoEGateUpSelected:
+		// norm, ids, gate weights; the id list is routing control data.
+		return [3]OpRole{RoleActivation, RoleControl, RoleWeight}
+	case OpMoEDownSelected:
+		// act, ids, down weights.
+		return [3]OpRole{RoleActivation, RoleControl, RoleWeight}
+	case OpMoESharedAdd:
+		// x, shared-expert output, gate vector.
+		return [3]OpRole{RoleAccumulator, RoleActivation, RoleWeight}
+	case OpMoEGateUpQ8:
+		// int8 norm tile, its block scales, gate weights; up weights follow.
+		return [3]OpRole{RoleActivation, RoleScratch, RoleWeight}
+	case OpMoEDownQ8:
+		// int8 SwiGLU tile, its block scales, down weights.
+		return [3]OpRole{RoleActivation, RoleScratch, RoleWeight}
+	case OpMoEGateUpMMQ:
+		// The int8 WMMA route reads the same slots as the dp4a route.
+		return [3]OpRole{RoleActivation, RoleScratch, RoleWeight}
+	case OpMoEDownMMQ:
+		return [3]OpRole{RoleActivation, RoleScratch, RoleWeight}
 	case OpGemmSwiglu:
 		// gate weights, up weights, x, out.
 		return [3]OpRole{RoleWeight, RoleWeight, RoleActivation}
