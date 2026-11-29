@@ -5,24 +5,21 @@
 is written in HIP/C++. It reads GGUF files directly, keeps quantized weights
 packed, and does not use llama.cpp, GGML, or Ollama as an execution engine.
 
-The repository currently holds a single-request vertical slice for the Qwen3.5
-hybrid decoder (`qwen35`) and its MoE variant (`qwen35moe`), each with a CPU
-reference and a HIP path, and a concurrent serving path:
+The repository supports `qwen35`, `qwen35moe`, and `qwen4exp` through CPU
+reference and HIP inference and an interleaved serving scheduler:
 
 - a validated, mmap-backed GGUF reader with split-shard support;
 - Qwen byte-level BPE and SentencePiece tokenizers with Qwen chat rendering;
 - a CPU reference decoder used as the correctness oracle;
-- a HIP decoder that runs the full Qwen3.5 and Qwen3.6-MoE models on the GPU,
-  with rocWMMA/rocBLAS prefill GEMM, an int8 MMQ route for K-quant weights,
-  paged Flash Attention, chunked prefill, and on-device IQ2/IQ3 expert decoding;
+- HIP chunked prefill and decode, with rocWMMA/rocBLAS prefill GEMM,
+  int8 MMQ, paged attention, and on-device quantized expert decoding;
 - a continuous scheduler with paged KV, reference-counted prefix caching, and
   request cancellation, plus opt-in HIP Graph replay;
 - a CLI (`inspect`, `run`, `bench`) and an OpenAI-compatible server with SSE
   streaming, health, metrics, and pprof endpoints.
 
-Only `qwen35` and `qwen35moe` are supported, on both the CPU reference and the
-HIP backend. Other architectures, unsupported tensor types, and non-Qwen chat
-templates are rejected explicitly rather than approximated. See
+Other architectures, unsupported tensor types, and non-Qwen chat templates
+are rejected explicitly. See
 [`docs/README.md`](docs/README.md) for release scope and the model reports for
 measured status and limits.
 

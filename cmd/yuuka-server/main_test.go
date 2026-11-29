@@ -4,12 +4,15 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -17,9 +20,10 @@ import (
 
 	"github.com/yuuka-ai/yuuka/gguf"
 	"github.com/yuuka-ai/yuuka/memory"
-	"github.com/yuuka-ai/yuuka/model/qwen35"
+	"github.com/yuuka-ai/yuuka/model/qwen4exp"
 	"github.com/yuuka-ai/yuuka/scheduler"
 	"github.com/yuuka-ai/yuuka/serving"
+	"github.com/yuuka-ai/yuuka/tensor"
 	"github.com/yuuka-ai/yuuka/tests/fixture"
 	"github.com/yuuka-ai/yuuka/tokenizer"
 )
@@ -39,7 +43,7 @@ func TestChatMessageTextParts(t *testing.T) {
 	}
 }
 
-func loadTiny(t *testing.T) (*gguf.Reader, *tokenizer.Tokenizer, *qwen35.Model) {
+func loadTiny(t *testing.T) (*gguf.Reader, *tokenizer.Tokenizer, *loadedServerModel) {
 	t.Helper()
 	// API contract tests use the deterministic tiny fixture so they stay fast
 	// and independent of the optional real-model environment.
@@ -56,14 +60,14 @@ func loadTiny(t *testing.T) (*gguf.Reader, *tokenizer.Tokenizer, *qwen35.Model) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	model, err := qwen35.Load(reader)
+	model, err := loadServerModel(reader)
 	if err != nil {
 		t.Fatal(err)
 	}
 	return reader, tok, model
 }
 
-func newTestServerWith(t *testing.T, backend serving.Backend, tok *tokenizer.Tokenizer, model *qwen35.Model) *server {
+func newTestServerWith(t *testing.T, backend serving.Backend, tok *tokenizer.Tokenizer, model *loadedServerModel) *server {
 	t.Helper()
 	return newTestServerWithConfig(t, backend, tok, model, scheduler.Config{
 		MaxActive:       2,
@@ -77,7 +81,7 @@ func newTestServerWith(t *testing.T, backend serving.Backend, tok *tokenizer.Tok
 	})
 }
 
-func newTestServerWithConfig(t *testing.T, backend serving.Backend, tok *tokenizer.Tokenizer, model *qwen35.Model, cfg scheduler.Config) *server {
+func newTestServerWithConfig(t *testing.T, backend serving.Backend, tok *tokenizer.Tokenizer, model *loadedServerModel, cfg scheduler.Config) *server {
 	t.Helper()
 	manager, err := serving.NewManager(backend, tok, serving.Options{
 		ContextSize: 128,
@@ -104,7 +108,7 @@ func newTestServerWithConfig(t *testing.T, backend serving.Backend, tok *tokeniz
 func newTestServer(t *testing.T) *server {
 	t.Helper()
 	_, tok, model := loadTiny(t)
-	backend, err := serving.NewQwen35Backend(model, "tiny-server-test", 64, 8)
+	backend, err := serving.NewQwen35Backend(model.qwen35, "tiny-server-test", 64, 8)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -482,7 +486,7 @@ func waitForScheduler(t *testing.T, s *server, check func(scheduler.Metrics) boo
 
 func TestStreamQueueFullReturnsHTTP429(t *testing.T) {
 	_, tok, model := loadTiny(t)
-	base, err := serving.NewQwen35Backend(model, "tiny-queue-full-test", 64, 8)
+	base, err := serving.NewQwen35Backend(model.qwen35, "tiny-queue-full-test", 64, 8)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -576,7 +580,7 @@ func TestStreamQueueFullReturnsHTTP429(t *testing.T) {
 
 func TestStreamClientCancellationReleasesBlocks(t *testing.T) {
 	_, tok, model := loadTiny(t)
-	base, err := serving.NewQwen35Backend(model, "tiny-cancel-test", 64, 8)
+	base, err := serving.NewQwen35Backend(model.qwen35, "tiny-cancel-test", 64, 8)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -646,5 +650,144 @@ func TestClassifyErrorMapping(t *testing.T) {
 		if status != tc.status || code != tc.code {
 			t.Fatalf("%v -> %d %q, want %d %q", tc.err, status, code, tc.status, tc.code)
 		}
+	}
+}
+
+func TestQwen4ServerChatCompletionsAndStream(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "qwen4exp.gguf")
+	if err := fixture.WriteTinyQwen4Exp4Layer(path); err != nil {
+		t.Fatal(err)
+	}
+	reader, err := gguf.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = reader.Close() })
+	model, err := loadServerModel(reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tok, err := tokenizer.NewFromGGUF(reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := backendConfig{Backend: "cpu", ModelKey: "qwen4-server", Blocks: 48, BlockSize: 16, KVFormat: memory.KVF16}
+	backend, err := newBackend(reader, model, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := newTestServerWith(t, backend, tok, model)
+	mux := testMux(s)
+	get := func(path string, dst any) {
+		t.Helper()
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, httptest.NewRequest(http.MethodGet, path, nil))
+		if err := json.NewDecoder(w.Body).Decode(dst); err != nil || w.Code != http.StatusOK {
+			t.Fatalf("%s status=%d body=%s error=%v", path, w.Code, w.Body, err)
+		}
+	}
+	assertMeta := func(meta map[string]any) {
+		t.Helper()
+		if meta["architecture"] != "qwen4exp" || meta["context"] != float64(s.contextSize) ||
+			meta["vocab_size"] != float64(tok.VocabSize()) {
+			t.Fatalf("unexpected model metadata %+v", meta)
+		}
+	}
+	var health map[string]any
+	get("/healthz", &health)
+	assertMeta(health)
+	var models struct {
+		Data []struct {
+			Meta map[string]any
+		}
+	}
+	get("/v1/models", &models)
+	if len(models.Data) != 1 {
+		t.Fatalf("unexpected model list %+v", models.Data)
+	}
+	assertMeta(models.Data[0].Meta)
+
+	post := func(stream bool, stop []int32) *httptest.ResponseRecorder {
+		t.Helper()
+		body, err := json.Marshal(map[string]any{
+			"messages":   []map[string]string{{"role": "user", "content": "Hello"}},
+			"max_tokens": 3, "temperature": 0, "stream": stream, "stop_token_ids": stop,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(body)))
+		if w.Code != http.StatusOK {
+			t.Fatalf("chat status=%d body=%s", w.Code, w.Body)
+		}
+		return w
+	}
+	assertCompletion := func(w *httptest.ResponseRecorder, reason string, count int) {
+		t.Helper()
+		var reply struct {
+			Object  string
+			Choices []struct {
+				Finish string `json:"finish_reason"`
+			}
+			Usage struct {
+				Prompt int `json:"prompt_tokens"`
+				Output int `json:"completion_tokens"`
+			}
+		}
+		if err := json.NewDecoder(w.Body).Decode(&reply); err != nil {
+			t.Fatal(err)
+		}
+		if reply.Object != "chat.completion" || len(reply.Choices) != 1 ||
+			reply.Choices[0].Finish != reason || reply.Usage.Prompt <= 0 || reply.Usage.Output != count {
+			t.Fatalf("unexpected chat completion %+v", reply)
+		}
+	}
+	assertCompletion(post(false, nil), "length", 3)
+	stream := post(true, nil)
+	if stream.Header().Get("Content-Type") != "text/event-stream" ||
+		!strings.Contains(stream.Body.String(), `"role":"assistant"`) ||
+		!strings.Contains(stream.Body.String(), `"finish_reason":"length"`) ||
+		!strings.HasSuffix(stream.Body.String(), "data: [DONE]\n\n") {
+		t.Fatalf("unexpected SSE response: %s", stream.Body)
+	}
+
+	m := model.qwen4
+	eot := int32(m.Config.PLE.EOSTokenID)
+	if tok.EOSToken() == eot || !slices.Equal(model.defaultStopTokens, []int32{eot}) {
+		t.Fatalf("expected distinct tokenizer and PLE stop IDs, got %d and %v", tok.EOSToken(), model.defaultStopTokens)
+	}
+	prompt, err := tok.RenderChat([]tokenizer.Message{{Role: "user", Content: "Hello"}},
+		tokenizer.ChatOptions{AddGenerationPrompt: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ids, err := tok.EncodePrompt(prompt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, stop := range []int32{tok.EOSToken(), eot, 'A'} {
+		// Force each stop ID to be the unique positive logit for this prompt.
+		h, v := m.Config.HiddenSize, m.Config.VocabSize
+		weights := make([]byte, 4*h*v)
+		row := weights[int64(stop)*h*4:]
+		binary.LittleEndian.PutUint32(row, math.Float32bits(1))
+		m.Output = tensor.Matrix{Rows: v, Cols: h, DType: tensor.F32, Data: weights}
+		state, err := qwen4exp.NewState(m.Config, s.contextSize)
+		if err != nil {
+			t.Fatal(err)
+		}
+		logits, err := m.Forward(ids, state)
+		if err != nil || logits[stop] == 0 {
+			t.Fatalf("fixture did not provide a nonzero stop logit: %v", err)
+		}
+		if logits[stop] < 0 {
+			binary.LittleEndian.PutUint32(row, math.Float32bits(-1))
+		}
+		var requested []int32
+		if stop == 'A' {
+			requested = []int32{stop}
+		}
+		assertCompletion(post(false, requested), "stop", 0)
 	}
 }

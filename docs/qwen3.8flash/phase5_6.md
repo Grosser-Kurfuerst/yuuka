@@ -490,9 +490,8 @@ Mirror `serving/backend_qwen35.go`:
   - `NewSession(table *memory.Table, capacity, position int, state []byte) (Sequence, error)`:
     - If `position != 0 && len(state) == 0`, return explicit error.
     - `st, err := qwen4exp.NewPagedState(b.model.Config, b.pool, table, capacity)`
-    - `st.SetPos(position)`
-    - If `len(state) > 0`: `st.Restore(state)` (validates `YQ4S` v1 magic,
-      version, exact size, and `tail.length == position % ratio`).
+    - If `len(state) > 0`: `st.RestoreAt(state, position)` (validates `YQ4S`
+      v1 magic, version, exact size, and `tail.length == position % ratio`).
     - Return `&qwen4ExpSequence{model: b.model, state: st}`.
   - `CopyBlock(dst, src int) error`: `return b.pool.CopyBlock(dst, src)` (copies
     both main KV pages and compressed QSA indexer pages).

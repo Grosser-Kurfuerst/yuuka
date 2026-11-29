@@ -71,6 +71,9 @@ func NewKVPool(c *Config, blocks, blockSize int, format memory.KVFormat) (*KVPoo
 // BlockSize returns the number of token positions in a page.
 func (p *KVPool) BlockSize() int { return p.blockSize }
 
+// Format returns the main KV storage format.
+func (p *KVPool) Format() memory.KVFormat { return p.format }
+
 // CopyBlock copies both cache tracks from src to dst across QSA layers.
 func (p *KVPool) CopyBlock(dst, src int) error {
 	if !p.hasBlock(dst) || !p.hasBlock(src) {

@@ -17,7 +17,8 @@ and a `-tags hip` Go build.
 
 The CLI also supports `qwen4exp` inspection, CPU and HIP generation, and
 single-request benchmarking. The HIP runtime uses chunked prefill and
-supports opt-in decode graph replay through `--graph`.
+supports opt-in decode graph replay through `--graph`. The server serves
+`qwen4exp` on both backends with prefix caching.
 
 Model architectures, quantization types, and KV formats outside the sets
 defined in [gguf.md](gguf.md) and [kernels.md](kernels.md) are rejected

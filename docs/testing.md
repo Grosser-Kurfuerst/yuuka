@@ -179,6 +179,11 @@ Serving tests are split by layer:
   limits, using the deterministic tiny fixture so the tests do not depend on a
   real model.
 
+`TestQwen4CPUServing` and `TestQwen4GPUServing` exercise interleaving,
+exact and extended prefix reuse, partial-page copies, cancellation, and
+repeated allocations. `TestQwen4ServerChatCompletionsAndStream` covers model
+metadata, chat completions, SSE, and both default stop tokens through the API.
+
 ### 3.6 End-to-end tests
 
 - Fixed prompt, greedy sampling, fixed seed where applicable.

@@ -115,6 +115,7 @@ Admission policy:
 | `--prefix-entries` | 64 | Maximum cached prompt prefixes |
 | `--prefix-blocks` | 0 (pool bound) | Maximum blocks held by the prefix cache |
 | `--graph` | false | Enable HIP Graph capture/replay with fallback |
+| `--kv-type` | f16 | Main KV storage format, one of f16, f32, and q8_0 |
 | `--model-key` | file SHA-256 | Override the prefix-cache model identity |
 
 The HTTP request body limit is 8 MiB; larger bodies return HTTP 413 with
@@ -170,9 +171,8 @@ Requirements:
 ### 7.1 Configuration
 
 - `F16` keys and values by default. `--kv-type f32` and `--kv-type q8_0` select
-  opt-in `F32` and `Q8_0` pools for the `qwen35` and `qwen35moe` CPU and HIP
-  backends. The prefix-cache model key includes the format, and the `F32` path
-  remains the numerical baseline.
+  opt-in `F32` and `Q8_0` pools on CPU and HIP. The prefix-cache model key
+  includes the format, and the `F32` path remains the numerical baseline.
 - HIP paged prefill attention selects the FP16 MMA kernel, a long-prefix
   split-key form, or the tiled fallback according to [kernels.md](kernels.md);
   all forms read the same paged KV layout.
@@ -182,6 +182,11 @@ Requirements:
 - Per-request block table mapping logical positions to physical blocks.
 - The model and kernels address KV only through the block table; model code
   never sees physical block placement.
+
+The `qwen4exp` CPU and HIP serving backends store main KV and compressed
+QSA indexer keys under the same page IDs. Indexer keys use F16 with F16 or
+Q8_0 main KV and F32 with F32 main KV. Page size must be divisible by every
+QSA compression ratio, including ratio 4 for Qwen3.8-Flash-Next.
 
 ### 7.2 Components
 
@@ -232,6 +237,11 @@ request.
   pressure never changes the request's generated output.
 
 Hit rate and cache occupancy are reported by `/metrics`.
+
+For `qwen4exp`, page copy-on-write copies both main KV and compressed indexer
+keys. The versioned YQ4S snapshot also carries PLE token and convolution
+history and the raw indexer keys of each incomplete QSA block. Restore
+validates the snapshot against the absolute prefix position.
 
 ## 8. HIP Graph
 
@@ -289,7 +299,7 @@ The server targets an OpenAI-compatible subset and rejects unknown JSON fields:
 | --- | --- |
 | `POST /v1/chat/completions` | Chat generation, streaming or non-streaming |
 | `GET /v1/models` | Loaded model metadata and capabilities |
-| `GET /healthz` | Liveness, queue/active counts, KV occupancy |
+| `GET /healthz` | Liveness, model metadata, queue/active counts, KV occupancy |
 | `GET /metrics` | Prometheus text metrics |
 | `GET /debug/pprof/*` | Go runtime profiling endpoints |
 
@@ -301,6 +311,10 @@ fields are rejected. `n != 1`, nonzero penalties, `logprobs: true`,
 `response_format`, `tools`, and `stream_options` are rejected explicitly rather
 than ignored. `logprobs: false` is accepted because it requests no logprobs.
 `stop: null` and empty stop strings are rejected.
+
+For `qwen4exp`, the tokenizer EOS (`<|im_end|>`) and the PLE end token
+(`<|endoftext|>`) are both generation stops. Client-supplied
+`stop_token_ids` add to these defaults.
 
 Streaming uses server-sent events with an initial assistant role chunk,
 incremental content deltas, a terminal chunk with `finish_reason`, and

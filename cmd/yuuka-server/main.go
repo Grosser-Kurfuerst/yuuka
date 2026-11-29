@@ -18,6 +18,7 @@ import (
 	"net/http/pprof"
 	"os"
 	"os/signal"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -27,7 +28,7 @@ import (
 	"github.com/yuuka-ai/yuuka/backend/npu"
 	"github.com/yuuka-ai/yuuka/engine"
 	"github.com/yuuka-ai/yuuka/gguf"
-	"github.com/yuuka-ai/yuuka/model/qwen35"
+	"github.com/yuuka-ai/yuuka/memory"
 	"github.com/yuuka-ai/yuuka/scheduler"
 	"github.com/yuuka-ai/yuuka/serving"
 	"github.com/yuuka-ai/yuuka/tokenizer"
@@ -36,20 +37,19 @@ import (
 const maxRequestBody = 8 << 20
 
 type backendConfig struct {
-	ModelPath    string
 	Backend      string
 	Blocks       int
 	BlockSize    int
 	PrefillChunk int
 	Graph        bool
 	ModelKey     string
-	KVFormat     qwen35.KVFormat
+	KVFormat     memory.KVFormat
 }
 
 type server struct {
 	manager     *serving.Manager
 	tokenizer   *tokenizer.Tokenizer
-	model       *qwen35.Model
+	model       *loadedServerModel
 	contextSize int
 	modelName   string
 	backend     string
@@ -75,7 +75,7 @@ func main() {
 	prefixEntries := flag.Int("prefix-entries", 64, "maximum cached prefixes")
 	prefixBlocks := flag.Int("prefix-blocks", 0, "maximum blocks held by the prefix cache (0 = pool)")
 	graph := flag.Bool("graph", false, "enable HIP Graph decode replay with fallback")
-	kvType := flag.String("kv-type", "f16", "KV cache format for qwen35/qwen35moe: f16, f32, or q8_0")
+	kvType := flag.String("kv-type", "f16", "KV cache format for qwen35, qwen35moe, and qwen4exp: f16, f32, or q8_0")
 	npuOpt := flag.Bool("npu", false, "diagnostic NPU probe; fall back to the GPU backend")
 	modelKey := flag.String("model-key", "", "override the prefix-cache model identity")
 	flag.Parse()
@@ -103,7 +103,7 @@ func main() {
 	if *queue < 0 {
 		log.Fatal("--max-queue must not be negative")
 	}
-	kvFormat, err := qwen35.ParseKVFormat(*kvType)
+	kvFormat, err := memory.ParseKVFormat(*kvType)
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -134,15 +134,14 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	model, err := qwen35.Load(reader)
+	model, err := loadServerModel(reader)
 	if err != nil {
 		log.Fatal(err)
 	}
-	if *contextSize > model.Config.ContextLength {
-		log.Fatalf("--ctx %d exceeds model context %d", *contextSize, model.Config.ContextLength)
+	if *contextSize > model.contextLength {
+		log.Fatalf("--ctx %d exceeds model context %d", *contextSize, model.contextLength)
 	}
 	backend, err := newBackend(reader, model, backendConfig{
-		ModelPath:    *modelPath,
 		Backend:      *backendName,
 		Blocks:       *kvBlocks,
 		BlockSize:    *blockSize,
@@ -258,8 +257,9 @@ func (s *server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"status":       "ok",
 		"model":        s.modelName,
-		"architecture": s.model.Config.Architecture,
+		"architecture": s.model.arch,
 		"context":      s.contextSize,
+		"vocab_size":   s.model.vocabSize,
 		"backend":      s.backend,
 		"graph":        s.graph,
 		"prefix_cache": metrics.Prefix.MaxEntries > 0,
@@ -358,9 +358,9 @@ func (s *server) handleModels(w http.ResponseWriter, r *http.Request) {
 			"created":  s.started.Unix(),
 			"owned_by": "yuuka",
 			"meta": map[string]any{
-				"architecture": s.model.Config.Architecture,
+				"architecture": s.model.arch,
 				"context":      s.contextSize,
-				"vocab_size":   s.model.Config.VocabSize,
+				"vocab_size":   s.model.vocabSize,
 				"backend":      s.backend,
 				"graph":        s.graph,
 				"block_size":   s.manager.BlockSize(),
@@ -564,7 +564,7 @@ func (s *server) handleChat(w http.ResponseWriter, r *http.Request) {
 		TopK:        topK,
 		TopP:        float32(topP),
 		Seed:        seed,
-	}, s.model.Config.VocabSize)
+	}, s.model.vocabSize)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_request", err.Error(), id)
 		return
@@ -617,7 +617,7 @@ func (s *server) handleChat(w http.ResponseWriter, r *http.Request) {
 		Prompt:      ids,
 		MaxTokens:   maxTokens,
 		Sampler:     sampler,
-		StopTokens:  req.StopTokenIDs,
+		StopTokens:  append(slices.Clone(s.model.defaultStopTokens), req.StopTokenIDs...),
 		StopStrings: req.Stop,
 		Sink:        sink,
 		Submitted:   startStream,
