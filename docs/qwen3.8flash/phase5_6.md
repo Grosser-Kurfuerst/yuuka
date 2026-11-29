@@ -607,7 +607,7 @@ Follow `docs/benchmarks.md` exact section order and metadata requirements
    - Total model bytes (`79` GiB: shard 1 + shard 2) and parameter count reported
      by `strix-llama.cpp`.
    - `qwen4exp` architecture summary (48 layers: 36 GDN + 12 QSA, 4-stream HC,
-     `blk.1` PLE, 512 experts, top-10, `ffn=640`, `shared_ffn=1280`), per-tensor
+     `blk.1` PLE, 512 experts, top-10, `ffn=640`, `shared_ffn=640`), per-tensor
      quantization summary, device (`Radeon 8060S`, `gfx1151`), ROCm/HIP/clang,
      host/kernel/power/Go, full `yuuka` commit, and exact `strix-llama.cpp`
      commit + build flags (`-ngl 99 -b 512 -ub 512`, F16 KV, greedy).

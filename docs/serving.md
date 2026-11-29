@@ -278,18 +278,19 @@ the host launch path; the model reports record the current measurements.
 
 The CLI supports loading a GGUF model, single-prompt generation (including
 stdin input), inspection, benchmark, and a diagnostic NPU-probe mode.
-`yuuka run` and `yuuka bench` accept `--backend`, `--kv-type`,
-`--speculative`, and the chunk and sampling controls. `--npu` records the NPU
+`yuuka run` and `yuuka bench` accept `--backend`, `--kv-type`, `--graph`,
+`--speculative`, and the chunk and sampling controls. `--graph` opts into HIP
+decode replay. `--speculative` requires a greedy sampler and a runtime with
+all-row logit verification and state rollback. `--npu` records the NPU
 capability result and falls back to the selected backend; it is diagnostic only,
 and NPU support is a future task. Serving uses `yuuka-server`, which also
 accepts `--kv-type` and `--npu`.
 
 `yuuka inspect` accepts `qwen4exp` GGUF shards and reports the model topology,
-packed weight sizes, and F16 cache budgets. `yuuka run` and `yuuka bench`
-support `qwen4exp` on the CPU backend, including greedy prompt-lookup
-speculation. `yuuka run` stops on the tokenizer EOS or the PLE reset token.
-Benchmarks ignore both stops to measure a fixed decode length. Selecting HIP
-for `qwen4exp` returns an unsupported-backend error.
+packed weight sizes, and F16 cache budgets. `yuuka run`, `yuuka bench`, and
+`yuuka-server` support `qwen4exp` on CPU and HIP. The CLI and server stop
+generation on the tokenizer EOS or the PLE reset token. Benchmarks ignore both
+stops to measure a fixed decode length.
 
 ### 9.2 HTTP
 

@@ -255,6 +255,14 @@ The shared-expert gate accepts F32 or BF16 weights and accumulates the gate
 dot product in FP32. The weighted expert reduction can overwrite its destination
 or accumulate into an existing residual.
 
+The `qwen4exp` prefill plan uses compact binning and keeps 512-expert
+assignment storage proportional to the row count times top-k. The 512-expert,
+top-10 dispatch uses assignment tiles of 16 below 1024 rows, 32 from 1024,
+and 64 from 2048. The mixed-dtype sweep is recorded in the
+[Qwen3.8-Flash-Next benchmark](benchmarks/qwen3.8_flash_next_iq3_s.md#assignment-tile).
+The router preserves FP32 activations, and chunks up to 16 rows keep
+full-precision dense and grouped-expert activations for all-row verification.
+
 ### 5.9 Per-layer embedding and sparse attention
 
 The PLE operators unpack staged rows to FP32, gate the shared values per stream
@@ -278,6 +286,12 @@ QSA selection cutoff.
 All PLE operations support graph replay. QSA replay is limited to one row and
 reads the device position from the graph parameters. Single-row QSA attention
 can also merge eight split-key softmax partials.
+
+For last-logit prefill, the final QSA layer writes main KV and compressed
+indexer keys for the whole chunk. A non-final chunk ends there. A final
+chunk evaluates only the last query, applies its selected-expert decode
+path and output HC, and projects its logit row. The all-logits plan evaluates
+every row.
 
 ## 6. Fusion
 
