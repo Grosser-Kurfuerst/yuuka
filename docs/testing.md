@@ -143,6 +143,14 @@ documented logit bound, not a tight logit equality. The device prefill path and
 the CPU reference use different arithmetic, and the MoE router is sensitive to
 hidden-state drift.
 
+Set `YUUKA_TEST_QWEN4_MODEL` to the first Flash-Next GGUF shard and run
+`go test -v -run '^TestRealQwen4ExpCPUAlignment$' ./model/qwen4exp` for the
+CPU reference check. The test-only oracle uses a built `strix-llama.cpp`
+checkout at `~/strix-llama.cpp` or `YUUKA_TEST_LLAMA_ROOT`. It compares raw
+token IDs with F16 KV, reports native GGML error, and checks logits and every
+layer residual under matched FP32 activation precision. The matched run uses
+GGML's row decoders and graph with FP32 products for packed weights.
+
 ### 3.5 Serving tests
 
 Serving tests are split by layer:
