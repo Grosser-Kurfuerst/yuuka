@@ -155,7 +155,10 @@ For the HIP runtime, run `go test -v -tags hip ./engine/gpu -run '^TestQwen4'`
 on gfx1151 for synthetic layer traces, graph replay, snapshots, copy-on-write,
 and the first sparse-attention eviction. With the same GGUF and oracle
 environment, run `TestRealQwen4ExpGPUDecode` to check FP16 KV traces, UMA
-residency, 16 raw-token greedy matches, and bitwise graph replay.
+residency, 16 raw-token greedy matches, and bitwise graph replay. The synthetic
+prefill matrix checks chunk boundaries, all-row logits, and workspace resizing.
+Run `TestRealQwen4ExpGPUPrefill` with the same GGUF for real-model chunk
+consistency, final-layer cropping, and the first sparse eviction.
 
 ### 3.5 Serving tests
 
@@ -227,7 +230,7 @@ model output. A text-only comparison is insufficient.
 
 `qwen35moe` runs on the CPU reference and the HIP executor; the HIP planner
 rejects an expert dtype the MoE kernels cannot decode and any expert tensor
-whose row width violates the block layout. The single-token `qwen4exp`
+whose row width violates the block layout. The `qwen4exp` HIP
 runtime has its own synthetic and real-model tests in section 3. The loader
 rejects architectures outside the support table in [gguf.md](gguf.md).
 

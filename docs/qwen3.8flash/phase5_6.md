@@ -169,7 +169,9 @@ reusing `prefillLastLogit` / `prefillAllLogits` from `engine/gpu/plan.go`:
 
 1. **Dense prefill matmul helper (`addQwen4PrefillMatmul` & shared-Q8 group helper):**
    - Look up `w := m.weights[name]`.
-   - Select path via `hip.SelectPrefillPath(w.dtype, dispatchRows, nIn, nOut)`:
+   - Keep FP32 activations for chunks of at most 16 rows, including all-row
+     verification, using the streaming or batched GEMV path. For larger
+     batches select via `hip.SelectPrefillPath(w.dtype, dispatchRows, nIn, nOut)`:
      - `hip.PrefillStreaming` (when `rows <= hip.MaxLMHeadRows` and `SelectLMHeadPath`):
        `AddLMHeadAt(w.buf, 0, x, xOff, out, outOff, nIn, nOut, rows, w.dtype)`.
      - `hip.PrefillMMQ`: `AddQuantizeQ8_1At` (once per shared input group!) +
@@ -178,9 +180,9 @@ reusing `prefillLastLogit` / `prefillAllLogits` from `engine/gpu/plan.go`:
        + `AddGemmBlasAt`; otherwise use `AddGemmPathAt(..., hip.GemmWMMA)`.
      - `hip.PrefillWMMA`: `AddGemmPathAt(..., hip.GemmWMMA)`.
      - `hip.PrefillBatchedGemv`: if `rows == 1`, `AddGemvAt`; else `AddGemvBatchAt`.
-   - **Router precision rule (CRITICAL):** `blk.*.ffn_gate_inp.weight` (`F32`)
-     MUST always use `AddGemmPathAt(..., hip.GemmAuto)` (full FP32 activations,
-     never FP16 WMMA staging), mirroring `engine/gpu/plan.go:1187-1198`.
+   - **Router precision rule:** F32 weights use `AddGemmPathAt` with
+     `hip.GemmAuto`. BF16 weights use batched GEMV in groups of up to 16 rows.
+     Both retain FP32 activations for top-k routing.
    - **Note on `BF16`/`IQ4_NL`/`IQ4_XS`:** `bridge.cpp` already supports all
      three in `launch_gemv_batch_dispatch`, `launch_gemm_dispatch` (WMMA),
      `launch_gemm_swiglu_dispatch`, and `launch_lm_head_dispatch`.
@@ -238,9 +240,11 @@ reusing `prefillLastLogit` / `prefillAllLogits` from `engine/gpu/plan.go`:
        5. `AddQSASelect(..., Rows: 1, StripRows: 1, Paging.PositionOffset: disp)`
        6. `AddQSAAttention(..., Rows: 1, Scratch: m.act.qsaSplit, Paging.PositionOffset: disp)`
        7. `attn_output` for `1` row (`pf.attn` -> `pf.subOut`).
-       8. Copy last residual row to offset `0`: `AddCopyAt(pf.residual, 0, pf.residual, lastResOff, width.hc)`,
-          then `AddHCWriteCombineAt(pf.residual, pf.subOut, pf.hcInject, 0, 0, lastInjOff, hidden, c.HCCount, 1)`.
-       9. Set `ffnRows = 1` and `lastResOff = 0` for the rest of layer `i` and output head.
+       8. Write attention and FFN output directly into the last residual row
+          using `lastResOff` and run the output HC at that offset.
+       9. For the uncropped control, evaluate each query and FFN row with the
+          same single-row operators after the batched key writes. This measures
+          row cropping independently of FP16 WMMA and int8 MoE arithmetic.
      - **Else (`!cropLayer`):**
        - Compute `attn_q`, `indexer.q_proj` for `rows64` (sharing Q8_1 with K/V
          when applicable), `AddRMSNormHeadsBatchAt`, `AddRoPEBatchAt`,
@@ -265,7 +269,8 @@ reusing `prefillLastLogit` / `prefillAllLogits` from `engine/gpu/plan.go`:
            - `AddMoEGateUpMMQCompact` (or `AddMoEGateUpQ8Compact`)
            - `AddSiluMulQuantQ8_1At(pf.moeGate, 0, pf.moeUp, 0, pf.moeQ8, 0, pf.moeDS, 0, ffn, ffnRows*used)`
            - `AddMoEDownMMQCompact` (or `AddMoEDownQ8Compact`)
-         - Else (small `ffnRows < 16` or synthetic fixture shapes):
+         - Else (up to 16 rows for full-precision projections, or shapes
+           outside the quantized dispatch):
            - `AddMoEGateUpGroupedCompact` -> `AddSiluMul` -> `AddMoEDownGroupedCompact`.
          - **Overwrite reduce into `pf.subOut`:**
            `AddMoEReduceAddMode(pf.subOut, pf.moeOut, pf.moeWeights, hidden, ffnRows, used, true)`

@@ -211,7 +211,7 @@ same string while producing different model behavior.
 | --- | --- | --- |
 | Qwen3.5 dense hybrid (`qwen35`) | RMSNorm, RoPE over validated MRoPE sections (text-only path), GQA with output gate, gated delta-net linear attention, convolution state, SwiGLU | CPU reference, HIP |
 | Qwen3.6 MoE hybrid (`qwen35moe`) | The `qwen35` hybrid attention and recurrent state with top-k routed experts and a sigmoid-gated shared expert | CPU reference, HIP |
-| Qwen3.8-Flash-Next (`qwen4exp`) | Hyper-connections, sparse attention, gated delta-net, routed and shared experts, and per-layer n-gram embeddings | CPU reference, single-token HIP runtime API |
+| Qwen3.8-Flash-Next (`qwen4exp`) | Hyper-connections, sparse attention, gated delta-net, routed and shared experts, and per-layer n-gram embeddings | CPU reference, HIP runtime API |
 
 Each listed inference adapter requires
 validated metadata, tensor layouts, a forward pass, and backend execution

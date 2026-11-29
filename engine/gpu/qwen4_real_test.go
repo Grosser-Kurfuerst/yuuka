@@ -19,7 +19,7 @@ import (
 
 	"github.com/yuuka-ai/yuuka/memory"
 	"github.com/yuuka-ai/yuuka/model/qwen4exp"
-	"github.com/yuuka-ai/yuuka/tensor"
+	"github.com/yuuka-ai/yuuka/tokenizer"
 )
 
 const qwen4RealSteps = 16
@@ -112,7 +112,7 @@ func TestRealQwen4ExpGPUDecode(t *testing.T) {
 	t.Logf("CPU prompt trace completed in %v", time.Since(cpuStart).Round(time.Millisecond))
 
 	openStart := time.Now()
-	r, err := NewQwen4RuntimeWithKVType(reader, model, capacity, tensor.F16)
+	r, err := NewQwen4RuntimeWithOptions(reader, model, capacity, Options{PrefillChunk: 1})
 	qwen4OK(t, err)
 	defer func() { qwen4OK(t, r.Close()) }()
 	t.Logf("HIP model open completed in %v", time.Since(openStart).Round(time.Millisecond))
@@ -177,6 +177,91 @@ func TestRealQwen4ExpGPUDecode(t *testing.T) {
 	qwen4OK(t, err)
 	t.Logf("%d/%d exact greedy tokens and bitwise graph logits; final MemAvailable %.2f GiB, peak VmHWM %.2f GiB",
 		qwen4RealSteps, qwen4RealSteps, float64(available)/(1<<30), float64(qwen4PeakRSS(t))/(1<<30))
+	if available <= 30<<30 {
+		t.Fatal("final UMA headroom is below 30 GiB")
+	}
+}
+
+func TestRealQwen4ExpGPUPrefill(t *testing.T) {
+	path := os.Getenv("YUUKA_TEST_QWEN4_MODEL")
+	if path == "" {
+		t.Skip("set YUUKA_TEST_QWEN4_MODEL to the first model shard")
+	}
+	reader, model := qwen4Load(t, path)
+	tok, err := tokenizer.NewFromGGUF(reader)
+	qwen4OK(t, err)
+	passage, err := tok.Encode("Paris is the capital of France. France is a country in Europe. The Seine flows through Paris. ")
+	qwen4OK(t, err)
+	tail, err := tok.Encode("\nQuestion: What is the capital of France?\nAnswer:")
+	qwen4OK(t, err)
+	prompt := func(n int) []int32 {
+		tokens := make([]int32, n)
+		for i := range n - len(tail) {
+			tokens[i] = passage[i%len(passage)]
+		}
+		copy(tokens[n-len(tail):], tail)
+		tokens[0], tokens[16], tokens[33] = 248044, 248044, 248044
+		return tokens
+	}
+	r, err := NewQwen4RuntimeWithOptions(reader, model, 2080, Options{PrefillChunk: 512})
+	qwen4OK(t, err)
+	defer func() { qwen4OK(t, r.Close()) }()
+	run := func(input []int32, chunk int, crop bool) ([]float32, []int32) {
+		t.Helper()
+		qwen4OK(t, r.SetPrefillChunk(chunk))
+		if r.model.disableLastLayerCrop == crop {
+			r.model.disableLastLayerCrop = !crop
+			qwen4OK(t, r.session.closePrefillPlans())
+		}
+		qwen4OK(t, r.session.Reset())
+		start := time.Now()
+		logits, err := r.Forward(input)
+		qwen4OK(t, err)
+		elapsed := time.Since(start)
+		first := slices.Clone(logits)
+		next := make([]int32, 4)
+		for i := range next {
+			next[i] = qwen4Argmax(logits)
+			logits, err = r.Step(next[i])
+			qwen4OK(t, err)
+		}
+		for _, v := range logits {
+			if math.IsNaN(float64(v)) || math.IsInf(float64(v), 0) {
+				t.Fatal("nonfinite logits after prefill and decode")
+			}
+		}
+		t.Logf("prompt=%d chunk=%d crop=%t prefill=%s greedy=%v workspace=%d bytes",
+			len(input), chunk, crop, elapsed.Round(time.Millisecond), next, r.MemoryUsage().PrefillBytes)
+		return first, next
+	}
+	same := func(name string, got, want []int32) {
+		t.Helper()
+		if !slices.Equal(got, want) {
+			t.Errorf("%s: greedy tokens %v, want %v", name, got, want)
+		}
+	}
+	short := prompt(79)
+	_, baseline := run(short, 1, true)
+	for _, chunk := range []int{17, 128, 512} {
+		_, got := run(short, chunk, true)
+		same(fmt.Sprint(chunk), got, baseline)
+	}
+	wide := prompt(1055)
+	_, wideBaseline := run(wide, 1, true)
+	_, medium := run(wide, 512, true)
+	_, large := run(wide, 1024, true)
+	same("512-row wide prefill", medium, wideBaseline)
+	same("1024-row prefill", large, wideBaseline)
+	long := prompt(2060)
+	_, small := run(long, 256, true)
+	_, large = run(long, 512, true)
+	same("first sparse eviction", large, small)
+	cropped, _ := run(short, 128, true)
+	uncropped, _ := run(short, 128, false)
+	t.Logf("final-layer crop logit max delta %.8g", qwen4Compare(t, cropped, uncropped, 1e-4))
+	available, err := qwen4MemAvailable()
+	qwen4OK(t, err)
+	t.Logf("final MemAvailable %.2f GiB", float64(available)/(1<<30))
 	if available <= 30<<30 {
 		t.Fatal("final UMA headroom is below 30 GiB")
 	}

@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"slices"
 
 	"github.com/yuuka-ai/yuuka/backend/hip"
 	"github.com/yuuka-ai/yuuka/memory"
@@ -37,6 +36,10 @@ type Qwen4Session struct {
 	buffers                  []*hip.Buffer
 	traceBufs                []*hip.Buffer
 	plan, tracePlan          *hip.Plan
+	prefillPlans             map[int]*hip.Plan
+	prefillGen               uint64
+	logitsPlan               *hip.Plan
+	logitsRows               int
 	graph                    *hip.Graph
 	graphTried, graphEnabled bool
 	graphMin, decodeSteps    int
@@ -235,7 +238,17 @@ func (s *Qwen4Session) stagePLE(token int32) error {
 		return nil
 	}
 	m := s.model
-	m.config.PLE.HashRows(s.pleRowIDs, token, s.plePrev)
+	rowSize := uint64(len(s.pleRowIDs)) * m.pleRowBytes
+	data := s.pleStageHost[:rowSize]
+	if err := s.packPLE(data, token, s.plePrev); err != nil {
+		return err
+	}
+	return m.device.Upload(m.act.pleStaged, data)
+}
+
+func (s *Qwen4Session) packPLE(data []byte, token int32, prev []int32) error {
+	m := s.model
+	m.config.PLE.HashRows(s.pleRowIDs, token, prev)
 	stride := m.pleRowBytes
 	for head, row := range s.pleRowIDs {
 		if row >= uint64(m.pleTable.Rows) {
@@ -243,9 +256,9 @@ func (s *Qwen4Session) stagePLE(token int32) error {
 		}
 		dst := uint64(head) * stride
 		src := row * stride
-		copy(s.pleStageHost[dst:dst+stride], m.pleTable.Data[src:src+stride])
+		copy(data[dst:dst+stride], m.pleTable.Data[src:src+stride])
 	}
-	return m.device.Upload(m.act.pleStaged, s.pleStageHost)
+	return nil
 }
 
 // runStep requires the model lock and a validated token. After submission an
@@ -321,19 +334,13 @@ func (s *Qwen4Session) replayGraph(token int32) (bool, error) {
 
 // Decode consumes one token and returns logits owned by the session.
 func (s *Qwen4Session) Decode(token int32) ([]float32, error) {
-	return s.forward([]int32{token})
-}
-
-func (s *Qwen4Session) forward(tokens []int32) ([]float32, error) {
 	s.model.stepMu.Lock()
 	defer s.model.stepMu.Unlock()
-	if err := s.checkTokens(tokens); err != nil {
+	if err := s.checkTokens([]int32{token}); err != nil {
 		return nil, err
 	}
-	for i, token := range tokens {
-		if _, err := s.runStep(token, s.plan, i == len(tokens)-1, false); err != nil {
-			return nil, err
-		}
+	if _, err := s.runStep(token, s.plan, true, false); err != nil {
+		return nil, err
 	}
 	return s.logits, nil
 }
@@ -371,24 +378,6 @@ func (s *Qwen4Session) ForwardTrace(tokens []int32) ([]float32, [][]float32, err
 	return s.logits, layers, nil
 }
 
-// PrefillLogits steps one token at a time and returns independent logits for
-// each input position.
-func (s *Qwen4Session) PrefillLogits(tokens []int32) ([][]float32, error) {
-	s.model.stepMu.Lock()
-	defer s.model.stepMu.Unlock()
-	if err := s.checkTokens(tokens); err != nil {
-		return nil, err
-	}
-	result := make([][]float32, len(tokens))
-	for i, token := range tokens {
-		if _, err := s.runStep(token, s.plan, true, false); err != nil {
-			return nil, err
-		}
-		result[i] = slices.Clone(s.logits)
-	}
-	return result, nil
-}
-
 // ProfileStep consumes one token and reports per-operation device timings.
 func (s *Qwen4Session) ProfileStep(token int32) ([]hip.OpTime, error) {
 	s.model.stepMu.Lock()
@@ -416,7 +405,7 @@ func (s *Qwen4Session) Close() error {
 
 func (s *Qwen4Session) release() error {
 	s.closed = true
-	err := s.model.stream.Synchronize()
+	err := errors.Join(s.model.stream.Synchronize(), s.closePrefillPlans())
 	if s.graph != nil {
 		err = errors.Join(err, s.graph.Close())
 		s.graph = nil

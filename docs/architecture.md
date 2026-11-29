@@ -210,10 +210,12 @@ Key rules:
    interfaces, so it stays an independent correctness oracle rather than a
    second optimized implementation.
 
-The `qwen4exp` HIP runtime builds a single-token decode plan. Prompt processing
-steps through that plan and runs the final projection only for the requested
-logit rows. Each step stages the PLE rows before direct submission or graph
-replay. The session commits token history and position after device completion.
+The `qwen4exp` HIP runtime has separate chunked prefill and single-token
+decode plans. A last-logit prefill can stop after the final layer writes its
+paged keys and values, then run the rest of that layer only for the final
+token when logits are requested. Prefill stages packed PLE rows for each
+chunk, and decode stages one token before direct submission or graph replay.
+The session commits token history and position after device completion.
 Replay waits on the stream, so a rejected graph launch can retry through the
 direct plan and a failure after submission requires state recovery.
 

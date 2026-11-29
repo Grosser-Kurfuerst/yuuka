@@ -1,0 +1,397 @@
+//go:build hip && linux
+
+package gpu
+
+import (
+	"errors"
+	"fmt"
+	"math"
+
+	"github.com/yuuka-ai/yuuka/backend/hip"
+	"github.com/yuuka-ai/yuuka/tensor"
+)
+
+type qwen4Projection struct {
+	name  string
+	out   *hip.Buffer
+	width int64
+}
+
+// Small batches keep the decode activation precision for all-row verification.
+func selectQwen4PrefillPath(dtype tensor.DType, rows, nIn, nOut int64) hip.PrefillPath {
+	if rows <= hip.MaxLMHeadRows {
+		if hip.SelectLMHeadPath(dtype, rows, nIn, nOut) {
+			return hip.PrefillStreaming
+		}
+		return hip.PrefillBatchedGemv
+	}
+	return hip.SelectPrefillPath(dtype, rows, nIn, nOut)
+}
+
+// addQwen4Projections shares Q8_1 staging among projections of the same input.
+// ready means the caller already quantized that exact input and row count.
+func (m *Qwen4Model) addQwen4Projections(p *hip.Plan, x *hip.Buffer, off uint64, nIn, rows int64, ready bool, projections ...qwen4Projection) error {
+	pf := &m.prefill
+	for _, proj := range projections {
+		if rows == 1 {
+			if err := m.addDecodeMatvecAt(p, proj.name, x, off, proj.out, 0, nIn, proj.width); err != nil {
+				return err
+			}
+			continue
+		}
+		w := m.weights[proj.name]
+		nOut := proj.width
+		path := selectQwen4PrefillPath(w.dtype, rows, nIn, nOut)
+		var err error
+		switch path {
+		case hip.PrefillStreaming:
+			err = p.AddLMHeadAt(w.buf, 0, x, off, proj.out, 0, nIn, nOut, rows, w.dtype)
+		case hip.PrefillMMQ:
+			if !ready {
+				if err := p.AddQuantizeQ8_1At(x, off, pf.xQ8, pf.xDS, nIn, rows); err != nil {
+					return err
+				}
+				ready = true
+			}
+			err = p.AddGemmMmqAt(w.buf, 0, pf.xQ8, pf.xDS, proj.out, 0, nIn, nOut, rows, w.dtype)
+		case hip.PrefillBLAS:
+			if err := p.AddCastF16At(x, off, pf.xF16, 0, rows*nIn); err != nil {
+				return err
+			}
+			err = p.AddGemmBlasAt(w.buf, 0, pf.xF16, pf.yF16, proj.out, 0, nIn, nOut, rows)
+		case hip.PrefillWMMA:
+			err = p.AddGemmPathAt(w.buf, 0, x, off, proj.out, 0, nIn, nOut, rows, w.dtype, hip.GemmWMMA)
+		default:
+			err = p.AddGemvBatchAt(w.buf, 0, x, off, proj.out, 0, nIn, nOut, rows, w.dtype)
+		}
+		if err != nil {
+			return fmt.Errorf("gpu: qwen4exp prefill projection %q: %w", proj.name, err)
+		}
+	}
+	return nil
+}
+
+func (m *Qwen4Model) buildPrefillPlan(s *Qwen4Session, rows int, mode prefillOutput) (_ *hip.Plan, err error) {
+	if rows <= 1 || rows > m.prefillRows || (mode == prefillAllLogits && rows > maxSpecDraft) {
+		return nil, fmt.Errorf("gpu: invalid qwen4exp prefill plan rows %d", rows)
+	}
+	p, err := m.device.NewPlan()
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		if err != nil {
+			err = errors.Join(err, p.Close())
+		}
+	}()
+	c, pf := m.config, &m.prefill
+	a, n := &pf.qwen4Activations, int64(rows)
+	emb := m.weights["token_embd.weight"]
+	stride, err := emb.dtype.RowBytes(c.HiddenSize)
+	if err != nil {
+		return nil, err
+	}
+	if err := errors.Join(
+		p.AddEmbeddingBatchAt(emb.buf, a.subIn, pf.tokens, 0, n, c.HiddenSize, int64(stride), c.VocabSize, emb.dtype),
+		p.AddHCReplicateAt(a.subIn, a.residual, 0, 0, c.HiddenSize, c.HCCount, n),
+	); err != nil {
+		return nil, err
+	}
+	var cropped bool
+	lastRes := uint64(n-1) * uint64(m.width.hc) * 4
+	for i, ratio := range c.CompressRatios {
+		prefix := fmt.Sprintf("blk.%d.", i)
+		if s.pleConv[i] != nil {
+			if err := m.addQwen4PLE(p, s.pleConv[i], a, prefix, n); err != nil {
+				return nil, fmt.Errorf("gpu: %sPLE: %w", prefix, err)
+			}
+		}
+		if err := m.addQwen4HCMix(p, a, prefix+"hc_attn_", n, 0, true); err != nil {
+			return nil, err
+		}
+		lastQSA := ratio > 0 && i == len(c.CompressRatios)-1 && s.pleConv[i] == nil
+		cropped = lastQSA && mode == prefillLastLogit && !m.disableLastLayerCrop
+		fullRowReference := lastQSA && mode == prefillLastLogit && m.disableLastLayerCrop
+		switch {
+		case ratio == 0:
+			err = m.addQwen4PrefillGDN(p, s, i, prefix, n)
+		case cropped || fullRowReference:
+			if err := m.addQwen4PrefillQSAKeys(p, s, i, prefix, ratio, n, false); err != nil {
+				return nil, fmt.Errorf("gpu: %ssequence mixer keys: %w", prefix, err)
+			}
+			// The reference evaluates all rows with the same single-row
+			// operators, isolating the effect of skipping rows.
+			var first int64
+			if cropped {
+				p.MarkTail()
+				first = n - 1
+			}
+			for row := first; row < n; row++ {
+				if err := m.addQwen4PrefillQSAQueries(p, s, i, prefix, ratio, 1, uint32(row)); err != nil {
+					return nil, fmt.Errorf("gpu: %ssequence mixer query row %d: %w", prefix, row, err)
+				}
+				if err := m.addQwen4PrefillFFN(p, prefix, 1, uint64(row)); err != nil {
+					return nil, err
+				}
+			}
+			continue
+		default:
+			if err = m.addQwen4PrefillQSAKeys(p, s, i, prefix, ratio, n, true); err == nil {
+				err = m.addQwen4PrefillQSAQueries(p, s, i, prefix, ratio, n, 0)
+			}
+		}
+		if err != nil {
+			return nil, fmt.Errorf("gpu: %ssequence mixer: %w", prefix, err)
+		}
+		if err := m.addQwen4PrefillFFN(p, prefix, n, 0); err != nil {
+			return nil, err
+		}
+	}
+
+	if !cropped {
+		p.MarkTail()
+	}
+	if mode != prefillAllLogits {
+		if err := m.addQwen4HCMix(p, a, "output_hc_", 1, lastRes, false); err != nil {
+			return nil, err
+		}
+		return p, m.addDecodeMatvec(p, m.outputName, a.subIn, m.act.logits, c.HiddenSize, c.VocabSize)
+	}
+	if err := m.addQwen4HCMix(p, a, "output_hc_", n, 0, false); err != nil {
+		return nil, err
+	}
+	w := m.weights[m.outputName]
+	if hip.SelectLMHeadPath(w.dtype, n, c.HiddenSize, c.VocabSize) {
+		return p, p.AddLMHeadAt(w.buf, 0, a.subIn, 0, m.specLogits, 0, c.HiddenSize, c.VocabSize, n, w.dtype)
+	}
+	for i := range n {
+		if err := p.AddGemvAt(w.buf, 0, a.subIn, uint64(4*i*c.HiddenSize), m.specLogits,
+			uint64(4*i*c.VocabSize), c.HiddenSize, c.VocabSize, w.dtype); err != nil {
+			return nil, err
+		}
+	}
+	return p, nil
+}
+
+func (m *Qwen4Model) addQwen4PrefillFFN(p *hip.Plan, prefix string, rows int64, row uint64) error {
+	pf, c := &m.prefill, m.config
+	off, inj := row*uint64(m.width.hc)*4, row*uint64(c.HCCount)*4
+	if err := p.AddHCWriteCombineAt(pf.residual, pf.subOut, pf.hcInject, off, 0, inj, c.HiddenSize, c.HCCount, rows); err != nil {
+		return err
+	}
+	a := pf.qwen4Activations
+	if rows == 1 {
+		a.hcInject = m.act.hcInject
+		a.subIn = m.act.subIn
+	}
+	if err := m.addQwen4HCMix(p, &a, prefix+"hc_ffn_", rows, off, true); err != nil {
+		return err
+	}
+	if err := m.addQwen4PrefillMoE(p, &a, prefix, rows); err != nil {
+		return fmt.Errorf("gpu: %sMoE: %w", prefix, err)
+	}
+	return p.AddHCWriteCombineAt(pf.residual, pf.subOut, a.hcInject, off, 0, 0, c.HiddenSize, c.HCCount, rows)
+}
+
+func (m *Qwen4Model) addQwen4PrefillGDN(p *hip.Plan, s *Qwen4Session, layer int, prefix string, rows int64) error {
+	pf, c, w := &m.prefill, m.config, m.width
+	weight := func(name string) *hip.Buffer { return m.weights[prefix+name].buf }
+	if err := m.addQwen4Projections(p, pf.subIn, 0, c.HiddenSize, rows, false,
+		qwen4Projection{prefix + "attn_qkv.weight", pf.qkv, w.conv},
+		qwen4Projection{prefix + "attn_gate.weight", pf.z, c.SSMInnerSize},
+		qwen4Projection{prefix + "ssm_beta.weight", pf.beta, c.SSMTimeStepRank},
+		qwen4Projection{prefix + "ssm_alpha.weight", pf.alpha, c.SSMTimeStepRank}); err != nil {
+		return err
+	}
+	var prepared *hip.Buffer
+	if m.DeviceArchitecture() == "gfx1151" && c.SSMStateSize == 128 && rows >= gdnPreparedMinRows && !m.opts.LegacyDeltaNet {
+		prepared = pf.gdnPrepared
+		if prepared == nil {
+			prepared = pf.q
+		}
+	}
+	if err := p.AddRecurrentChunkWithGate(hip.RecurrentChunkArgs{
+		ConvState: s.conv[layer], State: s.recState[layer], QKV: pf.qkv, Z: pf.z, Alpha: pf.alpha,
+		Beta: pf.beta, ConvWeights: weight("ssm_conv1d.weight"), DT: weight("ssm_dt.bias"),
+		A: weight("ssm_a"), Norm: weight("ssm_norm.weight"), Conv: pf.conv, Out: pf.gdnNorm, Prepared: prepared,
+		Rows: rows, Groups: c.SSMGroupCount, Heads: c.SSMTimeStepRank, StateSize: c.SSMStateSize,
+		ConvDim: w.conv, Inner: c.SSMInnerSize, Kernel: c.SSMConvKernel,
+		Eps: float32(c.RMSNormEps), QScale: float32(1 / math.Sqrt(float64(c.SSMStateSize))),
+	}, hip.GateSigmoid); err != nil {
+		return err
+	}
+	return m.addQwen4Projections(p, pf.gdnNorm, 0, c.SSMInnerSize, rows, false,
+		qwen4Projection{prefix + "ssm_out.weight", pf.subOut, c.HiddenSize})
+}
+
+func (m *Qwen4Model) addQwen4PrefillQSAKeys(p *hip.Plan, s *Qwen4Session, layer int, prefix string, ratio, rows int64, withQueries bool) error {
+	pf, c, w := &m.prefill, m.config, m.width
+	weight := func(name string) *hip.Buffer { return m.weights[prefix+name].buf }
+	capacity := uint32(s.tableBlocks * m.blockSize)
+	main := hip.QSAPaging{BlockSize: uint32(m.blockSize), Capacity: capacity, Ratio: ratio, DType: m.kvType}
+	index := main
+	index.DType = m.idxType
+	dim, idxDim, rot := c.HeadDim, c.IndexerHeadDim, c.RoPEDim
+	eps, base := float32(c.RMSNormEps), float32(c.RoPEFreqBase)
+	keys := []qwen4Projection{
+		{prefix + "attn_k.weight", pf.k, w.kv},
+		{prefix + "attn_v.weight", pf.v, w.kv},
+		{prefix + "indexer.k_proj.weight", pf.idxK, idxDim},
+	}
+	if withQueries {
+		keys = append(keys,
+			qwen4Projection{prefix + "attn_q.weight", pf.q, 2 * w.query},
+			qwen4Projection{prefix + "indexer.q_proj.weight", pf.idxQ, w.indexer})
+	}
+	return errors.Join(
+		m.addQwen4Projections(p, pf.subIn, 0, c.HiddenSize, rows, false, keys...),
+		p.AddRMSNormHeadsBatchAt(pf.k, 0, weight("attn_k_norm.weight"), pf.k, 0, rows, c.KVHeadCount, dim, dim, eps),
+		p.AddRoPEBatchAt(pf.k, 0, int(rows), int(c.KVHeadCount), int(dim), int(dim), int(rot), base, w.kv),
+		p.AddKVWriteBatchPagedFormatAt(pf.k, 0, pf.v, 0, m.poolK[layer], m.poolV[layer], s.tableBuf, w.kv, rows, int64(capacity), m.blockSize, m.kvType),
+		p.AddQSAIndexerWrite(hip.QSAIndexerWriteArgs{
+			RawK: pf.idxK, Norm: weight("indexer.k_norm.weight"), Tail: s.idxTail[layer], Pool: m.poolIdx[layer],
+			Table: s.tableBuf, Dim: idxDim, RotDim: rot, Rows: rows, Epsilon: eps, RoPEBase: base, Paging: index,
+		}),
+	)
+}
+
+func (m *Qwen4Model) addQwen4PrefillQSAQueries(p *hip.Plan, s *Qwen4Session, layer int, prefix string, ratio, rows int64, offset uint32) error {
+	pf, c, w := &m.prefill, m.config, m.width
+	weight := func(name string) *hip.Buffer { return m.weights[prefix+name].buf }
+	main := hip.QSAPaging{
+		BlockSize: uint32(m.blockSize), Capacity: uint32(s.tableBlocks * m.blockSize),
+		Ratio: ratio, DType: m.kvType, PositionOffset: offset,
+	}
+	index := main
+	index.DType = m.idxType
+	dim, idxDim, rot := c.HeadDim, c.IndexerHeadDim, c.RoPEDim
+	eps, base := float32(c.RMSNormEps), float32(c.RoPEFreqBase)
+	var split *hip.Buffer
+	if rows == 1 {
+		split = m.act.qsaSplit
+		off := uint64(offset) * uint64(c.HiddenSize) * 4
+		if err := m.addQwen4Projections(p, pf.subIn, off, c.HiddenSize, rows, false,
+			qwen4Projection{prefix + "attn_q.weight", pf.q, 2 * w.query},
+			qwen4Projection{prefix + "indexer.q_proj.weight", pf.idxQ, w.indexer}); err != nil {
+			return err
+		}
+	}
+	budget := c.IndexerTopK / ratio
+	return errors.Join(
+		p.AddRMSNormHeadsBatchAt(pf.q, 0, weight("attn_q_norm.weight"), pf.q, 0, rows, c.HeadCount, dim, 2*dim, eps),
+		p.AddRoPEBatchOffsetAt(pf.q, 0, int(rows), int(c.HeadCount), int(2*dim), int(dim), int(rot), base, 2*w.query, offset),
+		p.AddRMSNormHeadsBatchAt(pf.idxQ, 0, weight("indexer.q_norm.weight"), pf.idxQ, 0, rows, c.IndexerHeadCount, idxDim, idxDim, eps),
+		p.AddRoPEBatchOffsetAt(pf.idxQ, 0, int(rows), int(c.IndexerHeadCount), int(idxDim), int(idxDim), int(rot), base, w.indexer, offset),
+		p.AddQSASelect(hip.QSASelectArgs{
+			Query: pf.idxQ, Pool: m.poolIdx[layer], Table: s.tableBuf, Selected: pf.idxSel, Scratch: pf.idxScores,
+			Heads: c.IndexerHeadCount, Dim: idxDim, Budget: budget, Rows: rows, StripRows: uint32(min(rows, 16)), Paging: index,
+		}),
+		p.AddQSAAttention(hip.QSAAttentionArgs{
+			Query: pf.q, KeyPool: m.poolK[layer], ValuePool: m.poolV[layer], Output: pf.attn, Table: s.tableBuf,
+			Selected: pf.idxSel, Scratch: split, KVHeads: c.KVHeadCount, Heads: c.HeadCount, Dim: dim,
+			Budget: budget, Rows: rows, Scale: float32(1 / math.Sqrt(float64(dim))), Paging: main,
+		}),
+		m.addQwen4Projections(p, pf.attn, 0, w.query, rows, false,
+			qwen4Projection{prefix + "attn_output.weight", pf.subOut, c.HiddenSize}),
+	)
+}
+
+func (m *Qwen4Model) addQwen4PrefillMoE(p *hip.Plan, a *qwen4Activations, prefix string, rows int64) error {
+	pf, c := &m.prefill, m.config
+	if rows == 1 {
+		return m.addQwen4MoE(p, a, prefix)
+	}
+	h, f, e, u := c.HiddenSize, c.ExpertFFNSize, c.ExpertCount, c.ExpertUsedCount
+	router := m.weights[prefix+"ffn_gate_inp.weight"]
+	var err error
+	if router.dtype == tensor.F32 {
+		err = p.AddGemmPathAt(router.buf, 0, pf.subIn, 0, pf.moeLogits, 0, h, e, rows, router.dtype, hip.GemmAuto)
+	} else {
+		// The real BF16 router also keeps FP32 activations. Near ties are
+		// sensitive to rounding before the top-k selection. Batched GEMV
+		// takes at most MaxLMHeadRows rows per operation.
+		for i := int64(0); i < rows; i += hip.MaxLMHeadRows {
+			n := min(int64(hip.MaxLMHeadRows), rows-i)
+			if err := p.AddGemvBatchAt(router.buf, 0, pf.subIn, uint64(i*h)*4, pf.moeLogits, uint64(i*e)*4,
+				h, e, n, router.dtype); err != nil {
+				return err
+			}
+		}
+	}
+	if err != nil {
+		return err
+	}
+	if err := p.AddMoERouteCompact(pf.moeLogits, pf.moeIDs, pf.moeWeights, pf.moeCounts, pf.moeAssignRows,
+		pf.moeAssignSlots, pf.moeAssignWeights, pf.moeOffsets, rows, e, u); err != nil {
+		return err
+	}
+	gate := m.weights[prefix+"ffn_gate_exps.weight"]
+	up := m.weights[prefix+"ffn_up_exps.weight"]
+	down := m.weights[prefix+"ffn_down_exps.weight"]
+	gatePath, gateTile := hip.SelectMoEPrefillPath(gate.dtype, rows, u, e, h, f, m.opts.ForceMoEQ8)
+	downPath, downTile := hip.SelectMoEPrefillPath(down.dtype, rows, u, e, f, h, m.opts.ForceMoEQ8)
+	counts, rr, ss, offsets := pf.moeCounts, pf.moeAssignRows, pf.moeAssignSlots, pf.moeOffsets
+	path := gatePath
+	if gatePath != downPath || rows <= maxSpecDraft {
+		path = hip.MoEPrefillF32Grouped
+	}
+	q8 := path != hip.MoEPrefillF32Grouped
+	if q8 {
+		if err := p.AddQuantizeQ8_1At(pf.subIn, 0, pf.xQ8, pf.xDS, h, rows); err != nil {
+			return err
+		}
+		if path == hip.MoEPrefillMMQ {
+			err = p.AddMoEGateUpMMQCompact(pf.xQ8, pf.xDS, gate.buf, up.buf, counts, rr, ss,
+				pf.moeGate, pf.moeUp, offsets, h, f, rows, e, u, gateTile, gate.dtype)
+		} else {
+			err = p.AddMoEGateUpQ8Compact(pf.xQ8, pf.xDS, gate.buf, up.buf, counts, rr, ss,
+				pf.moeGate, pf.moeUp, offsets, h, f, rows, e, u, gate.dtype)
+		}
+		if err != nil {
+			return err
+		}
+		if err := p.AddSiluMulQuantQ8_1At(pf.moeGate, 0, pf.moeUp, 0, pf.moeQ8, 0, pf.moeDS, 0, f, rows*u); err != nil {
+			return err
+		}
+		if path == hip.MoEPrefillMMQ {
+			err = p.AddMoEDownMMQCompact(pf.moeQ8, pf.moeDS, down.buf, counts, rr, ss, pf.moeOut, offsets,
+				f, h, rows, e, u, downTile, down.dtype)
+		} else {
+			err = p.AddMoEDownQ8Compact(pf.moeQ8, pf.moeDS, down.buf, counts, rr, ss, pf.moeOut, offsets,
+				f, h, rows, e, u, down.dtype)
+		}
+	} else {
+		err = errors.Join(
+			p.AddMoEGateUpGroupedCompact(pf.subIn, gate.buf, up.buf, counts, rr, ss, pf.moeGate,
+				pf.moeUp, offsets, h, f, rows, e, u, gate.dtype),
+			p.AddSiluMul(pf.moeGate, pf.moeUp, pf.moeGate, rows*u*f),
+			p.AddMoEDownGroupedCompact(pf.moeGate, down.buf, counts, rr, ss, pf.moeOut, offsets, f, h, rows, e, u, down.dtype),
+		)
+	}
+	if err != nil {
+		return err
+	}
+	shared := c.SharedFFNSize
+	gate = m.weights[prefix+"ffn_gate_shexp.weight"]
+	up = m.weights[prefix+"ffn_up_shexp.weight"]
+	if !m.opts.NoPairFusion && gate.dtype == up.dtype && selectQwen4PrefillPath(gate.dtype, rows, h, shared) == hip.PrefillWMMA {
+		err = p.AddGemmSwigluAt(gate.buf, 0, up.buf, 0, pf.subIn, 0, pf.sharedGate, 0, h, shared, rows, gate.dtype)
+	} else {
+		err = errors.Join(
+			m.addQwen4Projections(p, pf.subIn, 0, h, rows, q8,
+				qwen4Projection{prefix + "ffn_gate_shexp.weight", pf.sharedGate, shared},
+				qwen4Projection{prefix + "ffn_up_shexp.weight", pf.sharedUp, shared}),
+			p.AddSiluMul(pf.sharedGate, pf.sharedUp, pf.sharedGate, rows*shared),
+		)
+	}
+	if err != nil {
+		return err
+	}
+	gateVec := m.weights[prefix+"ffn_gate_inp_shexp.weight"]
+	return errors.Join(
+		p.AddMoEReduceAddMode(pf.subOut, pf.moeOut, pf.moeWeights, h, rows, u, true),
+		m.addQwen4Projections(p, pf.sharedGate, 0, shared, rows, false,
+			qwen4Projection{prefix + "ffn_down_shexp.weight", pf.sharedOut, h}),
+		p.AddMoESharedAddTyped(pf.subOut, pf.sharedOut, gateVec.buf, pf.subIn, h, rows, gateVec.dtype),
+	)
+}

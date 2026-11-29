@@ -12,10 +12,11 @@ import (
 )
 
 type qwen4WeightSpec struct {
-	name   string
-	dtype  tensor.DType
-	packed []byte
-	floats []float32
+	name          string
+	dtype         tensor.DType
+	packed        []byte
+	floats        []float32
+	prefillMatrix bool
 }
 
 func (w qwen4WeightSpec) bytes() uint64 {
@@ -102,6 +103,7 @@ func qwen4Weights(reader *gguf.Reader, model *qwen4exp.Model, blockSize int) ([]
 			return
 		}
 		addRaw(name, data, info.DType)
+		weights[len(weights)-1].prefillMatrix = !expert && name != "token_embd.weight" && name != "output.weight"
 	}
 	addSpecial := func(name string, alternate tensor.DType, cols, rows int64) {
 		if weightErr != nil {

@@ -4,6 +4,7 @@ package gpu
 
 import (
 	"bytes"
+	"fmt"
 	"math"
 	"path/filepath"
 	"slices"
@@ -203,10 +204,10 @@ func TestQwen4GPUMatchesCPU(t *testing.T) {
 func TestQwen4GPUGraphReplay(t *testing.T) {
 	qwen4RequireHIP(t)
 	reader, model := qwen4Fixture(t)
-	direct, err := NewQwen4Runtime(reader, model, 37)
+	direct, err := NewQwen4RuntimeWithOptions(reader, model, 37, Options{PrefillChunk: 1})
 	qwen4OK(t, err)
 	defer func() { qwen4OK(t, direct.Close()) }()
-	graph, err := newQwen4Runtime(reader, model, 37, Options{EnableGraph: true, GraphMinSteps: 1})
+	graph, err := NewQwen4RuntimeWithOptions(reader, model, 37, Options{EnableGraph: true, GraphMinSteps: 1, PrefillChunk: 1})
 	qwen4OK(t, err)
 	defer func() { qwen4OK(t, graph.Close()) }()
 	prompt := qwen4Tokens(19)
@@ -246,7 +247,7 @@ func TestQwen4GPUReplayFallback(t *testing.T) {
 	reader, model := qwen4Fixture(t)
 	const capacity = 32
 	tokens := qwen4Tokens(22)
-	expected, err := NewQwen4Runtime(reader, model, capacity)
+	expected, err := NewQwen4RuntimeWithOptions(reader, model, capacity, Options{PrefillChunk: 1})
 	qwen4OK(t, err)
 	defer func() { qwen4OK(t, expected.Close()) }()
 	want, err := expected.PrefillLogits(tokens)
@@ -259,7 +260,7 @@ func TestQwen4GPUReplayFallback(t *testing.T) {
 		{"launch", func(s *Qwen4Session) error { return s.graph.Close() }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got, err := newQwen4Runtime(reader, model, capacity, Options{EnableGraph: true})
+			got, err := NewQwen4RuntimeWithOptions(reader, model, capacity, Options{EnableGraph: true, PrefillChunk: 1})
 			qwen4OK(t, err)
 			defer func() { qwen4OK(t, got.Close()) }()
 			_, err = got.Forward(tokens[:19])
@@ -284,7 +285,7 @@ func TestQwen4GPUSnapshotAndReset(t *testing.T) {
 	qwen4RequireHIP(t)
 	// Tied output also exercises reuse of the embedding allocation.
 	reader, model := qwen4Fixture(t, "output.weight")
-	gpu, err := NewQwen4RuntimeWithKVType(reader, model, 32, tensor.F32)
+	gpu, err := NewQwen4RuntimeWithOptions(reader, model, 32, Options{PrefillChunk: 1, KVType: tensor.F32, KVTypeSet: true})
 	qwen4OK(t, err)
 	defer func() { qwen4OK(t, gpu.Close()) }()
 	tokens := qwen4Tokens(13)
@@ -333,7 +334,7 @@ func TestQwen4GPUCopyBlock(t *testing.T) {
 	qwen4RequireHIP(t)
 	reader, model := qwen4Fixture(t)
 	const capacity = 32
-	gpu, err := OpenQwen4(reader, model, Options{BlockSize: 16, Blocks: 4, KVType: tensor.F32, KVTypeSet: true})
+	gpu, err := OpenQwen4(reader, model, Options{BlockSize: 16, Blocks: 4, PrefillChunk: 1, KVType: tensor.F32, KVTypeSet: true})
 	qwen4OK(t, err)
 	defer func() { qwen4OK(t, gpu.Close()) }()
 	source, fork := memory.NewTable(gpu.Allocator()), memory.NewTable(gpu.Allocator())
@@ -345,7 +346,7 @@ func TestQwen4GPUCopyBlock(t *testing.T) {
 	qwen4OK(t, err)
 	defer func() { qwen4OK(t, s.Close()) }()
 	prefix := qwen4Tokens(17)
-	_, err = s.forward(prefix)
+	_, err = s.Prefill(prefix, true)
 	qwen4OK(t, err)
 	snapshot, err := s.Snapshot()
 	qwen4OK(t, err)
@@ -398,7 +399,7 @@ func TestQwen4GPUQSAEvictionBoundary(t *testing.T) {
 	reader, model := qwen4Fixture(t)
 	cpu, err := qwen4exp.NewStateWithFormat(model.Config, 2064, memory.KVF32)
 	qwen4OK(t, err)
-	gpu, err := NewQwen4RuntimeWithKVType(reader, model, 2064, tensor.F32)
+	gpu, err := NewQwen4RuntimeWithOptions(reader, model, 2064, Options{PrefillChunk: 1, KVType: tensor.F32, KVTypeSet: true})
 	qwen4OK(t, err)
 	defer func() { qwen4OK(t, gpu.Close()) }()
 	tokens := qwen4Tokens(2053)
@@ -415,5 +416,126 @@ func TestQwen4GPUQSAEvictionBoundary(t *testing.T) {
 		if qwen4Argmax(got) != qwen4Argmax(want) {
 			t.Fatalf("top-1 differs at visible length %d", i+1)
 		}
+	}
+}
+
+func TestQwen4GPUChunkedPrefillMatrix(t *testing.T) {
+	qwen4RequireHIP(t)
+	reader, model := qwen4Fixture(t)
+	const capacity = 80
+	prompt := qwen4Tokens(55)
+	for _, tc := range []struct {
+		dtype  tensor.DType
+		format memory.KVFormat
+		limit  float64
+	}{{tensor.F32, memory.KVF32, 1e-3}, {tensor.F16, memory.KVF16, 5e-3}} {
+		t.Run(tc.dtype.String(), func(t *testing.T) {
+			r, err := NewQwen4RuntimeWithOptions(reader, model, capacity, Options{PrefillChunk: 1, KVType: tc.dtype, KVTypeSet: true})
+			qwen4OK(t, err)
+			defer func() { qwen4OK(t, r.Close()) }()
+			if u := r.MemoryUsage(); u.PrefillBytes != 0 {
+				t.Fatalf("single-token plan allocated %d prefill bytes", u.PrefillBytes)
+			}
+			cpu, err := qwen4exp.NewStateWithFormat(model.Config, capacity, tc.format)
+			qwen4OK(t, err)
+			want, err := model.Forward(prompt, cpu)
+			qwen4OK(t, err)
+			baseline := [][]float32{slices.Clone(want)}
+			for range 8 {
+				want, err = model.Step(qwen4Argmax(want), cpu)
+				qwen4OK(t, err)
+				baseline = append(baseline, slices.Clone(want))
+			}
+			for _, chunk := range []int{1, 7, 17, 64} {
+				t.Run(fmt.Sprint(chunk), func(t *testing.T) {
+					qwen4OK(t, r.SetPrefillChunk(chunk))
+					qwen4OK(t, r.session.Reset())
+					got, err := r.Forward(prompt)
+					qwen4OK(t, err)
+					for i, want := range baseline {
+						qwen4Compare(t, got, want, tc.limit)
+						id := qwen4Argmax(want)
+						if qwen4Argmax(got) != id {
+							t.Fatalf("greedy token %d differs at chunk %d", i, chunk)
+						}
+						if i < len(baseline)-1 {
+							got, err = r.Step(id)
+							qwen4OK(t, err)
+						}
+					}
+				})
+			}
+			oldPlan := r.session.prefillPlans[len(prompt)]
+			qwen4OK(t, r.SetPrefillChunk(1))
+			qwen4OK(t, r.session.Reset())
+			wantRows, err := r.PrefillLogits(prompt[:17])
+			qwen4OK(t, err)
+			if oldPlan == nil || r.session.prefillPlans != nil || r.MemoryUsage().PrefillBytes != 0 {
+				t.Fatal("resize did not release the multi-row workspace and invalidate cached plans")
+			}
+			qwen4OK(t, r.SetPrefillChunk(17))
+			work := r.model.specLogits
+			qwen4OK(t, r.SetPrefillChunk(64))
+			qwen4OK(t, r.SetPrefillChunk(17))
+			if work == nil || r.model.specLogits != work {
+				t.Fatal("multi-row resize replaced the reusable logits buffer")
+			}
+			for _, n := range []int{5, 17} {
+				qwen4OK(t, r.session.Reset())
+				got, err := r.PrefillLogits(prompt[:n])
+				qwen4OK(t, err)
+				for i := range got {
+					qwen4Compare(t, got[i], wantRows[i], 1e-4)
+				}
+			}
+			qwen4OK(t, r.session.Reset())
+			cropped, err := r.Forward(prompt)
+			qwen4OK(t, err)
+			cropped = slices.Clone(cropped)
+			r.model.disableLastLayerCrop = true
+			qwen4OK(t, r.session.closePrefillPlans())
+			qwen4OK(t, r.session.Reset())
+			full, err := r.Forward(prompt)
+			qwen4OK(t, err)
+			qwen4Compare(t, cropped, full, 1e-4)
+			if err := r.SetPrefillChunk(0); err == nil {
+				t.Fatal("accepted a zero-sized prefill chunk")
+			}
+			cur := r.MemoryUsage()
+			// Exhaust the device budget without allocating device memory.
+			r.model.usage.TotalDeviceBytes = r.model.device.Info().TotalMemory
+			resizeErr := r.SetPrefillChunk(64)
+			r.model.usage = cur
+			if resizeErr == nil || !strings.Contains(resizeErr.Error(), "UMA prefill resize denied") ||
+				r.PrefillChunk() != 17 || r.model.specLogits != work {
+				t.Fatalf("prefill admission changed the active workspace: %v", resizeErr)
+			}
+		})
+	}
+}
+
+func TestQwen4GPUChunkedPrefillEvictionBoundary(t *testing.T) {
+	qwen4RequireHIP(t)
+	reader, model := qwen4Fixture(t)
+	const capacity = 2064
+	r, err := NewQwen4RuntimeWithOptions(reader, model, capacity, Options{PrefillChunk: 256, KVType: tensor.F32, KVTypeSet: true})
+	qwen4OK(t, err)
+	defer func() { qwen4OK(t, r.Close()) }()
+	cpu, err := qwen4exp.NewStateWithFormat(model.Config, capacity, memory.KVF32)
+	qwen4OK(t, err)
+	tokens := qwen4Tokens(2053)
+	want, err := model.Forward(tokens, cpu)
+	qwen4OK(t, err)
+	got, err := r.Forward(tokens)
+	qwen4OK(t, err)
+	t.Logf("visible %d max logit delta %.4g", len(tokens), qwen4Compare(t, got, want, 1e-3))
+	if qwen4Argmax(got) != qwen4Argmax(want) {
+		t.Fatal("top-1 differs after the first sparse eviction")
+	}
+	qwen4OK(t, r.session.Reset())
+	ops, err := r.ProfileChunk(tokens[:128], false)
+	qwen4OK(t, err)
+	if len(ops) == 0 || r.session.Position() != 128 {
+		t.Fatalf("profile returned %d operations and advanced to %d", len(ops), r.session.Position())
 	}
 }

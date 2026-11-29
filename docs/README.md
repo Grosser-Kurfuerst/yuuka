@@ -16,8 +16,8 @@ reference path is the default; the HIP path requires the native shared library
 and a `-tags hip` Go build.
 
 The CLI also provides a CPU reference path for `qwen4exp`, including inspection,
-generation, and single-request benchmarking. Its HIP runtime API processes one
-token per submission and supports optional graph replay.
+generation, and single-request benchmarking. Its HIP runtime API supports
+chunked prefill and optional decode graph replay.
 
 Model architectures, quantization types, and KV formats outside the sets
 defined in [gguf.md](gguf.md) and [kernels.md](kernels.md) are rejected

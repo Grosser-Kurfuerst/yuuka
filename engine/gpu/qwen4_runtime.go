@@ -29,15 +29,16 @@ var _ engine.SpeculativeRuntime = (*Qwen4Runtime)(nil)
 
 // NewQwen4Runtime opens a single request with the default F16 KV format.
 func NewQwen4Runtime(reader *gguf.Reader, model *qwen4exp.Model, capacity int) (*Qwen4Runtime, error) {
-	return newQwen4Runtime(reader, model, capacity, Options{})
+	return NewQwen4RuntimeWithOptions(reader, model, capacity, Options{})
 }
 
 // NewQwen4RuntimeWithKVType opens a single request with explicit KV storage.
 func NewQwen4RuntimeWithKVType(reader *gguf.Reader, model *qwen4exp.Model, capacity int, kvType tensor.DType) (*Qwen4Runtime, error) {
-	return newQwen4Runtime(reader, model, capacity, Options{KVType: kvType, KVTypeSet: true})
+	return NewQwen4RuntimeWithOptions(reader, model, capacity, Options{KVType: kvType, KVTypeSet: true})
 }
 
-func newQwen4Runtime(reader *gguf.Reader, model *qwen4exp.Model, capacity int, opts Options) (*Qwen4Runtime, error) {
+// NewQwen4RuntimeWithOptions opens a single request with the specified HIP options.
+func NewQwen4RuntimeWithOptions(reader *gguf.Reader, model *qwen4exp.Model, capacity int, opts Options) (*Qwen4Runtime, error) {
 	if model == nil || model.Config == nil || capacity <= 0 || capacity > math.MaxInt32 || int64(capacity) > model.Config.ContextLength {
 		return nil, fmt.Errorf("gpu: invalid qwen4exp model or capacity %d", capacity)
 	}
@@ -58,6 +59,10 @@ func newQwen4Runtime(reader *gguf.Reader, model *qwen4exp.Model, capacity int, o
 			return nil, fmt.Errorf("gpu: qwen4exp page alignment exceeds the device plan range")
 		}
 	}
+	if opts.PrefillChunk <= 0 {
+		opts.PrefillChunk = defaultPrefillChunk
+	}
+	opts.PrefillChunk = min(opts.PrefillChunk, capacity)
 	opts.BlockSize = ((min(16, capacity)-1)/int(alignment) + 1) * int(alignment)
 	opts.Blocks = (capacity-1)/opts.BlockSize + 1
 	m, err := OpenQwen4(reader, model, opts)
@@ -81,8 +86,26 @@ func newQwen4Runtime(reader *gguf.Reader, model *qwen4exp.Model, capacity int, o
 // and reported on the next operation.
 func (r *Qwen4Runtime) Reset() { _ = r.session.Reset() }
 
-// Forward steps over a token sequence and returns logits for the last token.
-func (r *Qwen4Runtime) Forward(tokens []int32) ([]float32, error) { return r.session.forward(tokens) }
+// Forward processes a prompt in chunks and returns logits for the last token.
+func (r *Qwen4Runtime) Forward(tokens []int32) ([]float32, error) {
+	return r.session.Prefill(tokens, true)
+}
+
+// PrefillChunk returns the maximum number of prompt rows per submission.
+func (r *Qwen4Runtime) PrefillChunk() int { return r.model.PrefillChunk() }
+
+// SetPrefillChunk resizes the prompt workspace within the context capacity.
+func (r *Qwen4Runtime) SetPrefillChunk(rows int) error {
+	return r.model.SetPrefillChunk(min(rows, r.Capacity()))
+}
+
+// DeviceArchitecture returns the device's architecture name.
+func (r *Qwen4Runtime) DeviceArchitecture() string { return r.model.DeviceArchitecture() }
+
+// ProfileChunk processes one prompt chunk and reports per-operation timings.
+func (r *Qwen4Runtime) ProfileChunk(tokens []int32, final bool) ([]hip.OpTime, error) {
+	return r.session.ProfileChunk(tokens, final)
+}
 
 // Step consumes one token and returns the session's logits.
 func (r *Qwen4Runtime) Step(token int32) ([]float32, error) { return r.session.Decode(token) }

@@ -252,17 +252,24 @@ __global__ void conv1d_chunk_f32_kernel(const float * weights, const float * qkv
 }
 
 // conv1d_state_f32_kernel writes the trailing raw inputs the next chunk needs.
-// Each element is owned by one thread, so an element that still comes from the
-// previous chunk is left in place.
+// Short chunks also shift surviving history within each channel.
 __global__ void conv1d_state_f32_kernel(float * state, const float * qkv,
                                         int channels, int kernel, int rows) {
-    const int total = channels * (kernel - 1);
+    const int history = kernel - 1;
+    const int total = channels * history;
     for (int idx = blockIdx.x * blockDim.x + threadIdx.x; idx < total;
          idx += gridDim.x * blockDim.x) {
-        const int c = idx / (kernel - 1);
-        const int src = rows - (kernel - 1) + idx % (kernel - 1);
-        if (src >= 0) {
-            state[idx] = qkv[static_cast<int64_t>(src) * channels + c];
+        const int c = idx / history;
+        const int slot = idx % history;
+        if (rows >= history) {
+            state[idx] = qkv[static_cast<int64_t>(rows - history + slot) * channels + c];
+        } else if (slot == 0) {
+            // One thread owns the channel during the in-place shift.
+            for (int t = 0; t < history; ++t) {
+                const int src = rows - history + t;
+                state[idx + t] = src < 0 ? state[idx + t + rows]
+                    : qkv[static_cast<int64_t>(src) * channels + c];
+            }
         }
     }
 }

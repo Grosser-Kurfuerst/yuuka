@@ -22,7 +22,8 @@ import (
 type Qwen4MemoryUsage struct {
 	BackboneDeviceBytes, PLEHostMmapBytes uint64
 	KVPoolBytes, IndexerPoolBytes         uint64
-	ActivationBytes, TotalDeviceBytes     uint64
+	ActivationBytes, PrefillBytes         uint64
+	TotalDeviceBytes                      uint64
 }
 
 type qwen4Activations struct {
@@ -76,6 +77,14 @@ type Qwen4Model struct {
 	pleTable    tensor.Matrix
 	pleRowBytes uint64
 	opts        Options
+
+	prefill              qwen4PrefillBuffers
+	prefillBufs          []*hip.Buffer
+	prefillRows          int
+	prefillGen           uint64
+	specLogits           *hip.Buffer
+	prefillF16           bool
+	disableLastLayerCrop bool
 }
 
 // OpenQwen4 validates the loaded model and admits its device footprint before
@@ -83,9 +92,6 @@ type Qwen4Model struct {
 func OpenQwen4(reader *gguf.Reader, model *qwen4exp.Model, opts Options) (_ *Qwen4Model, err error) {
 	if opts.Blocks <= 0 || opts.BlockSize <= 0 || opts.Blocks > math.MaxInt32/opts.BlockSize {
 		return nil, fmt.Errorf("gpu: invalid qwen4exp paging geometry")
-	}
-	if opts.PrefillChunk > 1 {
-		return nil, fmt.Errorf("gpu: qwen4exp execution steps one token at a time")
 	}
 	weights, err := qwen4Weights(reader, model, opts.BlockSize)
 	if err != nil {
@@ -142,6 +148,9 @@ func OpenQwen4(reader *gguf.Reader, model *qwen4exp.Model, opts Options) (_ *Qwe
 	var largestPacked int
 	for _, w := range weights {
 		largestPacked = max(largestPacked, len(w.packed))
+		if w.dtype == tensor.F16 && w.prefillMatrix {
+			m.prefillF16 = true
+		}
 		if err := add(&u.BackboneDeviceBytes, w.bytes()); err != nil {
 			return nil, err
 		}
@@ -157,6 +166,20 @@ func OpenQwen4(reader *gguf.Reader, model *qwen4exp.Model, opts Options) (_ *Qwe
 			target = &u.IndexerPoolBytes
 		}
 		if err := add(target, spec.bytes); err != nil {
+			return nil, err
+		}
+	}
+	chunk := opts.PrefillChunk
+	if chunk <= 0 {
+		chunk = defaultPrefillChunk
+	}
+	chunk = min(chunk, maxPrefillChunk, m.blocks*m.blockSize)
+	prefill := m.prefillSpecs(chunk)
+	if err := add(&u.PrefillBytes, m.prefillLogitBytes(chunk)); err != nil {
+		return nil, err
+	}
+	for _, spec := range prefill {
+		if err := add(&u.PrefillBytes, spec.bytes); err != nil {
 			return nil, err
 		}
 	}
@@ -209,6 +232,9 @@ func OpenQwen4(reader *gguf.Reader, model *qwen4exp.Model, opts Options) (_ *Qwe
 		if err := m.allocSpec(spec, true); err != nil {
 			return nil, fmt.Errorf("gpu: allocate qwen4exp pools: %w", err)
 		}
+	}
+	if err := m.allocatePrefill(chunk, prefill); err != nil {
+		return nil, err
 	}
 	if err := m.stream.Synchronize(); err != nil {
 		return nil, err
@@ -293,9 +319,9 @@ func qwen4MemAvailable() (uint64, error) {
 func admitQwen4Memory(u Qwen4MemoryUsage, available, deviceTotal uint64) error {
 	reserve := min(uint64(2<<30), available/10)
 	if u.TotalDeviceBytes > deviceTotal || u.TotalDeviceBytes > available-reserve {
-		return fmt.Errorf("gpu: qwen4exp UMA admission denied: backbone=%d kv=%d indexer=%d act=%d total=%d available=%d reserve=%d device_total=%d bytes",
+		return fmt.Errorf("gpu: qwen4exp UMA admission denied: backbone=%d kv=%d indexer=%d act=%d prefill=%d total=%d available=%d reserve=%d device_total=%d bytes",
 			u.BackboneDeviceBytes, u.KVPoolBytes, u.IndexerPoolBytes, u.ActivationBytes,
-			u.TotalDeviceBytes, available, reserve, deviceTotal)
+			u.PrefillBytes, u.TotalDeviceBytes, available, reserve, deviceTotal)
 	}
 	return nil
 }
@@ -392,8 +418,29 @@ func (m *Qwen4Model) allocSpec(spec qwen4BufferSpec, zero bool) error {
 	return nil
 }
 
-// MemoryUsage returns the persistent residency budget calculated at open.
-func (m *Qwen4Model) MemoryUsage() Qwen4MemoryUsage { return m.usage }
+// MemoryUsage returns the persistent residency budget for the current chunk.
+func (m *Qwen4Model) MemoryUsage() Qwen4MemoryUsage {
+	m.stepMu.Lock()
+	defer m.stepMu.Unlock()
+	return m.usage
+}
+
+// Allocations returns the number of live model-owned device buffers.
+func (m *Qwen4Model) Allocations() int {
+	m.stepMu.Lock()
+	defer m.stepMu.Unlock()
+	count := len(m.all) + len(m.prefillBufs)
+	if m.specLogits != nil {
+		count++
+	}
+	return count
+}
+
+// VocabSize returns the model vocabulary size.
+func (m *Qwen4Model) VocabSize() int { return int(m.config.VocabSize) }
+
+// DeviceArchitecture returns the device's architecture name.
+func (m *Qwen4Model) DeviceArchitecture() string { return m.device.Info().GCNArch }
 
 // Allocator returns the allocator shared by the model's KV and indexer pools.
 func (m *Qwen4Model) Allocator() *memory.Allocator { return m.alloc }
@@ -448,6 +495,7 @@ func (m *Qwen4Model) Close() error {
 	if m.stream != nil {
 		err = m.stream.Synchronize()
 	}
+	err = errors.Join(err, m.releasePrefill(false))
 	for i := len(m.all) - 1; i >= 0; i-- {
 		err = errors.Join(err, m.all[i].Close())
 	}

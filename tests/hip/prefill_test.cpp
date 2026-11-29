@@ -2309,7 +2309,8 @@ bool test_recurrent_chunk(yuuka_device * device, yuuka_stream * stream,
         return check(yuuka_plan_add(plan, &op), "add recurrent chunk");
     };
     if (ok) {
-        const int first_chunk = sigmoid_gate ? 15 : 57;
+        // Two rows preserve one history slot from the initial convolution.
+        const int first_chunk = sigmoid_gate ? 2 : 57;
         ok = prepared ? add_chunk(0, first_chunk) && add_chunk(first_chunk, rows - first_chunk)
                       : add_chunk(0, rows);
     }
