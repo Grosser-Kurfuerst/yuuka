@@ -15,6 +15,9 @@ optional HIP Graph replay, a CLI, and an OpenAI-compatible server. The CPU
 reference path is the default; the HIP path requires the native shared library
 and a `-tags hip` Go build.
 
+The CLI also provides a CPU reference path for `qwen4exp`, including
+inspection, generation, and single-request benchmarking.
+
 Model architectures, quantization types, and KV formats outside the sets
 defined in [gguf.md](gguf.md) and [kernels.md](kernels.md) are rejected
 explicitly. NPU support is a future task; the existing `npu-probe`/`--npu` path

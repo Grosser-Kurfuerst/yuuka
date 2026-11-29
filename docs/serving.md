@@ -274,8 +274,11 @@ and NPU support is a future task. Serving uses `yuuka-server`, which also
 accepts `--kv-type` and `--npu`.
 
 `yuuka inspect` accepts `qwen4exp` GGUF shards and reports the model topology,
-packed weight sizes, and F16 cache budgets. For this architecture, `yuuka run`
-and `yuuka bench` return an unsupported-execution error.
+packed weight sizes, and F16 cache budgets. `yuuka run` and `yuuka bench`
+support `qwen4exp` on the CPU backend, including greedy prompt-lookup
+speculation. `yuuka run` stops on the tokenizer EOS or the PLE reset token.
+Benchmarks ignore both stops to measure a fixed decode length. Selecting HIP
+for `qwen4exp` returns an unsupported-backend error.
 
 ### 9.2 HTTP
 

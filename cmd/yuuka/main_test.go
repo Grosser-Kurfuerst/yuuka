@@ -1,11 +1,15 @@
 package main
 
 import (
+	"encoding/binary"
 	"flag"
+	"math"
 	"path/filepath"
 	"testing"
 
+	"github.com/yuuka-ai/yuuka/engine"
 	"github.com/yuuka-ai/yuuka/model/qwen35"
+	"github.com/yuuka-ai/yuuka/tensor"
 	"github.com/yuuka-ai/yuuka/tests/fixture"
 )
 
@@ -112,25 +116,96 @@ func TestCPUEngineLoadsQwen35MoE(t *testing.T) {
 	}
 }
 
-func TestQwen4ExecutionIsRejected(t *testing.T) {
+func writeFlashNextFixture(t *testing.T) string {
+	t.Helper()
 	path := filepath.Join(t.TempDir(), "tiny-qwen4exp.gguf")
-	if err := fixture.WriteTinyQwen4Exp(path); err != nil {
+	if err := fixture.WriteTinyQwen4Exp4Layer(path); err != nil {
 		t.Fatal(err)
 	}
+	return path
+}
+
+func TestQwen4CPUCommands(t *testing.T) {
+	path := writeFlashNextFixture(t)
+	if err := runGenerate([]string{"--model", path, "--prompt", "hi", "--ctx", "32",
+		"--max-tokens", "2", "--kv-type", "q8_0"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := runBench([]string{"--model", path, "--ctx", "32", "--prompt-tokens", "4",
+		"--decode-tokens", "2", "--reps", "1", "--warmup", "0", "--speculative"}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestQwen4HIPIsRejectedBeforeReadingPrompt(t *testing.T) {
+	path := writeFlashNextFixture(t)
 	for _, tc := range []struct {
 		name string
 		run  func([]string) error
-		args []string
 	}{
-		{"run", runGenerate, []string{"--prompt", "hi"}},
-		{"bench", runBench, nil},
+		{"run", runGenerate}, {"bench", runBench},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			err := tc.run(append([]string{"--model", path}, tc.args...))
-			const want = "architecture \"qwen4exp\" execution is not implemented yet"
+			err := tc.run([]string{"--model", path, "--backend", "hip"})
+			const want = "backend \"hip\" is not supported for architecture \"qwen4exp\""
 			if err == nil || err.Error() != want {
 				t.Fatalf("want %q, got %v", want, err)
 			}
 		})
+	}
+}
+
+func TestQwen4StopsOnBothIDs(t *testing.T) {
+	l, err := load(writeFlashNextFixture(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := l.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	runner, err := l.cpuEngine(16, nil, qwen35.KVF16)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := runner.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	prompt := []int32{1, 2, 3}
+	for _, stop := range []int32{l.tokenizer.EOSToken(), int32(l.qwen4.Config.PLE.EOSTokenID)} {
+		// Construct a head with one positive logit at the requested stop.
+		h, v := l.qwen4.Config.HiddenSize, l.qwen4.Config.VocabSize
+		data := make([]byte, 4*h*v)
+		firstWeight := data[int64(stop)*h*4:]
+		binary.LittleEndian.PutUint32(firstWeight, math.Float32bits(1))
+		l.qwen4.Output = tensor.Matrix{Rows: v, Cols: h, DType: tensor.F32, Data: data}
+		runner.Runtime.Reset()
+		logits, err := runner.Runtime.Forward(prompt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if logits[stop] == 0 {
+			t.Fatal("the fixture must produce a nonzero stop logit")
+		}
+		if logits[stop] < 0 {
+			binary.LittleEndian.PutUint32(firstWeight, math.Float32bits(-1))
+		}
+		for _, ignore := range []bool{false, true} {
+			result, err := runner.Generate(t.Context(), prompt,
+				l.generationOptions(engine.GenerateOptions{MaxTokens: 1, IgnoreEOS: ignore}))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if ignore {
+				if len(result.Tokens) != 1 || result.Tokens[0] != stop || result.FinishReason != "length" {
+					t.Fatalf("ignoring stop %d produced %+v", stop, result)
+				}
+			} else if len(result.Tokens) != 0 || result.FinishReason != "stop" {
+				t.Fatalf("stop %d produced %+v", stop, result)
+			}
+		}
 	}
 }

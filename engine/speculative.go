@@ -182,19 +182,22 @@ func (e *Engine) generateSpeculative(ctx context.Context, prompt []int32, opts G
 		if err != nil {
 			return nil, fmt.Errorf("speculative snapshot: %w", err)
 		}
+		// Verification may reuse the runtime's current logit buffer.
+		first := argmaxLogit(logits)
 		candidates, err := rt.PrefillLogits(draft)
 		if err != nil {
 			return nil, fmt.Errorf("speculative verify: %w", err)
 		}
 		result.DraftTokens += len(draft)
 		accepted := 0
-		before := logits
 		correction := int32(-1)
 		for i := range draft {
-			want := argmaxLogit(before)
+			want := first
+			if i > 0 {
+				want = argmaxLogit(candidates[i-1])
+			}
 			if want == draft[i] {
 				accepted++
-				before = candidates[i]
 				continue
 			}
 			correction = want

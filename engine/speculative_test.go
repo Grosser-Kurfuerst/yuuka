@@ -19,12 +19,14 @@ import (
 // partial acceptance, rollback, and replay without depending on model weights.
 type scriptedSpecRuntime struct {
 	tokens []int32
+	logits [16]float32
 }
 
 func (r *scriptedSpecRuntime) Reset() { r.tokens = nil }
 
 func (r *scriptedSpecRuntime) nextLogits() []float32 {
-	logits := make([]float32, 16)
+	logits := r.logits[:]
+	clear(logits)
 	token := int32(7)
 	switch len(r.tokens) {
 	case 5:
@@ -71,7 +73,7 @@ func (r *scriptedSpecRuntime) PrefillLogits(tokens []int32) ([][]float32, error)
 		if err != nil {
 			return nil, err
 		}
-		out = append(out, logits)
+		out = append(out, append([]float32(nil), logits...))
 	}
 	return out, nil
 }

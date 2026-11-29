@@ -131,16 +131,43 @@ func load(path string) (*loadedModel, error) {
 
 func (l *loadedModel) Close() error { return l.reader.Close() }
 
+func loadForExecution(path, backend string) (*loadedModel, error) {
+	l, err := load(path)
+	if err != nil {
+		return nil, err
+	}
+	if l.qwen4 != nil && backend == "hip" {
+		return nil, errors.Join(fmt.Errorf("backend %q is not supported for architecture %q", backend, l.arch), l.Close())
+	}
+	return l, nil
+}
+
 func (l *loadedModel) contextLength() int {
+	if l.qwen4 != nil {
+		return int(l.qwen4.Config.ContextLength)
+	}
 	return l.qwen.Config.ContextLength
 }
 
 func (l *loadedModel) vocabSize() int {
+	if l.qwen4 != nil {
+		return int(l.qwen4.Config.VocabSize)
+	}
 	return l.qwen.Config.VocabSize
 }
 
 func (l *loadedModel) cpuEngine(capacity int, sampler *engine.Sampler, format qwen35.KVFormat) (*engine.Engine, error) {
+	if l.qwen4 != nil {
+		return engine.NewQwen4ExpWithKVFormat(l.qwen4, l.tokenizer, capacity, sampler, format)
+	}
 	return engine.NewWithKVFormat(l.qwen, l.tokenizer, capacity, sampler, format)
+}
+
+func (l *loadedModel) generationOptions(opts engine.GenerateOptions) engine.GenerateOptions {
+	if l.qwen4 != nil && !opts.IgnoreEOS {
+		opts.StopTokens = append(opts.StopTokens, int32(l.qwen4.Config.PLE.EOSTokenID))
+	}
+	return opts
 }
 
 func runInspect(args []string) (err error) {
@@ -285,7 +312,7 @@ func runGenerate(args []string) error {
 	topK := fs.Int("top-k", 40, "top-k sampling cutoff")
 	topP := fs.Float64("top-p", 0.95, "nucleus sampling cutoff")
 	seed := fs.Int64("seed", 0, "sampling seed")
-	kvType := fs.String("kv-type", "f16", "KV cache format for qwen35/qwen35moe: f16, f32, or q8_0")
+	kvType := fs.String("kv-type", "f16", "KV cache format: f16, f32, or q8_0")
 	speculative := fs.Bool("speculative", false, "enable greedy prompt-lookup speculative decoding")
 	specDraft := fs.Int("spec-max-draft", 4, "maximum speculative draft tokens")
 	specMin := fs.Int("spec-min-match", 2, "minimum prompt-lookup suffix length")
@@ -298,12 +325,9 @@ func runGenerate(args []string) error {
 	if err != nil {
 		return err
 	}
-	l, err := load(*modelPath)
+	l, err := loadForExecution(*modelPath, *backend)
 	if err != nil {
 		return err
-	}
-	if l.qwen4 != nil {
-		return errors.Join(fmt.Errorf("architecture %q execution is not implemented yet", l.arch), l.Close())
 	}
 	defer l.Close()
 	text := *prompt
@@ -355,14 +379,14 @@ func runGenerate(args []string) error {
 	if *speculative {
 		spec = &engine.SpeculativeOptions{MaxDraft: *specDraft, MinMatch: *specMin}
 	}
-	result, err := runner.Generate(ctx, ids, engine.GenerateOptions{
+	result, err := runner.Generate(ctx, ids, l.generationOptions(engine.GenerateOptions{
 		MaxTokens:   *maxTokens,
 		Speculative: spec,
 		OnToken: func(_ int32, delta string) error {
 			_, err := io.WriteString(os.Stdout, delta)
 			return err
 		},
-	})
+	}))
 	if err != nil {
 		return err
 	}
@@ -393,7 +417,7 @@ func runBench(args []string) error {
 	warmup := fs.Int("warmup", 1, "warmup repetitions")
 	reps := fs.Int("reps", 3, "measured repetitions")
 	hash := fs.Bool("hash", false, "print the model SHA-256")
-	kvType := fs.String("kv-type", "f16", "KV cache format for qwen35/qwen35moe: f16, f32, or q8_0")
+	kvType := fs.String("kv-type", "f16", "KV cache format: f16, f32, or q8_0")
 	speculative := fs.Bool("speculative", false, "enable greedy prompt-lookup speculative decoding")
 	specDraft := fs.Int("spec-max-draft", 4, "maximum speculative draft tokens")
 	specMin := fs.Int("spec-min-match", 2, "minimum prompt-lookup suffix length")
@@ -409,12 +433,9 @@ func runBench(args []string) error {
 	if *promptTokens <= 0 || *decodeTokens <= 0 {
 		return errors.New("prompt and decode token counts must be positive")
 	}
-	l, err := load(*modelPath)
+	l, err := loadForExecution(*modelPath, *backend)
 	if err != nil {
 		return err
-	}
-	if l.qwen4 != nil {
-		return errors.Join(fmt.Errorf("architecture %q execution is not implemented yet", l.arch), l.Close())
 	}
 	defer l.Close()
 	corpus := strings.Repeat("The quick brown fox jumps over the lazy dog. ", (*promptTokens+8)/8+2)
@@ -448,11 +469,11 @@ func runBench(args []string) error {
 		spec = &engine.SpeculativeOptions{MaxDraft: *specDraft, MinMatch: *specMin}
 	}
 	run := func() (*engine.GenerateResult, error) {
-		return runner.Generate(context.Background(), ids, engine.GenerateOptions{
+		return runner.Generate(context.Background(), ids, l.generationOptions(engine.GenerateOptions{
 			MaxTokens:   *decodeTokens,
 			IgnoreEOS:   true,
 			Speculative: spec,
-		})
+		}))
 	}
 	for range *warmup {
 		if _, err := run(); err != nil {

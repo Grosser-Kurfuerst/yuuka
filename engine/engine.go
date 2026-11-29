@@ -8,7 +8,9 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/yuuka-ai/yuuka/memory"
 	"github.com/yuuka-ai/yuuka/model/qwen35"
+	"github.com/yuuka-ai/yuuka/model/qwen4exp"
 	"github.com/yuuka-ai/yuuka/tokenizer"
 )
 
@@ -104,6 +106,36 @@ func (r *cpuRuntime) RestoreState(data []byte, position int) error {
 	return r.state.SetPos(position)
 }
 
+type qwen4CPURuntime struct {
+	model *qwen4exp.Model
+	state *qwen4exp.State
+}
+
+var _ SpeculativeRuntime = (*qwen4CPURuntime)(nil)
+
+func (r *qwen4CPURuntime) Reset() { r.state.Reset() }
+func (r *qwen4CPURuntime) Forward(tokens []int32) ([]float32, error) {
+	return r.model.Forward(tokens, r.state)
+}
+func (r *qwen4CPURuntime) Step(token int32) ([]float32, error) {
+	return r.model.Step(token, r.state)
+}
+func (r *qwen4CPURuntime) Capacity() int  { return r.state.Capacity }
+func (r *qwen4CPURuntime) VocabSize() int { return int(r.model.Config.VocabSize) }
+func (r *qwen4CPURuntime) Close() error   { return nil }
+
+func (r *qwen4CPURuntime) PrefillLogits(tokens []int32) ([][]float32, error) {
+	return r.model.PrefillLogits(tokens, r.state)
+}
+
+func (r *qwen4CPURuntime) SnapshotState() ([]byte, int, error) {
+	return r.state.Snapshot(), r.state.Pos, nil
+}
+
+func (r *qwen4CPURuntime) RestoreState(data []byte, position int) error {
+	return r.state.RestoreAt(data, position)
+}
+
 // Engine owns a runtime, tokenizer, and sampler.
 type Engine struct {
 	Runtime   Runtime
@@ -126,6 +158,25 @@ func NewWithKVFormat(model *qwen35.Model, tok *tokenizer.Tokenizer, capacity int
 	}
 	runtime := &cpuRuntime{model: model, state: state}
 	return NewWithRuntime(runtime, tok, sampler)
+}
+
+// NewQwen4Exp creates a Flash-Next CPU reference engine with F16 KV.
+// The model's GGUF reader must remain open while the engine is in use.
+func NewQwen4Exp(model *qwen4exp.Model, tok *tokenizer.Tokenizer, capacity int, sampler *Sampler) (*Engine, error) {
+	return NewQwen4ExpWithKVFormat(model, tok, capacity, sampler, memory.DefaultKVFormat)
+}
+
+// NewQwen4ExpWithKVFormat creates a Flash-Next CPU engine with packed KV in
+// the requested format and validates capacity against the model context.
+func NewQwen4ExpWithKVFormat(model *qwen4exp.Model, tok *tokenizer.Tokenizer, capacity int, sampler *Sampler, format memory.KVFormat) (*Engine, error) {
+	if model == nil || tok == nil {
+		return nil, fmt.Errorf("model and tokenizer are required")
+	}
+	state, err := qwen4exp.NewStateWithFormat(model.Config, capacity, format)
+	if err != nil {
+		return nil, err
+	}
+	return NewWithRuntime(&qwen4CPURuntime{model: model, state: state}, tok, sampler)
 }
 
 // Close releases the runtime. It is idempotent.
