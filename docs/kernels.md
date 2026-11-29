@@ -222,7 +222,8 @@ o_r = q_r S_r        (then the gated RMSNorm of the head)
 
 `beta_r` is the sigmoid-gated write strength and `gamma_r` the per-step decay
 from the alpha projection. The state is stored row-major per head and shared by
-the decode and prefill paths.
+the decode and prefill paths. Gated RMSNorm uses SiLU by default and accepts a
+sigmoid output gate through the standalone, token, and chunk plan operators.
 
 - **Decode** fuses the short convolution and the q/k L2 normalizations into one
   operator and the state update plus gated RMSNorm into a second, when the
@@ -236,6 +237,23 @@ the decode and prefill paths.
   kernel.
 - The chunkwise WY (triangular-inverse) form of the same recurrence is
   implemented and validated, but it is not the selected path.
+
+### 5.7 Hyper-connections
+
+Hyper-connection operators replicate one row across residual streams, normalize
+each stream with its own RMSNorm weights, scale and apply SiLU in place, mix
+streams after sigmoid gating, and inject sublayer output into the residual.
+The FP32 layout is `[rows, streams, hidden]`. The plan accepts byte offsets
+aligned to four bytes and captures the same operations for HIP Graph replay.
+
+### 5.8 Routed and shared experts
+
+The grouped MoE router can write compact assignment arrays. Three stream-ordered
+passes count hits, compute exclusive bucket offsets, and scatter assignments.
+All grouped expert variants can consume the resulting counts and offsets.
+The shared-expert gate accepts F32 or BF16 weights and accumulates the gate
+dot product in FP32. The weighted expert reduction can overwrite its destination
+or accumulate into an existing residual.
 
 ## 6. Fusion
 

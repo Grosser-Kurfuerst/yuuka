@@ -62,6 +62,11 @@ const (
 	OpMoEDownMMQ            uint32 = uint32(C.YUUKA_OP_MOE_DOWN_MMQ)
 	OpMoERouteSelected      uint32 = uint32(C.YUUKA_OP_MOE_ROUTE_SELECTED)
 	OpPrefillQ8Pair         uint32 = uint32(C.YUUKA_OP_PREFILL_Q8_0_PAIR)
+	OpHCReplicate           uint32 = uint32(C.YUUKA_OP_HC_REPLICATE)
+	OpHCNorm                uint32 = uint32(C.YUUKA_OP_HC_NORM)
+	OpHCScaleSiLU           uint32 = uint32(C.YUUKA_OP_HC_SCALE_SILU)
+	OpHCReadMix             uint32 = uint32(C.YUUKA_OP_HC_READ_MIX)
+	OpHCWriteCombine        uint32 = uint32(C.YUUKA_OP_HC_WRITE_COMBINE)
 )
 
 // opFlagTail mirrors YUUKA_OP_FLAG_TAIL.
@@ -70,7 +75,7 @@ const opFlagTail = 0x1
 // MaxOpCode is the highest op code the bound ABI declares. The shadow covers
 // every code in 1..MaxOpCode, and opinfo_test.go fails when one of them has no
 // name or role.
-const MaxOpCode = OpPrefillQ8Pair
+const MaxOpCode = OpHCWriteCombine
 
 // OpRole names what a plan operation holds in one of its buffer slots. The role
 // is a property of the ABI opcode, so it is recorded once per code in opRoles
@@ -238,6 +243,16 @@ func OpName(code uint32) string {
 		return "moe_down_mmq"
 	case OpMoERouteSelected:
 		return "moe_route_selected"
+	case OpHCReplicate:
+		return "hc_replicate"
+	case OpHCNorm:
+		return "hc_norm"
+	case OpHCScaleSiLU:
+		return "hc_scale_silu"
+	case OpHCReadMix:
+		return "hc_read_mix"
+	case OpHCWriteCombine:
+		return "hc_write_combine"
 	case OpPrefillQ8Pair:
 		return "prefill_q8_0_pair"
 	default:
@@ -314,6 +329,16 @@ func opRoles(code uint32) [3]OpRole {
 	case OpMoERoute, OpMoEGateUp:
 		// activation first, then the expert weights.
 		return [3]OpRole{RoleActivation, RoleWeight, RoleWeight}
+	case OpHCReplicate:
+		return [3]OpRole{RoleActivation, RoleOutput, RoleUnused}
+	case OpHCNorm:
+		return [3]OpRole{RoleActivation, RoleWeight, RoleOutput}
+	case OpHCScaleSiLU:
+		return [3]OpRole{RoleAccumulator, RoleUnused, RoleUnused}
+	case OpHCReadMix:
+		return [3]OpRole{RoleActivation, RoleActivation, RoleOutput}
+	case OpHCWriteCombine:
+		return [3]OpRole{RoleAccumulator, RoleActivation, RoleActivation}
 	case OpMoERouteSelected:
 		// logits, then the selected ids and normalized weights.
 		return [3]OpRole{RoleActivation, RoleControl, RoleOutput}

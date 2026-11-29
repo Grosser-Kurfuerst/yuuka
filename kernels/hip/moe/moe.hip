@@ -179,7 +179,7 @@ __global__ void moe_route_kernel(const float * logits, int rows, int experts,
     if constexpr (kBin) {
         const int expert = row_ids[lane];
         const int index = atomicAdd(counts + expert, 1);
-        if (index < bucket_capacity) {
+        if (assign_rows != nullptr && index < bucket_capacity) {
             const int64_t base = static_cast<int64_t>(expert) * bucket_capacity + index;
             assign_rows[base] = row;
             assign_slots[base] = lane;
@@ -191,6 +191,41 @@ __global__ void moe_route_kernel(const float * logits, int rows, int experts,
         (void)assign_rows;
         (void)assign_slots;
         (void)assign_weights;
+    }
+}
+
+// The inclusive scan of the counts supplies exclusive bucket starts and
+// releases counts for use as scatter cursors.
+__global__ void moe_route_prefix_sum_kernel(int32_t * counts, int32_t * offsets,
+                                            int experts) {
+    __shared__ int32_t scan[1024];
+    const int expert = threadIdx.x;
+    const int32_t count = expert < experts ? counts[expert] : 0;
+    scan[expert] = count;
+    __syncthreads();
+    for (int step = 1; step < int(blockDim.x); step *= 2) {
+        const int32_t prior = expert >= step ? scan[expert - step] : 0;
+        __syncthreads();
+        scan[expert] += prior;
+        __syncthreads();
+    }
+    if (expert < experts) {
+        offsets[expert] = scan[expert] - count;
+        counts[expert] = 0;
+    }
+}
+
+__global__ void moe_route_scatter_kernel(const int32_t * ids, const float * weights,
+                                          int32_t * counts, const int32_t * offsets,
+                                          int32_t * assign_rows, int32_t * assign_slots,
+                                          float * assign_weights, int slots, int used) {
+    const int64_t idx = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx < slots) {
+        const int expert = ids[idx];
+        const int dst = offsets[expert] + atomicAdd(counts + expert, 1);
+        assign_rows[dst] = idx / used;
+        assign_slots[dst] = idx % used;
+        assign_weights[dst] = weights[idx];
     }
 }
 
@@ -206,14 +241,15 @@ __global__ void moe_gate_up_grouped_kernel(
     const int32_t * counts, const int32_t * assign_rows,
     const int32_t * assign_slots, float * gate_out, float * up_out, int rows,
     int experts, int used, int hidden, int ffn, uint64_t hidden_row_bytes,
-    uint32_t dtype) {
+    uint32_t dtype, const int32_t * offsets) {
     const int lane = threadIdx.x & 31;
     const int expert = blockIdx.x;
     const int out_row0 = blockIdx.y * kRowsPerBlock + (threadIdx.x >> 5) * kRowsPerWarp;
     if (expert >= experts || out_row0 >= ffn) {
         return;
     }
-    const int64_t bucket = static_cast<int64_t>(expert) * rows * used;
+    const int64_t bucket = offsets != nullptr ? offsets[expert] :
+        static_cast<int64_t>(expert) * rows * used;
     const int count = counts[expert];
     for (int a0 = 0; a0 < count; a0 += kTile) {
         const int take = count - a0 < kTile ? count - a0 : kTile;
@@ -240,10 +276,8 @@ __global__ void moe_gate_up_grouped_kernel(
                 for (int j = 0; j < kTile; ++j) {
                     const float * src = norm + tile_offset[j] + idx;
                     if (j < take) {
-                        const float4 x0 = *reinterpret_cast<const float4 *>(src);
-                        const float4 x1 = *reinterpret_cast<const float4 *>(src + 4);
-                        x[j][0] = x0.x; x[j][1] = x0.y; x[j][2] = x0.z; x[j][3] = x0.w;
-                        x[j][4] = x1.x; x[j][5] = x1.y; x[j][6] = x1.z; x[j][7] = x1.w;
+                        // Cropped spans and arbitrary K strides are only FP32-aligned.
+                        __builtin_memcpy(x[j], src, sizeof(x[j]));
                     }
                 }
             }
@@ -318,14 +352,15 @@ __global__ void moe_down_grouped_kernel(
     const float * act, const uint8_t * down_exps, const int32_t * counts,
     const int32_t * assign_rows, const int32_t * assign_slots, float * out,
     int rows, int experts, int used, int hidden, int ffn,
-    uint64_t ffn_row_bytes, uint32_t dtype) {
+    uint64_t ffn_row_bytes, uint32_t dtype, const int32_t * offsets) {
     const int lane = threadIdx.x & 31;
     const int expert = blockIdx.x;
     const int out_row0 = blockIdx.y * kRowsPerBlock + (threadIdx.x >> 5) * kRowsPerWarp;
     if (expert >= experts || out_row0 >= hidden) {
         return;
     }
-    const int64_t bucket = static_cast<int64_t>(expert) * rows * used;
+    const int64_t bucket = offsets != nullptr ? offsets[expert] :
+        static_cast<int64_t>(expert) * rows * used;
     const int count = counts[expert];
     for (int a0 = 0; a0 < count; a0 += kTile) {
         const int take = count - a0 < kTile ? count - a0 : kTile;
@@ -351,10 +386,8 @@ __global__ void moe_down_grouped_kernel(
                 for (int j = 0; j < kTile; ++j) {
                     if (j < take) {
                         const float * src = act + tile_offset[j] + idx;
-                        const float4 x0 = *reinterpret_cast<const float4 *>(src);
-                        const float4 x1 = *reinterpret_cast<const float4 *>(src + 4);
-                        x[j][0] = x0.x; x[j][1] = x0.y; x[j][2] = x0.z; x[j][3] = x0.w;
-                        x[j][4] = x1.x; x[j][5] = x1.y; x[j][6] = x1.z; x[j][7] = x1.w;
+                        // Cropped spans and arbitrary K strides are only FP32-aligned.
+                        __builtin_memcpy(x[j], src, sizeof(x[j]));
                     }
                 }
             }
@@ -473,7 +506,7 @@ __global__ void moe_gate_up_grouped_q8_kernel(
     const int8_t * norm_qs, const float2 * norm_ds, const uint8_t * gate_exps,
     const uint8_t * up_exps, const int32_t * counts, const int32_t * assign_rows,
     const int32_t * assign_slots, float * gate_out, float * up_out, int rows,
-    int used, int hidden, int ffn, uint64_t hidden_row_bytes) {
+    int used, int hidden, int ffn, uint64_t hidden_row_bytes, const int32_t * offsets) {
     __shared__ __align__(16) int8_t xs[kQ8Tile][kQ8XStride];
     __shared__ float2 xds[kQ8Tile][kQ8Block32];
     const int lane = threadIdx.x & 31;
@@ -484,7 +517,8 @@ __global__ void moe_gate_up_grouped_q8_kernel(
     // are skipped. The planned shapes make every warp active.
     const bool active = out_row < ffn;
     const int weight_row = active ? out_row : 0;
-    const int64_t bucket = static_cast<int64_t>(expert) * rows * used;
+    const int64_t bucket = offsets != nullptr ? offsets[expert] :
+        static_cast<int64_t>(expert) * rows * used;
     const int count = counts[expert];
     const uint8_t * gate_row =
         gate_exps + static_cast<int64_t>(expert * ffn + weight_row) * hidden_row_bytes;
@@ -581,7 +615,7 @@ __global__ void moe_down_grouped_q8_kernel(
     const int8_t * act_qs, const float2 * act_ds, const uint8_t * down_exps,
     const int32_t * counts, const int32_t * assign_rows,
     const int32_t * assign_slots, float * out, int rows, int used, int hidden,
-    int ffn, uint64_t ffn_row_bytes) {
+    int ffn, uint64_t ffn_row_bytes, const int32_t * offsets) {
     __shared__ __align__(16) int8_t xs[kQ8Tile][kQ8XStride];
     __shared__ float2 xds[kQ8Tile][kQ8Block32];
     const int lane = threadIdx.x & 31;
@@ -589,7 +623,8 @@ __global__ void moe_down_grouped_q8_kernel(
     const int out_row = blockIdx.y * kQ8RowsPerBlock + (threadIdx.x >> 5);
     const bool active = out_row < hidden;
     const int weight_row = active ? out_row : 0;
-    const int64_t bucket = static_cast<int64_t>(expert) * rows * used;
+    const int64_t bucket = offsets != nullptr ? offsets[expert] :
+        static_cast<int64_t>(expert) * rows * used;
     const int count = counts[expert];
     const uint8_t * weight = down_exps +
         static_cast<int64_t>(expert * hidden + weight_row) * ffn_row_bytes;
@@ -662,41 +697,41 @@ __global__ void moe_down_grouped_q8_kernel(
     }
 }
 
-// moe_reduce_add_kernel combines per-slot expert outputs with their routing
-// weights and accumulates into the residual stream.
-__global__ void moe_reduce_add_kernel(float * x, const float * expert_out,
-                                      const float * weights, int rows, int used,
-                                      int hidden) {
-    const int row = blockIdx.x;
-    if (row >= rows) {
-        return;
+// Combine each column in slot order, optionally including the old residual.
+template <int kFixedSlots>
+__device__ __forceinline__ void moe_reduce_column(float * dst, const float * expert_out,
+                                                    const float * weights, int used,
+                                                    int hidden, int64_t col, bool overwrite) {
+    float sum = 0.0f;
+    if constexpr (kFixedSlots != 0) used = kFixedSlots;
+    #pragma unroll
+    for (int slot = 0; slot < used; ++slot) {
+        sum += weights[slot] * expert_out[int64_t(slot) * hidden + col];
     }
-    const float * out_row = expert_out + static_cast<int64_t>(row) * used * hidden;
-    const float * weight_row = weights + static_cast<int64_t>(row) * used;
-    for (int i = threadIdx.x; i < hidden; i += blockDim.x) {
-        float sum = 0.0f;
-        for (int slot = 0; slot < used; ++slot) {
-            sum += weight_row[slot] * out_row[slot * hidden + i];
-        }
-        x[static_cast<int64_t>(row) * hidden + i] += sum;
+    if (overwrite) {
+        dst[col] = sum;
+    } else {
+        dst[col] += sum;
     }
 }
 
-// moe_reduce_add_one_8_kernel is the one-row, eight-slot, 2048-hidden form of
-// moe_reduce_add_kernel. Lane i of each 32-lane block owns one hidden column
-// and accumulates the eight weighted slot outputs in slot order.
-__global__ void moe_reduce_add_one_8_kernel(float * x, const float * expert_out,
-                                            const float * weights, int hidden) {
-    const int64_t i = static_cast<int64_t>(blockIdx.x) * 32 + (threadIdx.x & 31);
-    if (i >= hidden) {
-        return;
+__global__ void moe_reduce_add_kernel(float * x, const float * expert_out,
+                                      const float * weights, int used, int hidden,
+                                      bool overwrite) {
+    const int64_t row = blockIdx.x;
+    for (int col = threadIdx.x; col < hidden; col += blockDim.x) {
+        moe_reduce_column<0>(x + row * hidden, expert_out + row * used * hidden,
+                             weights + row * used, used, hidden, col, overwrite);
     }
-    float sum = 0.0f;
-    #pragma unroll
-    for (int slot = 0; slot < 8; ++slot) {
-        sum += weights[slot] * expert_out[static_cast<int64_t>(slot) * hidden + i];
-    }
-    x[i] += sum;
+}
+
+// One lane per column spreads the single row over more compute units.
+template <int kFixedSlots>
+__global__ void moe_reduce_add_one_kernel(float * x, const float * expert_out,
+                                          const float * weights, int used, int hidden,
+                                          bool overwrite) {
+    const int64_t col = int64_t(blockIdx.x) * 32 + threadIdx.x;
+    moe_reduce_column<kFixedSlots>(x, expert_out, weights, used, hidden, col, overwrite);
 }
 
 // The selected-expert decode specialization serves only the one-token,
@@ -926,8 +961,8 @@ __global__ void moe_down_selected_kernel(
 // residual stream. The gate is one dot product of the per-layer gate vector
 // with the normalized row.
 __global__ void moe_shared_add_kernel(float * x, const float * src,
-                                      const float * gate, const float * norm,
-                                      int rows, int hidden) {
+                                      const void * gate, const float * norm,
+                                      int rows, int hidden, uint32_t dtype) {
     const int row = blockIdx.x;
     if (row >= rows) {
         return;
@@ -935,7 +970,10 @@ __global__ void moe_shared_add_kernel(float * x, const float * src,
     const float * n = norm + static_cast<int64_t>(row) * hidden;
     float sum = 0.0f;
     for (int i = threadIdx.x; i < hidden; i += blockDim.x) {
-        sum += gate[i] * n[i];
+        const float w = dtype == YUUKA_DTYPE_BF16
+            ? load_bf16_device(static_cast<const uint8_t *>(gate) + int64_t(i) * 2)
+            : static_cast<const float *>(gate)[i];
+        sum += w * n[i];
     }
     __shared__ float scratch[kThreads];
     sum = block_reduce_sum<kThreads>(sum, scratch);
@@ -1008,7 +1046,7 @@ int launch_moe_route(const float * logits, int rows, int experts, int used,
                      int bucket_capacity, int32_t * ids, float * weights,
                      int32_t * counts, int32_t * assign_rows,
                      int32_t * assign_slots, float * assign_weights,
-                     hipStream_t stream) {
+                     int32_t * offsets, hipStream_t stream) {
     if (rows <= 0 || experts <= 0 || used <= 0 || used > experts ||
         bucket_capacity < rows * used) {
         return YUUKA_ERR_INVALID_ARGUMENT;
@@ -1023,10 +1061,11 @@ int launch_moe_route(const float * logits, int rows, int experts, int used,
         return YUUKA_ERR_DEVICE;
     }
     const dim3 grid(static_cast<unsigned>((rows + kWarps - 1) / kWarps));
+    int32_t * sparse_rows = offsets == nullptr ? assign_rows : nullptr;
     #define YUUKA_LAUNCH_MOE_ROUTE(PER_LANE)                                          \
-        moe_route_kernel<PER_LANE, true><<<grid, kThreads, 0, stream>>>(                     \
+        moe_route_kernel<PER_LANE, true><<<grid, kThreads, 0, stream>>>(                \
             logits, rows, experts, used, bucket_capacity, ids, weights, counts,        \
-            assign_rows, assign_slots, assign_weights)
+            sparse_rows, assign_slots, assign_weights)
     switch (per_lane) {
     case 1:
         YUUKA_LAUNCH_MOE_ROUTE(1);
@@ -1048,6 +1087,19 @@ int launch_moe_route(const float * logits, int rows, int experts, int used,
         break;
     }
     #undef YUUKA_LAUNCH_MOE_ROUTE
+    if (offsets != nullptr) {
+        if (hipGetLastError() != hipSuccess) {
+            return YUUKA_ERR_DEVICE;
+        }
+        moe_route_prefix_sum_kernel<<<1, per_lane * 32, 0, stream>>>(counts, offsets, experts);
+        if (hipGetLastError() != hipSuccess) {
+            return YUUKA_ERR_DEVICE;
+        }
+        const int slots = rows * used;
+        const unsigned blocks = (int64_t(slots) + kThreads - 1) / kThreads;
+        moe_route_scatter_kernel<<<blocks, kThreads, 0, stream>>>(
+            ids, weights, counts, offsets, assign_rows, assign_slots, assign_weights, slots, used);
+    }
     return YUUKA_OK;
 }
 
@@ -1101,7 +1153,7 @@ void launch_moe_gate_up_grouped(const float * norm, const void * gate_exps,
                                 const int32_t * assign_slots, float * gate_out,
                                 float * up_out, int rows, int experts, int used,
                                 int hidden, int ffn, uint64_t hidden_row_bytes,
-                                uint32_t dtype, hipStream_t stream) {
+                                uint32_t dtype, const int32_t * offsets, hipStream_t stream) {
     if (rows <= 0 || experts <= 0 || used <= 0 || hidden <= 0 || ffn <= 0) {
         return;
     }
@@ -1112,7 +1164,7 @@ void launch_moe_gate_up_grouped(const float * norm, const void * gate_exps,
     #define YUUKA_LAUNCH_MOE_GATE_UP_GROUPED(CODEBOOK, TILE)                           \
         moe_gate_up_grouped_kernel<CODEBOOK, TILE><<<grid, kThreads, 0, stream>>>(            \
             norm, gate, up, counts, assign_rows, assign_slots, gate_out, up_out,       \
-            rows, experts, used, hidden, ffn, hidden_row_bytes, dtype)
+            rows, experts, used, hidden, ffn, hidden_row_bytes, dtype, offsets)
     switch (moe_codebook(dtype)) {
     case MoeCodebook::IQ2XXS:
         YUUKA_LAUNCH_MOE_GATE_UP_GROUPED(MoeCodebook::IQ2XXS, kAssignTileIQ);
@@ -1147,7 +1199,7 @@ void launch_moe_down_grouped(const float * act, const void * down_exps,
                              const int32_t * assign_slots, float * out, int rows,
                              int experts, int used, int hidden, int ffn,
                              uint64_t ffn_row_bytes, uint32_t dtype,
-                             hipStream_t stream) {
+                             const int32_t * offsets, hipStream_t stream) {
     if (rows <= 0 || experts <= 0 || used <= 0 || hidden <= 0 || ffn <= 0) {
         return;
     }
@@ -1157,7 +1209,7 @@ void launch_moe_down_grouped(const float * act, const void * down_exps,
     #define YUUKA_LAUNCH_MOE_DOWN_GROUPED(CODEBOOK, TILE)                              \
         moe_down_grouped_kernel<CODEBOOK, TILE><<<grid, kThreads, 0, stream>>>(               \
             act, down, counts, assign_rows, assign_slots, out, rows, experts, used,     \
-            hidden, ffn, ffn_row_bytes, dtype)
+            hidden, ffn, ffn_row_bytes, dtype, offsets)
     switch (moe_codebook(dtype)) {
     case MoeCodebook::IQ2XXS:
         YUUKA_LAUNCH_MOE_DOWN_GROUPED(MoeCodebook::IQ2XXS, kAssignTileIQ);
@@ -1194,7 +1246,7 @@ void launch_moe_gate_up_grouped_q8(const int8_t * norm_qs,
                                    const int32_t * assign_slots, float * gate_out,
                                    float * up_out, int rows, int experts, int used,
                                    int hidden, int ffn, uint64_t hidden_row_bytes,
-                                   uint32_t dtype, hipStream_t stream) {
+                                   uint32_t dtype, const int32_t * offsets, hipStream_t stream) {
     if (rows <= 0 || experts <= 0 || used <= 0 || hidden <= 0 || ffn <= 0 ||
         hidden % kQ8StepK != 0 || ffn % kQ8StepK != 0) {
         return;
@@ -1206,7 +1258,7 @@ void launch_moe_gate_up_grouped_q8(const int8_t * norm_qs,
     #define YUUKA_LAUNCH_MOE_GATE_UP_GROUPED_Q8(CODEBOOK)                              \
         moe_gate_up_grouped_q8_kernel<CODEBOOK><<<grid, kThreads, 0, stream>>>(        \
             norm_qs, norm_ds, gate, up, counts, assign_rows, assign_slots, gate_out,   \
-            up_out, rows, used, hidden, ffn, hidden_row_bytes)
+            up_out, rows, used, hidden, ffn, hidden_row_bytes, offsets)
     switch (moe_codebook(dtype)) {
     case MoeCodebook::IQ2XXS:
         YUUKA_LAUNCH_MOE_GATE_UP_GROUPED_Q8(MoeCodebook::IQ2XXS);
@@ -1229,7 +1281,7 @@ void launch_moe_down_grouped_q8(const int8_t * act_qs, const float2 * act_ds,
                                 const int32_t * assign_slots, float * out, int rows,
                                 int experts, int used, int hidden, int ffn,
                                 uint64_t ffn_row_bytes, uint32_t dtype,
-                                hipStream_t stream) {
+                                const int32_t * offsets, hipStream_t stream) {
     if (rows <= 0 || experts <= 0 || used <= 0 || hidden <= 0 || ffn <= 0 ||
         hidden % kQ8StepK != 0 || ffn % kQ8StepK != 0) {
         return;
@@ -1240,7 +1292,7 @@ void launch_moe_down_grouped_q8(const int8_t * act_qs, const float2 * act_ds,
     #define YUUKA_LAUNCH_MOE_DOWN_GROUPED_Q8(CODEBOOK)                                 \
         moe_down_grouped_q8_kernel<CODEBOOK><<<grid, kThreads, 0, stream>>>(           \
             act_qs, act_ds, down, counts, assign_rows, assign_slots, out, rows,        \
-            used, hidden, ffn, ffn_row_bytes)
+            used, hidden, ffn, ffn_row_bytes, offsets)
     switch (moe_codebook(dtype)) {
     case MoeCodebook::IQ2XXS:
         YUUKA_LAUNCH_MOE_DOWN_GROUPED_Q8(MoeCodebook::IQ2XXS);
@@ -1259,21 +1311,19 @@ void launch_moe_down_grouped_q8(const int8_t * act_qs, const float2 * act_ds,
 
 void launch_moe_reduce_add(float * x, const float * expert_out,
                            const float * weights, int rows, int used, int hidden,
-                           hipStream_t stream) {
-    if (rows <= 0 || used <= 0 || hidden <= 0) {
-        return;
+                           bool overwrite, hipStream_t stream) {
+    if (rows == 1 && hidden % 32 == 0 && used <= 16) {
+        if (used == 8) {
+            moe_reduce_add_one_kernel<8><<<hidden / 32, 32, 0, stream>>>(
+                x, expert_out, weights, used, hidden, overwrite);
+        } else {
+            moe_reduce_add_one_kernel<0><<<hidden / 32, 32, 0, stream>>>(
+                x, expert_out, weights, used, hidden, overwrite);
+        }
+    } else {
+        moe_reduce_add_kernel<<<static_cast<unsigned>(rows), kThreads, 0, stream>>>(
+            x, expert_out, weights, used, hidden, overwrite);
     }
-    if (rows == 1 && used == 8 && hidden == 2048) {
-        // One lane per hidden column: 64 Wave32 blocks cover the 2048 columns
-        // instead of one 256-thread block walking eight columns per lane. The
-        // eight slot products stay in the original slot order and the residual
-        // is added once.
-        moe_reduce_add_one_8_kernel<<<64, 32, 0, stream>>>(
-            x, expert_out, weights, hidden);
-        return;
-    }
-    moe_reduce_add_kernel<<<static_cast<unsigned>(rows), kThreads, 0, stream>>>(
-        x, expert_out, weights, rows, used, hidden);
 }
 
 void launch_moe_gate_up_selected(const float * norm, const int32_t * ids,
@@ -1409,14 +1459,14 @@ void launch_moe_down_selected(const float * act, const int32_t * ids,
     #undef YUUKA_LAUNCH_MOE_DOWN_SELECTED
 }
 
-void launch_moe_shared_add(float * x, const float * src, const float * gate,
+void launch_moe_shared_add(float * x, const float * src, const void * gate,
                            const float * norm, int rows, int hidden,
-                           hipStream_t stream) {
+                           uint32_t dtype, hipStream_t stream) {
     if (rows <= 0 || hidden <= 0) {
         return;
     }
     moe_shared_add_kernel<<<static_cast<unsigned>(rows), kThreads, 0, stream>>>(
-        x, src, gate, norm, rows, hidden);
+        x, src, gate, norm, rows, hidden, dtype);
 }
 
 } // namespace yuuka

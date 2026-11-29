@@ -604,11 +604,25 @@ func (p *Plan) AddL2NormAt(src *Buffer, srcOff uint64, dst *Buffer, dstOff uint6
 	return p.add(op)
 }
 
+const (
+	// GateSiLU selects the legacy SiLU output activation.
+	GateSiLU uint32 = C.YUUKA_GATE_SILU
+	// GateSigmoid selects sigmoid output activation.
+	GateSigmoid uint32 = C.YUUKA_GATE_SIGMOID
+)
+
+// AddGatedRMSNorm appends a gated RMSNorm with SiLU activation.
 func (p *Plan) AddGatedRMSNorm(src, weight, gate, dst *Buffer, heads, size int64, eps float32) error {
+	return p.AddGatedRMSNormWithGate(src, weight, gate, dst, heads, size, eps, GateSiLU)
+}
+
+// AddGatedRMSNormWithGate selects the activation applied to the gate buffer.
+func (p *Plan) AddGatedRMSNormWithGate(src, weight, gate, dst *Buffer, heads, size int64, eps float32, mode uint32) error {
 	if err := p.check(src, weight, gate, dst); err != nil {
 		return err
 	}
 	op := C.yuuka_op{code: C.YUUKA_OP_GATED_RMSNORM}
+	op.u[0] = C.uint32_t(mode)
 	op.buf[0] = src.ptr
 	op.buf[1] = weight.ptr
 	op.buf[2] = gate.ptr
@@ -838,10 +852,17 @@ func (p *Plan) AddPrefillQ8Pair(a, b, x, outA, outB *Buffer, nIn, nOut, rows int
 // updated in place; q and k are indexed by group, v, out, and gate by head.
 // stateSize must be 128.
 func (p *Plan) AddRecurrentTokenAt(state, q *Buffer, qOff uint64, k *Buffer, kOff uint64, v *Buffer, vOff uint64, alpha, beta, dt, a, out, normWeight, gate *Buffer, groups, heads, stateSize int, eps float32) error {
+	return p.AddRecurrentTokenWithGate(state, q, qOff, k, kOff, v, vOff, alpha,
+		beta, dt, a, out, normWeight, gate, groups, heads, stateSize, eps, GateSiLU)
+}
+
+// AddRecurrentTokenWithGate is AddRecurrentTokenAt with an explicit output gate activation.
+func (p *Plan) AddRecurrentTokenWithGate(state, q *Buffer, qOff uint64, k *Buffer, kOff uint64, v *Buffer, vOff uint64, alpha, beta, dt, a, out, normWeight, gate *Buffer, groups, heads, stateSize int, eps float32, mode uint32) error {
 	if err := p.check(state, q, k, v, alpha, beta, dt, a, out, normWeight, gate); err != nil {
 		return err
 	}
 	op := C.yuuka_op{code: C.YUUKA_OP_RECURRENT_TOKEN}
+	op.u[0] = C.uint32_t(mode)
 	op.buf[0] = state.ptr
 	op.buf[1] = q.ptr
 	op.buf[2] = k.ptr
@@ -1619,6 +1640,18 @@ func (p *Plan) addAttentionPaged(q, kPool, vPool, out, scores, table *Buffer, kv
 // [rows, experts]; ids and weights are [rows, used]. counts is [experts] and
 // the three assignment buffers are [experts, rows*used].
 func (p *Plan) AddMoERoute(logits, ids, weights, counts, assignRows, assignSlots, assignWeights *Buffer, rows, experts, used int64) error {
+	return p.addMoERoute(logits, ids, weights, counts, assignRows, assignSlots, assignWeights, nil, rows, experts, used)
+}
+
+// AddMoERouteCompact packs the assignments into rows*used entries and writes expert offsets.
+func (p *Plan) AddMoERouteCompact(logits, ids, weights, counts, assignRows, assignSlots, assignWeights *Buffer, offsets *Buffer, rows, experts, used int64) error {
+	if err := p.check(offsets); err != nil {
+		return err
+	}
+	return p.addMoERoute(logits, ids, weights, counts, assignRows, assignSlots, assignWeights, offsets, rows, experts, used)
+}
+
+func (p *Plan) addMoERoute(logits, ids, weights, counts, assignRows, assignSlots, assignWeights *Buffer, offsets *Buffer, rows, experts, used int64) error {
 	if rows <= 0 || experts <= 0 || used <= 0 || used > experts {
 		return errors.New("hip: invalid MoE route dimensions")
 	}
@@ -1636,6 +1669,9 @@ func (p *Plan) AddMoERoute(logits, ids, weights, counts, assignRows, assignSlots
 	op.n[0] = C.uint64_t(rows)
 	op.n[1] = C.uint64_t(experts)
 	op.n[2] = C.uint64_t(used)
+	if offsets != nil {
+		op.buf[7] = offsets.ptr
+	}
 	return p.add(op)
 }
 
@@ -1665,6 +1701,18 @@ func (p *Plan) AddMoERouteSelected(logits, ids, weights *Buffer, experts, used i
 // [rows, hidden], counts and assignments come from AddMoERoute, and gateOut and
 // upOut are [rows*used, ffn].
 func (p *Plan) AddMoEGateUpGrouped(norm, gateExps, upExps, counts, assignRows, assignSlots, gateOut, upOut *Buffer, hidden, ffn, rows, experts, used int64, dtype tensor.DType) error {
+	return p.addMoEGateUpGrouped(norm, gateExps, upExps, counts, assignRows, assignSlots, gateOut, upOut, nil, hidden, ffn, rows, experts, used, dtype)
+}
+
+// AddMoEGateUpGroupedCompact consumes the compact assignments from AddMoERouteCompact.
+func (p *Plan) AddMoEGateUpGroupedCompact(norm, gateExps, upExps, counts, assignRows, assignSlots, gateOut, upOut *Buffer, offsets *Buffer, hidden, ffn, rows, experts, used int64, dtype tensor.DType) error {
+	if err := p.check(offsets); err != nil {
+		return err
+	}
+	return p.addMoEGateUpGrouped(norm, gateExps, upExps, counts, assignRows, assignSlots, gateOut, upOut, offsets, hidden, ffn, rows, experts, used, dtype)
+}
+
+func (p *Plan) addMoEGateUpGrouped(norm, gateExps, upExps, counts, assignRows, assignSlots, gateOut, upOut *Buffer, offsets *Buffer, hidden, ffn, rows, experts, used int64, dtype tensor.DType) error {
 	if hidden <= 0 || ffn <= 0 || rows <= 0 || experts <= 0 || used <= 0 || used > experts {
 		return errors.New("hip: invalid MoE gate/up dimensions")
 	}
@@ -1689,12 +1737,27 @@ func (p *Plan) AddMoEGateUpGrouped(norm, gateExps, upExps, counts, assignRows, a
 	op.n[3] = C.uint64_t(experts)
 	op.n[4] = C.uint64_t(used)
 	op.u[0] = C.uint32_t(dtype)
+	if offsets != nil {
+		op.buf[8] = offsets.ptr
+	}
 	return p.add(op)
 }
 
 // AddMoEDownGrouped appends grouped expert down projections. act is
 // [rows*used, ffn] and out is [rows*used, hidden].
 func (p *Plan) AddMoEDownGrouped(act, downExps, counts, assignRows, assignSlots, out *Buffer, ffn, hidden, rows, experts, used int64, dtype tensor.DType) error {
+	return p.addMoEDownGrouped(act, downExps, counts, assignRows, assignSlots, out, nil, ffn, hidden, rows, experts, used, dtype)
+}
+
+// AddMoEDownGroupedCompact consumes the compact assignments from AddMoERouteCompact.
+func (p *Plan) AddMoEDownGroupedCompact(act, downExps, counts, assignRows, assignSlots, out *Buffer, offsets *Buffer, ffn, hidden, rows, experts, used int64, dtype tensor.DType) error {
+	if err := p.check(offsets); err != nil {
+		return err
+	}
+	return p.addMoEDownGrouped(act, downExps, counts, assignRows, assignSlots, out, offsets, ffn, hidden, rows, experts, used, dtype)
+}
+
+func (p *Plan) addMoEDownGrouped(act, downExps, counts, assignRows, assignSlots, out *Buffer, offsets *Buffer, ffn, hidden, rows, experts, used int64, dtype tensor.DType) error {
 	if ffn <= 0 || hidden <= 0 || rows <= 0 || experts <= 0 || used <= 0 || used > experts {
 		return errors.New("hip: invalid MoE down dimensions")
 	}
@@ -1717,6 +1780,9 @@ func (p *Plan) AddMoEDownGrouped(act, downExps, counts, assignRows, assignSlots,
 	op.n[3] = C.uint64_t(experts)
 	op.n[4] = C.uint64_t(used)
 	op.u[0] = C.uint32_t(dtype)
+	if offsets != nil {
+		op.buf[6] = offsets.ptr
+	}
 	return p.add(op)
 }
 
@@ -1727,6 +1793,18 @@ func (p *Plan) AddMoEDownGrouped(act, downExps, counts, assignRows, assignSlots,
 // which the kernel decodes with one instantiation. Only IQ2_XXS, IQ2_S, and
 // IQ3_S are accepted, and hidden and ffn must be multiples of 256.
 func (p *Plan) AddMoEGateUpQ8(normQ8, normDS, gateExps, upExps, counts, assignRows, assignSlots, gateOut, upOut *Buffer, hidden, ffn, rows, experts, used int64, dtype tensor.DType) error {
+	return p.addMoEGateUpQ8(normQ8, normDS, gateExps, upExps, counts, assignRows, assignSlots, gateOut, upOut, nil, hidden, ffn, rows, experts, used, dtype)
+}
+
+// AddMoEGateUpQ8Compact consumes compact assignments with the Q8_1 activation path.
+func (p *Plan) AddMoEGateUpQ8Compact(normQ8, normDS, gateExps, upExps, counts, assignRows, assignSlots, gateOut, upOut *Buffer, offsets *Buffer, hidden, ffn, rows, experts, used int64, dtype tensor.DType) error {
+	if err := p.check(offsets); err != nil {
+		return err
+	}
+	return p.addMoEGateUpQ8(normQ8, normDS, gateExps, upExps, counts, assignRows, assignSlots, gateOut, upOut, offsets, hidden, ffn, rows, experts, used, dtype)
+}
+
+func (p *Plan) addMoEGateUpQ8(normQ8, normDS, gateExps, upExps, counts, assignRows, assignSlots, gateOut, upOut *Buffer, offsets *Buffer, hidden, ffn, rows, experts, used int64, dtype tensor.DType) error {
 	if hidden <= 0 || ffn <= 0 || rows <= 0 || experts <= 0 || used <= 0 || used > experts {
 		return errors.New("hip: invalid Q8 MoE gate/up dimensions")
 	}
@@ -1761,6 +1839,9 @@ func (p *Plan) AddMoEGateUpQ8(normQ8, normDS, gateExps, upExps, counts, assignRo
 	op.n[3] = C.uint64_t(experts)
 	op.n[4] = C.uint64_t(used)
 	op.u[0] = C.uint32_t(dtype)
+	if offsets != nil {
+		op.buf[9] = offsets.ptr
+	}
 	return p.add(op)
 }
 
@@ -1768,6 +1849,18 @@ func (p *Plan) AddMoEGateUpQ8(normQ8, normDS, gateExps, upExps, counts, assignRo
 // SwiGLU tile. actQ8 holds the int8 digits of [rows*used, ffn] and actDS their
 // float2 block scales; out is [rows*used, hidden].
 func (p *Plan) AddMoEDownQ8(actQ8, actDS, downExps, counts, assignRows, assignSlots, out *Buffer, ffn, hidden, rows, experts, used int64, dtype tensor.DType) error {
+	return p.addMoEDownQ8(actQ8, actDS, downExps, counts, assignRows, assignSlots, out, nil, ffn, hidden, rows, experts, used, dtype)
+}
+
+// AddMoEDownQ8Compact consumes compact assignments with the Q8_1 activation path.
+func (p *Plan) AddMoEDownQ8Compact(actQ8, actDS, downExps, counts, assignRows, assignSlots, out *Buffer, offsets *Buffer, ffn, hidden, rows, experts, used int64, dtype tensor.DType) error {
+	if err := p.check(offsets); err != nil {
+		return err
+	}
+	return p.addMoEDownQ8(actQ8, actDS, downExps, counts, assignRows, assignSlots, out, offsets, ffn, hidden, rows, experts, used, dtype)
+}
+
+func (p *Plan) addMoEDownQ8(actQ8, actDS, downExps, counts, assignRows, assignSlots, out *Buffer, offsets *Buffer, ffn, hidden, rows, experts, used int64, dtype tensor.DType) error {
 	if ffn <= 0 || hidden <= 0 || rows <= 0 || experts <= 0 || used <= 0 || used > experts {
 		return errors.New("hip: invalid Q8 MoE down dimensions")
 	}
@@ -1801,6 +1894,9 @@ func (p *Plan) AddMoEDownQ8(actQ8, actDS, downExps, counts, assignRows, assignSl
 	op.n[3] = C.uint64_t(experts)
 	op.n[4] = C.uint64_t(used)
 	op.u[0] = C.uint32_t(dtype)
+	if offsets != nil {
+		op.buf[7] = offsets.ptr
+	}
 	return p.add(op)
 }
 
@@ -1844,6 +1940,18 @@ func MoEMMQTile(tileJ int64) bool {
 // matrices must share dtype. tileJ is the assignment tile width the kernel
 // walks the bucket with; it must be one of the measured widths.
 func (p *Plan) AddMoEGateUpMMQ(normQ8, normDS, gateExps, upExps, counts, assignRows, assignSlots, gateOut, upOut *Buffer, hidden, ffn, rows, experts, used, tileJ int64, dtype tensor.DType) error {
+	return p.addMoEGateUpMMQ(normQ8, normDS, gateExps, upExps, counts, assignRows, assignSlots, gateOut, upOut, nil, hidden, ffn, rows, experts, used, tileJ, dtype)
+}
+
+// AddMoEGateUpMMQCompact consumes compact assignments with int8 WMMA.
+func (p *Plan) AddMoEGateUpMMQCompact(normQ8, normDS, gateExps, upExps, counts, assignRows, assignSlots, gateOut, upOut *Buffer, offsets *Buffer, hidden, ffn, rows, experts, used, tileJ int64, dtype tensor.DType) error {
+	if err := p.check(offsets); err != nil {
+		return err
+	}
+	return p.addMoEGateUpMMQ(normQ8, normDS, gateExps, upExps, counts, assignRows, assignSlots, gateOut, upOut, offsets, hidden, ffn, rows, experts, used, tileJ, dtype)
+}
+
+func (p *Plan) addMoEGateUpMMQ(normQ8, normDS, gateExps, upExps, counts, assignRows, assignSlots, gateOut, upOut *Buffer, offsets *Buffer, hidden, ffn, rows, experts, used, tileJ int64, dtype tensor.DType) error {
 	if hidden <= 0 || ffn <= 0 || rows <= 0 || experts <= 0 || used <= 0 || used > experts {
 		return errors.New("hip: invalid MMQ MoE gate/up dimensions")
 	}
@@ -1882,6 +1990,9 @@ func (p *Plan) AddMoEGateUpMMQ(normQ8, normDS, gateExps, upExps, counts, assignR
 	op.n[4] = C.uint64_t(used)
 	op.n[5] = C.uint64_t(tileJ)
 	op.u[0] = C.uint32_t(dtype)
+	if offsets != nil {
+		op.buf[9] = offsets.ptr
+	}
 	return p.add(op)
 }
 
@@ -1890,6 +2001,18 @@ func (p *Plan) AddMoEGateUpMMQ(normQ8, normDS, gateExps, upExps, counts, assignR
 // [rows*used, ffn] and actDS their float2 block scales; out is
 // [rows*used, hidden]. The activation row of an assignment is its slot.
 func (p *Plan) AddMoEDownMMQ(actQ8, actDS, downExps, counts, assignRows, assignSlots, out *Buffer, ffn, hidden, rows, experts, used, tileJ int64, dtype tensor.DType) error {
+	return p.addMoEDownMMQ(actQ8, actDS, downExps, counts, assignRows, assignSlots, out, nil, ffn, hidden, rows, experts, used, tileJ, dtype)
+}
+
+// AddMoEDownMMQCompact consumes compact assignments with int8 WMMA.
+func (p *Plan) AddMoEDownMMQCompact(actQ8, actDS, downExps, counts, assignRows, assignSlots, out *Buffer, offsets *Buffer, ffn, hidden, rows, experts, used, tileJ int64, dtype tensor.DType) error {
+	if err := p.check(offsets); err != nil {
+		return err
+	}
+	return p.addMoEDownMMQ(actQ8, actDS, downExps, counts, assignRows, assignSlots, out, offsets, ffn, hidden, rows, experts, used, tileJ, dtype)
+}
+
+func (p *Plan) addMoEDownMMQ(actQ8, actDS, downExps, counts, assignRows, assignSlots, out *Buffer, offsets *Buffer, ffn, hidden, rows, experts, used, tileJ int64, dtype tensor.DType) error {
 	if ffn <= 0 || hidden <= 0 || rows <= 0 || experts <= 0 || used <= 0 || used > experts {
 		return errors.New("hip: invalid MMQ MoE down dimensions")
 	}
@@ -1927,6 +2050,9 @@ func (p *Plan) AddMoEDownMMQ(actQ8, actDS, downExps, counts, assignRows, assignS
 	op.n[4] = C.uint64_t(used)
 	op.n[5] = C.uint64_t(tileJ)
 	op.u[0] = C.uint32_t(dtype)
+	if offsets != nil {
+		op.buf[7] = offsets.ptr
+	}
 	return p.add(op)
 }
 
@@ -1934,6 +2060,12 @@ func (p *Plan) AddMoEDownMMQ(actQ8, actDS, downExps, counts, assignRows, assignS
 // the residual stream x. expertOut is [rows*used, hidden] and weights is
 // [rows, used].
 func (p *Plan) AddMoEReduceAdd(x, expertOut, weights *Buffer, hidden, rows, used int64) error {
+	return p.AddMoEReduceAddMode(x, expertOut, weights, hidden, rows, used, false)
+}
+
+// AddMoEReduceAddMode writes the weighted expert sum, accumulating into x
+// only when overwrite is false.
+func (p *Plan) AddMoEReduceAddMode(x, expertOut, weights *Buffer, hidden, rows, used int64, overwrite bool) error {
 	if hidden <= 0 || rows <= 0 || used <= 0 {
 		return errors.New("hip: invalid MoE reduce dimensions")
 	}
@@ -1947,6 +2079,9 @@ func (p *Plan) AddMoEReduceAdd(x, expertOut, weights *Buffer, hidden, rows, used
 	op.n[0] = C.uint64_t(hidden)
 	op.n[1] = C.uint64_t(rows)
 	op.n[2] = C.uint64_t(used)
+	if overwrite {
+		op.u[0] = 1
+	}
 	return p.add(op)
 }
 
@@ -1954,6 +2089,11 @@ func (p *Plan) AddMoEReduceAdd(x, expertOut, weights *Buffer, hidden, rows, used
 // x[row,i] += sigmoid(dot(gate, norm[row])) * src[row,i]. gate is the FP32
 // [hidden] shared-expert gate vector.
 func (p *Plan) AddMoESharedAdd(x, src, gate, norm *Buffer, hidden, rows int64) error {
+	return p.AddMoESharedAddTyped(x, src, gate, norm, hidden, rows, tensor.F32)
+}
+
+// AddMoESharedAddTyped accepts a shared gate vector stored in F32 or BF16.
+func (p *Plan) AddMoESharedAddTyped(x, src, gate, norm *Buffer, hidden, rows int64, dtype tensor.DType) error {
 	if hidden <= 0 || rows <= 0 {
 		return errors.New("hip: invalid MoE shared add dimensions")
 	}
@@ -1967,6 +2107,7 @@ func (p *Plan) AddMoESharedAdd(x, src, gate, norm *Buffer, hidden, rows int64) e
 	op.buf[3] = norm.ptr
 	op.n[0] = C.uint64_t(hidden)
 	op.n[1] = C.uint64_t(rows)
+	op.u[0] = C.uint32_t(dtype)
 	return p.add(op)
 }
 
@@ -2212,6 +2353,11 @@ type RecurrentChunkArgs struct {
 // update, L2 normalization, and gated RMSNorm for one chunk. Rows must be
 // positive and StateSize must be a power of two no larger than 1024.
 func (p *Plan) AddRecurrentChunkAt(a RecurrentChunkArgs) error {
+	return p.AddRecurrentChunkWithGate(a, GateSiLU)
+}
+
+// AddRecurrentChunkWithGate is AddRecurrentChunkAt with an explicit output gate activation.
+func (p *Plan) AddRecurrentChunkWithGate(a RecurrentChunkArgs, mode uint32) error {
 	if a.Rows <= 0 || a.Groups <= 0 || a.Heads <= 0 || a.StateSize <= 0 || a.Kernel < 2 ||
 		a.Inner != a.Heads*a.StateSize || a.ConvDim != 2*a.Groups*a.StateSize+a.Inner ||
 		a.StateSize&(a.StateSize-1) != 0 || a.StateSize > 1024 {
@@ -2239,6 +2385,7 @@ func (p *Plan) AddRecurrentChunkAt(a RecurrentChunkArgs) error {
 		}
 	}
 	op := C.yuuka_op{code: C.YUUKA_OP_RECURRENT_CHUNK}
+	op.u[1] = C.uint32_t(mode)
 	op.buf[0] = a.ConvState.ptr
 	op.buf[1] = a.State.ptr
 	op.buf[2] = a.QKV.ptr
@@ -2469,3 +2616,50 @@ func (p *Plan) Ops() []OpInfo {
 
 // OpCount returns the number of operations in the plan.
 func (p *Plan) OpCount() int { return len(p.ops) }
+
+// AddHCReplicateAt copies each FP32 source row into every residual stream.
+func (p *Plan) AddHCReplicateAt(src, dst *Buffer, srcOff, dstOff uint64, hidden, streams, rows int64) error {
+	return p.addHC(C.YUUKA_OP_HC_REPLICATE, hidden, streams, rows, 0,
+		[3]uint64{srcOff, dstOff}, src, dst)
+}
+
+// AddHCNormAt applies independent RMSNorm per row and stream with
+// stream-specific weights. Source and destination may be exactly the same range.
+func (p *Plan) AddHCNormAt(src, weight, dst *Buffer, srcOff, weightOff, dstOff uint64, hidden, streams, rows int64, eps float32) error {
+	return p.addHC(C.YUUKA_OP_HC_NORM, hidden, streams, rows, eps,
+		[3]uint64{srcOff, weightOff, dstOff}, src, weight, dst)
+}
+
+// AddHCScaleSiLUAt scales a span and applies SiLU in place.
+func (p *Plan) AddHCScaleSiLUAt(x *Buffer, offset uint64, elements int64, scale float32) error {
+	return p.addHC(C.YUUKA_OP_HC_SCALE_SILU, elements, 1, 1, scale, [3]uint64{offset}, x)
+}
+
+// AddHCReadMixAt gates the normalized streams and averages them into one row.
+func (p *Plan) AddHCReadMixAt(norm, gate, out *Buffer, normOff, gateOff, outOff uint64, hidden, streams, rows int64) error {
+	return p.addHC(C.YUUKA_OP_HC_READ_MIX, hidden, streams, rows, 0,
+		[3]uint64{normOff, gateOff, outOff}, norm, gate, out)
+}
+
+// AddHCWriteCombineAt adds a gated sublayer output into each residual stream.
+func (p *Plan) AddHCWriteCombineAt(residual, subOut, inject *Buffer, residualOff, subOff, injectOff uint64, hidden, streams, rows int64) error {
+	return p.addHC(C.YUUKA_OP_HC_WRITE_COMBINE, hidden, streams, rows, 0,
+		[3]uint64{residualOff, subOff, injectOff}, residual, subOut, inject)
+}
+
+func (p *Plan) addHC(code C.uint32_t, hidden, streams, rows int64, value float32, offsets [3]uint64, buffers ...*Buffer) error {
+	if hidden <= 0 || streams <= 0 || rows <= 0 {
+		return errors.New("hip: invalid hyper-connection dimensions")
+	}
+	if err := p.check(buffers...); err != nil {
+		return err
+	}
+	op := C.yuuka_op{code: code}
+	for i, buf := range buffers {
+		op.buf[i] = buf.ptr
+		op.off[i] = C.uint64_t(offsets[i])
+	}
+	op.n[0], op.n[1], op.n[2] = C.uint64_t(hidden), C.uint64_t(streams), C.uint64_t(rows)
+	op.f[0] = C.float(value)
+	return p.add(op)
+}

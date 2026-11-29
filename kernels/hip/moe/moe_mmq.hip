@@ -352,7 +352,7 @@ template <uint32_t DType, int kTileJ, int kStepK, bool kActivationBySlot,
 __global__ void moe_gemm_mmq_kernel(
     float * out, const int8_t * xs, const float2 * xds, const uint8_t * w,
     uint64_t row_bytes, const int32_t * counts, const int32_t * assign_rows,
-    const int32_t * assign_slots, int rows, int used, int n_in, int n_out) {
+    const int32_t * assign_slots, const int32_t * offsets, int rows, int used, int n_in, int n_out) {
     using T = Tile<kTileJ>;
     using S = Shared<kTileJ, kStepK>;
     constexpr int kPairsPerStep = kStepK / 32;
@@ -379,7 +379,8 @@ __global__ void moe_gemm_mmq_kernel(
     const int64_t n0 = static_cast<int64_t>(blockIdx.y) * T::kTileI;
     const uint8_t * weights =
         w + static_cast<int64_t>(expert) * n_out * row_bytes;
-    const int64_t bucket = static_cast<int64_t>(expert) * rows * used;
+    const int64_t bucket = offsets != nullptr ? offsets[expert] :
+        static_cast<int64_t>(expert) * rows * used;
 
     const int row_base = (warp % T::kRowGroups) * kFragRows;
     const int col_base = (warp / T::kRowGroups) * T::kTokensPerWarp;
@@ -563,7 +564,7 @@ void launch_tile(float * out, const int8_t * xs, const float2 * xds,
                  const uint8_t * w, uint64_t row_bytes, const int32_t * counts,
                  const int32_t * assign_rows, const int32_t * assign_slots,
                  int rows, int experts, int used, int n_in, int n_out,
-                 hipStream_t stream) {
+                 const int32_t * offsets, hipStream_t stream) {
     using S = Shared<kTileJ, kStepK>;
     static const hipError_t attribute = hipFuncSetAttribute(
         reinterpret_cast<const void *>(
@@ -578,7 +579,7 @@ void launch_tile(float * out, const int8_t * xs, const float2 * xds,
                     static_cast<unsigned>((n_out + kTileI - 1) / kTileI));
     moe_gemm_mmq_kernel<DType, kTileJ, kStepK, kActivationBySlot, kDirectIQ2>
         <<<grid, kThreads, S::kBytes, stream>>>(
-            out, xs, xds, w, row_bytes, counts, assign_rows, assign_slots, rows,
+            out, xs, xds, w, row_bytes, counts, assign_rows, assign_slots, offsets, rows,
             used, n_in, n_out);
 }
 
@@ -600,7 +601,7 @@ int launch_moe_mmq(float * out, const int8_t * xs, const float2 * xds,
                    const uint8_t * w, uint64_t row_bytes, const int32_t * counts,
                    const int32_t * assign_rows, const int32_t * assign_slots,
                    int rows, int experts, int used, int n_in, int n_out,
-                   uint32_t dtype, int tile_j, hipStream_t stream) {
+                   uint32_t dtype, int tile_j, const int32_t * offsets, hipStream_t stream) {
     if (rows <= 0 || experts <= 0 || used <= 0 || n_in <= 0 || n_out <= 0 ||
         !supported_tile(tile_j)) {
         return YUUKA_ERR_INVALID_ARGUMENT;
@@ -613,7 +614,7 @@ int launch_moe_mmq(float * out, const int8_t * xs, const float2 * xds,
             n_in == 2048 && n_out == 512) {
             launch_tile<YUUKA_DTYPE_IQ2_XXS, 32, 128, false, true>(
                 out, xs, xds, w, row_bytes, counts, assign_rows, assign_slots,
-                rows, experts, used, n_in, n_out, stream);
+                rows, experts, used, n_in, n_out, offsets, stream);
             return YUUKA_OK;
         }
     }
@@ -621,7 +622,7 @@ int launch_moe_mmq(float * out, const int8_t * xs, const float2 * xds,
         if (dtype == (DT) && tile_j == (J)) {                                        \
             launch_tile<DT, J, assignment_tile_step<J>(), kActivationBySlot>(         \
                 out, xs, xds, w, row_bytes, counts, assign_rows, assign_slots, rows,  \
-                experts, used, n_in, n_out, stream);                                 \
+                experts, used, n_in, n_out, offsets, stream);                                 \
             return YUUKA_OK;                                                         \
         }
     YUUKA_MOE_MMQ_CASE(YUUKA_DTYPE_Q4_K, 16)
@@ -680,18 +681,18 @@ int launch_moe_gate_up_mmq(const int8_t * norm_qs, const float2 * norm_ds,
                           const int32_t * assign_slots, float * gate_out,
                           float * up_out, int rows, int experts, int used,
                           int hidden, int ffn, uint64_t hidden_row_bytes,
-                          uint32_t dtype, int tile_j, hipStream_t stream) {
+                          uint32_t dtype, int tile_j, const int32_t * offsets, hipStream_t stream) {
     int status = launch_moe_mmq<false>(
         gate_out, norm_qs, norm_ds, static_cast<const uint8_t *>(gate_exps),
         hidden_row_bytes, counts, assign_rows, assign_slots, rows, experts, used,
-        hidden, ffn, dtype, tile_j, stream);
+        hidden, ffn, dtype, tile_j, offsets, stream);
     if (status != YUUKA_OK) {
         return status;
     }
     return launch_moe_mmq<false>(
         up_out, norm_qs, norm_ds, static_cast<const uint8_t *>(up_exps),
         hidden_row_bytes, counts, assign_rows, assign_slots, rows, experts, used,
-        hidden, ffn, dtype, tile_j, stream);
+        hidden, ffn, dtype, tile_j, offsets, stream);
 }
 
 int launch_moe_down_mmq(const int8_t * act_qs, const float2 * act_ds,
@@ -699,11 +700,11 @@ int launch_moe_down_mmq(const int8_t * act_qs, const float2 * act_ds,
                        const int32_t * assign_rows, const int32_t * assign_slots,
                        float * out, int rows, int experts, int used, int hidden,
                        int ffn, uint64_t ffn_row_bytes, uint32_t dtype,
-                       int tile_j, hipStream_t stream) {
+                       int tile_j, const int32_t * offsets, hipStream_t stream) {
     return launch_moe_mmq<true>(
         out, act_qs, act_ds, static_cast<const uint8_t *>(down_exps),
         ffn_row_bytes, counts, assign_rows, assign_slots, rows, experts, used,
-        ffn, hidden, dtype, tile_j, stream);
+        ffn, hidden, dtype, tile_j, offsets, stream);
 }
 
 } // namespace yuuka

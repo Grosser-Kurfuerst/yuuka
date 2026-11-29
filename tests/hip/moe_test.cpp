@@ -1,4 +1,8 @@
 #include "yuuka_hip.h"
+#include "operator_fixture.h"
+
+#include <limits>
+#include <utility>
 
 #include <cmath>
 #include <cstdint>
@@ -406,7 +410,7 @@ int reduce_specialization_case(context & ctx) {
 
 } // namespace
 
-int main() {
+int test_legacy_moe() {
     context ctx;
     if (setup(ctx) != 0) {
         std::fprintf(stderr, "SKIP: no HIP device\n");
@@ -586,5 +590,298 @@ int main() {
     }
     yuuka_plan_destroy(plan);
     teardown(ctx);
+    return 0;
+}
+
+namespace {
+
+void test_moe_epilogues(yuuka_test::Fixture & f, int rows) {
+    using yuuka_test::check;
+    using yuuka_test::compare;
+    constexpr int hidden = 2560, used = 10;
+    std::vector<float> expert(rows * used * hidden), weights(rows * used);
+    std::vector<float> norm(rows * hidden), shared(rows * hidden);
+    std::vector<float> gate(hidden), expected(rows * hidden);
+    std::vector<uint16_t> gate_bf16(hidden);
+    for (int i = 0; i < hidden; ++i) {
+        gate[i] = float(i % 61 - 30) / 512;
+        uint32_t bits;
+        std::memcpy(&bits, &gate[i], sizeof(bits));
+        gate_bf16[i] = uint16_t(bits >> 16);
+    }
+    for (size_t i = 0; i < expert.size(); ++i) expert[i] = float(int(i % 53) - 26) / 128;
+    for (size_t i = 0; i < weights.size(); ++i) weights[i] = float(i % 11 + 1) / 64;
+    for (size_t i = 0; i < norm.size(); ++i) {
+        norm[i] = float(int((i * 11) % 71) - 35) / 256;
+        shared[i] = float(int(i % 29) - 14) / 32;
+    }
+    for (int r = 0; r < rows; ++r) {
+        for (int c = 0; c < hidden; ++c) {
+            for (int s = 0; s < used; ++s) {
+                expected[r * hidden + c] += weights[r * used + s] *
+                    expert[(r * used + s) * hidden + c];
+            }
+        }
+    }
+
+    auto * dest = f.upload(std::vector<float>(expected.size(), std::numeric_limits<float>::quiet_NaN()));
+    auto * reduce = f.plan();
+    yuuka_op op{};
+    op.code = YUUKA_OP_MOE_REDUCE_ADD;
+    op.buf[0] = dest;
+    op.buf[1] = f.upload(expert);
+    op.buf[2] = f.upload(weights);
+    op.n[0] = hidden;
+    op.n[1] = rows;
+    op.n[2] = used;
+    op.u[0] = 1;
+    check(yuuka_plan_add(reduce, &op), "add MoE overwrite");
+    f.execute(reduce);
+    compare("MoE overwrite", f.download<float>(dest, expected.size()), expected, 1e-6f);
+
+    op = yuuka_op{};
+    op.code = YUUKA_OP_MOE_SHARED_ADD;
+    op.buf[0] = dest;
+    op.buf[1] = f.upload(shared);
+    op.buf[2] = f.upload(gate_bf16);
+    op.buf[3] = f.upload(norm);
+    op.n[0] = hidden;
+    op.n[1] = rows;
+    op.u[0] = YUUKA_DTYPE_BF16;
+    auto * add = f.plan();
+    check(yuuka_plan_add(add, &op), "add BF16 shared gate");
+    f.execute(add);
+    for (int r = 0; r < rows; ++r) {
+        double dot = 0.0;
+        for (int c = 0; c < hidden; ++c) dot += double(norm[r * hidden + c]) * gate[c];
+        const float scale = float(1.0 / (1.0 + std::exp(-dot)));
+        for (int c = 0; c < hidden; ++c) {
+            expected[r * hidden + c] += scale * shared[r * hidden + c];
+        }
+    }
+    compare("MoE shared gate BF16", f.download<float>(dest, expected.size()), expected, 1e-5f);
+}
+
+void test_moe_compact(yuuka_test::Fixture & f) {
+    using yuuka_test::check;
+    using yuuka_test::compare;
+    constexpr int rows = 64, experts = 512, used = 10, slots = rows * used;
+    constexpr int width = 256, bytes = 66, tile = 16;
+    constexpr uint32_t dtype = YUUKA_DTYPE_IQ2_XXS;
+    std::vector<float> logits(rows * experts), norm(rows * width), act(slots * width);
+    std::vector<int32_t> expected_ids(slots), expected_counts(experts);
+    std::vector<float> expected_weights(slots);
+    for (int r = 0; r < rows; ++r) {
+        std::vector<float> row(experts);
+        for (int e = 0; e < experts; ++e) {
+            row[e] = float((e * 29 + r * 19) % 101) / 32;
+            logits[r * experts + e] = row[e];
+        }
+        std::vector<int> ids;
+        std::vector<float> weights;
+        topk(row, used, ids, weights);
+        for (int s = 0; s < used; ++s) {
+            expected_ids[r * used + s] = ids[s];
+            expected_weights[r * used + s] = weights[s];
+            ++expected_counts[ids[s]];
+        }
+    }
+    for (size_t i = 0; i < norm.size(); ++i) norm[i] = float(int((i * 13 + i / 73) % 43) - 21) / 128;
+    for (size_t i = 0; i < act.size(); ++i) act[i] = float(int((i * 19 + i / 113) % 47) - 23) / 128;
+    auto * logits_buf = f.upload(logits);
+    auto * norm_buf = f.upload(norm);
+    auto * act_buf = f.upload(act);
+    auto * norm_q = f.alloc(norm.size() + 16);
+    auto * norm_ds = f.alloc(norm.size() / 32 * 8 + 8);
+    auto * act_q = f.alloc(act.size());
+    auto * act_ds = f.alloc(act.size() / 32 * 8);
+    auto * quantize = f.plan();
+    for (auto mode : {false, true}) {
+        yuuka_op op{};
+        op.code = YUUKA_OP_QUANT_Q8_1;
+        op.buf[0] = mode ? act_buf : norm_buf;
+        op.buf[1] = mode ? act_q : norm_q;
+        op.buf[2] = mode ? act_ds : norm_ds;
+        op.n[0] = width;
+        op.n[1] = mode ? slots : rows;
+        check(yuuka_plan_add(quantize, &op), "add MoE Q8_1 activation");
+    }
+    f.execute(quantize);
+    const auto matrix = [&](int salt) {
+        std::vector<uint8_t> data(experts * width * bytes);
+        std::mt19937 rng(salt);
+        for (size_t off = 0; off < data.size(); off += bytes) {
+            data[off + 1] = 0x08; // Small FP16 scale.
+            for (int i = 2; i < bytes; ++i) data[off + i] = uint8_t(rng());
+        }
+        return f.upload(data);
+    };
+    auto * gate = matrix(19);
+    auto * up = matrix(21);
+    auto * down = matrix(23);
+    auto * ids = f.alloc(slots * 4);
+    auto * weights = f.alloc(slots * 4);
+    auto * counts = f.alloc(experts * 4);
+    struct Buckets {
+        yuuka_buffer * rows;
+        yuuka_buffer * slots;
+        yuuka_buffer * weights;
+        yuuka_buffer * offsets;
+    };
+    const Buckets sparse{f.alloc(experts * slots * 4), f.alloc(experts * slots * 4),
+                         f.alloc(experts * slots * 4), nullptr};
+    const Buckets compact{f.alloc(slots * 4), f.alloc(slots * 4), f.alloc(slots * 4),
+                          f.alloc(experts * 4)};
+    const auto route = [&](const Buckets & bucket) {
+        yuuka_op op{};
+        op.code = YUUKA_OP_MOE_ROUTE;
+        op.buf[0] = logits_buf;
+        op.buf[1] = ids;
+        op.buf[2] = weights;
+        op.buf[3] = counts;
+        op.buf[4] = bucket.rows;
+        op.buf[5] = bucket.slots;
+        op.buf[6] = bucket.weights;
+        op.buf[7] = bucket.offsets;
+        op.n[0] = rows;
+        op.n[1] = experts;
+        op.n[2] = used;
+        auto * plan = f.plan();
+        if (bucket.offsets != nullptr) {
+            yuuka_op bad = op;
+            bad.off[7] = 4;
+            if (yuuka_plan_add(plan, &bad) != YUUKA_ERR_INVALID_ARGUMENT) {
+                throw std::runtime_error("short compact offsets accepted");
+            }
+            bad = op;
+            bad.buf[7] = counts;
+            if (yuuka_plan_add(plan, &bad) != YUUKA_ERR_INVALID_ARGUMENT) {
+                throw std::runtime_error("aliased compact offsets accepted");
+            }
+        }
+        check(yuuka_plan_add(plan, &op), "add MoE route");
+        f.execute(plan);
+    };
+    const auto project = [&](const Buckets & bucket, uint32_t gate_code, uint32_t down_code) {
+        const bool q8 = gate_code != YUUKA_OP_MOE_GATE_UP;
+        const std::vector<float> poison(slots * width, std::numeric_limits<float>::quiet_NaN());
+        auto * gate_out = f.upload(poison);
+        auto * up_out = f.upload(poison);
+        auto * down_out = f.upload(poison);
+        auto * plan = f.plan();
+        yuuka_op op{};
+        op.code = gate_code;
+        op.buf[0] = q8 ? norm_q : norm_buf;
+        if (q8) op.buf[1] = norm_ds;
+        op.buf[q8 + 1] = gate;
+        op.buf[q8 + 2] = up;
+        op.buf[q8 + 3] = counts;
+        op.buf[q8 + 4] = bucket.rows;
+        op.buf[q8 + 5] = bucket.slots;
+        op.buf[q8 + 6] = gate_out;
+        op.buf[q8 + 7] = up_out;
+        op.buf[q8 + 8] = bucket.offsets;
+        op.n[0] = op.n[1] = width;
+        op.n[2] = rows;
+        op.n[3] = experts;
+        op.n[4] = used;
+        op.n[5] = tile;
+        op.u[0] = dtype;
+        if (q8) {
+            for (int slot : {0, 1}) {
+                yuuka_op bad = op;
+                bad.off[slot] = 4;
+                if (yuuka_plan_add(plan, &bad) != YUUKA_ERR_INVALID_ARGUMENT) {
+                    throw std::runtime_error("unaligned Q8_1 tile accepted");
+                }
+            }
+        }
+        check(yuuka_plan_add(plan, &op), "add MoE gate/up");
+
+        op.code = down_code;
+        op.buf[0] = q8 ? act_q : act_buf;
+        if (q8) op.buf[1] = act_ds;
+        op.buf[q8 + 1] = down;
+        op.buf[q8 + 2] = counts;
+        op.buf[q8 + 3] = bucket.rows;
+        op.buf[q8 + 4] = bucket.slots;
+        op.buf[q8 + 5] = down_out;
+        op.buf[q8 + 6] = bucket.offsets;
+        op.buf[q8 + 7] = op.buf[q8 + 8] = nullptr;
+        check(yuuka_plan_add(plan, &op), "add MoE down");
+        f.execute(plan);
+
+        return std::vector<std::vector<float>>{
+            f.download<float>(gate_out, poison.size()), f.download<float>(up_out, poison.size()),
+            f.download<float>(down_out, poison.size())};
+    };
+
+    route(compact);
+    const auto compact_ids = f.download<int32_t>(ids, slots);
+    const auto compact_weights = f.download<float>(weights, slots);
+    const auto compact_counts = f.download<int32_t>(counts, experts);
+    const auto offsets = f.download<int32_t>(compact.offsets, experts);
+    const auto assign_rows = f.download<int32_t>(compact.rows, slots);
+    const auto assign_slots = f.download<int32_t>(compact.slots, slots);
+    const auto assign_weights = f.download<float>(compact.weights, slots);
+    if (compact_ids != expected_ids || compact_counts != expected_counts) {
+        throw std::runtime_error("compact route ids or counts differ from reference");
+    }
+    compare("compact router weights", compact_weights, expected_weights, 1e-6f);
+    std::vector<bool> seen(slots);
+    int start = 0;
+    for (int e = 0; e < experts; ++e) {
+        if (offsets[e] != start) throw std::runtime_error("compact buckets are not contiguous");
+        for (int j = start; j < start + compact_counts[e]; ++j) {
+            const int r = assign_rows[j];
+            const int s = assign_slots[j];
+            if (r < 0 || r >= rows || s < 0 || s >= used) {
+                throw std::runtime_error("compact assignment is out of range");
+            }
+            const int index = r * used + s;
+            if (seen[index] || expected_ids[index] != e || assign_weights[j] != compact_weights[index]) {
+                throw std::runtime_error("compact assignment does not match top-k route");
+            }
+            seen[index] = true;
+        }
+        start += compact_counts[e];
+    }
+    if (start != slots) throw std::runtime_error("compact route omitted assignments");
+
+    for (const auto & codes : {
+             std::pair{YUUKA_OP_MOE_GATE_UP, YUUKA_OP_MOE_DOWN},
+             std::pair{YUUKA_OP_MOE_GATE_UP_Q8, YUUKA_OP_MOE_DOWN_Q8},
+             std::pair{YUUKA_OP_MOE_GATE_UP_MMQ, YUUKA_OP_MOE_DOWN_MMQ}}) {
+        route(sparse);
+        const auto expected = project(sparse, codes.first, codes.second);
+        route(compact);
+        const auto got = project(compact, codes.first, codes.second);
+        for (size_t i = 0; i < got.size(); ++i) {
+            compare("compact and sparse projection", got[i], expected[i], 1e-6f);
+        }
+    }
+    std::printf("512-expert compact route and grouped projections: pass\n");
+}
+
+} // namespace
+
+int main() {
+    const int legacy = test_legacy_moe();
+    if (legacy != 0) return legacy;
+    yuuka_device * device = nullptr;
+    if (yuuka_device_open(0, &device) != YUUKA_OK) {
+        std::fprintf(stderr, "Open HIP device: %s\n", yuuka_last_error());
+        return 1;
+    }
+    try {
+        yuuka_test::Fixture fixture(device);
+        fixture.init();
+        test_moe_epilogues(fixture, 1);
+        test_moe_epilogues(fixture, 16);
+        test_moe_compact(fixture);
+    } catch (const std::exception & error) {
+        std::fprintf(stderr, "%s\n", error.what());
+        return 1;
+    }
     return 0;
 }

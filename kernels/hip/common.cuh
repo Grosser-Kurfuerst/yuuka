@@ -4,6 +4,12 @@
 #include <hip/hip_runtime.h>
 #include <stdint.h>
 
+#include "yuuka_hip.h"
+
+__device__ __forceinline__ float gate_activation(float value, uint32_t mode) {
+    return (mode == YUUKA_GATE_SIGMOID ? 1.0f : value) / (1.0f + expf(-value));
+}
+
 __device__ __forceinline__ float load_f16_device(const void * ptr) {
     return __half2float(*reinterpret_cast<const __half *>(ptr));
 }

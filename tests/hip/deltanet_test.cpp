@@ -83,7 +83,7 @@ yuuka_op basis(uint32_t code) {
 
 // build_legacy is the unfused plan: CONV1D, the two L2 norms, GDN, and the
 // gated RMSNorm.
-bool build_legacy(yuuka_plan * plan, const Fixture & f) {
+bool build_legacy(yuuka_plan * plan, const Fixture & f, uint32_t gate_mode) {
     yuuka_op conv = basis(YUUKA_OP_CONV1D);
     conv.buf[0] = f.conv_state_legacy;
     conv.buf[1] = f.conv_weights;
@@ -122,6 +122,7 @@ bool build_legacy(yuuka_plan * plan, const Fixture & f) {
     gdn.n[2] = uint64_t(kState);
     ok = check(yuuka_plan_add(plan, &gdn), "legacy gdn") && ok;
     yuuka_op gnorm = basis(YUUKA_OP_GATED_RMSNORM);
+    gnorm.u[0] = gate_mode;
     gnorm.buf[0] = f.gdn_legacy;
     gnorm.buf[1] = f.norm;
     gnorm.buf[2] = f.gate;
@@ -135,7 +136,7 @@ bool build_legacy(yuuka_plan * plan, const Fixture & f) {
 }
 
 // build_fused is the two-operator plan: CONV_L2NORM and RECURRENT_TOKEN.
-bool build_fused(yuuka_plan * plan, const Fixture & f) {
+bool build_fused(yuuka_plan * plan, const Fixture & f, uint32_t gate_mode) {
     yuuka_op conv = basis(YUUKA_OP_CONV_L2NORM);
     conv.buf[0] = f.conv_state_fused;
     conv.buf[1] = f.conv_weights;
@@ -150,6 +151,7 @@ bool build_fused(yuuka_plan * plan, const Fixture & f) {
     conv.f[1] = float(1.0 / std::sqrt(double(kState)));
     bool ok = check(yuuka_plan_add(plan, &conv), "fused conv_l2norm");
     yuuka_op token = basis(YUUKA_OP_RECURRENT_TOKEN);
+    token.u[0] = gate_mode;
     token.buf[0] = f.rec_state_fused;
     token.buf[1] = f.conv_out_fused;
     token.buf[2] = f.conv_out_fused;
@@ -167,6 +169,9 @@ bool build_fused(yuuka_plan * plan, const Fixture & f) {
     token.n[1] = uint64_t(kHeads);
     token.n[2] = uint64_t(kState);
     token.f[0] = kEps;
+    yuuka_op bad = token;
+    bad.u[0] = 2;
+    if (yuuka_plan_add(plan, &bad) != YUUKA_ERR_INVALID_ARGUMENT) return false;
     ok = check(yuuka_plan_add(plan, &token), "fused recurrent token") && ok;
     return ok;
 }
@@ -179,7 +184,7 @@ void reference_token(const std::vector<float> & conv, const std::vector<float> &
                      const std::vector<float> & beta, const std::vector<float> & dt,
                      const std::vector<float> & a, const std::vector<float> & gate,
                      const std::vector<float> & weight, std::vector<float> & state,
-                     std::vector<float> & out) {
+                     std::vector<float> & out, uint32_t gate_mode) {
     std::vector<float> q(static_cast<size_t>(kKey));
     std::vector<float> k(static_cast<size_t>(kKey));
     for (size_t i = 0; i < q.size(); ++i) q[i] = conv[i];
@@ -218,7 +223,7 @@ void reference_token(const std::vector<float> & conv, const std::vector<float> &
         for (int64_t c = 0; c < kState; ++c) {
             const float g = gate[size_t(head * kState + c)];
             out[size_t(head * kState + c)] =
-                row[size_t(c)] * scale * weight[size_t(c)] * (g / (1.0f + std::exp(-g)));
+                row[size_t(c)] * scale * weight[size_t(c)] * ((gate_mode == YUUKA_GATE_SIGMOID ? 1.0f : g) / (1.0f + std::exp(-g)));
         }
     }
 }
@@ -238,7 +243,7 @@ double worst(const std::vector<float> & want, const std::vector<float> & got, do
 
 } // namespace
 
-int main() {
+int run_case(uint32_t gate_mode) {
     yuuka_device * device = nullptr;
     if (yuuka_device_open(0, &device) != YUUKA_OK) {
         std::fprintf(stderr, "SKIP: no HIP device: %s\n", yuuka_last_error());
@@ -300,7 +305,7 @@ int main() {
     yuuka_plan * fused = nullptr;
     if (!check(yuuka_plan_create(device, &legacy), "legacy plan") ||
         !check(yuuka_plan_create(device, &fused), "fused plan") ||
-        !build_legacy(legacy, f) || !build_fused(fused, f)) {
+        !build_legacy(legacy, f, gate_mode) || !build_fused(fused, f, gate_mode)) {
         return 1;
     }
 
@@ -355,7 +360,7 @@ int main() {
         double scale = 0.0;
         const double conv_diff = worst(conv_legacy, conv_fused, &scale);
         reference_token(conv_legacy, host_alpha, host_beta, host_dt, host_a, host_gate,
-                        host_norm, host_state, host_normed);
+                        host_norm, host_state, host_normed, gate_mode);
         // The host mirror of the convolution ring state is advanced the same way
         // the two kernels advance theirs, so the ring comparison stays a check of
         // the kernels and not of the reference.
@@ -435,4 +440,9 @@ int main() {
     yuuka_stream_destroy(stream);
     yuuka_device_close(device);
     return agrees && rejects_narrow && rejects_unaligned ? 0 : 1;
+}
+
+int main() {
+    const int legacy = run_case(YUUKA_GATE_SILU);
+    return legacy == 0 ? run_case(YUUKA_GATE_SIGMOID) : legacy;
 }

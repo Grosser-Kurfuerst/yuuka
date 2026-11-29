@@ -177,9 +177,20 @@ void launch_rmsnorm_heads_f32(float * dst, const float * src, const float * weig
 void launch_l2norm_heads_f32(float * dst, const float * src, int heads, int64_t n,
                              int64_t stride, float eps, float extra_scale,
                              hipStream_t stream);
+void launch_hc_replicate(float * dst, const float * src, uint64_t hidden,
+                          uint64_t streams, uint64_t rows, hipStream_t stream);
+void launch_hc_norm(float * dst, const float * src, const float * weight,
+                     uint64_t hidden, uint64_t streams, uint64_t rows, float eps,
+                     hipStream_t stream);
+void launch_hc_scale_silu(float * x, uint64_t elements, float scale, hipStream_t stream);
+void launch_hc_read_mix(float * out, const float * normed, const float * gate,
+                         uint64_t hidden, uint64_t streams, uint64_t rows, hipStream_t stream);
+void launch_hc_write_combine(float * residual, const float * sub_out, const float * inject,
+                              uint64_t hidden, uint64_t streams, uint64_t rows, hipStream_t stream);
+
 void launch_gated_rmsnorm_heads_f32(float * dst, const float * src, const float * weight,
                                     const float * gate, int heads, int64_t n,
-                                    int64_t stride, float eps, hipStream_t stream);
+                                    int64_t stride, float eps, uint32_t mode, hipStream_t stream);
 void launch_silu_mul_f32(float * out, const float * gate, const float * up,
                          int64_t n, hipStream_t stream);
 void launch_add_f32_buffers(float * x, const float * delta, int64_t n, hipStream_t stream);
@@ -227,7 +238,8 @@ void launch_recurrent_token_f32(float * state, const float * q, const float * k,
                                 const float * v, const float * alpha, const float * beta,
                                 const float * dt, const float * a, float * out,
                                 const float * norm_weight, const float * gate,
-                                int groups, int heads, float eps, hipStream_t stream);
+                                int groups, int heads, float eps, uint32_t mode,
+                                hipStream_t stream);
 // launch_conv_l2norm_f32 applies the short convolution to every channel and then
 // the L2 norm to the first qk_channels channels, q_channels of which use
 // q_scale and the rest unity. channels and qk_channels must be multiples of 256
@@ -343,7 +355,7 @@ int launch_moe_route(const float * logits, int rows, int experts, int used,
                      int bucket_capacity, int32_t * ids, float * weights,
                      int32_t * counts, int32_t * assign_rows,
                      int32_t * assign_slots, float * assign_weights,
-                     hipStream_t stream);
+                     int32_t * offsets, hipStream_t stream);
 /* One-row decode routing: one wave computes the top-k ids and normalized
  * weights without the count memset or the assignment-bin atomics. */
 int launch_moe_route_selected(const float * logits, int experts, int used,
@@ -355,16 +367,16 @@ void launch_moe_gate_up_grouped(const float * norm, const void * gate_exps,
                                 const int32_t * assign_slots, float * gate_out,
                                 float * up_out, int rows, int experts, int used,
                                 int hidden, int ffn, uint64_t hidden_row_bytes,
-                                uint32_t dtype, hipStream_t stream);
+                                uint32_t dtype, const int32_t * offsets, hipStream_t stream);
 void launch_moe_down_grouped(const float * act, const void * down_exps,
                              const int32_t * counts, const int32_t * assign_rows,
                              const int32_t * assign_slots, float * out, int rows,
                              int experts, int used, int hidden, int ffn,
                              uint64_t ffn_row_bytes, uint32_t dtype,
-                             hipStream_t stream);
+                             const int32_t * offsets, hipStream_t stream);
 void launch_moe_reduce_add(float * x, const float * expert_out,
                            const float * weights, int rows, int used, int hidden,
-                           hipStream_t stream);
+                           bool overwrite, hipStream_t stream);
 
 /* Q8_1 expert kernels. The activation tile is quantized to int8 with one FP32
  * scale per 32 values in norm_qs/norm_ds (gate and up) and act_qs/act_ds (down);
@@ -378,14 +390,14 @@ void launch_moe_gate_up_grouped_q8(const int8_t * norm_qs,
                                    const int32_t * assign_slots, float * gate_out,
                                    float * up_out, int rows, int experts, int used,
                                    int hidden, int ffn, uint64_t hidden_row_bytes,
-                                   uint32_t dtype, hipStream_t stream);
+                                   uint32_t dtype, const int32_t * offsets, hipStream_t stream);
 void launch_moe_down_grouped_q8(const int8_t * act_qs, const float2 * act_ds,
                                 const void * down_exps, const int32_t * counts,
                                 const int32_t * assign_rows,
                                 const int32_t * assign_slots, float * out, int rows,
                                 int experts, int used, int hidden, int ffn,
                                 uint64_t ffn_row_bytes, uint32_t dtype,
-                                hipStream_t stream);
+                                const int32_t * offsets, hipStream_t stream);
 
 /* Int8 WMMA (MMQ) expert kernels. Same Q8_1 activation tile and assignment
  * bucket as the dp4a family, but the expert rows are dotted by 16x16x16 int8
@@ -400,14 +412,14 @@ int launch_moe_gate_up_mmq(const int8_t * norm_qs, const float2 * norm_ds,
                            const int32_t * assign_slots, float * gate_out,
                            float * up_out, int rows, int experts, int used,
                            int hidden, int ffn, uint64_t hidden_row_bytes,
-                           uint32_t dtype, int tile_j, hipStream_t stream);
+                           uint32_t dtype, int tile_j, const int32_t * offsets, hipStream_t stream);
 int launch_moe_down_mmq(const int8_t * act_qs, const float2 * act_ds,
                         const void * down_exps, const int32_t * counts,
                         const int32_t * assign_rows,
                         const int32_t * assign_slots, float * out, int rows,
                         int experts, int used, int hidden, int ffn,
                         uint64_t ffn_row_bytes, uint32_t dtype, int tile_j,
-                        hipStream_t stream);
+                        const int32_t * offsets, hipStream_t stream);
 
 /* Selected-expert MoE kernels. The decode path reads the routing ids and
  * launches one grid over the rows*used selected slots, so an expert row is only
@@ -422,9 +434,9 @@ void launch_moe_down_selected(const float * act, const int32_t * ids,
                               int used, int hidden, int ffn,
                               uint64_t ffn_row_bytes, uint32_t dtype,
                               hipStream_t stream);
-void launch_moe_shared_add(float * x, const float * src, const float * gate,
+void launch_moe_shared_add(float * x, const float * src, const void * gate,
                            const float * norm, int rows, int hidden,
-                           hipStream_t stream);
+                           uint32_t dtype, hipStream_t stream);
 
 // launch_gdn_chunked_f32 runs the chunkwise gated delta rule, normalization,
 // and gate activations of one recurrent layer. scratch holds two 32x32
@@ -448,7 +460,8 @@ void launch_recurrent_chunk_f32(float * conv_state, float * rec_state,
                                 float * out, float * scratch, float * prepared, int rows,
                                 int groups, int heads, int state_size,
                                 int conv_dim, int inner, int conv_kernel,
-                                float eps, float q_scale, hipStream_t stream);
+                                float eps, float q_scale, uint32_t mode,
+                                hipStream_t stream);
 
 } // namespace yuuka
 

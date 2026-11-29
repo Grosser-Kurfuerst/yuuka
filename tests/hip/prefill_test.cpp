@@ -2199,10 +2199,12 @@ enum class RecurrentPath { PerToken, Chunkwise, Prepared };
 
 bool test_recurrent_chunk(yuuka_device * device, yuuka_stream * stream,
                           yuuka_event * event, std::mt19937 & rng, int state,
-                          RecurrentPath path) {
+                          RecurrentPath path, uint32_t gate_mode = YUUKA_GATE_SILU) {
     const bool chunked = path == RecurrentPath::Chunkwise;
     const bool prepared = path == RecurrentPath::Prepared;
-    const int rows = 128, groups = 16, heads = 32, kernel = 4;
+    const bool sigmoid_gate = gate_mode == YUUKA_GATE_SIGMOID;
+    const int rows = sigmoid_gate ? 37 : 128;
+    const int groups = 16, heads = sigmoid_gate ? 48 : 32, kernel = 4;
     const int inner = heads * state, conv_dim = 2 * groups * state + inner;
     std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
     std::vector<float> qkv(size_t(rows * conv_dim)), z(size_t(rows * inner));
@@ -2279,6 +2281,7 @@ bool test_recurrent_chunk(yuuka_device * device, yuuka_stream * stream,
         op.n[4] = conv_dim;
         op.n[5] = inner;
         op.u[0] = kernel;
+        op.u[1] = gate_mode;
         op.f[0] = 1e-6f;
         op.f[1] = 1.0f / std::sqrt(float(state));
         if (prepared && start == 0) {
@@ -2298,10 +2301,15 @@ bool test_recurrent_chunk(yuuka_device * device, yuuka_stream * stream,
             invalid.n[1] += uint64_t(1) << 56;
             if (yuuka_plan_add(plan, &invalid) != YUUKA_ERR_INVALID_ARGUMENT) return false;
         }
+        if (sigmoid_gate && start == 0) {
+            yuuka_op invalid = op;
+            invalid.u[1] = 2;
+            if (yuuka_plan_add(plan, &invalid) != YUUKA_ERR_INVALID_ARGUMENT) return false;
+        }
         return check(yuuka_plan_add(plan, &op), "add recurrent chunk");
     };
     if (ok) {
-        constexpr int first_chunk = 57;
+        const int first_chunk = sigmoid_gate ? 15 : 57;
         ok = prepared ? add_chunk(0, first_chunk) && add_chunk(first_chunk, rows - first_chunk)
                       : add_chunk(0, rows);
     }
@@ -2373,7 +2381,8 @@ bool test_recurrent_chunk(yuuka_device * device, yuuka_stream * stream,
                 for (int j = 0; j < state; ++j) {
                     const float gate = z[size_t(r * inner + h * state + j)];
                     expected[size_t(r * inner + h * state + j)] =
-                        out[j] * nscale * norm[j] * silu(gate);
+                        out[j] * nscale * norm[j] *
+                        (sigmoid_gate ? 1.0f / (1.0f + std::exp(-gate)) : silu(gate));
                 }
             }
         }
@@ -2391,7 +2400,9 @@ bool test_recurrent_chunk(yuuka_device * device, yuuka_stream * stream,
                 row_max = std::max(row_max, diff);
             }
             max_abs = std::max(max_abs, row_max);
-            if (row_max > 2e-4 * (1.0 + std::fabs(double(expected[size_t(rr * inner)])))) {
+            const double bound = sigmoid_gate ? 1e-4 :
+                2e-4 * (1.0 + std::fabs(double(expected[size_t(rr * inner)])));
+            if (row_max > bound) {
                 std::fprintf(stderr, "recurrent chunk output mismatch at row %d: %.6g\n",
                              rr, row_max);
                 ok = false;
@@ -2426,6 +2437,55 @@ bool test_recurrent_chunk(yuuka_device * device, yuuka_stream * stream,
                 break;
             }
         }
+        if (ok && sigmoid_gate && state == 128 && chunked) {
+            // Use the CPU reference's normalized q/k and convolved v to
+            // exercise the fused decode kernel on the same 37-step recurrence.
+            Buffer decoded_conv, decoded_out;
+            yuuka_plan * decode = nullptr;
+            ok = alloc(device, decoded_conv, conv.size() * 4) &&
+                 alloc(device, decoded_out, got.size() * 4) &&
+                 upload_vec(decoded_conv, conv) && upload_vec(rsb, rec_state0) &&
+                 upload_vec(ab, alpha) && upload_vec(bb, beta) &&
+                 check(yuuka_plan_create(device, &decode), "create recurrent token loop");
+            for (int r = 0; r < rows && ok; ++r) {
+                yuuka_op op{};
+                op.code = YUUKA_OP_RECURRENT_TOKEN;
+                op.buf[0] = rsb.buf;
+                op.buf[1] = op.buf[2] = op.buf[3] = decoded_conv.buf;
+                op.buf[4] = ab.buf;
+                op.buf[5] = bb.buf;
+                op.buf[6] = dtb.buf;
+                op.buf[7] = avb.buf;
+                op.buf[8] = decoded_out.buf;
+                op.buf[9] = nb.buf;
+                op.buf[10] = zb.buf;
+                for (int part = 1; part <= 3; ++part) {
+                    op.off[part] = size_t(r * conv_dim + (part - 1) * key_dim) * sizeof(float);
+                }
+                op.off[4] = op.off[5] = size_t(r * heads) * sizeof(float);
+                op.off[8] = op.off[10] = size_t(r * inner) * sizeof(float);
+                op.n[0] = groups;
+                op.n[1] = heads;
+                op.n[2] = state;
+                op.u[0] = YUUKA_GATE_SIGMOID;
+                op.f[0] = 1e-6f;
+                ok = check(yuuka_plan_add(decode, &op), "add recurrent token with sigmoid");
+            }
+            std::vector<float> decoded(got.size());
+            ok = ok && execute(decode, stream, event, 0) && download_vec(decoded_out, decoded);
+            double token_max = 0.0;
+            for (size_t i = 0; i < decoded.size() && ok; ++i) {
+                const double against_chunk = std::fabs(double(decoded[i]) - got[i]);
+                const double against_host = std::fabs(double(decoded[i]) - expected[i]);
+                ok = against_chunk <= 1e-4 && against_host <= 1e-4;
+                token_max = std::max(token_max, std::max(against_chunk, against_host));
+            }
+            std::printf("sigmoid token and chunk comparison: %s (max abs %.3g)\n",
+                        ok ? "ok" : "FAILED", token_max);
+            yuuka_plan_destroy(decode);
+            release(decoded_out);
+            release(decoded_conv);
+        }
         // Second execution with the original state must be bitwise identical.
         // The chunked path consumes alpha and beta in place, so restore them.
         bool deterministic = false;
@@ -2442,7 +2502,7 @@ bool test_recurrent_chunk(yuuka_device * device, yuuka_stream * stream,
         }
         if (!deterministic) std::fprintf(stderr, "recurrent chunk repeatability failed\n");
         ok = ok && deterministic;
-        std::printf("recurrent chunk state=%d %s: %s (max abs %.3g)\n", state,
+        std::printf("recurrent chunk state=%d gate=%u %s: %s (max abs %.3g)\n", state, gate_mode,
                     prepared ? "prepared" : chunked ? "chunked" : "per-token",
                     ok ? "ok" : "FAILED", max_abs);
     }
@@ -2680,6 +2740,11 @@ int main() {
     ok = test_recurrent_chunk(device, stream, event, rng, 128, RecurrentPath::Chunkwise) && ok;
     ok = test_recurrent_chunk(device, stream, event, rng, 64, RecurrentPath::PerToken) && ok;
     ok = test_recurrent_chunk(device, stream, event, rng, 128, RecurrentPath::Prepared) && ok;
+    for (auto path : {RecurrentPath::PerToken, RecurrentPath::Chunkwise, RecurrentPath::Prepared}) {
+        ok = test_recurrent_chunk(device, stream, event, rng, 128, path, YUUKA_GATE_SIGMOID) && ok;
+    }
+    ok = test_recurrent_chunk(device, stream, event, rng, 64,
+                              RecurrentPath::PerToken, YUUKA_GATE_SIGMOID) && ok;
 
     yuuka_event_destroy(event);
     yuuka_stream_destroy(stream);

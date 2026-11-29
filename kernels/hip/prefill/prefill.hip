@@ -277,7 +277,7 @@ __global__ void gdn_chunk_f32_kernel(float * rec, const float * conv,
                                      const float * a, const float * norm,
                                      float * out, int rows, int groups, int heads,
                                      int state, int conv_dim, int inner,
-                                     float eps, float q_scale) {
+                                     float eps, float q_scale, uint32_t mode) {
     const int head = blockIdx.x;
     const int tid = threadIdx.x;
     extern __shared__ float smem[];
@@ -335,7 +335,7 @@ __global__ void gdn_chunk_f32_kernel(float * rec, const float * conv,
         const float nscale = rsqrtf(rsum / static_cast<float>(state) + eps);
         const float gate = z[static_cast<int64_t>(r) * inner + head * state + tid];
         out[static_cast<int64_t>(r) * inner + head * state + tid] =
-            result * nscale * norm[tid] * (gate / (1.0f + expf(-gate)));
+            result * nscale * norm[tid] * gate_activation(gate, mode);
         __syncthreads();
     }
 }
@@ -540,7 +540,7 @@ __global__ void gdn_chunk_prepared_f32_kernel(
 // split does not change the normalization domain.
 __global__ void gdn_norm_gate_rows_f32_kernel(float * out, const float * z,
                                               const float * norm, int heads,
-                                              int state, int inner, float eps) {
+                                              int state, int inner, float eps, uint32_t mode) {
     const int lane = threadIdx.x & 31;
     const int head = blockIdx.x * 4 + (threadIdx.x >> 5);
     const int row = blockIdx.y;
@@ -557,7 +557,7 @@ __global__ void gdn_norm_gate_rows_f32_kernel(float * out, const float * z,
     const float scale = rsqrtf(sum / static_cast<float>(state) + eps);
     for (int d = lane; d < state; d += 32) {
         const float g = gate[d];
-        h[d] *= scale * norm[d] * (g / (1.0f + expf(-g)));
+        h[d] *= scale * norm[d] * gate_activation(g, mode);
     }
 }
 
@@ -903,7 +903,8 @@ void launch_recurrent_chunk_f32(float * conv_state, float * rec_state,
                                 float * out, float * scratch, float * prepared, int rows,
                                 int groups, int heads, int state_size,
                                 int conv_dim, int inner, int conv_kernel,
-                                float eps, float q_scale, hipStream_t stream) {
+                                float eps, float q_scale, uint32_t mode,
+                                hipStream_t stream) {
     if (rows <= 0 || groups <= 0 || heads <= 0 || state_size <= 0) {
         return;
     }
@@ -946,13 +947,13 @@ void launch_recurrent_chunk_f32(float * conv_state, float * rec_state,
         const dim3 norm_grid(static_cast<unsigned>((heads + 3) / 4),
                              static_cast<unsigned>(rows));
         gdn_norm_gate_rows_f32_kernel<<<norm_grid, 128, 0, stream>>>(
-            out, z, norm, heads, state_size, inner, eps);
+            out, z, norm, heads, state_size, inner, eps, mode);
         return;
     }
     const size_t shared = size_t(4 * state_size) * sizeof(float);
     gdn_chunk_f32_kernel<<<heads, static_cast<unsigned>(state_size), shared, stream>>>(
         rec_state, conv, z, alpha, beta, dt, a, norm, out, rows, groups, heads,
-        state_size, conv_dim, inner, eps, q_scale);
+        state_size, conv_dim, inner, eps, q_scale, mode);
 }
 
 void launch_cast_f32_to_f16(void * dst, const float * src, uint64_t n,

@@ -169,3 +169,60 @@ func hostQ8(values []float32) []float32 {
 	}
 	return result
 }
+
+func TestGroupedMoEUnalignedK(t *testing.T) {
+	dev := openTestDevice(t)
+	stream, err := dev.NewStream()
+	mustHIP(t, err)
+	defer stream.Close()
+	const hidden, ffn, rows = 9, 11, 2
+	const experts, used = 1, 1
+	makeValues := func(size, salt int) []float32 {
+		values := make([]float32, size)
+		for i := range values {
+			values[i] = float32((i*7+salt)%17-8) / 16
+		}
+		return values
+	}
+	norm, act := makeValues(rows*hidden, 0), makeValues(rows*ffn, 1)
+	gate, up, down := makeValues(ffn*hidden, 2), makeValues(ffn*hidden, 3), makeValues(hidden*ffn, 4)
+	weights := testBuffer(t, dev, rows*4)
+	weightsBinned := testBuffer(t, dev, rows*4)
+	ids := testBuffer(t, dev, rows*4)
+	counts := testBuffer(t, dev, experts*4)
+	offsets := testBuffer(t, dev, experts*4)
+	assignRows := testBuffer(t, dev, rows*4)
+	assignSlots := testBuffer(t, dev, rows*4)
+	gateOut := testBuffer(t, dev, rows*ffn*4)
+	upOut := testBuffer(t, dev, rows*ffn*4)
+	downOut := testBuffer(t, dev, rows*hidden*4)
+	p, err := dev.NewPlan()
+	mustHIP(t, err)
+	defer p.Close()
+	mustHIP(t, p.AddMoERouteCompact(testFloats(t, dev, []float32{1, 2}), ids, weights,
+		counts, assignRows, assignSlots, weightsBinned, offsets, rows, experts, used))
+	mustHIP(t, p.AddMoEGateUpGroupedCompact(testFloats(t, dev, norm), testFloats(t, dev, gate),
+		testFloats(t, dev, up), counts, assignRows, assignSlots, gateOut, upOut, offsets,
+		hidden, ffn, rows, experts, used, tensor.F32))
+	mustHIP(t, p.AddMoEDownGroupedCompact(testFloats(t, dev, act), testFloats(t, dev, down),
+		counts, assignRows, assignSlots, downOut, offsets, ffn, hidden, rows, experts, used, tensor.F32))
+	mustHIP(t, p.Execute(stream, 0, 0, true, nil))
+	mustHIP(t, stream.Synchronize())
+	for _, tc := range []struct {
+		in, w []float32
+		out   *Buffer
+		k, n  int
+	}{
+		{norm, gate, gateOut, hidden, ffn},
+		{norm, up, upOut, hidden, ffn},
+		{act, down, downOut, ffn, hidden},
+	} {
+		ref := make([]float32, rows*tc.n)
+		for r := range rows {
+			for n := range tc.n {
+				ref[r*tc.n+n] = hostDot(tc.in[r*tc.k:][:tc.k], tc.w[n*tc.k:][:tc.k])
+			}
+		}
+		checkHIPFloats(t, dev, tc.out, ref, 1e-6)
+	}
+}

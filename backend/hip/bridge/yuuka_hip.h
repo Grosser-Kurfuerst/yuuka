@@ -10,6 +10,10 @@ extern "C" {
 
 #define YUUKA_HIP_ABI_VERSION 15
 
+/* Output activation for gated RMSNorm and recurrent operators. */
+#define YUUKA_GATE_SILU 0u
+#define YUUKA_GATE_SIGMOID 1u
+
 #if defined(_WIN32)
 #define YUUKA_API __declspec(dllexport)
 #elif defined(__GNUC__)
@@ -153,7 +157,12 @@ typedef enum yuuka_op_code {
     YUUKA_OP_MOE_GATE_UP_MMQ = 49,
     YUUKA_OP_MOE_DOWN_MMQ = 50,
     YUUKA_OP_MOE_ROUTE_SELECTED = 51,
-    YUUKA_OP_PREFILL_Q8_0_PAIR = 52
+    YUUKA_OP_PREFILL_Q8_0_PAIR = 52,
+    YUUKA_OP_HC_REPLICATE = 53,
+    YUUKA_OP_HC_NORM = 54,
+    YUUKA_OP_HC_SCALE_SILU = 55,
+    YUUKA_OP_HC_READ_MIX = 56,
+    YUUKA_OP_HC_WRITE_COMBINE = 57
 } yuuka_op_code;
 
 #define YUUKA_OP_FLAG_TAIL 0x1u
@@ -179,6 +188,18 @@ typedef enum yuuka_op_code {
 #define YUUKA_GEMM_PATH_WMMA 2u
 #define YUUKA_GEMM_PATH_MMQ 3u
 
+/* Hyper-connections consume FP32 buffers at four-byte-aligned offsets and
+ * support graph replay. The common dims are n={hidden,streams,rows}.
+ * HC_REPLICATE: buf0 [rows,hidden] -> buf1 [rows,streams,hidden].
+ * HC_NORM: buf0 [rows,streams,hidden], buf1 weights [streams,hidden],
+ *          buf2 [rows,streams,hidden], f[0]=eps. buf2 may alias buf0 exactly.
+ * HC_SCALE_SILU: buf0 [elements] in place, n={elements}, f[0]=scale.
+ * HC_READ_MIX: buf0 normalized and buf1 gate [rows,streams,hidden],
+ *              buf2 [rows,hidden]. Mean over streams after sigmoid gating.
+ * HC_WRITE_COMBINE: buf0 residual [rows,streams,hidden] in place,
+ *                   buf1 sublayer output [rows,hidden], buf2 inject [rows,streams].
+ * Other output/input overlaps are invalid.
+ */
 /* Int8 decode matvec: out[n_out] = W[n_out, n_in] * x. buf[0] holds the packed
  * weights, buf[3] the FP32 output, n[0] = n_in, n[1] = n_out, u[0] = dtype.
  * u[1] selects where the Q8_1 activation comes from:
@@ -368,6 +389,9 @@ YUUKA_API yuuka_status yuuka_gemv_batch(yuuka_stream * stream, yuuka_buffer * ou
  *   ATTENTION_PREFILL:   buf0 q, buf1 k_cache, buf2 v_cache, buf3 out;
  *                        n={kv_heads,heads,head_dim,kv_dim,rows}; u[0]=capacity;
  *                        u[3] must be zero (gated query layout only)
+ * Gated RMSNorm and recurrent output activation is SiLU by default.
+ * Set u[0] for GATED_RMSNORM or RECURRENT_TOKEN, and u[1] for RECURRENT_CHUNK,
+ * to YUUKA_GATE_SIGMOID to use sigmoid.
  *   RECURRENT_CHUNK:     buf0 conv_state, buf1 matrix_state, buf2 qkv, buf3 z,
  *                        buf4 alpha, buf5 beta, buf6 conv weights, buf7 dt,
  *                        buf8 a, buf9 norm, buf10 out, buf11 conv scratch;
@@ -400,11 +424,11 @@ YUUKA_API yuuka_status yuuka_gemv_batch(yuuka_stream * stream, yuuka_buffer * ou
  *                        weights share dtype and shape; out holds
  *                        silu(W_gate*x) * (W_up*x) in FP32.
  *   LM_HEAD:             buf0 packed weights, buf1 FP32 x, buf2 FP32 out;
- *                        n={n_in,n_out,rows}; u[0]=dtype; n_in must be a
- *                        multiple of 256 and rows at most 16
+ *                        n={n_in,n_out,rows}; u[0]=dtype. See yuuka_lm_head
+ *                        for input alignment and supported row counts.
  *   RECURRENT_TOKEN:     buf0 state, buf1 q, buf2 k, buf3 v, buf4 alpha,
  *                        buf5 beta, buf6 dt, buf7 a, buf8 out, buf9 norm
- *                        weight, buf10 gate; off[1..3] select q, k, and v;
+ *                        weight, buf10 gate; all buffer offsets are in bytes;
  *                        n={groups,heads,state}; f[0]=eps. state is
  *                        [heads,state,state] FP32 in the chunked prefill
  *                        layout, q and k are [groups,state], v, out, and gate
@@ -471,17 +495,17 @@ YUUKA_API yuuka_status yuuka_gemv_batch(yuuka_stream * stream, yuuka_buffer * ou
  *                           u[3]=1 selects the dense query layout (no output
  *                           gate), u[3]=0 selects the gated Qwen3.5 layout
  *
- * MoE family. ids and weights are [rows, used]. counts is [experts] and each of
- * the three assignment buffers is [experts, rows*used]. The grouped kernels bin
- * assignments by expert at runtime and are the prefill form; the selected
- * kernels launch one grid over the rows*used routing slots and are the decode
- * form, which must not schedule the grouped experts-by-FFN grid for one token.
- * Expert tensors accept the eight packed dtypes of the general matvec families
- * plus IQ2_XXS, IQ2_S, and IQ3_S, whose 256-value blocks the MoE kernels decode
- * on the device.
+ * MoE family. ids and weights are [rows, used]. counts is [experts].
+ * With a null offsets slot, assignment buffers are [experts, rows*used].
+ * With offsets int32[experts], the router packs each assignment buffer into
+ * rows*used entries and writes its exclusive bucket starts. Grouped consumers
+ * use matching counts, offsets and assignment buffers from the same route.
+ * Expert tensors accept dense matvec dtypes and IQ2_XXS, IQ2_S, IQ3_S,
+ * IQ3_XXS, and Q2_0. The grouped and selected kernels implement prefill and
+ * decode respectively.
  *   MOE_ROUTE:      buf0 logits [rows,experts], buf1 ids, buf2 weights,
  *                   buf3 counts, buf4 assign_rows, buf5 assign_slots,
- *                   buf6 assign_weights; n={rows,experts,used}
+ *                   buf6 assign_weights, optional buf7 offsets; n={rows,experts,used}
  *   MOE_ROUTE_SELECTED: buf0 logits [1,experts], buf1 ids int32[used],
  *                   buf2 weights F32[used]; n={1,experts,used}; offsets are zero.
  *                   One wave computes the same top-k ids and normalized weights
@@ -490,12 +514,12 @@ YUUKA_API yuuka_status yuuka_gemv_batch(yuuka_stream * stream, yuuka_buffer * ou
  *                   bins keeps MOE_ROUTE.
  *   MOE_GATE_UP:    buf0 norm, buf1 gate_exps, buf2 up_exps, buf3 counts,
  *                   buf4 assign_rows, buf5 assign_slots, buf6 gate_out,
- *                   buf7 up_out; n={hidden,ffn,rows,experts,used}; u[0]=dtype
+ *                   buf7 up_out, optional buf8 offsets; n={hidden,ffn,rows,experts,used}; u[0]=dtype
  *   MOE_DOWN:       buf0 act, buf1 down_exps, buf2 counts, buf3 assign_rows,
- *                   buf4 assign_slots, buf5 out; n={ffn,hidden,rows,experts,used};
+ *                   buf4 assign_slots, buf5 out, optional buf6 offsets; n={ffn,hidden,rows,experts,used};
  *                   u[0]=dtype
  *   MOE_REDUCE_ADD: buf0 x, buf1 expert_out, buf2 weights;
- *                   n={hidden,rows,used}
+ *                   n={hidden,rows,used}; u[0]=0 accumulates, 1 overwrites.
  *   MOE_GATE_UP_SELECTED: buf0 norm [rows,hidden], buf1 ids int32[rows*used],
  *                   buf2 gate_exps, buf3 up_exps, buf4 act [rows*used,ffn]
  *                   holding silu(gate)*up; n={hidden,ffn,rows,used,experts};
@@ -504,16 +528,17 @@ YUUKA_API yuuka_status yuuka_gemv_batch(yuuka_stream * stream, yuuka_buffer * ou
  *                   buf2 down_exps, buf3 out [rows*used,hidden];
  *                   n={ffn,hidden,rows,used,experts}; u[0]=dtype
  *   MOE_SHARED_ADD: buf0 x [rows,hidden], buf1 src [rows,hidden], buf2 gate
- *                   weight [hidden] F32, buf3 norm [rows,hidden];
- *                   n={hidden,rows}. Computes s = sigmoid(dot(gate, norm[row]))
- *                   and x[row,i] += s * src[row,i].
+ *                   weight [hidden], buf3 norm [rows,hidden]; n={hidden,rows}.
+ *                   u[0] is F32 (default) or BF16. Computes sigmoid(dot(gate, norm[row]))
+ *                   and accumulates the gated src row into x.
  *
  * Q8_1 expert family. These are the grouped kernels over an int8 activation
  * tile: QUANT_Q8_1 produces norm_qs/norm_ds from the normalized rows, and
  * SILU_MUL_QUANT_Q8_1 produces act_qs/act_ds from the gate and up outputs. Only
  * IQ2_XXS, IQ2_S, and IQ3_S weights are accepted, hidden and ffn must be
  * multiples of 256, and the K width of each op must be a multiple of 256. The
- * grouped assignment inputs are the MOE_ROUTE outputs.
+ * grouped assignment inputs are the MOE_ROUTE outputs. Gate/up accepts optional
+ * offsets in buf9 and down accepts optional offsets in buf7.
  *   MOE_GATE_UP_Q8: buf0 norm_qs int8[rows,hidden], buf1 norm_ds
  *                   float2[rows,hidden/32], buf2 gate_exps, buf3 up_exps,
  *                   buf4 counts, buf5 assign_rows, buf6 assign_slots,
@@ -527,10 +552,11 @@ YUUKA_API yuuka_status yuuka_gemv_batch(yuuka_stream * stream, yuuka_buffer * ou
  * Int8 WMMA expert family. These are the grouped kernels over the same Q8_1
  * activation tile, with the assignment bucket walked in tiles of n[5] rows and
  * the int8 weights dotted by 16x16x16 WMMA instead of dp4a. They accept the
- * K-quant expert dtypes (Q4_K, Q5_K, Q6_K) and the IQ2_XXS, IQ2_S, and IQ3_S
- * codebooks, and require the K width to be a whole number of 256-value blocks
- * and the output width to be a multiple of 128, which covers the K step and the
- * 16-128 channel tile. The assignment inputs are the MOE_ROUTE outputs; n[5] is
+ * K-quant expert dtypes (Q4_K, Q5_K, Q6_K), IQ2_XXS, IQ2_S, IQ3_S, IQ3_XXS,
+ * IQ4_NL, IQ4_XS, and Q2_0. K must be a multiple of 128 for IQ4_NL and Q2_0,
+ * and of 256 for the other dtypes. Output width must be a multiple of 128. Optional offsets are in buf9 for gate/up and buf7
+ * for down. Q4_K and Q5_K weight offsets must be eight-byte-aligned.
+ * The assignment inputs are the MOE_ROUTE outputs. n[5] is
  * the assignment tile width, one of 16, 32, 64, 128, and it is a plan-build-time
  * dispatch decision, not a runtime option.
  *   MOE_GATE_UP_MMQ: buf0 norm_qs int8[rows,hidden], buf1 norm_ds

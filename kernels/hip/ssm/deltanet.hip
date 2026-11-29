@@ -33,7 +33,7 @@ __global__ void recurrent_token_f32_kernel(float * state, const float * q, const
                                            const float * beta_raw, const float * dt,
                                            const float * a, float * out,
                                            const float * norm_weight, const float * gate,
-                                           int groups, int heads, float eps) {
+                                           int groups, int heads, float eps, uint32_t mode) {
     extern __shared__ float smem[];
     float * ksh = smem;
     float * qsh = smem + kStateSize;
@@ -124,7 +124,7 @@ __global__ void recurrent_token_f32_kernel(float * state, const float * q, const
     if (slice == 0) {
         const float g = gate[head * kStateSize + col];
         out[head * kStateSize + col] =
-            res * nrm[0] * norm_weight[col] * (g / (1.0f + expf(-g)));
+            res * nrm[0] * norm_weight[col] * gate_activation(g, mode);
     }
 }
 
@@ -183,12 +183,13 @@ void launch_recurrent_token_f32(float * state, const float * q, const float * k,
                                 const float * v, const float * alpha, const float * beta,
                                 const float * dt, const float * a, float * out,
                                 const float * norm_weight, const float * gate,
-                                int groups, int heads, float eps, hipStream_t stream) {
+                                int groups, int heads, float eps, uint32_t mode,
+                                hipStream_t stream) {
     const size_t shared =
         size_t(2 * kStateSize + 2 * kThreadsPerHead + kStateSize + kThreadsPerHead / 32 + 1) *
         sizeof(float);
     recurrent_token_f32_kernel<<<heads, kThreadsPerHead, shared, stream>>>(
-        state, q, k, v, alpha, beta, dt, a, out, norm_weight, gate, groups, heads, eps);
+        state, q, k, v, alpha, beta, dt, a, out, norm_weight, gate, groups, heads, eps, mode);
 }
 
 void launch_conv_l2norm_f32(float * conv_state, const float * weights, const float * qkv,

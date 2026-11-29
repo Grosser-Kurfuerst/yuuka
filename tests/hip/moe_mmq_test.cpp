@@ -630,7 +630,7 @@ int check_rejects(context & ctx) {
     const int slots = rows * used;
     const uint64_t hidden_row = (uint64_t(hidden) / 256) * 144;
     moe_buffers b;
-    std::vector<uint8_t> gate(size_t(experts) * ffn * hidden_row, 0);
+    std::vector<uint8_t> gate(size_t(experts) * ffn * hidden_row + 8, 0);
     std::vector<float> norm(size_t(rows) * hidden, 0.0f);
     std::vector<float> logits(size_t(rows) * experts, 0.0f);
     b.norm = upload(ctx, norm.data(), norm.size() * 4);
@@ -675,6 +675,11 @@ int check_rejects(context & ctx) {
     CHECK(yuuka_plan_add(plan, &op) != YUUKA_OK);
     op.n[5] = 16;
     CHECK(yuuka_plan_add(plan, &op) == YUUKA_OK);
+    op.off[2] = 8;
+    CHECK(yuuka_plan_add(plan, &op) == YUUKA_OK);
+    op.off[2] = 2;
+    CHECK(yuuka_plan_add(plan, &op) == YUUKA_ERR_INVALID_ARGUMENT);
+    op.off[2] = 0;
     op.u[0] = YUUKA_DTYPE_IQ2_S;
     CHECK(yuuka_plan_add(plan, &op) == YUUKA_OK);
     yuuka_plan_destroy(plan);

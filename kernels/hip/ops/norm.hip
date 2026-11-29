@@ -137,7 +137,7 @@ __global__ void l2norm_heads_f32_kernel(float * dst, const float * src, int64_t 
 
 __global__ void gated_rmsnorm_heads_f32_kernel(float * dst, const float * src, const float * weight,
                                                const float * gate, int64_t heads, int64_t n,
-                                               int64_t stride, float eps) {
+                                               int64_t stride, float eps, uint32_t mode) {
     const int64_t head = blockIdx.x;
     if (head >= heads) {
         return;
@@ -158,7 +158,7 @@ __global__ void gated_rmsnorm_heads_f32_kernel(float * dst, const float * src, c
     const float scale = scratch[0];
     for (int64_t i = threadIdx.x; i < n; i += blockDim.x) {
         const float g = head_gate[i];
-        head_dst[i] = head_src[i] * scale * weight[i] * (g / (1.0f + expf(-g)));
+        head_dst[i] = head_src[i] * scale * weight[i] * gate_activation(g, mode);
     }
 }
 
@@ -214,9 +214,9 @@ void launch_l2norm_heads_f32(float * dst, const float * src, int heads, int64_t 
 
 void launch_gated_rmsnorm_heads_f32(float * dst, const float * src, const float * weight,
                                     const float * gate, int heads, int64_t n,
-                                    int64_t stride, float eps, hipStream_t stream) {
+                                    int64_t stride, float eps, uint32_t mode, hipStream_t stream) {
     gated_rmsnorm_heads_f32_kernel<<<heads, kThreads, 0, stream>>>(
-        dst, src, weight, gate, heads, n, stride, eps);
+        dst, src, weight, gate, heads, n, stride, eps, mode);
 }
 
 void launch_silu_mul_f32(float * out, const float * gate, const float * up,

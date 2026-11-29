@@ -334,6 +334,44 @@ int main() {
         }
     }
     {
+        yuuka_op op = make_op(YUUKA_OP_GATED_RMSNORM, roomy);
+        op.n[0] = 4;
+        op.n[1] = 2;
+        op.n[2] = 8;
+        op.off[0] = op.off[2] = op.off[3] = 256 - (8 + 4) * 4;
+        op.off[1] = 256 - 4 * 4;
+        op.u[0] = YUUKA_GATE_SIGMOID;
+        ok = expect(yuuka_plan_add(plan, &op), YUUKA_OK, "sigmoid strided and offset spans") && ok;
+        yuuka_op bad = op;
+        bad.n[2] = 3;
+        ok = expect(yuuka_plan_add(plan, &bad), YUUKA_ERR_INVALID_ARGUMENT, "short gate stride") && ok;
+        bad = op;
+        bad.off[2] += 4;
+        ok = expect(yuuka_plan_add(plan, &bad), YUUKA_ERR_INVALID_ARGUMENT, "short strided gate span") && ok;
+        bad = op;
+        bad.off[1] += 4;
+        ok = expect(yuuka_plan_add(plan, &bad), YUUKA_ERR_INVALID_ARGUMENT, "short norm weight span") && ok;
+        bad = op;
+        bad.u[0] = 2;
+        ok = expect(yuuka_plan_add(plan, &bad), YUUKA_ERR_INVALID_ARGUMENT, "invalid output gate") && ok;
+    }
+    {
+        yuuka_op op = make_op(YUUKA_OP_HC_REPLICATE, roomy);
+        op.buf[0] = tiny;
+        op.n[0] = 1;
+        op.n[1] = 4;
+        op.n[2] = 1;
+        ok = expect(yuuka_plan_add(plan, &op), YUUKA_OK, "HC replicate exact source size") && ok;
+        op.off[0] = 4;
+        ok = expect(yuuka_plan_add(plan, &op), YUUKA_ERR_INVALID_ARGUMENT, "HC short source") && ok;
+        op.off[0] = 0;
+        op.off[1] = 2;
+        ok = expect(yuuka_plan_add(plan, &op), YUUKA_ERR_INVALID_ARGUMENT, "HC unaligned output") && ok;
+        op.off[1] = 0;
+        op.buf[0] = roomy;
+        ok = expect(yuuka_plan_add(plan, &op), YUUKA_ERR_INVALID_ARGUMENT, "HC overlapping output") && ok;
+    }
+    {
         // The streaming LM head keeps one accumulator per row per channel in
         // registers, so a row block above the cap has no kernel.
         yuuka_op op = make_op(YUUKA_OP_LM_HEAD, roomy);

@@ -47,6 +47,7 @@ if(YUUKA_ENABLE_HIP)
         kernels/hip/moe/moe.hip
         kernels/hip/moe/moe_mmq.hip
         kernels/hip/ops/elementwise.hip
+        kernels/hip/ops/hc.hip
         kernels/hip/ops/norm.hip
         kernels/hip/ops/rope.hip
         kernels/hip/prefill/prefill.hip
@@ -160,6 +161,11 @@ if(YUUKA_ENABLE_HIP)
         target_link_libraries(yuuka_hip_deltanet_test PRIVATE yuuka_hip)
         add_test(NAME hip_deltanet_correctness COMMAND yuuka_hip_deltanet_test)
         set_tests_properties(hip_deltanet_correctness PROPERTIES SKIP_RETURN_CODE 77)
+
+        add_executable(yuuka_hip_hc_test tests/hip/hc_test.cpp)
+        target_link_libraries(yuuka_hip_hc_test PRIVATE yuuka_hip)
+        add_test(NAME hip_hc_correctness COMMAND yuuka_hip_hc_test)
+        set_tests_properties(hip_hc_correctness PROPERTIES SKIP_RETURN_CODE 77)
 
         add_executable(yuuka_hip_plan_validation_test tests/hip/plan_validation_test.cpp)
         target_link_libraries(yuuka_hip_plan_validation_test PRIVATE yuuka_hip)
