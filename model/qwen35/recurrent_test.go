@@ -4,6 +4,8 @@ import (
 	"math"
 	"math/rand"
 	"testing"
+
+	"github.com/yuuka-ai/yuuka/backend/cpu"
 )
 
 // TestGDNChunkedMatchesPerToken validates the chunkwise gated delta rule
@@ -54,10 +56,10 @@ func TestGDNChunkedMatchesPerToken(t *testing.T) {
 		chunkOut := make([]float32, rows*rank*stateSize)
 		sk := make([]float32, stateSize)
 		d := make([]float32, stateSize)
-		gdnPerTokenScan(refState, sk, d, conv, alpha, beta, refOut, rows, groups,
+		cpu.GDNPerTokenScan(refState, sk, d, conv, alpha, beta, refOut, rows, groups,
 			rank, stateSize, convDim)
-		gdnChunkedScan(chunkState, conv, alpha, beta, chunkOut, rows, groups, rank,
-			stateSize, convDim, newGDNScratch(stateSize))
+		cpu.GDNChunkedScan(chunkState, conv, alpha, beta, chunkOut, rows, groups, rank,
+			stateSize, convDim, cpu.NewGDNScratch(stateSize))
 
 		maxOut := relDiff(refOut, chunkOut)
 		maxState := relDiff(refState, chunkState)
@@ -107,10 +109,10 @@ func TestGDNChunkedLongSequence(t *testing.T) {
 	copy(chunkState, refState)
 	refOut := make([]float32, rows*rank*stateSize)
 	chunkOut := make([]float32, rows*rank*stateSize)
-	gdnPerTokenScan(refState, make([]float32, stateSize), make([]float32, stateSize),
+	cpu.GDNPerTokenScan(refState, make([]float32, stateSize), make([]float32, stateSize),
 		conv, alpha, beta, refOut, rows, groups, rank, stateSize, convDim)
-	gdnChunkedScan(chunkState, conv, alpha, beta, chunkOut, rows, groups, rank,
-		stateSize, convDim, newGDNScratch(stateSize))
+	cpu.GDNChunkedScan(chunkState, conv, alpha, beta, chunkOut, rows, groups, rank,
+		stateSize, convDim, cpu.NewGDNScratch(stateSize))
 	scale := float32(0)
 	for _, v := range refOut {
 		scale = max(scale, float32(math.Abs(float64(v))))

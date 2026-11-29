@@ -7,6 +7,7 @@ import (
 	"reflect"
 	"testing"
 
+	"github.com/yuuka-ai/yuuka/backend/cpu"
 	"github.com/yuuka-ai/yuuka/gguf"
 	"github.com/yuuka-ai/yuuka/tests/fixture"
 	"github.com/yuuka-ai/yuuka/tokenizer"
@@ -104,11 +105,11 @@ func TestExpertSliceDoesNotOverlap(t *testing.T) {
 	_, _, model := openTinyMoEFixture(t)
 	layer := &model.Layers[0]
 	experts := layer.MoE.GateExps
-	first, err := expertSlice(experts, 0, model.Config.ExpertFFNSize)
+	first, err := cpu.ExpertSlice(experts, 0, model.Config.ExpertFFNSize)
 	if err != nil {
 		t.Fatal(err)
 	}
-	second, err := expertSlice(experts, 1, model.Config.ExpertFFNSize)
+	second, err := cpu.ExpertSlice(experts, 1, model.Config.ExpertFFNSize)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -121,7 +122,7 @@ func TestExpertSliceDoesNotOverlap(t *testing.T) {
 	if &first.Data[0] == &second.Data[0] {
 		t.Fatal("expert slices share storage")
 	}
-	if _, err := expertSlice(experts, model.Config.ExpertCount, model.Config.ExpertFFNSize); err == nil {
+	if _, err := cpu.ExpertSlice(experts, model.Config.ExpertCount, model.Config.ExpertFFNSize); err == nil {
 		t.Fatal("out-of-range expert was accepted")
 	}
 }
@@ -130,7 +131,7 @@ func TestSelectExperts(t *testing.T) {
 	logits := []float32{0.1, 0.9, 0.5, 0.3}
 	ids := make([]int32, 2)
 	weights := make([]float32, 2)
-	selectExperts(logits, ids, weights)
+	cpu.SelectExperts(logits, ids, weights)
 	if !reflect.DeepEqual(ids, []int32{1, 2}) {
 		t.Fatalf("selected experts %v", ids)
 	}

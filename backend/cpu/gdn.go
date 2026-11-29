@@ -1,15 +1,20 @@
-package qwen35
+package cpu
 
-import "math"
+import (
+	"fmt"
+	"math"
+
+	"github.com/yuuka-ai/yuuka/tensor"
+)
 
 // gdnChunkSize is the token chunk of the chunkwise gated delta rule. It matches
 // the device kernel, which keeps the triangular solve at 32 rows so it fits one
 // warp-wide inversion.
 const gdnChunkSize = 32
 
-// gdnScratch holds the working set of gdnChunkedScan: two 32x32 matrices and
+// GDNScratch holds the working set of GDNChunkedScan: two 32x32 matrices and
 // four 32 x stateSize blocks, reused across chunks and heads.
-type gdnScratch struct {
+type GDNScratch struct {
 	minv  []float32 // (chunk x chunk) inverse of the unit lower triangular system
 	bmat  []float32 // (chunk x chunk) unit lower triangular system, then Z
 	kproj []float32 // (chunk x state) K S
@@ -19,10 +24,11 @@ type gdnScratch struct {
 	logd  []float32 // (chunk) cumulative log decay
 }
 
-func newGDNScratch(stateSize int) *gdnScratch {
+// NewGDNScratch allocates reusable work buffers for the chunked scan.
+func NewGDNScratch(stateSize int) *GDNScratch {
 	mat := gdnChunkSize * gdnChunkSize
 	vec := gdnChunkSize * stateSize
-	return &gdnScratch{
+	return &GDNScratch{
 		minv:  make([]float32, mat),
 		bmat:  make([]float32, mat),
 		kproj: make([]float32, vec),
@@ -33,27 +39,31 @@ func newGDNScratch(stateSize int) *gdnScratch {
 	}
 }
 
-// gdnNormGate applies the gated RMSNorm to the raw per-head dot products of one
+// GDNNormGate applies the gated RMSNorm to the raw per-head Dot products of one
 // chunk. Both scans produce the same output layout so this final step is
 // shared: out is (rows x rank x state), z is the gating projection.
-func gdnNormGate(out, z, norm []float32, rows, rank, stateSize int, eps float32) {
+func GDNNormGate(out, z, norm []float32, rows, rank, stateSize int, eps float32, activation GateActivation) {
+	gateFn := SiLU
+	if activation == GateSigmoid {
+		gateFn = Sigmoid
+	}
 	for r := 0; r < rows; r++ {
 		for h := 0; h < rank; h++ {
 			row := out[(r*rank+h)*stateSize : (r*rank+h+1)*stateSize]
-			rmsNormInPlace(row, norm, eps)
+			RMSNormInPlace(row, norm, eps)
 			gate := z[(r*rank+h)*stateSize : (r*rank+h+1)*stateSize]
 			for d := range row {
-				row[d] *= silu(gate[d])
+				row[d] *= gateFn(gate[d])
 			}
 		}
 	}
 }
 
-// gdnPerTokenScan applies the gated delta-net recurrence one token at a time.
+// GDNPerTokenScan applies the gated delta-net recurrence one token at a time.
 // conv holds the L2-normalized q and k followed by the raw v of each row; alpha
-// is the log decay and beta the sigmoid gate of each (row, head). The output is
-// the raw per-head dot product before RMSNorm and gating.
-func gdnPerTokenScan(state, sk, d, conv, alpha, beta, out []float32, rows, groups,
+// is the log decay and beta the Sigmoid gate of each (row, head). The output is
+// the raw per-head Dot product before RMSNorm and gating.
+func GDNPerTokenScan(state, sk, d, conv, alpha, beta, out []float32, rows, groups,
 	rank, stateSize, convDim int) {
 	keyDim := groups * stateSize
 	for r := 0; r < rows; r++ {
@@ -104,7 +114,7 @@ func gdnPerTokenScan(state, sk, d, conv, alpha, beta, out []float32, rows, group
 	}
 }
 
-// gdnChunkedScan applies the same recurrence in the chunkwise WY form. Within a
+// GDNChunkedScan applies the same recurrence in the chunkwise WY form. Within a
 // chunk of n tokens the state is expressed relative to the chunk-start state,
 // so the rank-one updates become the triangular system
 //
@@ -119,8 +129,8 @@ func gdnPerTokenScan(state, sk, d, conv, alpha, beta, out []float32, rows, group
 // where g is the cumulative log decay from the chunk start and g_c its last
 // entry. The decay of a row is a scalar for the whole state matrix, which is
 // why it factors out of the solve. See docs/kernels.md section 5.6.
-func gdnChunkedScan(state []float32, conv, alpha, beta, out []float32, rows,
-	groups, rank, stateSize, convDim int, sc *gdnScratch) {
+func GDNChunkedScan(state []float32, conv, alpha, beta, out []float32, rows,
+	groups, rank, stateSize, convDim int, sc *GDNScratch) {
 	for c0 := 0; c0 < rows; c0 += gdnChunkSize {
 		n := min(gdnChunkSize, rows-c0)
 		for h := 0; h < rank; h++ {
@@ -130,7 +140,7 @@ func gdnChunkedScan(state []float32, conv, alpha, beta, out []float32, rows,
 	}
 }
 
-func gdnChunkHead(state, conv, alpha, beta, out []float32, sc *gdnScratch,
+func gdnChunkHead(state, conv, alpha, beta, out []float32, sc *GDNScratch,
 	c0, n, h, groups, rank, stateSize, convDim int) {
 	stride := gdnChunkSize * stateSize
 	kh := h % groups
@@ -348,4 +358,123 @@ func applyLower(dst, src, mb, tmp []float32, n, stateSize int) {
 		}
 		copy(dst[r*stateSize:(r+1)*stateSize], out)
 	}
+}
+
+// GateActivation selects the Gated DeltaNet output activation.
+type GateActivation uint8
+
+const (
+	GateSiLU GateActivation = iota
+	GateSigmoid
+)
+
+// GDNWeights holds the projections and vectors for one Gated DeltaNet layer.
+type GDNWeights struct {
+	QKV               tensor.Matrix
+	Gate              tensor.Matrix
+	Out               tensor.Matrix
+	Beta              tensor.Matrix
+	Alpha             tensor.Matrix
+	Conv, DT, A, Norm []float32
+}
+
+// GDNConfig describes the head layout, convolution length, and output gate.
+type GDNConfig struct {
+	SSMGroupCount, SSMTimeStepRank, SSMStateSize, SSMConvKernel int
+	RMSNormEps                                                  float32
+	Gate                                                        GateActivation
+}
+
+// GDNState owns the causal convolution history and recurrence matrices.
+type GDNState struct {
+	Conv, S []float32
+}
+
+// NewGDNState allocates zeroed history for one recurrent layer.
+func NewGDNState(cfg GDNConfig) *GDNState {
+	inner := cfg.SSMTimeStepRank * cfg.SSMStateSize
+	return &GDNState{
+		Conv: make([]float32, (cfg.SSMConvKernel-1)*(2*cfg.SSMGroupCount*cfg.SSMStateSize+inner)),
+		S:    make([]float32, inner*cfg.SSMStateSize),
+	}
+}
+
+// GDNScratchStep holds temporary vectors reusable between layers of one request.
+type GDNScratchStep struct {
+	QKV, Z, Beta, Alpha, Conv, GDN, Sk, D []float32
+}
+
+// NewGDNScratchStep allocates scratch for one token.
+func NewGDNScratchStep(cfg GDNConfig) GDNScratchStep {
+	inner := cfg.SSMTimeStepRank * cfg.SSMStateSize
+	conv := 2*cfg.SSMGroupCount*cfg.SSMStateSize + inner
+	return GDNScratchStep{
+		QKV: make([]float32, conv), Z: make([]float32, inner),
+		Beta: make([]float32, cfg.SSMTimeStepRank), Alpha: make([]float32, cfg.SSMTimeStepRank),
+		Conv: make([]float32, conv), GDN: make([]float32, inner),
+		Sk: make([]float32, cfg.SSMStateSize), D: make([]float32, cfg.SSMStateSize),
+	}
+}
+
+// GDNStep writes one sub-layer result from a prepared input and advances the
+// caller-owned recurrent state. Buffers must match cfg.
+func GDNStep(dst, normIn []float32, w GDNWeights, st *GDNState, sc *GDNScratchStep, cfg GDNConfig) error {
+	if err := w.QKV.MatVec(sc.QKV, normIn); err != nil {
+		return fmt.Errorf("attn_qkv: %w", err)
+	}
+	if err := w.Gate.MatVec(sc.Z, normIn); err != nil {
+		return fmt.Errorf("attn_gate: %w", err)
+	}
+	if err := w.Beta.MatVec(sc.Beta, normIn); err != nil {
+		return fmt.Errorf("ssm_beta: %w", err)
+	}
+	if err := w.Alpha.MatVec(sc.Alpha, normIn); err != nil {
+		return fmt.Errorf("ssm_alpha: %w", err)
+	}
+	for h := 0; h < cfg.SSMTimeStepRank; h++ {
+		sc.Beta[h] = Sigmoid(sc.Beta[h])
+		sc.Alpha[h] = Softplus(sc.Alpha[h]+w.DT[h]) * w.A[h]
+	}
+
+	convDim := len(sc.QKV)
+	kernel := cfg.SSMConvKernel
+	for c := 0; c < convDim; c++ {
+		var sum float32
+		base := c * kernel
+		stateBase := c * (kernel - 1)
+		for t := 0; t < kernel-1; t++ {
+			sum += w.Conv[base+t] * st.Conv[stateBase+t]
+		}
+		sum += w.Conv[base+kernel-1] * sc.QKV[c]
+		sc.Conv[c] = SiLU(sum)
+		for t := 0; t < kernel-2; t++ {
+			st.Conv[stateBase+t] = st.Conv[stateBase+t+1]
+		}
+		if kernel > 1 {
+			st.Conv[stateBase+kernel-2] = sc.QKV[c]
+		}
+	}
+
+	keyDim := cfg.SSMGroupCount * cfg.SSMStateSize
+	qConv := sc.Conv[:keyDim]
+	kConv := sc.Conv[keyDim : 2*keyDim]
+	stateSize := cfg.SSMStateSize
+	qScale := float32(1.0 / math.Sqrt(float64(stateSize)))
+	for h := 0; h < cfg.SSMGroupCount; h++ {
+		base := h * stateSize
+		L2NormHead(qConv[base:base+stateSize], cfg.RMSNormEps, qScale)
+		L2NormHead(kConv[base:base+stateSize], cfg.RMSNormEps, 1)
+	}
+
+	// The CPU reference keeps the per-token recurrence: it is the oracle the
+	// device kernels are compared against, and its summation order is fixed.
+	// The chunkwise form that the prefill device path uses is validated against
+	// this one by the model tests.
+	GDNPerTokenScan(st.S, sc.Sk, sc.D, sc.Conv, sc.Alpha, sc.Beta, sc.GDN, 1,
+		cfg.SSMGroupCount, cfg.SSMTimeStepRank, stateSize, convDim)
+	GDNNormGate(sc.GDN, sc.Z, w.Norm, 1, cfg.SSMTimeStepRank, stateSize, cfg.RMSNormEps, cfg.Gate)
+	if err := w.Out.MatVec(dst, sc.GDN); err != nil {
+		return fmt.Errorf("ssm_out: %w", err)
+	}
+	return nil
 }

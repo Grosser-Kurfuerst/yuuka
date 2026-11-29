@@ -5,42 +5,25 @@ import (
 	"fmt"
 	"math"
 
+	"github.com/yuuka-ai/yuuka/backend/cpu"
 	"github.com/yuuka-ai/yuuka/memory"
 )
 
-type recurrentLayer struct {
-	conv []float32
-	s    []float32
-}
-
 type scratch struct {
-	x       []float32
-	norm    []float32
-	q       []float32
-	k       []float32
-	v       []float32
-	attn    []float32
-	tmp     []float32
-	qkv     []float32
-	z       []float32
-	beta    []float32
-	alpha   []float32
-	conv    []float32
-	gdn     []float32
-	ffnGate []float32
-	ffnUp   []float32
-	router  []float32
-	// MoE scratch is populated only for qwen35moe.
-	expertGate    []float32
-	expertUp      []float32
-	expertOut     []float32
-	expertIDs     []int32
-	expertWeights []float32
-	scores        []float32
-	sk            []float32
-	d             []float32
-	kvRow         []float32
-	logits        []float32
+	x         []float32
+	norm      []float32
+	q         []float32
+	k         []float32
+	v         []float32
+	attn      []float32
+	tmp       []float32
+	recurrent cpu.GDNScratchStep
+	moe       cpu.MoEScratch
+	ffnGate   []float32
+	ffnUp     []float32
+	scores    []float32
+	kvRow     []float32
+	logits    []float32
 }
 
 // State holds the per-request block table, recurrent convolution/state tensors,
@@ -51,7 +34,7 @@ type State struct {
 	Capacity int
 	table    *memory.Table
 	pool     *KVPool
-	rec      []*recurrentLayer
+	rec      []*cpu.GDNState
 	scratch  scratch
 	owned    *memory.Allocator
 }
@@ -118,52 +101,33 @@ func NewPagedState(cfg *Config, pool *KVPool, table *memory.Table, capacity int)
 		Capacity: capacity,
 		table:    table,
 		pool:     pool,
-		rec:      make([]*recurrentLayer, cfg.BlockCount),
+		rec:      make([]*cpu.GDNState, cfg.BlockCount),
 	}
 	for i := 0; i < cfg.BlockCount; i++ {
 		if !cfg.IsRecurrent(i) {
 			continue
 		}
-		convDim := 2*cfg.SSMGroupCount*cfg.SSMStateSize + cfg.SSMInnerSize
-		st.rec[i] = &recurrentLayer{
-			conv: make([]float32, (cfg.SSMConvKernel-1)*convDim),
-			s:    make([]float32, cfg.SSMTimeStepRank*cfg.SSMStateSize*cfg.SSMStateSize),
-		}
+		st.rec[i] = cpu.NewGDNState(cfg.cpuGDN())
 	}
 	qDim := cfg.HeadCount * cfg.HeadDim * 2
 	oDim := cfg.HeadCount * cfg.HeadDim
-	inner := cfg.SSMInnerSize
-	convDim := 2*cfg.SSMGroupCount*cfg.SSMStateSize + inner
 	st.scratch = scratch{
-		x:       make([]float32, cfg.HiddenSize),
-		norm:    make([]float32, cfg.HiddenSize),
-		q:       make([]float32, qDim),
-		k:       make([]float32, cfg.KVHeadCount*cfg.HeadDim),
-		v:       make([]float32, cfg.KVHeadCount*cfg.HeadDim),
-		attn:    make([]float32, oDim),
-		tmp:     make([]float32, cfg.HiddenSize),
-		qkv:     make([]float32, convDim),
-		z:       make([]float32, inner),
-		beta:    make([]float32, cfg.SSMTimeStepRank),
-		alpha:   make([]float32, cfg.SSMTimeStepRank),
-		conv:    make([]float32, convDim),
-		gdn:     make([]float32, inner),
-		ffnGate: make([]float32, cfg.FFNSize),
-		ffnUp:   make([]float32, cfg.FFNSize),
-		scores:  make([]float32, capacity),
-		sk:      make([]float32, cfg.SSMStateSize),
-		d:       make([]float32, cfg.SSMStateSize),
-		kvRow:   make([]float32, cfg.KVHeadCount*cfg.HeadDim),
-		logits:  make([]float32, cfg.VocabSize),
+		recurrent: cpu.NewGDNScratchStep(cfg.cpuGDN()),
+		x:         make([]float32, cfg.HiddenSize),
+		norm:      make([]float32, cfg.HiddenSize),
+		q:         make([]float32, qDim),
+		k:         make([]float32, cfg.KVHeadCount*cfg.HeadDim),
+		v:         make([]float32, cfg.KVHeadCount*cfg.HeadDim),
+		attn:      make([]float32, oDim),
+		tmp:       make([]float32, cfg.HiddenSize),
+		ffnGate:   make([]float32, cfg.FFNSize),
+		ffnUp:     make([]float32, cfg.FFNSize),
+		scores:    make([]float32, capacity),
+		kvRow:     make([]float32, cfg.KVHeadCount*cfg.HeadDim),
+		logits:    make([]float32, cfg.VocabSize),
 	}
 	if cfg.IsMoE() {
-		width := max(cfg.ExpertFFNSize, cfg.SharedFFNSize)
-		st.scratch.router = make([]float32, cfg.ExpertCount)
-		st.scratch.expertGate = make([]float32, width)
-		st.scratch.expertUp = make([]float32, width)
-		st.scratch.expertOut = make([]float32, cfg.HiddenSize)
-		st.scratch.expertIDs = make([]int32, cfg.ExpertUsedCount)
-		st.scratch.expertWeights = make([]float32, cfg.ExpertUsedCount)
+		st.scratch.moe = cpu.NewMoEScratch(cfg.cpuMoE())
 	}
 	return st, nil
 }
@@ -182,8 +146,8 @@ func (s *State) Reset() {
 	}
 	for _, rec := range s.rec {
 		if rec != nil {
-			clear(rec.conv)
-			clear(rec.s)
+			clear(rec.Conv)
+			clear(rec.S)
 		}
 	}
 }
@@ -212,7 +176,7 @@ func (s *State) Snapshot() []byte {
 	elements := 0
 	for _, rec := range s.rec {
 		if rec != nil {
-			elements += len(rec.conv) + len(rec.s)
+			elements += len(rec.Conv) + len(rec.S)
 		}
 	}
 	data := make([]byte, elements*4)
@@ -227,8 +191,8 @@ func (s *State) Snapshot() []byte {
 		if rec == nil {
 			continue
 		}
-		put(rec.conv)
-		put(rec.s)
+		put(rec.Conv)
+		put(rec.S)
 	}
 	return data
 }
@@ -239,7 +203,7 @@ func (s *State) Restore(data []byte) error {
 	elements := 0
 	for _, rec := range s.rec {
 		if rec != nil {
-			elements += len(rec.conv) + len(rec.s)
+			elements += len(rec.Conv) + len(rec.S)
 		}
 	}
 	if len(data) != elements*4 {
@@ -256,8 +220,23 @@ func (s *State) Restore(data []byte) error {
 		if rec == nil {
 			continue
 		}
-		get(rec.conv)
-		get(rec.s)
+		get(rec.Conv)
+		get(rec.S)
 	}
 	return nil
+}
+
+func (c *Config) cpuGDN() cpu.GDNConfig {
+	return cpu.GDNConfig{
+		SSMGroupCount: c.SSMGroupCount, SSMTimeStepRank: c.SSMTimeStepRank,
+		SSMStateSize: c.SSMStateSize, SSMConvKernel: c.SSMConvKernel,
+		RMSNormEps: c.RMSNormEps, Gate: cpu.GateSiLU,
+	}
+}
+
+func (c *Config) cpuMoE() cpu.MoEConfig {
+	return cpu.MoEConfig{
+		HiddenSize: c.HiddenSize, ExpertCount: c.ExpertCount, ExpertUsedCount: c.ExpertUsedCount,
+		ExpertFFNSize: c.ExpertFFNSize, SharedFFNSize: c.SharedFFNSize,
+	}
 }

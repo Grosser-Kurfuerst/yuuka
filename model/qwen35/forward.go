@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math"
 
+	"github.com/yuuka-ai/yuuka/backend/cpu"
 	"github.com/yuuka-ai/yuuka/tensor"
 )
 
@@ -144,7 +145,7 @@ func (m *Model) forwardOne(token int32, st *State, wantLogits bool, trace func(i
 		}
 	}
 
-	rmsNorm(st.scratch.norm, st.scratch.x, m.OutputNorm, m.Config.RMSNormEps)
+	cpu.RMSNorm(st.scratch.norm, st.scratch.x, m.OutputNorm, m.Config.RMSNormEps)
 	if wantLogits {
 		if err := m.Output.MatVec(st.scratch.logits, st.scratch.norm); err != nil {
 			return fmt.Errorf("lm head: %w", err)
@@ -158,7 +159,7 @@ func (m *Model) forwardFullAttention(index int, layer *Layer, st *State) error {
 	cfg := m.Config
 	s := &st.scratch
 	attn := layer.Full
-	rmsNorm(s.norm, s.x, layer.AttnNorm, cfg.RMSNormEps)
+	cpu.RMSNorm(s.norm, s.x, layer.AttnNorm, cfg.RMSNormEps)
 	if err := attn.Q.MatVec(s.q, s.norm); err != nil {
 		return fmt.Errorf("attn_q: %w", err)
 	}
@@ -172,14 +173,14 @@ func (m *Model) forwardFullAttention(index int, layer *Layer, st *State) error {
 	headDim := cfg.HeadDim
 	for h := 0; h < cfg.HeadCount; h++ {
 		q := s.q[h*2*headDim : h*2*headDim+headDim]
-		rmsNormInPlace(q, attn.QNorm, cfg.RMSNormEps)
+		cpu.RMSNormInPlace(q, attn.QNorm, cfg.RMSNormEps)
 	}
 	for h := 0; h < cfg.KVHeadCount; h++ {
 		k := s.k[h*headDim : (h+1)*headDim]
-		rmsNormInPlace(k, attn.KNorm, cfg.RMSNormEps)
+		cpu.RMSNormInPlace(k, attn.KNorm, cfg.RMSNormEps)
 	}
-	applyRoPE(s.q, cfg.HeadCount, 2*headDim, headDim, cfg.RoPEDim, st.Pos, cfg.RoPEFreqBase)
-	applyRoPE(s.k, cfg.KVHeadCount, headDim, headDim, cfg.RoPEDim, st.Pos, cfg.RoPEFreqBase)
+	cpu.ApplyRoPE(s.q, cfg.HeadCount, 2*headDim, headDim, cfg.RoPEDim, st.Pos, cfg.RoPEFreqBase)
+	cpu.ApplyRoPE(s.k, cfg.KVHeadCount, headDim, headDim, cfg.RoPEDim, st.Pos, cfg.RoPEFreqBase)
 
 	if err := st.pool.WriteRow(index, st.table, st.Pos, s.k, s.v); err != nil {
 		return err
@@ -197,9 +198,9 @@ func (m *Model) forwardFullAttention(index int, layer *Layer, st *State) error {
 				return err
 			}
 			base := kvh * headDim
-			scores[p] = dot(q, s.kvRow[base:base+headDim]) * scale
+			scores[p] = cpu.Dot(q, s.kvRow[base:base+headDim]) * scale
 		}
-		softmaxInPlace(scores)
+		cpu.SoftmaxInPlace(scores)
 		out := s.attn[h*headDim : (h+1)*headDim]
 		clear(out)
 		for p := 0; p < length; p++ {
@@ -215,13 +216,13 @@ func (m *Model) forwardFullAttention(index int, layer *Layer, st *State) error {
 		}
 		gate := s.q[h*2*headDim+headDim : h*2*headDim+2*headDim]
 		for d := range out {
-			out[d] *= sigmoid(gate[d])
+			out[d] *= cpu.Sigmoid(gate[d])
 		}
 	}
 	if err := attn.O.MatVec(s.tmp, s.attn); err != nil {
 		return fmt.Errorf("attn_output: %w", err)
 	}
-	addInPlace(s.x, s.tmp)
+	cpu.AddInPlace(s.x, s.tmp)
 	return m.forwardFFN(layer, st)
 }
 
@@ -229,66 +230,11 @@ func (m *Model) forwardRecurrent(index int, layer *Layer, st *State) error {
 	cfg := m.Config
 	s := &st.scratch
 	rec := layer.Rec
-	rmsNorm(s.norm, s.x, layer.AttnNorm, cfg.RMSNormEps)
-	if err := rec.QKV.MatVec(s.qkv, s.norm); err != nil {
-		return fmt.Errorf("attn_qkv: %w", err)
+	cpu.RMSNorm(s.norm, s.x, layer.AttnNorm, cfg.RMSNormEps)
+	if err := cpu.GDNStep(s.tmp, s.norm, cpu.GDNWeights(*rec), st.rec[index], &s.recurrent, cfg.cpuGDN()); err != nil {
+		return err
 	}
-	if err := rec.Gate.MatVec(s.z, s.norm); err != nil {
-		return fmt.Errorf("attn_gate: %w", err)
-	}
-	if err := rec.Beta.MatVec(s.beta, s.norm); err != nil {
-		return fmt.Errorf("ssm_beta: %w", err)
-	}
-	if err := rec.Alpha.MatVec(s.alpha, s.norm); err != nil {
-		return fmt.Errorf("ssm_alpha: %w", err)
-	}
-	for h := 0; h < cfg.SSMTimeStepRank; h++ {
-		s.beta[h] = sigmoid(s.beta[h])
-		s.alpha[h] = softplus(s.alpha[h]+rec.DT[h]) * rec.A[h]
-	}
-
-	state := st.rec[index]
-	convDim := len(s.qkv)
-	kernel := cfg.SSMConvKernel
-	for c := 0; c < convDim; c++ {
-		var sum float32
-		base := c * kernel
-		stateBase := c * (kernel - 1)
-		for t := 0; t < kernel-1; t++ {
-			sum += rec.Conv[base+t] * state.conv[stateBase+t]
-		}
-		sum += rec.Conv[base+kernel-1] * s.qkv[c]
-		s.conv[c] = silu(sum)
-		for t := 0; t < kernel-2; t++ {
-			state.conv[stateBase+t] = state.conv[stateBase+t+1]
-		}
-		if kernel > 1 {
-			state.conv[stateBase+kernel-2] = s.qkv[c]
-		}
-	}
-
-	keyDim := cfg.SSMGroupCount * cfg.SSMStateSize
-	qConv := s.conv[:keyDim]
-	kConv := s.conv[keyDim : 2*keyDim]
-	stateSize := cfg.SSMStateSize
-	qScale := float32(1.0 / math.Sqrt(float64(stateSize)))
-	for h := 0; h < cfg.SSMGroupCount; h++ {
-		base := h * stateSize
-		l2NormHead(qConv[base:base+stateSize], cfg.RMSNormEps, qScale)
-		l2NormHead(kConv[base:base+stateSize], cfg.RMSNormEps, 1)
-	}
-
-	// The CPU reference keeps the per-token recurrence: it is the oracle the
-	// device kernels are compared against, and its summation order is fixed.
-	// The chunkwise form that the prefill device path uses is validated against
-	// this one in recurrent_test.go.
-	gdnPerTokenScan(state.s, s.sk, s.d, s.conv, s.alpha, s.beta, s.gdn, 1,
-		cfg.SSMGroupCount, cfg.SSMTimeStepRank, stateSize, convDim)
-	gdnNormGate(s.gdn, s.z, rec.Norm, 1, cfg.SSMTimeStepRank, stateSize, cfg.RMSNormEps)
-	if err := rec.Out.MatVec(s.tmp, s.gdn); err != nil {
-		return fmt.Errorf("ssm_out: %w", err)
-	}
-	addInPlace(s.x, s.tmp)
+	cpu.AddInPlace(s.x, s.tmp)
 	return m.forwardFFN(layer, st)
 }
 
@@ -297,7 +243,7 @@ func (m *Model) forwardFFN(layer *Layer, st *State) error {
 		return m.forwardMoEFFN(layer, st)
 	}
 	s := &st.scratch
-	rmsNorm(s.norm, s.x, layer.PostNorm, m.Config.RMSNormEps)
+	cpu.RMSNorm(s.norm, s.x, layer.PostNorm, m.Config.RMSNormEps)
 	if err := layer.FFN.Gate.MatVec(s.ffnGate, s.norm); err != nil {
 		return fmt.Errorf("ffn_gate: %w", err)
 	}
@@ -305,12 +251,12 @@ func (m *Model) forwardFFN(layer *Layer, st *State) error {
 		return fmt.Errorf("ffn_up: %w", err)
 	}
 	for i := range s.ffnGate {
-		s.ffnGate[i] = silu(s.ffnGate[i]) * s.ffnUp[i]
+		s.ffnGate[i] = cpu.SiLU(s.ffnGate[i]) * s.ffnUp[i]
 	}
 	if err := layer.FFN.Down.MatVec(s.tmp, s.ffnGate); err != nil {
 		return fmt.Errorf("ffn_down: %w", err)
 	}
-	addInPlace(s.x, s.tmp)
+	cpu.AddInPlace(s.x, s.tmp)
 	return nil
 }
 
@@ -324,242 +270,10 @@ func (m *Model) forwardMoEFFN(layer *Layer, st *State) error {
 	if moe == nil {
 		return fmt.Errorf("qwen35: MoE layer has no expert tensors")
 	}
-	rmsNorm(s.norm, s.x, layer.PostNorm, cfg.RMSNormEps)
-	if err := moe.Router.MatVec(s.router, s.norm); err != nil {
-		return fmt.Errorf("ffn_gate_inp: %w", err)
+	cpu.RMSNorm(s.norm, s.x, layer.PostNorm, cfg.RMSNormEps)
+	if err := cpu.MoEStep(s.tmp, s.norm, cpu.MoEWeights(*moe), &s.moe, cfg.cpuMoE()); err != nil {
+		return err
 	}
-	selectExperts(s.router, s.expertIDs, s.expertWeights)
-	clear(s.tmp)
-	for slot, id := range s.expertIDs {
-		if id < 0 || int(id) >= cfg.ExpertCount {
-			return fmt.Errorf("router selected expert %d outside 0..%d", id, cfg.ExpertCount)
-		}
-		gate, err := expertSlice(moe.GateExps, int(id), cfg.ExpertFFNSize)
-		if err != nil {
-			return err
-		}
-		up, err := expertSlice(moe.UpExps, int(id), cfg.ExpertFFNSize)
-		if err != nil {
-			return err
-		}
-		down, err := expertSlice(moe.DownExps, int(id), cfg.HiddenSize)
-		if err != nil {
-			return err
-		}
-		if err := gate.MatVec(s.expertGate[:cfg.ExpertFFNSize], s.norm); err != nil {
-			return fmt.Errorf("expert %d ffn_gate: %w", id, err)
-		}
-		if err := up.MatVec(s.expertUp[:cfg.ExpertFFNSize], s.norm); err != nil {
-			return fmt.Errorf("expert %d ffn_up: %w", id, err)
-		}
-		gateOut := s.expertGate[:cfg.ExpertFFNSize]
-		upOut := s.expertUp[:cfg.ExpertFFNSize]
-		for i := range gateOut {
-			gateOut[i] = silu(gateOut[i]) * upOut[i]
-		}
-		if err := down.MatVec(s.expertOut, gateOut); err != nil {
-			return fmt.Errorf("expert %d ffn_down: %w", id, err)
-		}
-		weight := s.expertWeights[slot]
-		for i := range s.tmp {
-			s.tmp[i] += weight * s.expertOut[i]
-		}
-	}
-
-	if err := moe.SharedGateMat.MatVec(s.expertGate[:cfg.SharedFFNSize], s.norm); err != nil {
-		return fmt.Errorf("shared expert ffn_gate: %w", err)
-	}
-	if err := moe.SharedUp.MatVec(s.expertUp[:cfg.SharedFFNSize], s.norm); err != nil {
-		return fmt.Errorf("shared expert ffn_up: %w", err)
-	}
-	sharedGateOut := s.expertGate[:cfg.SharedFFNSize]
-	sharedUpOut := s.expertUp[:cfg.SharedFFNSize]
-	for i := range sharedGateOut {
-		sharedGateOut[i] = silu(sharedGateOut[i]) * sharedUpOut[i]
-	}
-	if err := moe.SharedDown.MatVec(s.expertOut, sharedGateOut); err != nil {
-		return fmt.Errorf("shared expert ffn_down: %w", err)
-	}
-	sharedGate := sigmoid(dot(moe.SharedGate, s.norm))
-	for i := range s.tmp {
-		s.tmp[i] += sharedGate * s.expertOut[i]
-	}
-	addInPlace(s.x, s.tmp)
+	cpu.AddInPlace(s.x, s.tmp)
 	return nil
-}
-
-// selectExperts chooses the top-k router logits and normalizes their softmax
-// weights. ids and weights must have length k and k must not exceed len(logits).
-func selectExperts(logits []float32, ids []int32, weights []float32) {
-	k := len(ids)
-	for slot := range k {
-		best := -1
-		for expert := range logits {
-			used := false
-			for prior := range slot {
-				if ids[prior] == int32(expert) {
-					used = true
-					break
-				}
-			}
-			if used {
-				continue
-			}
-			if best < 0 || logits[expert] > logits[best] {
-				best = expert
-			}
-		}
-		if best < 0 {
-			ids[slot] = 0
-			weights[slot] = 0
-			continue
-		}
-		ids[slot] = int32(best)
-	}
-	if k == 0 {
-		return
-	}
-	maxLogit := logits[ids[0]]
-	for _, id := range ids[1:] {
-		if logits[id] > maxLogit {
-			maxLogit = logits[id]
-		}
-	}
-	var total float32
-	for slot, id := range ids {
-		weight := float32(math.Exp(float64(logits[id] - maxLogit)))
-		weights[slot] = weight
-		total += weight
-	}
-	if total > 0 {
-		for slot := range weights {
-			weights[slot] /= total
-		}
-	}
-}
-
-// expertSlice exposes one expert's rows of a packed rank-3 expert matrix.
-func expertSlice(matrix tensor.Matrix, expert, rows int) (tensor.Matrix, error) {
-	rowBytes, err := matrix.DType.RowBytes(matrix.Cols)
-	if err != nil {
-		return tensor.Matrix{}, err
-	}
-	start := int64(expert) * int64(rows) * int64(rowBytes)
-	end := start + int64(rows)*int64(rowBytes)
-	if start < 0 || end > int64(len(matrix.Data)) {
-		return tensor.Matrix{}, fmt.Errorf("expert %d rows are outside the packed matrix", expert)
-	}
-	return tensor.Matrix{
-		Data:  matrix.Data[start:end],
-		Rows:  int64(rows),
-		Cols:  matrix.Cols,
-		DType: matrix.DType,
-	}, nil
-}
-
-func rmsNorm(dst, src, weight []float32, eps float32) {
-	var sum float64
-	for _, v := range src {
-		sum += float64(v) * float64(v)
-	}
-	mean := float32(sum / float64(len(src)))
-	scale := float32(1.0 / math.Sqrt(float64(mean+eps)))
-	for i := range dst {
-		dst[i] = src[i] * scale * weight[i]
-	}
-}
-
-func rmsNormInPlace(x, weight []float32, eps float32) {
-	var sum float64
-	for _, v := range x {
-		sum += float64(v) * float64(v)
-	}
-	mean := float32(sum / float64(len(x)))
-	scale := float32(1.0 / math.Sqrt(float64(mean+eps)))
-	for i := range x {
-		x[i] *= scale * weight[i]
-	}
-}
-
-func l2NormHead(x []float32, eps float32, extra float32) {
-	var sum float64
-	for _, v := range x {
-		sum += float64(v) * float64(v)
-	}
-	scale := float32(1.0/math.Sqrt(sum+float64(eps))) * extra
-	for i := range x {
-		x[i] *= scale
-	}
-}
-
-func applyRoPE(vec []float32, heads, stride, headDim, rotDim int, pos int, base float64) {
-	half := rotDim / 2
-	if half == 0 {
-		return
-	}
-	// The Qwen3.5 MRoPE sections collapse to standard RoPE when all position
-	// components are equal, which is the text-only path.
-	for i := 0; i < half; i++ {
-		theta := float64(pos) * math.Pow(base, -2*float64(i)/float64(rotDim))
-		c := float32(math.Cos(theta))
-		s := float32(math.Sin(theta))
-		for h := 0; h < heads; h++ {
-			off := h*stride + i
-			x0 := vec[off]
-			x1 := vec[off+half]
-			vec[off] = x0*c - x1*s
-			vec[off+half] = x0*s + x1*c
-		}
-	}
-}
-
-func softmaxInPlace(x []float32) {
-	if len(x) == 0 {
-		return
-	}
-	max := x[0]
-	for _, v := range x[1:] {
-		if v > max {
-			max = v
-		}
-	}
-	var sum float32
-	for i, v := range x {
-		e := float32(math.Exp(float64(v - max)))
-		x[i] = e
-		sum += e
-	}
-	inv := 1.0 / sum
-	for i := range x {
-		x[i] *= inv
-	}
-}
-
-func dot(a, b []float32) float32 {
-	var sum float32
-	for i := range a {
-		sum += a[i] * b[i]
-	}
-	return sum
-}
-
-func addInPlace(dst, src []float32) {
-	for i := range dst {
-		dst[i] += src[i]
-	}
-}
-
-func sigmoid(x float32) float32 {
-	return 1.0 / (1.0 + float32(math.Exp(float64(-x))))
-}
-
-func silu(x float32) float32 {
-	return x * sigmoid(x)
-}
-
-func softplus(x float32) float32 {
-	if x > 20 {
-		return x
-	}
-	return float32(math.Log1p(math.Exp(float64(x))))
 }
