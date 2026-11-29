@@ -177,6 +177,39 @@ void launch_rmsnorm_heads_f32(float * dst, const float * src, const float * weig
 void launch_l2norm_heads_f32(float * dst, const float * src, int heads, int64_t n,
                              int64_t stride, float eps, float extra_scale,
                              hipStream_t stream);
+void launch_ple_dequant(float * dst, const void * src, uint64_t cols, uint64_t rows,
+                         uint64_t row_bytes, uint32_t dtype, hipStream_t stream);
+void launch_ple_gate_mul(float * dst, const float * keys, const float * queries,
+                          const float * values, uint64_t hidden, uint64_t streams,
+                          uint64_t rows, hipStream_t stream);
+hipError_t launch_ple_conv_add(float * residual, const float * gated, const float * input,
+                               float * history, const void * weights, uint64_t width,
+                               uint64_t rows, uint64_t kernel, uint64_t dilation,
+                               uint32_t dtype, hipStream_t stream);
+
+struct QSAWindow {
+    int rows;
+    int ratio;
+    int block_size;
+    int capacity;
+    uint32_t dtype;
+    uint32_t position;
+    uint32_t displacement;
+    const int32_t * dynamic;
+};
+
+hipError_t launch_qsa_indexer_write(const float * raw, const float * weight, float * tail,
+                                     void * pool, const int32_t * table, int dim, int rot,
+                                     float eps, float rope_base, QSAWindow window,
+                                     hipStream_t stream);
+hipError_t launch_qsa_select(const float * queries, const void * pool, const int32_t * table,
+                              int32_t * selected, float * scratch, int heads, int dim,
+                              int budget, int strip_rows, QSAWindow window, hipStream_t stream);
+hipError_t launch_qsa_attention(const float * q, const void * keys, const void * values,
+                                 float * out, const int32_t * table, const int32_t * selected,
+                                 float * scratch, int heads, int kv_heads, int dim, int budget,
+                                 float scale, QSAWindow window, hipStream_t stream);
+
 void launch_hc_replicate(float * dst, const float * src, uint64_t hidden,
                           uint64_t streams, uint64_t rows, hipStream_t stream);
 void launch_hc_norm(float * dst, const float * src, const float * weight,

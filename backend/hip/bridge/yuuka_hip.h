@@ -14,6 +14,8 @@ extern "C" {
 #define YUUKA_GATE_SILU 0u
 #define YUUKA_GATE_SIGMOID 1u
 
+#define YUUKA_QSA_DECODE_SPLITS 8u
+
 #if defined(_WIN32)
 #define YUUKA_API __declspec(dllexport)
 #elif defined(__GNUC__)
@@ -162,7 +164,13 @@ typedef enum yuuka_op_code {
     YUUKA_OP_HC_NORM = 54,
     YUUKA_OP_HC_SCALE_SILU = 55,
     YUUKA_OP_HC_READ_MIX = 56,
-    YUUKA_OP_HC_WRITE_COMBINE = 57
+    YUUKA_OP_HC_WRITE_COMBINE = 57,
+    YUUKA_OP_PLE_DEQUANT = 58,
+    YUUKA_OP_PLE_GATE_MUL = 59,
+    YUUKA_OP_PLE_CONV_ADD = 60,
+    YUUKA_OP_QSA_INDEXER_WRITE = 61,
+    YUUKA_OP_QSA_SELECT = 62,
+    YUUKA_OP_QSA_ATTENTION = 63
 } yuuka_op_code;
 
 #define YUUKA_OP_FLAG_TAIL 0x1u
@@ -568,6 +576,42 @@ YUUKA_API yuuka_status yuuka_gemv_batch(yuuka_stream * stream, yuuka_buffer * ou
  *                 float2[rows*used,ffn/32], buf2 down_exps, buf3 counts,
  *                 buf4 assign_rows, buf5 assign_slots, buf6 out [rows*used,hidden];
  *                 n={ffn,hidden,rows,experts,used,tile_j}; u[0]=dtype
+ *
+ * Per-layer embedding operations support graph replay at any row count:
+ *   PLE_DEQUANT: buf0 packed [rows,cols], buf1 F32 [rows,cols].
+ *                n={cols,rows}; u[0]=IQ4_NL/BF16/F16/F32.
+ *   PLE_GATE_MUL: buf0 normalized keys, buf1 normalized queries, buf2
+ *                 values [rows,hidden], buf3 output. Keys, queries, and
+ *                 output are F32 [rows,streams,hidden]. n={hidden,streams,rows}.
+ *   PLE_CONV_ADD: buf0 residual, buf1 gated, buf2 conv input (F32 [rows,width]),
+ *                 buf3 history F32 [(kernel-1)*dilation,width] (oldest first),
+ *                 buf4 weights [width,kernel]. n={width,rows,kernel,dilation};
+ *                 u[0]=F32/F16. Updates residual and history in place.
+ *
+ * QSA shares the block table between the compressed indexer and main KV.
+ * QSA graph capture requires one row and reads the position from dynamic[1].
+ * All forms use position + displacement. The caller supplies an in-range
+ * position during replay, a valid device block table and, for standalone
+ * attention, ascending in-range selected block IDs. Offsets match element
+ * alignment (4 for float/int32, 2 for half and packed weights). Writable ranges
+ * are disjoint from other operands of the same operation.
+ *   QSA_INDEXER_WRITE: buf0 raw K [rows,idx_dim], buf1 K norm [idx_dim],
+ *                      buf2 raw tail [ratio-1,idx_dim], buf3 indexer pool,
+ *                      buf4 block table. n={idx_dim,rot_dim,ratio,rows,displacement};
+ *                      u={block_size,capacity,pool_dtype,0}; f={eps,rope_base}.
+ *                      Writes completed blocks of mean->RMSNorm->block-start RoPE.
+ *   QSA_SELECT: buf0 indexer Q [rows,idx_heads,idx_dim], buf1 indexer pool,
+ *               buf2 block table, buf3 int32 selected [rows,budget],
+ *               buf4 F32 scores [strip_rows,capacity/ratio].
+ *               n={idx_heads,idx_dim,ratio,budget,rows,displacement};
+ *               u={block_size,capacity,pool_dtype,strip_rows}.
+ *               Only the first min((position+1)/ratio,budget) IDs are written.
+ *   QSA_ATTENTION: buf0 gated Q [rows,heads,2*head_dim], buf1 K pool, buf2 V pool,
+ *                  buf3 output [rows,heads,head_dim], buf4 block table, buf5 selected
+ *                  blocks. Optional buf6 F32 [8,heads,head_dim+2] for split decode.
+ *                  n={kv_heads,heads,head_dim,ratio,budget,rows};
+ *                  u={block_size,capacity,pool_dtype,displacement}; f[0]=scale.
+ * Indexer pools support F32 and F16; main KV also supports Q8_0.
  *
  * Graph capture executes a plan with device-resident dynamic parameters.
  * Position-dependent ops must have a dynamic-parameter kernel; plans containing

@@ -339,7 +339,7 @@ Every new dtype and kernel must be pinned against an independent host reference 
    - `PLE_GATE_MUL` (`streams = 4, hidden = 2560`, `rows = 1, 17`), explicitly testing positive dot, negative dot, tiny `|dot| < 1e-6`, and exact `dot == 0.0f` (`gate == 0.5f`). Tolerance: `<= 1e-6`.
    - `PLE_CONV_ADD` (`width = 10240, kernel = 4, dilation = 3`, both `F16` and `F32` weights): verify chunked execution (`2 + 5 + 1 + 11` tokens) matches token-by-token (`19` single steps) on BOTH final `residual` AND `conv_state` (`[9, 10240]`) within `<= 1e-5`, plus HIP Graph replay for `rows = 1`.
 6. **QSA tests (`tests/hip/qsa_test.cpp`):**
-   - `QSA_INDEXER_WRITE`: verify `mean -> k_norm -> block-start RoPE(64)` ordering across chunk splits (`1 + 2 + 1 + 3 + 5` tokens crossing 4-token blocks and `block_size = 16` page boundaries) and dynamic-position HIP Graph replay (`rows = 1`).
+   - `QSA_INDEXER_WRITE`: verify `mean -> k_norm -> block-start RoPE(64)` ordering across chunk splits (`1 + 2 + 1 + 3 + 5 + 4 + 7` tokens crossing 4-token blocks and `block_size = 16` page boundaries) and dynamic-position HIP Graph replay (`rows = 1`).
    - `QSA_SELECT` + `QSA_ATTENTION` **exact `2052`-token eviction boundary**: run a `2053`-token sequence (`ratio = 4, budget = 512, block_size = 16, heads = 24, kv_heads = 2, head_dim = 256, idx_heads = 4, idx_dim = 128`) and assert at visible lengths **`2047, 2048, 2049, 2051, 2052, 2053`** that:
      - selected block IDs match host reference exactly (evicting the lowest-scoring block at `2052`),
      - tie-breaking selects the lowest block IDs when all scores are equal (including all-zero scores),

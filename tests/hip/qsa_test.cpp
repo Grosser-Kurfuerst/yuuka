@@ -1,0 +1,527 @@
+#include "operator_fixture.h"
+
+#include <algorithm>
+#include <cstdint>
+#include <limits>
+#include <numeric>
+
+namespace {
+
+using yuuka_test::check;
+using yuuka_test::compare;
+using yuuka_test::Fixture;
+
+constexpr int ratio = 4, block_size = 16, budget = 512;
+constexpr int idx_dim = 128, idx_heads = 4;
+constexpr float rope_base = 1e7f, eps = 1e-6f;
+constexpr int last_visible = 2053, capacity = 2064;
+
+// The packed input fixtures use exact binary16 values. The indexer writes
+// arbitrary normalized values, so its readback handles subnormals too.
+uint16_t pack_half(float value) {
+    if (value == 0.0f) return 0;
+    int exponent;
+    const float fraction = std::frexp(std::fabs(value), &exponent);
+    const int sign = value < 0.0f ? 0x8000 : 0;
+    if (exponent <= -14) return uint16_t(sign | int(std::ldexp(std::fabs(value), 24)));
+    return uint16_t(sign | ((exponent + 14) << 10) | int((fraction * 2 - 1) * 1024));
+}
+
+float unpack_half(uint16_t bits) {
+    const int exponent = (bits >> 10) & 31;
+    const int mantissa = bits & 1023;
+    const float value = exponent == 0 ? std::ldexp(float(mantissa), -24)
+                                     : std::ldexp(float(1024 + mantissa), exponent - 25);
+    return (bits & 0x8000) != 0 ? -value : value;
+}
+
+std::vector<int32_t> reversed_table(int length) {
+    std::vector<int32_t> table(length / block_size);
+    for (size_t i = 0; i < table.size(); ++i) table[i] = int32_t(table.size() - 1 - i);
+    return table;
+}
+
+int physical(const std::vector<int32_t> & table, int row, int page_width) {
+    return table[row / page_width] * page_width + row % page_width;
+}
+
+void indexer_write(Fixture & f, uint32_t dtype) {
+    constexpr int tokens = 23, limit = 32, rot = 64, displacement = 1;
+    const auto table = reversed_table(limit);
+    auto * table_dev = f.upload(table);
+    const auto pool = [&](int width, int rows) {
+        return dtype == YUUKA_DTYPE_F32 ? f.upload(std::vector<float>(rows * width))
+                                      : f.upload(std::vector<uint16_t>(rows * width));
+    };
+    const auto read_pool = [&](yuuka_buffer * src) {
+        if (dtype == YUUKA_DTYPE_F32) return f.download<float>(src, limit / ratio * idx_dim);
+        const auto packed = f.download<uint16_t>(src, limit / ratio * idx_dim);
+        std::vector<float> values(packed.size());
+        std::transform(packed.begin(), packed.end(), values.begin(), unpack_half);
+        return values;
+    };
+    std::vector<float> raw(tokens * idx_dim), norm(idx_dim);
+    for (size_t i = 0; i < raw.size(); ++i) {
+        raw[i] = float(int((i * 13 + i / idx_dim * 17) % 107) - 53) / 128;
+    }
+    for (int d = 0; d < idx_dim; ++d) norm[d] = 0.7f + (d % 23) * 0.015f;
+    std::vector<float> expected(limit / ratio * idx_dim);
+    for (int block = 0; block < tokens / ratio; ++block) {
+        std::vector<double> mean(idx_dim);
+        double ss = 0;
+        for (int d = 0; d < idx_dim; ++d) {
+            for (int t = 0; t < ratio; ++t) mean[d] += raw[(block * ratio + t) * idx_dim + d];
+            mean[d] /= ratio;
+            ss += mean[d] * mean[d];
+        }
+        const double inv = 1.0 / std::sqrt(ss / idx_dim + eps);
+        for (int d = 0; d < idx_dim; ++d) mean[d] *= inv * norm[d];
+        for (int d = 0; d < rot / 2; ++d) {
+            const double theta = (block * ratio) * std::pow(rope_base, -2.0 * d / rot);
+            const double first = mean[d], second = mean[d + rot / 2];
+            mean[d] = first * std::cos(theta) - second * std::sin(theta);
+            mean[d + rot / 2] = first * std::sin(theta) + second * std::cos(theta);
+        }
+        const int row = physical(table, block, block_size / ratio);
+        for (int d = 0; d < idx_dim; ++d) expected[row * idx_dim + d] = float(mean[d]);
+    }
+    auto * raw_dev = f.upload(raw);
+    auto * norm_dev = f.upload(norm);
+    auto * tail_dev = f.upload(std::vector<float>((ratio - 1) * idx_dim));
+    auto * pool_dev = pool(idx_dim, limit / ratio);
+    const auto op_for = [&](int count, int offset, int position_offset) {
+        yuuka_op op{};
+        op.code = YUUKA_OP_QSA_INDEXER_WRITE;
+        op.buf[0] = raw_dev;
+        op.buf[1] = norm_dev;
+        op.buf[2] = tail_dev;
+        op.buf[3] = pool_dev;
+        op.buf[4] = table_dev;
+        op.off[0] = uint64_t(offset) * idx_dim * sizeof(float);
+        op.n[0] = idx_dim;
+        op.n[1] = rot;
+        op.n[2] = ratio;
+        op.n[3] = count;
+        op.n[4] = position_offset;
+        op.u[0] = block_size;
+        op.u[1] = limit;
+        op.u[2] = dtype;
+        op.f[0] = eps;
+        op.f[1] = rope_base;
+        return op;
+    };
+    int p = 0;
+    for (int chunk : {1, 2, 1, 3, 5, 4, 7}) {
+        auto * plan = f.plan();
+        const int offset = p == 0 ? 0 : displacement;
+        const auto op = op_for(chunk, p, offset);
+        check(yuuka_plan_add(plan, &op), "add indexer writing chunk");
+        f.execute(plan, uint32_t(p - offset));
+        p += chunk;
+    }
+    const auto chunked = read_pool(pool_dev);
+    const float tolerance = dtype == YUUKA_DTYPE_F32 ? 2e-5f : 2e-3f;
+    compare("indexer chunked mean, norm, and RoPE", chunked, expected, tolerance);
+    const std::vector<float> want_tail(raw.end() - (tokens % ratio) * idx_dim, raw.end());
+    compare("indexer chunked tail", f.download<float>(tail_dev, want_tail.size()), want_tail, 0.0f);
+
+    auto * decode_input = f.alloc(idx_dim * sizeof(float));
+    auto * decode_tail = f.upload(std::vector<float>((ratio - 1) * idx_dim));
+    auto * decode_pool = pool(idx_dim, limit / ratio);
+    auto * dynamic = f.alloc(8);
+    yuuka_op op = op_for(1, 0, 0);
+    op.buf[0] = decode_input;
+    op.buf[2] = decode_tail;
+    op.buf[3] = decode_pool;
+    auto * direct = f.plan();
+    check(yuuka_plan_add(direct, &op), "add first decode indexer");
+    check(yuuka_memcpy_h2d(decode_input, raw.data(), idx_dim * sizeof(float)), "stage first indexer input");
+    f.execute(direct, 0);
+    op.n[4] = displacement;
+    auto * graph_plan = f.plan();
+    check(yuuka_plan_add(graph_plan, &op), "add indexer graph op");
+    auto * graph = f.capture(graph_plan, dynamic);
+    for (int t = 1; t < tokens; ++t) {
+        check(yuuka_memcpy_h2d(decode_input, raw.data() + t * idx_dim, idx_dim * sizeof(float)),
+              "stage indexer input");
+        check(yuuka_dynamic_set(f.stream, dynamic, 0, uint32_t(t - displacement)), "set indexer position");
+        f.replay(graph);
+    }
+    compare("indexer graph", read_pool(decode_pool), expected, tolerance);
+    compare("indexer graph and chunks", read_pool(decode_pool), chunked, tolerance);
+    compare("indexer graph tail", f.download<float>(decode_tail, want_tail.size()), want_tail, 0.0f);
+
+    auto * invalid = f.plan();
+    op = op_for(2, 0, 0);
+    check(yuuka_plan_add(invalid, &op), "add two-row indexer");
+    yuuka_graph * rejected = nullptr;
+    if (yuuka_graph_create(invalid, f.stream, dynamic, 1, &rejected) != YUUKA_ERR_UNSUPPORTED) {
+        yuuka_graph_destroy(rejected);
+        throw std::runtime_error("multi-row indexer graph accepted");
+    }
+    if (yuuka_plan_execute(invalid, f.stream, 0, limit - 1, 1, f.event) != YUUKA_ERR_INVALID_ARGUMENT) {
+        throw std::runtime_error("indexer accepted position outside the capacity");
+    }
+    std::printf("indexer dtype=%u: chunk and graph across pages pass\n", dtype);
+}
+
+struct AttentionFixture {
+    const int heads;
+    const int kv_heads;
+    const int dim;
+    const uint32_t dtype;
+    const std::vector<int32_t> table = reversed_table(capacity);
+    std::vector<float> keys;
+    std::vector<float> values;
+    std::vector<float> index_keys;
+    yuuka_buffer * k_pool = nullptr;
+    yuuka_buffer * v_pool = nullptr;
+    yuuka_buffer * index_pool = nullptr;
+    yuuka_buffer * pages = nullptr;
+
+    AttentionFixture(Fixture & f, int heads, int kv_heads, int dim, uint32_t dtype)
+        : heads(heads), kv_heads(kv_heads), dim(dim), dtype(dtype),
+          keys(capacity * kv_heads * dim), values(keys.size()), index_keys(capacity / ratio * idx_dim) {
+        const int width = kv_heads * dim;
+        for (int p = 0; p < capacity; ++p) {
+            for (int d = 0; d < width; ++d) {
+                keys[p * width + d] = float((p * 53 + 17 * d + p * (d % 13)) % 127 - 63) / 64;
+                values[p * width + d] = float((p * 31 + 47 * d + p * (d % 7)) % 199 - 99) / 128;
+            }
+        }
+        for (int b = 0; b < capacity / ratio; ++b) {
+            index_keys[b * idx_dim] = float(b + 1) / 1024;
+            index_keys[b * idx_dim + 1] = 0.25f;
+            index_keys[b * idx_dim + 11] = float(b + 3) / 1024;
+            index_keys[b * idx_dim + 2] = b == 0 ? 1.0f : b == budget ? 0.0f : 0.125f;
+            index_keys[b * idx_dim + 3] = b == 0 ? -1.0f : b == budget ? 0.0f : 0.125f;
+            index_keys[b * idx_dim + 4] = b == 0 || b == budget ? 0x1p-24f : 0.125f;
+        }
+        pages = f.upload(table);
+        k_pool = upload_paged(f, keys, width, block_size, dtype, 1.0f / 64);
+        v_pool = upload_paged(f, values, width, block_size, dtype, 1.0f / 128);
+        index_pool = upload_paged(f, index_keys, idx_dim, block_size / ratio, index_dtype(), 0);
+    }
+
+    uint32_t index_dtype() const {
+        return dtype == YUUKA_DTYPE_F16 ? YUUKA_DTYPE_F16 : YUUKA_DTYPE_F32;
+    }
+
+    yuuka_buffer * upload_paged(Fixture & f, const std::vector<float> & data,
+                                int width, int page_width, uint32_t format, float scale) {
+        const int rows = int(data.size() / width);
+        std::vector<float> paged(data.size());
+        for (int r = 0; r < rows; ++r) {
+            std::copy_n(data.data() + r * width, width,
+                        paged.data() + physical(table, r, page_width) * width);
+        }
+        if (format == YUUKA_DTYPE_F32) return f.upload(paged);
+        if (format == YUUKA_DTYPE_F16) {
+            std::vector<uint16_t> halves(paged.size());
+            std::transform(paged.begin(), paged.end(), halves.begin(), pack_half);
+            return f.upload(halves);
+        }
+        const uint16_t half = pack_half(scale);
+        std::vector<uint8_t> packed(size_t(rows) * width / 32 * 34);
+        for (size_t i = 0; i < paged.size(); i += 32) {
+            uint8_t * block = packed.data() + i / 32 * 34;
+            block[0] = uint8_t(half);
+            block[1] = uint8_t(half >> 8);
+            for (int j = 0; j < 32; ++j) block[2 + j] = uint8_t(int8_t(paged[i + j] / scale));
+        }
+        return f.upload(packed);
+    }
+
+    std::vector<float> index_query(int mode) const {
+        std::vector<float> q(idx_heads * idx_dim, 0.0f);
+        if (mode == 0) {
+            q[0] = 1.0f;
+            q[idx_dim] = -2.0f; // Its dot is rectified, so it cannot reverse the ranking.
+            q[2 * idx_dim + 11] = 0.5f;
+        } else if (mode == 1) {
+            q[1] = 1.5f;
+            q[idx_dim + 1] = 0.5f;
+        } else if (mode == 3) {
+            q[2] = q[3] = q[4] = 1.0f;
+        }
+        return q;
+    }
+
+    std::vector<float> query(int visible) const {
+        std::vector<float> q(heads * 2 * dim, 0.0f);
+        for (int h = 0; h < heads; ++h) {
+            q[2 * h * dim + (h * 17 + visible) % dim] = 2.5f;
+            q[2 * h * dim + (h * 17 + visible + 73) % dim] = -1.5f;
+            for (int d = 0; d < dim; ++d) {
+                q[(2 * h + 1) * dim + d] = float((h * 11 + d * 7 + visible) % 23 - 11) / 8;
+            }
+        }
+        return q;
+    }
+
+    std::vector<int32_t> select_ref(int visible, const std::vector<float> & q) const {
+        const int blocks = visible / ratio;
+        std::vector<int32_t> ids(blocks);
+        std::iota(ids.begin(), ids.end(), 0);
+        if (blocks <= budget) return ids;
+        std::vector<float> scores(blocks);
+        for (int b = 0; b < blocks; ++b) {
+            for (int h = 0; h < idx_heads; ++h) {
+                float score = 0.0f;
+                for (int d = 0; d < idx_dim; ++d) {
+                    score += q[h * idx_dim + d] * index_keys[b * idx_dim + d];
+                }
+                scores[b] += std::max(0.0f, score);
+            }
+        }
+        std::sort(ids.begin(), ids.end(), [&](int32_t a, int32_t b) {
+            return scores[a] == scores[b] ? a < b : scores[a] > scores[b];
+        });
+        ids.resize(budget);
+        std::sort(ids.begin(), ids.end());
+        return ids;
+    }
+
+    std::vector<float> attention_ref(int visible, const std::vector<float> & q,
+                                     const std::vector<int32_t> & selected) const {
+        std::vector<int> positions;
+        for (int32_t block : selected) {
+            for (int d = 0; d < ratio; ++d) positions.push_back(block * ratio + d);
+        }
+        for (int p = visible - visible % ratio; p < visible; ++p) positions.push_back(p);
+        std::vector<float> out(heads * dim);
+        std::vector<double> scores(positions.size()), accum(dim);
+        const double scale = 1.0 / std::sqrt(double(dim));
+        for (int h = 0; h < heads; ++h) {
+            const float * query = q.data() + h * 2 * dim;
+            const int kv = h / (heads / kv_heads);
+            std::vector<int> nonzero;
+            for (int d = 0; d < dim; ++d) {
+                if (query[d] != 0.0f) nonzero.push_back(d);
+            }
+            for (size_t i = 0; i < positions.size(); ++i) {
+                const float * key = keys.data() + (positions[i] * kv_heads + kv) * dim;
+                double dot = 0;
+                for (int d : nonzero) dot += double(query[d]) * key[d];
+                scores[i] = dot * scale;
+            }
+            const double maximum = *std::max_element(scores.begin(), scores.end());
+            double total = 0;
+            std::fill(accum.begin(), accum.end(), 0.0);
+            for (size_t i = 0; i < positions.size(); ++i) {
+                const double weight = std::exp(scores[i] - maximum);
+                total += weight;
+                const float * value = values.data() + (positions[i] * kv_heads + kv) * dim;
+                for (int j = 0; j < dim; ++j) accum[j] += weight * value[j];
+            }
+            for (int d = 0; d < dim; ++d) {
+                out[h * dim + d] = float(accum[d] / total / (1.0 + std::exp(-double(query[dim + d]))));
+            }
+        }
+        return out;
+    }
+
+    yuuka_op select_op(yuuka_buffer * query, yuuka_buffer * selected,
+                       yuuka_buffer * scores, int rows, int strip, int displacement) const {
+        yuuka_op op{};
+        op.code = YUUKA_OP_QSA_SELECT;
+        op.buf[0] = query;
+        op.buf[1] = index_pool;
+        op.buf[2] = pages;
+        op.buf[3] = selected;
+        op.buf[4] = scores;
+        op.n[0] = idx_heads;
+        op.n[1] = idx_dim;
+        op.n[2] = ratio;
+        op.n[3] = budget;
+        op.n[4] = rows;
+        op.n[5] = displacement;
+        op.u[0] = block_size;
+        op.u[1] = capacity;
+        op.u[2] = index_dtype();
+        op.u[3] = strip;
+        return op;
+    }
+
+    yuuka_op attention_op(yuuka_buffer * query, yuuka_buffer * out, yuuka_buffer * selected,
+                          yuuka_buffer * scratch, int rows, int displacement) const {
+        yuuka_op op{};
+        op.code = YUUKA_OP_QSA_ATTENTION;
+        op.buf[0] = query;
+        op.buf[1] = k_pool;
+        op.buf[2] = v_pool;
+        op.buf[3] = out;
+        op.buf[4] = pages;
+        op.buf[5] = selected;
+        op.buf[6] = scratch;
+        op.n[0] = kv_heads;
+        op.n[1] = heads;
+        op.n[2] = dim;
+        op.n[3] = ratio;
+        op.n[4] = budget;
+        op.n[5] = rows;
+        op.u[0] = block_size;
+        op.u[1] = capacity;
+        op.u[2] = dtype;
+        op.u[3] = displacement;
+        op.f[0] = 1.0f / std::sqrt(float(dim));
+        return op;
+    }
+};
+
+void check_ids(const std::vector<int32_t> & actual, const std::vector<int32_t> & want, int visible) {
+    for (size_t i = 0; i < want.size(); ++i) {
+        if (actual[i] != want[i]) {
+            std::fprintf(stderr, "visible %d ID %zu: got %d, expected %d\n", visible, i, actual[i], want[i]);
+            throw std::runtime_error("QSA selected blocks differ");
+        }
+    }
+}
+
+void decode(Fixture & f, const AttentionFixture & a, const std::vector<int> & boundaries) {
+    constexpr int displacement = 1;
+    auto * idx_q = f.alloc(idx_dim * idx_heads * sizeof(float));
+    auto * query = f.alloc(2 * a.heads * a.dim * sizeof(float));
+    auto * selected = f.alloc(budget * sizeof(int32_t));
+    auto * scores = f.alloc(capacity / ratio * sizeof(float));
+    auto * out = f.alloc(a.heads * a.dim * sizeof(float));
+    auto * scratch = f.alloc(YUUKA_QSA_DECODE_SPLITS * a.heads * (a.dim + 2) * sizeof(float));
+    auto * dynamic = f.alloc(8);
+    auto * direct = f.plan();
+    auto * split = f.plan();
+    const auto select = a.select_op(idx_q, selected, scores, 1, 1, displacement);
+    const auto attend = a.attention_op(query, out, selected, nullptr, 1, displacement);
+    const auto attend_split = a.attention_op(query, out, selected, scratch, 1, displacement);
+    check(yuuka_plan_add(direct, &select), "add decode selection");
+    check(yuuka_plan_add(direct, &attend), "add direct sparse attention");
+    check(yuuka_plan_add(split, &select), "add split selection");
+    check(yuuka_plan_add(split, &attend_split), "add split sparse attention");
+    auto * direct_graph = f.capture(direct, dynamic);
+    auto * split_graph = f.capture(split, dynamic);
+    const std::vector<int32_t> poison_ids(budget, -1);
+    const std::vector<float> poison(a.heads * a.dim, std::numeric_limits<float>::quiet_NaN());
+    for (int visible : boundaries) {
+        const uint32_t pos = uint32_t(visible - 1 - displacement);
+        const auto q = a.query(visible);
+        check(yuuka_memcpy_h2d(query, q.data(), q.size() * sizeof(float)), "upload gated Q");
+        const int modes = visible == 2052 ? 4 : 1;
+        for (int mode = 0; mode < modes; ++mode) {
+            const auto iq = a.index_query(mode);
+            const auto ids = a.select_ref(visible, iq);
+            if (visible == 2052 && ((mode == 0 && ids.front() != 1) ||
+                                    (mode != 0 && ids.back() != budget - 1))) {
+                throw std::runtime_error("boundary fixture lost its eviction or tie");
+            }
+            const auto want = a.attention_ref(visible, q, ids);
+            check(yuuka_memcpy_h2d(idx_q, iq.data(), iq.size() * sizeof(float)), "upload indexer query");
+            for (int path = 0; path < 4; ++path) {
+                check(yuuka_memcpy_h2d(selected, poison_ids.data(), poison_ids.size() * sizeof(int32_t)),
+                      "reset selected IDs");
+                check(yuuka_memcpy_h2d(out, poison.data(), poison.size() * sizeof(float)), "poison attention output");
+                if (path < 2) {
+                    f.execute(path == 0 ? direct : split, pos);
+                } else {
+                    check(yuuka_dynamic_set(f.stream, dynamic, 0, pos), "set QSA position");
+                    f.replay(path == 2 ? direct_graph : split_graph);
+                }
+                check_ids(f.download<int32_t>(selected, budget), ids, visible);
+                compare("decode sparse attention", f.download<float>(out, want.size()), want,
+                        a.dtype == YUUKA_DTYPE_F32 ? 1e-4f : 1e-3f);
+            }
+        }
+    }
+}
+
+void prefill(Fixture & f, const AttentionFixture & a) {
+    constexpr int rows = 37, strip = 8, displacement = 3;
+    constexpr int first_visible = last_visible - rows + 1;
+    std::vector<float> queries, index_queries, expected;
+    std::vector<std::vector<int32_t>> ids;
+    for (int r = 0; r < rows; ++r) {
+        const int visible = first_visible + r;
+        const auto q = a.query(visible);
+        const auto iq = a.index_query(visible == last_visible ? 2 : visible == 2052 ? 3 : 0);
+        queries.insert(queries.end(), q.begin(), q.end());
+        index_queries.insert(index_queries.end(), iq.begin(), iq.end());
+        ids.push_back(a.select_ref(visible, iq));
+        const auto ref = a.attention_ref(visible, q, ids.back());
+        expected.insert(expected.end(), ref.begin(), ref.end());
+    }
+    auto * idx_q = f.upload(index_queries);
+    auto * query = f.upload(queries);
+    auto * selected = f.alloc(rows * budget * sizeof(int32_t));
+    auto * scores = f.alloc(strip * capacity / ratio * sizeof(float));
+    auto * out = f.upload(std::vector<float>(expected.size(), std::numeric_limits<float>::quiet_NaN()));
+    auto * plan = f.plan();
+    const auto select = a.select_op(idx_q, selected, scores, rows, strip, displacement);
+    const auto attend = a.attention_op(query, out, selected, nullptr, rows, displacement);
+    check(yuuka_plan_add(plan, &select), "add QSA prefill selection");
+    check(yuuka_plan_add(plan, &attend), "add QSA prefill attention");
+    f.execute(plan, first_visible - 1 - displacement);
+    const auto actual = f.download<int32_t>(selected, rows * budget);
+    for (int r = 0; r < rows; ++r) {
+        const auto first = actual.begin() + r * budget;
+        check_ids(std::vector<int32_t>(first, first + budget), ids[r], first_visible + r);
+    }
+    compare("chunk sparse attention", f.download<float>(out, expected.size()), expected,
+            a.dtype == YUUKA_DTYPE_F32 ? 1e-4f : 1e-3f);
+
+    auto * dynamic = f.alloc(8);
+    for (const auto & op : {select, attend}) {
+        auto * single = f.plan();
+        check(yuuka_plan_add(single, &op), "add multi-row QSA op");
+        yuuka_graph * rejected = nullptr;
+        if (yuuka_graph_create(single, f.stream, dynamic, 1, &rejected) != YUUKA_ERR_UNSUPPORTED) {
+            yuuka_graph_destroy(rejected);
+            throw std::runtime_error("multi-row QSA graph accepted");
+        }
+        if (yuuka_plan_execute(single, f.stream, 0, capacity, 1, f.event) != YUUKA_ERR_INVALID_ARGUMENT) {
+            throw std::runtime_error("QSA accepted position outside the capacity");
+        }
+    }
+
+    yuuka_op bad = select;
+    bad.u[0] = 15;
+    if (yuuka_plan_add(plan, &bad) != YUUKA_ERR_INVALID_ARGUMENT) {
+        throw std::runtime_error("indexer accepted block size indivisible by ratio");
+    }
+    bad = select;
+    bad.off[4] = sizeof(float);
+    if (yuuka_plan_add(plan, &bad) != YUUKA_ERR_INVALID_ARGUMENT) {
+        throw std::runtime_error("indexer accepted undersized strip scratch");
+    }
+    bad = attend;
+    bad.buf[6] = f.alloc(YUUKA_QSA_DECODE_SPLITS * a.heads * (a.dim + 2) * sizeof(float));
+    if (yuuka_plan_add(plan, &bad) != YUUKA_ERR_INVALID_ARGUMENT) {
+        throw std::runtime_error("attention accepted split scratch for multiple rows");
+    }
+    std::printf("QSA dtype=%u: decode, split, graphs and %d-row strips pass\n", a.dtype, rows);
+}
+
+} // namespace
+
+int main() {
+    yuuka_device * device = nullptr;
+    if (yuuka_device_open(0, &device) != YUUKA_OK) {
+        std::fprintf(stderr, "SKIP: no HIP device: %s\n", yuuka_last_error());
+        return 77;
+    }
+    try {
+        Fixture f(device);
+        f.init();
+        for (uint32_t dtype : {YUUKA_DTYPE_F32, YUUKA_DTYPE_F16}) indexer_write(f, dtype);
+        for (uint32_t dtype : {YUUKA_DTYPE_F32, YUUKA_DTYPE_F16, YUUKA_DTYPE_Q8_0}) {
+            const AttentionFixture a(f, 24, 2, 256, dtype);
+            decode(f, a, {2, 3, 4, 2047, 2048, 2049, 2051, 2052, 2053});
+            prefill(f, a);
+        }
+        // A different head count and width exercise the residual head tile and
+        // the second K/output tile without relying on the default model shape.
+        const AttentionFixture wide(f, 13, 1, 320, YUUKA_DTYPE_F32);
+        decode(f, wide, {11});
+    } catch (const std::exception & error) {
+        std::fprintf(stderr, "%s\n", error.what());
+        return 1;
+    }
+    return 0;
+}

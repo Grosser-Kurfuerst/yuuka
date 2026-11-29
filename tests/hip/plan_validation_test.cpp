@@ -26,6 +26,37 @@ yuuka_op make_op(uint32_t code, yuuka_buffer * buf) {
     return op;
 }
 
+bool test_qsa_split_span(yuuka_device * device, yuuka_plan * plan) {
+    yuuka_buffer * arena = nullptr;
+    if (yuuka_buffer_alloc(device, 256, &arena) != YUUKA_OK) {
+        std::fprintf(stderr, "QSA validation setup: %s\n", yuuka_last_error());
+        return false;
+    }
+    yuuka_op op{};
+    op.code = YUUKA_OP_QSA_ATTENTION;
+    for (int slot = 0; slot < 7; ++slot) op.buf[slot] = arena;
+    op.off[1] = 16;
+    op.off[2] = 48;
+    op.off[3] = 80;
+    op.off[4] = 88;
+    op.off[5] = 92;
+    op.off[6] = 128;
+    op.n[0] = op.n[1] = op.n[4] = op.n[5] = 1;
+    op.n[2] = op.n[3] = 2;
+    op.u[0] = op.u[1] = 4;
+    op.u[2] = YUUKA_DTYPE_F32;
+    op.f[0] = 1.0f;
+    bool ok = expect(yuuka_plan_add(plan, &op), YUUKA_OK, "QSA split exact-fit scratch");
+    op.off[6] += 4;
+    ok = expect(yuuka_plan_add(plan, &op), YUUKA_ERR_INVALID_ARGUMENT,
+                "QSA split short scratch") && ok;
+    op.off[6] = 0;
+    ok = expect(yuuka_plan_add(plan, &op), YUUKA_ERR_INVALID_ARGUMENT,
+                "QSA split overlapping scratch") && ok;
+    yuuka_buffer_free(arena);
+    return ok;
+}
+
 bool test_split_attention_validation(yuuka_device * device, yuuka_buffer * table,
                                      yuuka_dtype dtype) {
     constexpr uint64_t heads = 4, head_dim = 256, capacity = 16;
@@ -639,6 +670,7 @@ int main() {
         yuuka_buffer_free(wide);
     }
 
+    ok = test_qsa_split_span(device, plan) && ok;
     for (yuuka_dtype dtype : {YUUKA_DTYPE_F32, YUUKA_DTYPE_Q8_0}) {
         ok = test_split_attention_validation(device, roomy, dtype) && ok;
     }

@@ -255,6 +255,30 @@ The shared-expert gate accepts F32 or BF16 weights and accumulates the gate
 dot product in FP32. The weighted expert reduction can overwrite its destination
 or accumulate into an existing residual.
 
+### 5.9 Per-layer embedding and sparse attention
+
+The PLE operators unpack staged rows to FP32, gate the shared values per stream
+with the signed square root of the scaled query/key dot product, and add the
+gated values and dilated depthwise convolution to the residual. The convolution
+history is time-major and retained across chunks. Multi-row execution updates
+history after all rows have read it.
+
+QSA indexes completed groups of tokens in a compressed pool that shares the
+main KV block table. Each completed key is the mean of the raw keys followed
+by RMSNorm and RoPE at the first position of the block. The selector scores
+visible blocks in scratch strips and emits ascending block IDs, breaking equal
+scores by lowest block ID. Attention consumes those selected blocks and the
+open tail, uses online softmax, and applies the sigmoid output gate. The indexer
+pool accepts FP32 or FP16 values, while the main KV pool also accepts Q8_0.
+
+The PLE gate and QSA indexer scores preserve ordered FP32 dot products.
+Cancellation can change the sign of the PLE clamp or move a block across the
+QSA selection cutoff.
+
+All PLE operations support graph replay. QSA replay is limited to one row and
+reads the device position from the graph parameters. Single-row QSA attention
+can also merge eight split-key softmax partials.
+
 ## 6. Fusion
 
 Fused operators exist where they remove a launch or an intermediate pass without

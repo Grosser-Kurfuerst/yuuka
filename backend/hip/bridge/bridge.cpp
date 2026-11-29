@@ -8,6 +8,7 @@
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
+#include <initializer_list>
 #include <new>
 #include <string>
 #include <vector>
@@ -1438,6 +1439,179 @@ yuuka_status validate_l2norm_plan_op(const yuuka_op & op) {
     return YUUKA_OK;
 }
 
+struct plan_span {
+    uint64_t bytes;
+    uint64_t alignment;
+    bool writable = false;
+};
+
+yuuka_status validate_plan_spans(const yuuka_op & op, std::initializer_list<plan_span> spans) {
+    const auto * all = spans.begin();
+    for (size_t i = 0; i < spans.size(); ++i) {
+        if (!aligned_op_range(op, int(i), all[i].bytes, all[i].alignment)) {
+            return fail(YUUKA_ERR_INVALID_ARGUMENT, "op %u has an invalid buffer %zu", op.code, i);
+        }
+        for (size_t j = 0; j < i; ++j) {
+            if ((all[i].writable || all[j].writable) && op.buf[i] == op.buf[j] &&
+                op.off[i] < op.off[j] + all[j].bytes && op.off[j] < op.off[i] + all[i].bytes) {
+                return fail(YUUKA_ERR_INVALID_ARGUMENT, "op %u buffers %zu and %zu overlap", op.code, i, j);
+            }
+        }
+    }
+    return YUUKA_OK;
+}
+
+bool checked_product(uint64_t & result, std::initializer_list<uint64_t> factors) {
+    result = 1;
+    for (uint64_t factor : factors) {
+        if (__builtin_mul_overflow(result, factor, &result)) return false;
+    }
+    return true;
+}
+
+yuuka_status validate_ple_plan_op(const yuuka_op & op) {
+    const uint64_t width = op.n[0];
+    if (width == 0 || op.n[1] == 0 || (op.flags & ~YUUKA_OP_FLAG_TAIL) != 0) {
+        return fail(YUUKA_ERR_INVALID_ARGUMENT, "invalid PLE dimensions or flags");
+    }
+    const uint32_t dtype = op.u[0];
+    switch (op.code) {
+        case YUUKA_OP_PLE_DEQUANT: {
+            if (dtype != YUUKA_DTYPE_F32 && dtype != YUUKA_DTYPE_F16 &&
+                dtype != YUUKA_DTYPE_BF16 && dtype != YUUKA_DTYPE_IQ4_NL) {
+                return fail(YUUKA_ERR_UNSUPPORTED, "unsupported PLE packed row dtype %u", dtype);
+            }
+            const uint64_t rows = op.n[1];
+            uint64_t src_row = 0, src = 0, dst = 0;
+            if (!check_gemv_shapes(width, dtype) || !checked_row_bytes(width, dtype, &src_row) ||
+                !checked_product(src, {rows, src_row}) || !checked_product(dst, {rows, width, 4})) {
+                return fail(YUUKA_ERR_INVALID_ARGUMENT, "invalid PLE packed row dimensions");
+            }
+            const uint64_t alignment = dtype == YUUKA_DTYPE_F32 ? 4 : 2;
+            return validate_plan_spans(op, {{src, alignment}, {dst, 4, true}});
+        }
+        case YUUKA_OP_PLE_GATE_MUL: {
+            const uint64_t streams = op.n[1], rows = op.n[2];
+            uint64_t groups = 0, full_bytes = 0, value_bytes = 0;
+            if (rows == 0 || !checked_product(groups, {rows, streams}) || groups > INT32_MAX ||
+                !checked_product(full_bytes, {groups, width, 4}) ||
+                !checked_product(value_bytes, {rows, width, 4})) {
+                return fail(YUUKA_ERR_INVALID_ARGUMENT, "invalid PLE gate dimensions");
+            }
+            return validate_plan_spans(op, {{full_bytes, 4}, {full_bytes, 4},
+                                            {value_bytes, 4}, {full_bytes, 4, true}});
+        }
+        case YUUKA_OP_PLE_CONV_ADD: {
+            if (dtype != YUUKA_DTYPE_F32 && dtype != YUUKA_DTYPE_F16) {
+                return fail(YUUKA_ERR_UNSUPPORTED, "unsupported PLE convolution weight dtype %u", dtype);
+            }
+            const uint64_t rows = op.n[1], kernel = op.n[2], dilation = op.n[3];
+            const uint64_t weight_size = dtype == YUUKA_DTYPE_F32 ? 4 : 2;
+            uint64_t row_bytes = 0, history_bytes = 0, weight_bytes = 0;
+            if (kernel < 2 || dilation == 0 ||
+                !checked_product(row_bytes, {rows, width, 4}) ||
+                !checked_product(history_bytes, {kernel - 1, dilation, width, 4}) ||
+                !checked_product(weight_bytes, {width, kernel, weight_size})) {
+                return fail(YUUKA_ERR_INVALID_ARGUMENT, "invalid PLE convolution dimensions");
+            }
+            return validate_plan_spans(op, {{row_bytes, 4, true}, {row_bytes, 4}, {row_bytes, 4},
+                     {history_bytes, 4, true}, {weight_bytes, weight_size}});
+        }
+    }
+    return fail(YUUKA_ERR_UNSUPPORTED, "unknown PLE op %u", op.code);
+}
+
+struct qsa_extent {
+    uint64_t rows;
+    uint64_t ratio;
+    uint64_t displacement;
+};
+
+qsa_extent qsa_dimensions(const yuuka_op & op) {
+    switch (op.code) {
+        case YUUKA_OP_QSA_INDEXER_WRITE: return {op.n[3], op.n[2], op.n[4]};
+        case YUUKA_OP_QSA_SELECT: return {op.n[4], op.n[2], op.n[5]};
+        default: return {op.n[5], op.n[3], op.u[3]};
+    }
+}
+
+yuuka_status validate_qsa_plan_op(const yuuka_op & op) {
+    const auto [rows, ratio, displacement] = qsa_dimensions(op);
+    const uint64_t block_size = op.u[0], capacity = op.u[1];
+    const uint32_t dtype = op.u[2];
+    const bool main_kv = op.code == YUUKA_OP_QSA_ATTENTION;
+    if (ratio == 0 || block_size == 0 || block_size % ratio != 0 ||
+        capacity == 0 || capacity > INT32_MAX || rows == 0 ||
+        rows > capacity || displacement > capacity - rows ||
+        (op.flags & ~YUUKA_OP_FLAG_TAIL) != 0) {
+        return fail(YUUKA_ERR_INVALID_ARGUMENT, "invalid QSA paging, row dimensions, or flags");
+    }
+    if (!kv_dtype_ok(dtype) || (!main_kv && dtype == YUUKA_DTYPE_Q8_0)) {
+        return fail(YUUKA_ERR_UNSUPPORTED, "unsupported QSA pool dtype %u", dtype);
+    }
+    const uint64_t pages = paged_blocks(capacity, block_size);
+    const uint64_t table_bytes = pages * sizeof(int32_t);
+    const uint64_t pool_alignment = dtype == YUUKA_DTYPE_F32 ? 4 : 2;
+
+    switch (op.code) {
+        case YUUKA_OP_QSA_INDEXER_WRITE: {
+            const uint64_t dim = op.n[0], rot = op.n[1];
+            uint64_t raw = 0, norm = 0, tail = 0, pool = 0;
+            if (ratio < 2 || capacity < block_size || rot == 0 || rot > dim ||
+                rot % 2 != 0 || dim > INT32_MAX ||
+                !(op.f[0] > 0.0f && std::isfinite(op.f[0])) ||
+                !(op.f[1] > 0.0f && std::isfinite(op.f[1])) ||
+                !checked_product(raw, {rows, dim, 4}) || !checked_float_bytes(dim, &norm) ||
+                !checked_product(tail, {ratio - 1, dim, 4}) ||
+                !kv_pool_bytes(dtype, pages, block_size / ratio, dim, &pool)) {
+                return fail(YUUKA_ERR_INVALID_ARGUMENT, "invalid QSA indexer write dimensions");
+            }
+            return validate_plan_spans(op, {{raw, 4}, {norm, 4}, {tail, 4, true},
+                                            {pool, pool_alignment, true}, {table_bytes, 4}});
+        }
+        case YUUKA_OP_QSA_SELECT: {
+            const uint64_t heads = op.n[0], dim = op.n[1], budget = op.n[3], strip = op.u[3];
+            uint64_t query = 0, pool = 0, selected = 0, scores = 0;
+            if (capacity % ratio != 0 || heads == 0 || heads > INT32_MAX ||
+                dim == 0 || dim > INT32_MAX || budget == 0 || budget > INT32_MAX ||
+                strip == 0 || strip > rows ||
+                !checked_product(query, {rows, heads, dim, 4}) ||
+                !kv_pool_bytes(dtype, pages, block_size / ratio, dim, &pool) ||
+                !checked_product(selected, {rows, budget, 4}) ||
+                !checked_product(scores, {strip, capacity / ratio, 4})) {
+                return fail(YUUKA_ERR_INVALID_ARGUMENT, "invalid QSA selection dimensions");
+            }
+            return validate_plan_spans(op, {{query, 4}, {pool, pool_alignment}, {table_bytes, 4},
+                                            {selected, 4, true}, {scores, 4, true}});
+        }
+        case YUUKA_OP_QSA_ATTENTION: {
+            const uint64_t kv_heads = op.n[0], heads = op.n[1], dim = op.n[2], budget = op.n[4];
+            const bool split = op.buf[6] != nullptr;
+            uint64_t kv_dim = 0, grid_bound = 0, query = 0, pool = 0, out = 0, selected = 0;
+            if (kv_heads == 0 || heads == 0 || heads > INT32_MAX || heads % kv_heads != 0 ||
+                dim == 0 || dim > INT32_MAX || budget == 0 || budget > INT32_MAX ||
+                !std::isfinite(op.f[0]) || (split && rows != 1) ||
+                !checked_product(grid_bound, {rows, heads, (dim + 255) / 256}) || grid_bound > INT32_MAX ||
+                !checked_product(kv_dim, {kv_heads, dim}) ||
+                !checked_product(query, {rows, heads, dim, 2, 4}) ||
+                !kv_pool_bytes(dtype, pages, block_size, kv_dim, &pool) ||
+                !checked_product(out, {rows, heads, dim, 4}) ||
+                !checked_product(selected, {rows, budget, 4})) {
+                return fail(YUUKA_ERR_INVALID_ARGUMENT, "invalid QSA attention dimensions or split scratch");
+            }
+            const plan_span q{query, 4}, kv{pool, pool_alignment}, o{out, 4, true};
+            const plan_span table{table_bytes, 4}, ids{selected, 4};
+            if (!split) return validate_plan_spans(op, {q, kv, kv, o, table, ids});
+            uint64_t scratch = 0;
+            if (!checked_product(scratch, {YUUKA_QSA_DECODE_SPLITS, heads, dim + 2, 4})) {
+                return fail(YUUKA_ERR_INVALID_ARGUMENT, "QSA split scratch size overflow");
+            }
+            return validate_plan_spans(op, {q, kv, kv, o, table, ids, {scratch, 4, true}});
+        }
+    }
+    return fail(YUUKA_ERR_UNSUPPORTED, "unknown QSA op %u", op.code);
+}
+
 yuuka_status validate_hc_plan_op(const yuuka_op & op) {
     const uint64_t hidden = op.n[0];
     const uint64_t streams = op.n[1];
@@ -2693,6 +2867,41 @@ yuuka_status launch_gemv_dispatch(yuuka_op const & op, hipStream_t stream) {
     return YUUKA_OK;
 }
 
+yuuka_status launch_qsa_op(const yuuka_op & op, uint32_t position,
+                          const int32_t * dynamic, hipStream_t stream) {
+    const auto [rows, ratio, displacement] = qsa_dimensions(op);
+    const uint32_t capacity = op.u[1];
+    if (dynamic == nullptr && uint64_t(position) + displacement + rows > capacity) {
+        return fail(YUUKA_ERR_INVALID_ARGUMENT, "QSA position and rows exceed capacity");
+    }
+    const yuuka::QSAWindow window{int(rows), int(ratio), int(op.u[0]), int(capacity),
+                                  op.u[2], position, uint32_t(displacement), dynamic};
+    hipError_t error;
+    switch (op.code) {
+        case YUUKA_OP_QSA_INDEXER_WRITE:
+            error = yuuka::launch_qsa_indexer_write(
+                op_ptr<const float>(op, 0), op_ptr<const float>(op, 1), op_ptr<float>(op, 2),
+                op_ptr<void>(op, 3), op_ptr<const int32_t>(op, 4), int(op.n[0]), int(op.n[1]),
+                op.f[0], op.f[1], window, stream);
+            break;
+        case YUUKA_OP_QSA_SELECT:
+            error = yuuka::launch_qsa_select(
+                op_ptr<const float>(op, 0), op_ptr<const void>(op, 1), op_ptr<const int32_t>(op, 2),
+                op_ptr<int32_t>(op, 3), op_ptr<float>(op, 4), int(op.n[0]), int(op.n[1]),
+                int(op.n[3]), int(op.u[3]), window, stream);
+            break;
+        default:
+            error = yuuka::launch_qsa_attention(
+                op_ptr<const float>(op, 0), op_ptr<const void>(op, 1), op_ptr<const void>(op, 2),
+                op_ptr<float>(op, 3), op_ptr<const int32_t>(op, 4), op_ptr<const int32_t>(op, 5),
+                op_ptr<float>(op, 6), int(op.n[1]), int(op.n[0]), int(op.n[2]), int(op.n[4]),
+                op.f[0], window, stream);
+            break;
+    }
+    return error == hipSuccess ? YUUKA_OK :
+        fail(YUUKA_ERR_DEVICE, "QSA op %u: %s", op.code, hip_error(error));
+}
+
 yuuka_status execute_op(yuuka_op const & op, int32_t token, uint32_t position,
                         hipStream_t stream, const int32_t * dynamic = nullptr) {
     switch (op.code) {
@@ -2857,6 +3066,32 @@ yuuka_status execute_op(yuuka_op const & op, int32_t token, uint32_t position,
                 op.f[0], op.f[1], stream);
             break;
         }
+        case YUUKA_OP_PLE_DEQUANT: {
+            uint64_t row_bytes = 0;
+            if (!checked_row_bytes(op.n[0], op.u[0], &row_bytes)) {
+                return fail(YUUKA_ERR_INVALID_ARGUMENT, "invalid PLE packed row size");
+            }
+            yuuka::launch_ple_dequant(op_ptr<float>(op, 1), op_ptr<const void>(op, 0),
+                                       op.n[0], op.n[1], row_bytes, op.u[0], stream);
+            break;
+        }
+        case YUUKA_OP_PLE_GATE_MUL:
+            yuuka::launch_ple_gate_mul(op_ptr<float>(op, 3), op_ptr<const float>(op, 0),
+                                        op_ptr<const float>(op, 1), op_ptr<const float>(op, 2),
+                                        op.n[0], op.n[1], op.n[2], stream);
+            break;
+        case YUUKA_OP_PLE_CONV_ADD: {
+            const hipError_t error = yuuka::launch_ple_conv_add(
+                op_ptr<float>(op, 0), op_ptr<const float>(op, 1), op_ptr<const float>(op, 2),
+                op_ptr<float>(op, 3), op_ptr<const void>(op, 4), op.n[0], op.n[1],
+                op.n[2], op.n[3], op.u[0], stream);
+            if (error != hipSuccess) return fail(YUUKA_ERR_DEVICE, "PLE convolution: %s", hip_error(error));
+            break;
+        }
+        case YUUKA_OP_QSA_INDEXER_WRITE:
+        case YUUKA_OP_QSA_SELECT:
+        case YUUKA_OP_QSA_ATTENTION:
+            return launch_qsa_op(op, position, dynamic, stream);
         case YUUKA_OP_HC_REPLICATE:
             yuuka::launch_hc_replicate(op_ptr<float>(op, 1), op_ptr<const float>(op, 0),
                                         op.n[0], op.n[1], op.n[2], stream);
@@ -3338,6 +3573,10 @@ yuuka_status execute_op(yuuka_op const & op, int32_t token, uint32_t position,
 
 bool op_is_graph_capturable(const yuuka_op & op) {
     switch (op.code) {
+        case YUUKA_OP_QSA_INDEXER_WRITE:
+        case YUUKA_OP_QSA_SELECT:
+        case YUUKA_OP_QSA_ATTENTION:
+            return qsa_dimensions(op).rows == 1;
         // Position-dependent ops with a device-parameter kernel.
         case YUUKA_OP_EMBEDDING:
         case YUUKA_OP_ROPE:
@@ -4390,7 +4629,7 @@ YUUKA_API yuuka_status yuuka_plan_add(yuuka_plan * plan, const yuuka_op * op) {
         if (plan == nullptr || op == nullptr) {
             return fail(YUUKA_ERR_INVALID_ARGUMENT, "plan or op is null");
         }
-        if (op->code < YUUKA_OP_GEMV || op->code > YUUKA_OP_HC_WRITE_COMBINE) {
+        if (op->code < YUUKA_OP_GEMV || op->code > YUUKA_OP_QSA_ATTENTION) {
             return fail(YUUKA_ERR_UNSUPPORTED, "unknown op code %u", op->code);
         }
         yuuka_status status = YUUKA_OK;
@@ -4520,6 +4759,16 @@ YUUKA_API yuuka_status yuuka_plan_add(yuuka_plan * plan, const yuuka_op * op) {
                 break;
             case YUUKA_OP_L2NORM:
                 status = validate_l2norm_plan_op(*op);
+                break;
+            case YUUKA_OP_PLE_DEQUANT:
+            case YUUKA_OP_PLE_GATE_MUL:
+            case YUUKA_OP_PLE_CONV_ADD:
+                status = validate_ple_plan_op(*op);
+                break;
+            case YUUKA_OP_QSA_INDEXER_WRITE:
+            case YUUKA_OP_QSA_SELECT:
+            case YUUKA_OP_QSA_ATTENTION:
+                status = validate_qsa_plan_op(*op);
                 break;
             case YUUKA_OP_HC_REPLICATE:
             case YUUKA_OP_HC_NORM:

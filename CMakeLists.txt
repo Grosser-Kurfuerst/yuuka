@@ -33,6 +33,7 @@ if(YUUKA_ENABLE_HIP)
     endif()
     add_library(yuuka_hip SHARED
         backend/hip/bridge/bridge.cpp
+        kernels/hip/attention/qsa.hip
         kernels/hip/attention/attention.hip
         kernels/hip/embedding/embedding.hip
         kernels/hip/gemv/gemv_quant.hip
@@ -48,6 +49,7 @@ if(YUUKA_ENABLE_HIP)
         kernels/hip/moe/moe_mmq.hip
         kernels/hip/ops/elementwise.hip
         kernels/hip/ops/hc.hip
+        kernels/hip/ops/ple.hip
         kernels/hip/ops/norm.hip
         kernels/hip/ops/rope.hip
         kernels/hip/prefill/prefill.hip
@@ -166,6 +168,16 @@ if(YUUKA_ENABLE_HIP)
         target_link_libraries(yuuka_hip_hc_test PRIVATE yuuka_hip)
         add_test(NAME hip_hc_correctness COMMAND yuuka_hip_hc_test)
         set_tests_properties(hip_hc_correctness PROPERTIES SKIP_RETURN_CODE 77)
+
+        add_executable(yuuka_hip_qsa_test tests/hip/qsa_test.cpp)
+        target_link_libraries(yuuka_hip_qsa_test PRIVATE yuuka_hip)
+        add_test(NAME hip_qsa_correctness COMMAND yuuka_hip_qsa_test)
+        set_tests_properties(hip_qsa_correctness PROPERTIES SKIP_RETURN_CODE 77)
+
+        add_executable(yuuka_hip_ple_test tests/hip/ple_test.cpp)
+        target_link_libraries(yuuka_hip_ple_test PRIVATE yuuka_hip)
+        add_test(NAME hip_ple_correctness COMMAND yuuka_hip_ple_test)
+        set_tests_properties(hip_ple_correctness PROPERTIES SKIP_RETURN_CODE 77)
 
         add_executable(yuuka_hip_plan_validation_test tests/hip/plan_validation_test.cpp)
         target_link_libraries(yuuka_hip_plan_validation_test PRIVATE yuuka_hip)

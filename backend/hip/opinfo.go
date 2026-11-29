@@ -67,6 +67,12 @@ const (
 	OpHCScaleSiLU           uint32 = uint32(C.YUUKA_OP_HC_SCALE_SILU)
 	OpHCReadMix             uint32 = uint32(C.YUUKA_OP_HC_READ_MIX)
 	OpHCWriteCombine        uint32 = uint32(C.YUUKA_OP_HC_WRITE_COMBINE)
+	OpPLEDequant            uint32 = uint32(C.YUUKA_OP_PLE_DEQUANT)
+	OpPLEGateMul            uint32 = uint32(C.YUUKA_OP_PLE_GATE_MUL)
+	OpPLEConvAdd            uint32 = uint32(C.YUUKA_OP_PLE_CONV_ADD)
+	OpQSAIndexerWrite       uint32 = uint32(C.YUUKA_OP_QSA_INDEXER_WRITE)
+	OpQSASelect             uint32 = uint32(C.YUUKA_OP_QSA_SELECT)
+	OpQSAAttention          uint32 = uint32(C.YUUKA_OP_QSA_ATTENTION)
 )
 
 // opFlagTail mirrors YUUKA_OP_FLAG_TAIL.
@@ -75,7 +81,7 @@ const opFlagTail = 0x1
 // MaxOpCode is the highest op code the bound ABI declares. The shadow covers
 // every code in 1..MaxOpCode, and opinfo_test.go fails when one of them has no
 // name or role.
-const MaxOpCode = OpHCWriteCombine
+const MaxOpCode = OpQSAAttention
 
 // OpRole names what a plan operation holds in one of its buffer slots. The role
 // is a property of the ABI opcode, so it is recorded once per code in opRoles
@@ -243,6 +249,18 @@ func OpName(code uint32) string {
 		return "moe_down_mmq"
 	case OpMoERouteSelected:
 		return "moe_route_selected"
+	case OpPLEDequant:
+		return "ple_dequant"
+	case OpPLEGateMul:
+		return "ple_gate_mul"
+	case OpPLEConvAdd:
+		return "ple_conv_add"
+	case OpQSAIndexerWrite:
+		return "qsa_indexer_write"
+	case OpQSASelect:
+		return "qsa_select"
+	case OpQSAAttention:
+		return "qsa_attention"
 	case OpHCReplicate:
 		return "hc_replicate"
 	case OpHCNorm:
@@ -329,6 +347,18 @@ func opRoles(code uint32) [3]OpRole {
 	case OpMoERoute, OpMoEGateUp:
 		// activation first, then the expert weights.
 		return [3]OpRole{RoleActivation, RoleWeight, RoleWeight}
+	case OpPLEDequant:
+		return [3]OpRole{RoleWeight, RoleOutput, RoleUnused}
+	case OpPLEGateMul:
+		return [3]OpRole{RoleActivation, RoleActivation, RoleActivation}
+	case OpPLEConvAdd:
+		return [3]OpRole{RoleAccumulator, RoleActivation, RoleActivation}
+	case OpQSAIndexerWrite:
+		return [3]OpRole{RoleActivation, RoleWeight, RoleState}
+	case OpQSASelect:
+		return [3]OpRole{RoleActivation, RolePool, RoleTable}
+	case OpQSAAttention:
+		return [3]OpRole{RoleActivation, RolePool, RolePool}
 	case OpHCReplicate:
 		return [3]OpRole{RoleActivation, RoleOutput, RoleUnused}
 	case OpHCNorm:
