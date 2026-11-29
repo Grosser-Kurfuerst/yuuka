@@ -61,13 +61,14 @@ matvec family of section 4.
 | `Q4_K`, `Q5_K`, `Q6_K` | per-row, streaming, int8 (opt-in) | rocWMMA, int8 MMQ, batched matvec | grouped, Q8_1 `dp4a`, int8 WMMA | no | yes |
 | `IQ2_XXS`, `IQ2_S`, `IQ3_S` | no | no | grouped, Q8_1 `dp4a`, int8 WMMA | no | no |
 
-The IQ codebooks are also decoded by the block dequantization operation, which
+The HIP MoE IQ codebooks are also decoded by the block dequantization operation, which
 expands one packed matrix to FP16 for tests and tooling. Every other family
 rejects them, so an IQ tensor outside the MoE family is a planning error rather
 than a silent zero.
 
-`Q4_1`, `Q5_1`, `Q2_K`, `Q3_K`, `Q8_K`, `IQ1_S`, `IQ2_XS`, `IQ3_XXS`, `IQ4_NL`,
-and `IQ4_XS` have no device kernel and are capability failures.
+`BF16`, `Q2_0`, `IQ3_XXS`, `IQ4_NL`, and `IQ4_XS` support CPU row decoding,
+embedding lookup, and matrix multiplication. HIP rejects these types.
+`Q4_1`, `Q5_1`, `Q2_K`, `Q3_K`, `Q8_K`, `IQ1_S`, and `IQ2_XS` have no device kernel.
 
 ### 3.1 KV formats
 

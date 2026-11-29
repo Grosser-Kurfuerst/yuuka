@@ -2,6 +2,12 @@ package tensor
 
 import "math"
 
+// BFloat16ToFloat32 expands a bfloat16 value without changing its sign,
+// exponent, or significand bits.
+func BFloat16ToFloat32(bits uint16) float32 {
+	return math.Float32frombits(uint32(bits) << 16)
+}
+
 // Float16ToFloat32 converts an IEEE 754 binary16 value to float32.
 func Float16ToFloat32(h uint16) float32 {
 	sign := uint32(h&0x8000) << 16

@@ -33,6 +33,8 @@ const (
 	IQ3S   DType = 21
 	IQ2S   DType = 22
 	IQ4XS  DType = 23
+	BF16   DType = 30
+	Q2_0   DType = 42
 )
 
 // ErrUnsupportedDType is returned when a dtype has no reader or kernel in the
@@ -46,6 +48,10 @@ func (d DType) String() string {
 		return "F32"
 	case F16:
 		return "F16"
+	case BF16:
+		return "BF16"
+	case Q2_0:
+		return "Q2_0"
 	case Q4_0:
 		return "Q4_0"
 	case Q4_1:
@@ -103,8 +109,10 @@ func (d DType) BlockLayout() (Block, error) {
 	switch d {
 	case F32:
 		return Block{1, 4}, nil
-	case F16:
+	case F16, BF16:
 		return Block{1, 2}, nil
+	case Q2_0:
+		return Block{64, 18}, nil
 	case Q4_0:
 		return Block{32, 18}, nil
 	case Q4_1:
@@ -174,11 +182,17 @@ func (d DType) RowBytes(columns int64) (uint64, error) {
 // the dtype.
 func (d DType) Supported() bool {
 	switch d {
-	case F32, F16, Q4_0, Q5_0, Q8_0, Q4_K, Q5_K, Q6_K, IQ2XXS, IQ2S, IQ3S:
+	case F32, F16, BF16, Q2_0, Q4_0, Q5_0, Q8_0, Q4_K, Q5_K, Q6_K, IQ2XXS, IQ2S, IQ3XXS, IQ3S, IQ4NL, IQ4XS:
 		return true
 	default:
 		return false
 	}
+}
+
+// LookupSupported reports whether a packed row of this dtype can be decoded
+// for CPU embedding lookup.
+func (d DType) LookupSupported() bool {
+	return d.Supported()
 }
 
 // HIPSupported reports whether the HIP backend has kernels for the dtype.

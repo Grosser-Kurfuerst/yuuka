@@ -79,6 +79,8 @@ here; execution support per backend is owned by
 | Type | Layout notes |
 | --- | --- |
 | `F16` / `F32` | Unquantized baseline |
+| `BF16` | Unquantized bfloat16, 2 bytes per value |
+| `Q2_0` | 64 values in 18 bytes, FP16 scale and 2-bit values packed least significant first |
 | `Q8_0` | 32-value block, one FP16 scale plus int8 values |
 | `Q4_0` | 32-value block, one scale, nibble pairs |
 | `Q5_0` | `Q4_0` plus a high-bit plane |
@@ -88,14 +90,16 @@ here; execution support per backend is owned by
 | `IQ2_XXS` | 256-value codebook block, 66 bytes |
 | `IQ2_S` | 256-value codebook block with 8-bit scales, 82 bytes |
 | `IQ3_S` | 256-value codebook block, 110 bytes |
+| `IQ3_XXS` | 256-value codebook block, 98 bytes |
+| `IQ4_NL` | 32-value codebook block, 18 bytes |
+| `IQ4_XS` | 256-value codebook block with per-group scales, 136 bytes |
 
 The reader validates block-size divisibility where the format requires it, but
 must not reject a tensor merely because a particular kernel does not support its
 shape. Unsupported execution combinations are reported by the planner as
 capability errors.
 
-`Q4_1`, `Q5_1`, `Q2_K`, `Q3_K`, `Q8_K`, `IQ1_S`, `IQ2_XS`, `IQ3_XXS`,
-`IQ4_NL`, and `IQ4_XS` have no execution path and are capability failures.
+`Q4_1`, `Q5_1`, `Q2_K`, `Q3_K`, `Q8_K`, `IQ1_S`, and `IQ2_XS` have no execution path and are capability failures.
 
 > Do not pre-expand all quantized weights into a full FP16 matrix for decode.
 > Dequantization, multiplication, and reduction are fused in the kernel. See

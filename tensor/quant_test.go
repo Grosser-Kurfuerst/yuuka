@@ -381,3 +381,103 @@ func TestMatMulMatchesDequantizedDot(t *testing.T) {
 		})
 	}
 }
+
+func TestCPUOnlyDTypes(t *testing.T) {
+	for _, dtype := range []DType{BF16, Q2_0, IQ4NL, IQ4XS, IQ3XXS} {
+		if !dtype.Supported() || !dtype.LookupSupported() || dtype.HIPSupported() || dtype.HIPMoESupported() {
+			t.Errorf("%s must support CPU decoding and lookup only", dtype)
+		}
+	}
+	if Q2_K.LookupSupported() {
+		t.Error("known layout without a decoder must not support lookup")
+	}
+}
+
+func TestBFloat16ToFloat32(t *testing.T) {
+	for _, bits := range []uint16{0, 0x8000, 1, 0x3fc0, 0xc020, 0x7f80, 0x7fc1} {
+		if got := math.Float32bits(BFloat16ToFloat32(bits)); got != uint32(bits)<<16 {
+			t.Errorf("BF16 bits %04x decoded as %08x", bits, got)
+		}
+	}
+}
+
+func TestPackedCPUDecodersAndMatMul(t *testing.T) {
+	for _, dtype := range []DType{BF16, Q2_0, IQ4NL, IQ4XS, IQ3XXS, IQ2XXS, IQ2S, IQ3S} {
+		t.Run(dtype.String(), func(t *testing.T) {
+			layout, err := dtype.BlockLayout()
+			if err != nil {
+				t.Fatal(err)
+			}
+			width, size := int(layout.Elements), int(layout.Bytes)
+			const rows, batch = 2, 3
+			for _, blocks := range []int{1, 3} {
+				cols := blocks * width
+				m := Matrix{Data: make([]byte, rows*blocks*size), Rows: rows, Cols: int64(cols), DType: dtype}
+				x := make([]float32, batch*cols)
+				for i := range x {
+					x[i] = float32((i*3)%11-5) / 8
+				}
+				want := make([]float32, batch*rows)
+				for row := range rows {
+					packed := m.Data[row*blocks*size : (row+1)*blocks*size]
+					for i := range packed {
+						packed[i] = byte(i*37 + row*17)
+					}
+					singles := make([]float32, cols)
+					for i := range blocks {
+						if dtype == BF16 {
+							binary.LittleEndian.PutUint16(packed[i*size:], uint16(0x3f80+row*32+i*16))
+						} else {
+							putHalf(packed, i*size, float32(1+row+i)/32)
+						}
+						if err := DequantizeRow(singles[i*width:(i+1)*width], dtype, packed[i*size:(i+1)*size]); err != nil {
+							t.Fatal(err)
+						}
+					}
+					decoded := make([]float32, cols)
+					if err := DequantizeRow(decoded, dtype, packed); err != nil {
+						t.Fatal(err)
+					}
+					for i, v := range decoded {
+						if v != singles[i] {
+							t.Fatalf("row %d element %d: whole row %v, one block %v", row, i, v, singles[i])
+						}
+						for b := range batch {
+							want[b*rows+row] += v * x[b*cols+i]
+						}
+					}
+				}
+				got := make([]float32, batch*rows)
+				if err := m.MatMul(got, x, batch); err != nil {
+					t.Fatal(err)
+				}
+				for i := range got {
+					if got[i] != want[i] {
+						t.Fatalf("%d blocks, output %d: got %v, want %v", blocks, i, got[i], want[i])
+					}
+				}
+				if err := m.MatVec(got[:rows], x[cols:2*cols]); err != nil {
+					t.Fatal(err)
+				}
+				for row := range rows {
+					if got[row] != want[rows+row] {
+						t.Fatalf("MatVec row %d: got %v, want %v", row, got[row], want[rows+row])
+					}
+				}
+			}
+
+			if err := DequantizeRow(make([]float32, width), dtype, make([]byte, size-1)); err == nil {
+				t.Error("accepted truncated packed row")
+			}
+			if err := DequantizeRow(make([]float32, width-1), dtype, make([]byte, size)); err == nil {
+				t.Error("accepted destination with the wrong width")
+			}
+			if width > 1 {
+				m := Matrix{Data: make([]byte, size), Rows: 1, Cols: int64(width - 1), DType: dtype}
+				if err := m.MatVec(make([]float32, 1), make([]float32, width-1)); err == nil {
+					t.Error("accepted unaligned packed matrix width")
+				}
+			}
+		})
+	}
+}
