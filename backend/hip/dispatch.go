@@ -148,7 +148,7 @@ func SelectMoEPrefillPath(dtype tensor.DType, rows, used, experts, nIn, nOut int
 		return MoEPrefillF32Grouped, 0
 	}
 	if !forceQ8 && MoEMMQDType(dtype) && nIn%MoEMMQMinK(dtype) == 0 && nOut%128 == 0 {
-		return MoEPrefillMMQ, moeAssignmentTile(rows)
+		return MoEPrefillMMQ, moeAssignmentTile(rows, experts, used)
 	}
 	switch dtype {
 	case tensor.IQ2XXS, tensor.IQ2S, tensor.IQ3S:
@@ -205,10 +205,20 @@ var moeTileTable = [...]struct {
 }
 
 // moeAssignmentTile returns the measured assignment tile for a chunk of rows.
-// The table is measured at the shape the benchmark record covers; a model whose
-// bucket mean differs by more than 2x keeps the smallest measured width, which
-// costs extra passes, never correctness.
-func moeAssignmentTile(rows int64) int64 {
+// The compact 512-expert, top-10 sweep uses 2560/640 projections and mixed
+// IQ3_XXS/IQ4_NL and IQ4_XS/Q2_0 weights on gfx1151. See
+// docs/benchmarks/qwen3.8_flash_next_iq3_s.md for the two measured crossovers.
+func moeAssignmentTile(rows, experts, used int64) int64 {
+	if experts == 512 && used == 10 {
+		switch {
+		case rows >= 2048:
+			return 64
+		case rows >= 1024:
+			return 32
+		default:
+			return 16
+		}
+	}
 	tileJ := moeTileTable[0].tileJ
 	for _, entry := range moeTileTable {
 		if rows >= entry.minRows {

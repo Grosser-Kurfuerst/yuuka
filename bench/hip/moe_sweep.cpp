@@ -4,12 +4,15 @@
 // --route selects the expert kernels: fp32 is the grouped FP32 pipeline, q8 is
 // the grouped Q8_1 dp4a pipeline, and mmq is the grouped int8 WMMA pipeline over
 // the Q8_1 activation tile. --dtype selects the synthetic expert codebook, so
-// the same binary covers the K-quant and the IQ2_XXS/IQ2_S/IQ3_S expert routes.
+// the same binary covers the K-quant and IQ expert routes. --down-dtype can
+// select a different format for the down expert, and --compact packs routing
+// buckets in one assignment list.
 // --tile-j selects the MMQ assignment tile width and --rows overrides the row
 // sweep, so the same binary covers the prompt-chunk attributions.
 
 #include "yuuka_hip.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -66,27 +69,34 @@ void put_half(uint8_t * dst, float value) {
     *reinterpret_cast<uint16_t *>(dst) = half;
 }
 
-uint64_t block_bytes(std::string_view dtype) {
-    if (dtype == "q4_k") return 144;
-    if (dtype == "q5_k") return 176;
-    if (dtype == "q6_k") return 210;
-    if (dtype == "iq2xxs") return 66;
-    if (dtype == "iq2s") return 82;
-    if (dtype == "iq3s") return 110;
-    return 0;
+struct PackedFormat {
+    std::string_view name;
+    uint32_t dtype;
+    uint64_t elems;
+    uint64_t bytes;
+};
+
+const PackedFormat * find_format(std::string_view name) {
+    static constexpr PackedFormat formats[] = {
+        {"q4_k", YUUKA_DTYPE_Q4_K, 256, 144},
+        {"q5_k", YUUKA_DTYPE_Q5_K, 256, 176},
+        {"q6_k", YUUKA_DTYPE_Q6_K, 256, 210},
+        {"iq2xxs", YUUKA_DTYPE_IQ2_XXS, 256, 66},
+        {"iq2s", YUUKA_DTYPE_IQ2_S, 256, 82},
+        {"iq3s", YUUKA_DTYPE_IQ3_S, 256, 110},
+        {"iq3xxs", YUUKA_DTYPE_IQ3_XXS, 256, 98},
+        {"iq4xs", YUUKA_DTYPE_IQ4_XS, 256, 136},
+        {"iq4nl", YUUKA_DTYPE_IQ4_NL, 32, 18},
+        {"q2_0", YUUKA_DTYPE_Q2_0, 64, 18},
+    };
+    for (const auto & format : formats) {
+        if (format.name == name) return &format;
+    }
+    return nullptr;
 }
 
-uint32_t dtype_id(std::string_view dtype) {
-    if (dtype == "q4_k") return YUUKA_DTYPE_Q4_K;
-    if (dtype == "q5_k") return YUUKA_DTYPE_Q5_K;
-    if (dtype == "q6_k") return YUUKA_DTYPE_Q6_K;
-    if (dtype == "iq2xxs") return YUUKA_DTYPE_IQ2_XXS;
-    if (dtype == "iq2s") return YUUKA_DTYPE_IQ2_S;
-    return YUUKA_DTYPE_IQ3_S;
-}
-
-uint64_t row_bytes(uint64_t width, std::string_view dtype) {
-    return (width / 256) * block_bytes(dtype);
+uint64_t row_bytes(uint64_t width, const PackedFormat & format) {
+    return (width / format.elems) * format.bytes;
 }
 
 // fill_packed writes well-formed blocks with a finite FP16 block scale, so the
@@ -94,9 +104,10 @@ uint64_t row_bytes(uint64_t width, std::string_view dtype) {
 // only needs the weight-read volume and the decode cost, and every codebook byte
 // pattern is a valid entry. Q6_K and IQ3_S carry signed and ranged fields, so
 // their scale bytes are clamped to the documented range.
-void fill_packed(uint8_t * data, uint64_t bytes, std::string_view dtype,
+void fill_packed(uint8_t * data, uint64_t bytes, const PackedFormat & format,
                  std::mt19937 & rng) {
-    const uint64_t block = block_bytes(dtype);
+    const auto dtype = format.name;
+    const uint64_t block = format.bytes;
     for (uint64_t off = 0; off + block <= bytes; off += block) {
         uint8_t * blk = data + off;
         for (uint64_t i = 0; i < block; ++i) blk[i] = uint8_t(rng() & 0xff);
@@ -120,6 +131,23 @@ yuuka_buffer * alloc(yuuka_device * device, uint64_t bytes) {
     return buffer;
 }
 
+// Generate in bounded spans so large expert matrices do not require pinning
+// an equally large host buffer at once.
+int fill_device(yuuka_stream * stream, yuuka_buffer * dst, uint64_t bytes,
+                yuuka_buffer * stage, std::vector<uint8_t> & host,
+                const PackedFormat & format, std::mt19937 & rng) {
+    const uint64_t span = host.size() / format.bytes * format.bytes;
+    for (uint64_t off = 0; off < bytes;) {
+        const uint64_t count = std::min(span, bytes - off);
+        fill_packed(host.data(), count, format, rng);
+        CHECK_STATUS(yuuka_memcpy_h2d(stage, host.data(), count));
+        CHECK_STATUS(yuuka_buffer_copy(stream, dst, off, stage, 0, count, nullptr));
+        CHECK_STATUS(yuuka_stream_synchronize(stream));
+        off += count;
+    }
+    return 0;
+}
+
 } // namespace
 
 int main(int argc, char ** argv) {
@@ -137,6 +165,8 @@ int main(int argc, char ** argv) {
     }
     const char * route = "fp32";
     const char * dtype = "q4_k";
+    const char * down_dtype = nullptr;
+    bool compact = false;
     int tile_j = 16;
     int experts = 128, used = 8, hidden = 2048, ffn = 768;
     std::vector<int> row_sweep{1, 2, 4, 8, 16, 32};
@@ -156,6 +186,10 @@ int main(int argc, char ** argv) {
             ffn = std::atoi(argv[++arg]);
         } else if (flag == "--dtype" && arg + 1 < argc) {
             dtype = argv[++arg];
+        } else if (flag == "--down-dtype" && arg + 1 < argc) {
+            down_dtype = argv[++arg];
+        } else if (flag == "--compact") {
+            compact = true;
         } else if (flag == "--rows" && arg + 1 < argc) {
             row_sweep.clear();
             std::string text(argv[++arg]);
@@ -176,7 +210,8 @@ int main(int argc, char ** argv) {
         } else {
             std::fprintf(stderr,
                          "usage: %s [--route fp32|q8|mmq] [--dtype q4_k|q5_k|q6_k|"
-                         "iq2xxs|iq2s|iq3s] [--tile-j 16|32|64|128] "
+                         "iq2xxs|iq2s|iq3s|iq3xxs|iq4xs|iq4nl|q2_0] [--down-dtype DTYPE] "
+                         "[--compact] [--tile-j 16|32|64|128] "
                          "[--rows 16,32,64] [--experts 256] [--used 8] "
                          "[--hidden 2048] [--ffn 512]\n",
                          argv[0]);
@@ -189,45 +224,50 @@ int main(int argc, char ** argv) {
         std::fprintf(stderr, "unsupported route %s\n", route);
         return 2;
     }
-    const uint64_t block = block_bytes(dtype);
-    if (block == 0) {
-        std::fprintf(stderr, "unsupported dtype %s\n", dtype);
+    if (down_dtype == nullptr) down_dtype = dtype;
+    const PackedFormat * gate_format = find_format(dtype);
+    const PackedFormat * down_format = find_format(down_dtype);
+    if (gate_format == nullptr || down_format == nullptr) {
+        std::fprintf(stderr, "unsupported dtype pair %s/%s\n", dtype, down_dtype);
         return 2;
     }
-    // The Q8_1 route decodes the IQ codebooks only; the WMMA route and the FP32
-    // route serve every codebook this harness packs.
-    if (q8 && std::string_view(dtype).substr(0, 2) != "iq") {
-        std::fprintf(stderr, "the q8 route serves the IQ codebooks only, got %s\n",
-                     dtype);
+    const auto supports_q8 = [](const PackedFormat & format) {
+        return format.dtype == YUUKA_DTYPE_IQ2_XXS || format.dtype == YUUKA_DTYPE_IQ2_S ||
+               format.dtype == YUUKA_DTYPE_IQ3_S;
+    };
+    if (q8 && (!supports_q8(*gate_format) || !supports_q8(*down_format))) {
+        std::fprintf(stderr, "the q8 route does not support dtype pair %s/%s\n", dtype, down_dtype);
         return 2;
     }
-
-    const uint64_t hidden_row = row_bytes(hidden, dtype);
-    const uint64_t ffn_row = row_bytes(ffn, dtype);
-    const uint32_t weight_dtype = dtype_id(dtype);
+    if (experts <= 0 || used <= 0 || used > experts || hidden <= 0 || ffn <= 0 ||
+        uint64_t(hidden) % gate_format->elems != 0 || uint64_t(ffn) % down_format->elems != 0 ||
+        row_sweep.empty() || std::any_of(row_sweep.begin(), row_sweep.end(), [](int n) { return n <= 0; })) {
+        std::fprintf(stderr, "invalid MoE shape or dtype block alignment\n");
+        return 2;
+    }
+    const uint64_t gate_bytes = uint64_t(experts) * ffn * row_bytes(hidden, *gate_format);
+    const uint64_t down_bytes = uint64_t(experts) * hidden * row_bytes(ffn, *down_format);
     std::mt19937 rng(7);
-
-    std::vector<uint8_t> gate(experts * ffn * hidden_row);
-    std::vector<uint8_t> up(gate.size());
-    std::vector<uint8_t> down(experts * hidden * ffn_row);
-    fill_packed(gate.data(), gate.size(), dtype, rng);
-    fill_packed(up.data(), up.size(), dtype, rng);
-    fill_packed(down.data(), down.size(), dtype, rng);
-
-    yuuka_buffer * gate_buf = alloc(device, gate.size());
-    yuuka_buffer * up_buf = alloc(device, up.size());
-    yuuka_buffer * down_buf = alloc(device, down.size());
-    if (gate_buf == nullptr || up_buf == nullptr || down_buf == nullptr) {
+    const uint64_t stage_bytes = std::min(uint64_t(16) << 20, std::max(gate_bytes, down_bytes));
+    std::vector<uint8_t> host(stage_bytes);
+    yuuka_buffer * stage = alloc(device, stage_bytes);
+    yuuka_buffer * gate_buf = alloc(device, gate_bytes);
+    yuuka_buffer * up_buf = alloc(device, gate_bytes);
+    yuuka_buffer * down_buf = alloc(device, down_bytes);
+    if (stage == nullptr || gate_buf == nullptr || up_buf == nullptr || down_buf == nullptr) {
         std::fprintf(stderr, "weight allocation failed\n");
         return 1;
     }
-    CHECK_STATUS(yuuka_memcpy_h2d(gate_buf, gate.data(), gate.size()));
-    CHECK_STATUS(yuuka_memcpy_h2d(up_buf, up.data(), up.size()));
-    CHECK_STATUS(yuuka_memcpy_h2d(down_buf, down.data(), down.size()));
+    if (fill_device(stream, gate_buf, gate_bytes, stage, host, *gate_format, rng) != 0 ||
+        fill_device(stream, up_buf, gate_bytes, stage, host, *gate_format, rng) != 0 ||
+        fill_device(stream, down_buf, down_bytes, stage, host, *down_format, rng) != 0) {
+        return 1;
+    }
+    yuuka_buffer_free(stage);
 
     std::printf("device: %s\n", "gfx1151");
-    std::printf("shape: experts=%d used=%d hidden=%d ffn=%d dtype=%s route=%s",
-                experts, used, hidden, ffn, dtype, route);
+    std::printf("shape: experts=%d used=%d hidden=%d ffn=%d dtype=%s down_dtype=%s route=%s compact=%d",
+                experts, used, hidden, ffn, dtype, down_dtype, route, compact);
     if (mmq) {
         std::printf(" tile_j=%d", tile_j);
     }
@@ -235,12 +275,13 @@ int main(int argc, char ** argv) {
     std::printf("rows,route_ms,gate_up_ms,down_ms,reduce_ms,total_ms,tokens_per_s\n");
 
     for (int rows : row_sweep) {
-        const uint64_t bucket = uint64_t(experts) * rows * used * 4;
+        const uint64_t bucket = uint64_t(compact ? 1 : experts) * rows * used * 4;
         yuuka_buffer * logits = alloc(device, uint64_t(rows) * experts * 4);
         yuuka_buffer * norm = alloc(device, uint64_t(rows) * hidden * 4);
         yuuka_buffer * ids = alloc(device, uint64_t(rows) * used * 4);
         yuuka_buffer * weights = alloc(device, uint64_t(rows) * used * 4);
         yuuka_buffer * counts = alloc(device, uint64_t(experts) * 4);
+        yuuka_buffer * offsets = compact ? alloc(device, uint64_t(experts) * 4) : nullptr;
         yuuka_buffer * assign_rows = alloc(device, bucket);
         yuuka_buffer * assign_slots = alloc(device, bucket);
         yuuka_buffer * assign_weights = alloc(device, bucket);
@@ -259,7 +300,7 @@ int main(int argc, char ** argv) {
         yuuka_buffer * act_ds =
             quantized ? alloc(device, uint64_t(rows) * used * (ffn / 32) * 8) : nullptr;
         if (logits == nullptr || norm == nullptr || ids == nullptr || weights == nullptr ||
-            counts == nullptr || assign_rows == nullptr || assign_slots == nullptr ||
+            counts == nullptr || (compact && offsets == nullptr) || assign_rows == nullptr || assign_slots == nullptr ||
             assign_weights == nullptr || gate_out == nullptr || up_out == nullptr ||
             act_out == nullptr || expert_out == nullptr || x == nullptr ||
             (quantized && (norm_q8 == nullptr || norm_ds == nullptr ||
@@ -288,6 +329,7 @@ int main(int argc, char ** argv) {
         op.buf[4] = assign_rows;
         op.buf[5] = assign_slots;
         op.buf[6] = assign_weights;
+        op.buf[7] = offsets;
         op.n[0] = rows;
         op.n[1] = experts;
         op.n[2] = used;
@@ -314,6 +356,7 @@ int main(int argc, char ** argv) {
             op.buf[6] = assign_slots;
             op.buf[7] = gate_out;
             op.buf[8] = up_out;
+            op.buf[9] = offsets;
             op.n[0] = hidden;
             op.n[1] = ffn;
             op.n[2] = rows;
@@ -322,7 +365,7 @@ int main(int argc, char ** argv) {
             if (mmq) {
                 op.n[5] = tile_j;
             }
-            op.u[0] = weight_dtype;
+            op.u[0] = gate_format->dtype;
             CHECK_STATUS(yuuka_plan_add(plan, &op));
 
             op = yuuka_op{};
@@ -344,6 +387,7 @@ int main(int argc, char ** argv) {
             op.buf[4] = assign_rows;
             op.buf[5] = assign_slots;
             op.buf[6] = expert_out;
+            op.buf[7] = offsets;
             op.n[0] = ffn;
             op.n[1] = hidden;
             op.n[2] = rows;
@@ -352,7 +396,7 @@ int main(int argc, char ** argv) {
             if (mmq) {
                 op.n[5] = tile_j;
             }
-            op.u[0] = weight_dtype;
+            op.u[0] = down_format->dtype;
             CHECK_STATUS(yuuka_plan_add(plan, &op));
         } else {
             op = yuuka_op{};
@@ -365,12 +409,13 @@ int main(int argc, char ** argv) {
             op.buf[5] = assign_slots;
             op.buf[6] = gate_out;
             op.buf[7] = up_out;
+            op.buf[8] = offsets;
             op.n[0] = hidden;
             op.n[1] = ffn;
             op.n[2] = rows;
             op.n[3] = experts;
             op.n[4] = used;
-            op.u[0] = weight_dtype;
+            op.u[0] = gate_format->dtype;
             CHECK_STATUS(yuuka_plan_add(plan, &op));
 
             op = yuuka_op{};
@@ -389,12 +434,13 @@ int main(int argc, char ** argv) {
             op.buf[3] = assign_rows;
             op.buf[4] = assign_slots;
             op.buf[5] = expert_out;
+            op.buf[6] = offsets;
             op.n[0] = ffn;
             op.n[1] = hidden;
             op.n[2] = rows;
             op.n[3] = experts;
             op.n[4] = used;
-            op.u[0] = weight_dtype;
+            op.u[0] = down_format->dtype;
             CHECK_STATUS(yuuka_plan_add(plan, &op));
         }
 
@@ -406,6 +452,7 @@ int main(int argc, char ** argv) {
         op.n[0] = hidden;
         op.n[1] = rows;
         op.n[2] = used;
+        op.u[0] = compact ? 1 : 0;
         CHECK_STATUS(yuuka_plan_add(plan, &op));
 
         const int reps = 20;
@@ -433,30 +480,33 @@ int main(int argc, char ** argv) {
                 default: break;
             }
         }
-        double total_ms = 0;
+        std::vector<double> samples_ms;
+        samples_ms.reserve(reps);
         for (int rep = 0; rep < reps; ++rep) {
             const auto start = std::chrono::steady_clock::now();
             CHECK_STATUS(yuuka_plan_execute(plan, stream, 0, 0, 1, event));
             CHECK_STATUS(yuuka_event_wait(event));
             const auto end = std::chrono::steady_clock::now();
-            total_ms += std::chrono::duration<double, std::milli>(end - start).count();
+            samples_ms.push_back(std::chrono::duration<double, std::milli>(end - start).count());
         }
         const double route_ms = route_ns / 1e6;
         const double gate_ms = gate_ns / 1e6;
         const double down_ms = down_ns / 1e6;
         const double reduce_ms = reduce_ns / 1e6;
-        total_ms /= reps;
+        std::sort(samples_ms.begin(), samples_ms.end());
+        const double total_ms = (samples_ms[(reps - 1) / 2] + samples_ms[reps / 2]) / 2;
         const double tokens_per_s = rows > 0 ? (rows * 1000.0) / total_ms : 0.0;
         std::printf("%d,%.4f,%.4f,%.4f,%.4f,%.4f,%.1f\n", rows, route_ms, gate_ms,
                     down_ms, reduce_ms, total_ms, tokens_per_s);
         yuuka_plan_destroy(plan);
-        for (yuuka_buffer * buffer : {logits, norm, ids, weights, counts, assign_rows,
+        for (yuuka_buffer * buffer : {logits, norm, ids, weights, counts, offsets, assign_rows,
                                       assign_slots, assign_weights, gate_out, up_out,
                                       act_out, expert_out, x, norm_q8, norm_ds, act_q8,
                                       act_ds}) {
             yuuka_buffer_free(buffer);
         }
     }
+    for (yuuka_buffer * buffer : {gate_buf, up_buf, down_buf}) yuuka_buffer_free(buffer);
     yuuka_event_destroy(event);
     yuuka_stream_destroy(stream);
     yuuka_device_close(device);

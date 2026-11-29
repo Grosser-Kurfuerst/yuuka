@@ -110,8 +110,8 @@ type Options struct {
 	BlockSize    int
 	PrefillChunk int
 	// EnableGraph lets the session capture the decode plan into a HIP Graph
-	// after GraphMinSteps steps and replay it; serving.md owns the contract and
-	// the CLI and server leave it off. The replay path is measured on the
+	// after GraphMinSteps steps and replay it; serving.md owns the contract.
+	// The CLI and server default to direct decode. Replay is measured on the
 	// reduced decode plan.
 	EnableGraph   bool
 	GraphMinSteps int

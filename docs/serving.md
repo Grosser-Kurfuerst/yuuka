@@ -252,9 +252,10 @@ Behavior:
 - Before replay the runtime verifies that the session is open, the position is
   inside capacity, the block table covers the next position, and the dynamic
   buffer is valid.
-- If capture, parameter upload, or replay fails, the graph is destroyed and the
-  same step is submitted through the plain plan. A capture failure disables
-  graph use for that session; it never corrupts output.
+- If capture, parameter upload, or launch fails before submission, the
+  session can retry the step through the plain plan after cleanup completes.
+  The runtime synchronizes the stream after a successful launch. A completion
+  failure requires state recovery before any further execution.
 - Prefill plans are not captured; the decode shape is the stable replay class.
 - Graph resources are released with the session before the model.
 

@@ -131,17 +131,6 @@ func load(path string) (*loadedModel, error) {
 
 func (l *loadedModel) Close() error { return l.reader.Close() }
 
-func loadForExecution(path, backend string) (*loadedModel, error) {
-	l, err := load(path)
-	if err != nil {
-		return nil, err
-	}
-	if l.qwen4 != nil && backend == "hip" {
-		return nil, errors.Join(fmt.Errorf("backend %q is not supported for architecture %q", backend, l.arch), l.Close())
-	}
-	return l, nil
-}
-
 func (l *loadedModel) contextLength() int {
 	if l.qwen4 != nil {
 		return int(l.qwen4.Config.ContextLength)
@@ -306,6 +295,7 @@ func runGenerate(args []string) error {
 	thinking := fs.Bool("thinking", false, "enable an open reasoning block in chat mode")
 	contextSize := fs.Int("ctx", 4096, "context capacity")
 	backend := fs.String("backend", "cpu", "execution backend: cpu or hip")
+	graph := fs.Bool("graph", false, "enable HIP Graph decode replay with fallback")
 	chunkSize := fs.Int("chunk-size", defaultChunkSize, "HIP prompt chunk size override (automatic for eligible F16 KV prompts)")
 	maxTokens := fs.Int("max-tokens", 128, "maximum generated tokens")
 	temperature := fs.Float64("temperature", 0, "sampling temperature (0 = greedy)")
@@ -325,7 +315,7 @@ func runGenerate(args []string) error {
 	if err != nil {
 		return err
 	}
-	l, err := loadForExecution(*modelPath, *backend)
+	l, err := load(*modelPath)
 	if err != nil {
 		return err
 	}
@@ -367,7 +357,7 @@ func runGenerate(args []string) error {
 		return err
 	}
 	chunk := prefillChunkOption(fs, *chunkSize, len(ids))
-	runner, err := buildEngine(l, *contextSize, sampler, *backend, chunk, kvFormat)
+	runner, err := buildEngine(l, *contextSize, sampler, *backend, chunk, kvFormat, *graph)
 	if err != nil {
 		return err
 	}
@@ -413,6 +403,7 @@ func runBench(args []string) error {
 	decodeTokens := fs.Int("decode-tokens", 32, "generated tokens per repetition")
 	contextSize := fs.Int("ctx", 0, "context capacity (default: prompt + decode + 64)")
 	backend := fs.String("backend", "cpu", "execution backend: cpu or hip")
+	graph := fs.Bool("graph", false, "enable HIP Graph decode replay with fallback")
 	chunkSize := fs.Int("chunk-size", defaultChunkSize, "HIP prompt chunk size override (automatic for eligible F16 KV prompts)")
 	warmup := fs.Int("warmup", 1, "warmup repetitions")
 	reps := fs.Int("reps", 3, "measured repetitions")
@@ -433,7 +424,7 @@ func runBench(args []string) error {
 	if *promptTokens <= 0 || *decodeTokens <= 0 {
 		return errors.New("prompt and decode token counts must be positive")
 	}
-	l, err := loadForExecution(*modelPath, *backend)
+	l, err := load(*modelPath)
 	if err != nil {
 		return err
 	}
@@ -459,7 +450,7 @@ func runBench(args []string) error {
 		return err
 	}
 	chunk := prefillChunkOption(fs, *chunkSize, len(ids))
-	runner, err := buildEngine(l, capacity, sampler, *backend, chunk, kvFormat)
+	runner, err := buildEngine(l, capacity, sampler, *backend, chunk, kvFormat, *graph)
 	if err != nil {
 		return err
 	}
@@ -572,19 +563,18 @@ func (c chunkSizeOption) resolve(arch string, cfg *qwen35.Config, quantization s
 	return c.rows
 }
 
-func buildEngine(l *loadedModel, capacity int, sampler *engine.Sampler, backend string, chunk chunkSizeOption, format qwen35.KVFormat) (*engine.Engine, error) {
+func buildEngine(l *loadedModel, capacity int, sampler *engine.Sampler, backend string, chunk chunkSizeOption, format qwen35.KVFormat, graph bool) (*engine.Engine, error) {
 	switch backend {
 	case "cpu":
 		return l.cpuEngine(capacity, sampler, format)
 	case "hip":
-		runtime, err := newHIPRuntime(l, capacity, format, chunk)
+		runtime, err := newHIPRuntime(l, capacity, format, chunk, graph)
 		if err != nil {
 			return nil, err
 		}
 		runner, err := engine.NewWithRuntime(runtime, l.tokenizer, sampler)
 		if err != nil {
-			_ = runtime.Close()
-			return nil, err
+			return nil, errors.Join(err, runtime.Close())
 		}
 		return runner, nil
 	default:

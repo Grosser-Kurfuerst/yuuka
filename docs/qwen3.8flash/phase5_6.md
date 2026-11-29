@@ -384,7 +384,7 @@ Add to `engine/gpu/qwen4_test.go` and `engine/gpu/qwen4_real_test.go`:
    - Add `iq3xxs` (`block_bytes=98, block_elems=256, YUUKA_DTYPE_IQ3_XXS`),
      `iq4xs` (`block_bytes=136, block_elems=256, YUUKA_DTYPE_IQ4_XS`),
      `iq4nl` (`block_bytes=18, block_elems=32, YUUKA_DTYPE_IQ4_NL`), and
-     `q2_0` (`block_bytes=10, block_elems=32, YUUKA_DTYPE_Q2_0`).
+     `q2_0` (`block_bytes=18, block_elems=64, YUUKA_DTYPE_Q2_0`).
    - Compute `row_bytes(width, dtype) = (width / block_elems(dtype)) * block_bytes(dtype)`
      and validate `width % block_elems(dtype) == 0`.
    - Ensure `fill_packed` writes valid finite FP16 scales for all new dtypes:
@@ -427,7 +427,7 @@ Add to `engine/gpu/qwen4_test.go` and `engine/gpu/qwen4_real_test.go`:
      density of `qwen35moe` (`256` experts, `top-8`)!
    - Update `moeAssignmentTile(rows, experts, used int64) int64` (called by
      `SelectMoEPrefillPath`) with a dedicated measured `512`-expert table
-     (`experts >= 512`) **if and only if** the `AI` sweep measures a different
+     (`experts == 512 && used == 10`) **if and only if** the `AI` sweep measures a different
      winner than `moeTileTable`. Preserve the exact `256`-expert `qwen35moe`
      decisions unchanged. Record the measured table in Slice 6B's benchmark
      report and reference it in the `dispatch.go` doc comment (`AGENTS.md` §11.2).

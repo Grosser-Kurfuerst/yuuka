@@ -39,6 +39,12 @@ func NewWithKVType(reader *gguf.Reader, model *qwen35.Model, capacity int, kvTyp
 	return newRuntime(reader, model, capacity, Options{KVType: kvType, KVTypeSet: true})
 }
 
+// NewWithOptions opens a single-request runtime with explicit execution
+// options. The runtime derives page geometry from the requested capacity.
+func NewWithOptions(reader *gguf.Reader, model *qwen35.Model, capacity int, opts Options) (*Runtime, error) {
+	return newRuntime(reader, model, capacity, opts)
+}
+
 // newRuntime is NewWithKVType with dispatch overrides for tests and A/B
 // measurement. Pool geometry is derived from capacity.
 func newRuntime(reader *gguf.Reader, model *qwen35.Model, capacity int, opts Options) (*Runtime, error) {
@@ -53,10 +59,11 @@ func newRuntime(reader *gguf.Reader, model *qwen35.Model, capacity int, opts Opt
 		blockSize = capacity
 	}
 	blocks := (capacity + blockSize - 1) / blockSize
-	chunk := defaultPrefillChunk
-	if chunk > capacity {
-		chunk = capacity
+	chunk := opts.PrefillChunk
+	if chunk <= 0 {
+		chunk = defaultPrefillChunk
 	}
+	chunk = min(chunk, capacity)
 	m, err := Open(reader, model, Options{
 		Blocks:              blocks,
 		BlockSize:           blockSize,

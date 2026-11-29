@@ -137,24 +137,6 @@ func TestQwen4CPUCommands(t *testing.T) {
 	}
 }
 
-func TestQwen4HIPIsRejectedBeforeReadingPrompt(t *testing.T) {
-	path := writeFlashNextFixture(t)
-	for _, tc := range []struct {
-		name string
-		run  func([]string) error
-	}{
-		{"run", runGenerate}, {"bench", runBench},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			err := tc.run([]string{"--model", path, "--backend", "hip"})
-			const want = "backend \"hip\" is not supported for architecture \"qwen4exp\""
-			if err == nil || err.Error() != want {
-				t.Fatalf("want %q, got %v", want, err)
-			}
-		})
-	}
-}
-
 func TestQwen4StopsOnBothIDs(t *testing.T) {
 	l, err := load(writeFlashNextFixture(t))
 	if err != nil {

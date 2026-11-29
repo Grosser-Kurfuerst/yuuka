@@ -72,6 +72,7 @@ export MODEL=/path/to/Qwen3.5-4B-Q4_K_M.gguf
 HIP binaries still default to the CPU backend; select the GPU with
 `--backend hip`. A binary built without the `hip` tag rejects that flag with an
 explicit error. `--temperature 0` means greedy sampling.
+`run` and `bench` accept `--graph` to enable HIP decode replay.
 
 ### 4. Serve an OpenAI-compatible API
 

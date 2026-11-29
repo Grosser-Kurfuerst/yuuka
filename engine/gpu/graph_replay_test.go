@@ -3,9 +3,13 @@
 package gpu
 
 import (
+	"slices"
 	"testing"
 	"time"
 
+	"github.com/yuuka-ai/yuuka/backend/hip"
+	"github.com/yuuka-ai/yuuka/gguf"
+	"github.com/yuuka-ai/yuuka/model/qwen35"
 	"github.com/yuuka-ai/yuuka/tensor"
 )
 
@@ -74,5 +78,75 @@ func TestGPUGraphReplayMatchesAndTimes(t *testing.T) {
 		t.Logf("%s %d decode steps: plain %.3f ms/step (%.2f tok/s), replayed %.3f"+
 			" ms/step (%.2f tok/s), ratio %.3f", kvType, steps, plainMS, 1000/plainMS,
 			graphMS, 1000/graphMS, graphMS/plainMS)
+	}
+}
+
+func TestTinyGPUGraphLaunchFallbackAndStreamCompletion(t *testing.T) {
+	device, err := hip.Open(0)
+	if err != nil {
+		t.Skipf("HIP device unavailable: %v", err)
+	}
+	if err := device.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for _, arch := range []string{"qwen35", "qwen35moe"} {
+		t.Run(arch, func(t *testing.T) {
+			var reader *gguf.Reader
+			var model *qwen35.Model
+			if arch == "qwen35moe" {
+				reader, model, _ = tinyMoEFixture(t)
+			} else {
+				reader, model, _, _ = tinyPrefillFixture(t, 32)
+			}
+			run := func(t *testing.T, graph bool) *Runtime {
+				t.Helper()
+				r, err := NewWithOptions(reader, model, 32, Options{EnableGraph: graph, GraphMinSteps: 1})
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() {
+					if err := r.Close(); err != nil {
+						t.Error(err)
+					}
+				})
+				if _, err := r.Forward([]int32{1, 2, 3}); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := r.Step(4); err != nil {
+					t.Fatal(err)
+				}
+				return r
+			}
+			plain := run(t, false)
+			want, err := plain.Step(5)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, mode := range []string{"launch rejected", "direct plan event unavailable"} {
+				t.Run(mode, func(t *testing.T) {
+					r := run(t, true)
+					if !r.session.GraphActive() {
+						t.Fatal("decode graph did not capture")
+					}
+					wantGraph := mode != "launch rejected"
+					var err error
+					if wantGraph {
+						err = r.model.event.Close()
+					} else {
+						err = r.session.graph.Close()
+					}
+					if err != nil {
+						t.Fatal(err)
+					}
+					got, err := r.Step(5)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if !slices.Equal(got, want) || r.session.Position() != 5 || r.session.GraphActive() != wantGraph {
+						t.Fatal("graph completion or launch fallback did not preserve the direct plan result")
+					}
+				})
+			}
+		})
 	}
 }

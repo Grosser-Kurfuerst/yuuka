@@ -3,6 +3,7 @@
 package gpu
 
 import (
+	"errors"
 	"fmt"
 
 	"github.com/yuuka-ai/yuuka/backend/hip"
@@ -48,6 +49,7 @@ type Session struct {
 	graphTried   bool
 	graphEnabled bool
 	graphMin     int
+	graphFailure error
 	decodeSteps  int
 
 	logits []float32
@@ -209,6 +211,9 @@ func (s *Session) Prefill(tokens []int32, final bool) ([]float32, error) {
 	}
 	s.model.stepMu.Lock()
 	defer s.model.stepMu.Unlock()
+	if s.graphFailure != nil {
+		return nil, s.graphFailure
+	}
 	s.syncPrefillPlans()
 	for start := 0; start < len(tokens); {
 		n := s.model.prefillRows
@@ -267,6 +272,9 @@ func (s *Session) PrefillLogits(tokens []int32) ([][]float32, error) {
 	}
 	s.model.stepMu.Lock()
 	defer s.model.stepMu.Unlock()
+	if s.graphFailure != nil {
+		return nil, s.graphFailure
+	}
 	s.syncPrefillPlans()
 	if s.logitsPlan == nil || s.logitsRows != len(tokens) {
 		if s.logitsPlan != nil {
@@ -357,6 +365,9 @@ func (s *Session) Decode(token int32) ([]float32, error) {
 	}
 	s.model.stepMu.Lock()
 	defer s.model.stepMu.Unlock()
+	if s.graphFailure != nil {
+		return nil, s.graphFailure
+	}
 	defer func() { s.decodeSteps++ }()
 
 	if s.graph != nil {
@@ -397,47 +408,42 @@ func (s *Session) Decode(token int32) ([]float32, error) {
 	return s.logits, nil
 }
 
-// replayGraph validates the captured graph, uploads dynamic parameters, and
-// launches it. Failure drops the graph and leaves normal execution possible.
+// replayGraph separates graph launch from completion so a submitted token is
+// never executed again through the direct plan.
 func (s *Session) replayGraph(token int32) (bool, error) {
-	if s.graph == nil || s.closed {
-		return false, nil
-	}
-	if s.position >= s.capacity {
-		s.dropGraph()
-		return false, nil
-	}
 	needed := (s.position + 1 + s.model.blockSize - 1) / s.model.blockSize
 	if needed > s.table.Len() {
-		s.dropGraph()
+		return false, s.dropGraph()
+	}
+	m := s.model
+	err := m.device.SetDynamic(m.stream, s.dyn, token, uint32(s.position))
+	if err == nil {
+		err = s.graph.Replay(m.stream, nil)
+	}
+	if err != nil {
+		if cleanup := s.dropGraph(); cleanup != nil {
+			s.graphFailure = fmt.Errorf("gpu: graph cleanup failed; reset is required: %w", errors.Join(err, cleanup))
+			return false, s.graphFailure
+		}
 		return false, nil
 	}
-	if err := s.model.device.SetDynamic(s.model.stream, s.dyn, token, uint32(s.position)); err != nil {
-		s.dropGraph()
-		return false, nil
+	if err = m.stream.Synchronize(); err == nil {
+		err = m.device.DownloadFloats(s.logits, m.act.logits)
 	}
-	if err := s.graph.Replay(s.model.stream, s.model.event); err != nil {
-		s.dropGraph()
-		return false, nil
-	}
-	if err := s.model.event.Wait(); err != nil {
-		s.dropGraph()
-		return false, err
-	}
-	if err := s.model.device.DownloadFloats(s.logits, s.model.act.logits); err != nil {
-		return false, err
+	if err != nil {
+		s.graphFailure = fmt.Errorf("gpu: graph completion failed; reset is required: %w", errors.Join(err, s.dropGraph()))
+		return false, s.graphFailure
 	}
 	s.position++
 	return true, nil
 }
 
-func (s *Session) dropGraph() {
-	if s.graph != nil {
-		_ = s.graph.Close()
-		s.graph = nil
-	}
+func (s *Session) dropGraph() error {
+	err := s.model.stream.Synchronize()
+	err = errors.Join(err, s.graph.Close())
+	s.graph = nil
 	s.graphEnabled = false
-	_ = s.model.stream.Synchronize()
+	return err
 }
 
 // Snapshot serializes recurrent state. Full-attention KV is not copied.
@@ -447,6 +453,9 @@ func (s *Session) Snapshot() ([]byte, error) {
 	}
 	s.model.stepMu.Lock()
 	defer s.model.stepMu.Unlock()
+	if s.graphFailure != nil {
+		return nil, s.graphFailure
+	}
 	total := 0
 	for i := range s.conv {
 		if s.conv[i] != nil {
@@ -532,6 +541,7 @@ func (s *Session) Reset() error {
 	}
 	s.position = 0
 	s.decodeSteps = 0
+	s.graphFailure = nil
 	return nil
 }
 
@@ -552,6 +562,9 @@ func (s *Session) ForwardTrace(tokens []int32) ([]float32, [][]float32, error) {
 	}
 	s.model.stepMu.Lock()
 	defer s.model.stepMu.Unlock()
+	if s.graphFailure != nil {
+		return nil, nil, s.graphFailure
+	}
 	for i, token := range tokens {
 		if token < 0 || int(token) >= s.model.config.VocabSize {
 			return nil, nil, fmt.Errorf("gpu: token id %d is out of range", token)
@@ -591,6 +604,9 @@ func (s *Session) ProfileStep(token int32) ([]hip.OpTime, error) {
 	}
 	s.model.stepMu.Lock()
 	defer s.model.stepMu.Unlock()
+	if s.graphFailure != nil {
+		return nil, s.graphFailure
+	}
 	times, err := s.plan.ExecuteProfiled(s.model.stream, token, uint32(s.position), true, s.model.event)
 	if err != nil {
 		return nil, err
