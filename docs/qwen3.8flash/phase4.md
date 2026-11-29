@@ -83,7 +83,7 @@ Define `Qwen4Model`, `Qwen4MemoryUsage`, and `OpenQwen4(reader *gguf.Reader, mod
    - Export `func (m *Qwen4Model) MemoryUsage() Qwen4MemoryUsage` for diagnostics and acceptance assertions.
 3. **Weight upload rules:**
    - Skip `per_layer_token_embd.weight` completely during device upload; store `m.pleTable = model.PLETable` and `m.pleRowBytes` on `Qwen4Model`.
-   - Upload all packed 2D/3D matrices, `ple_conv1d.weight` (`F16`/`F32`), and `ffn_gate_inp_shexp.weight` (`BF16`/`F32`) directly from `reader.Tensor(name).Data()` with their native `info.DType`.
+   - Upload all packed 2D/3D matrices, `ple_conv1d.weight` (`F16`/`F32`), and `ffn_gate_inp_shexp.weight` (`BF16`/`F32`) from `reader.Tensor(name).Data()` with their native `info.DType`. Bound each transfer with a reusable 16 MiB host span. Matrices larger than that span use one temporary device span included in UMA admission and released after upload.
    - Upload 1D parameter vectors (`hc_*_norm.weight`, `output_hc_norm.weight`, `ple_norm_{key,query,conv}.weight`, `attn_{q,k}_norm.weight`, `indexer.{q,k}_norm.weight`, `ssm_{conv1d,norm}.weight`, `ssm_dt.bias`, `ssm_a`) from the decoded `[]float32` fields in `*qwen4exp.Model` (as `tensor.F32`).
    - Do not upload unreferenced tensors (e.g., ignore `per_layer_token_embd.weight` and any non-text tensors if present; validate required backbone tensors exist).
 4. **Decode activation buffers (`qwen4Activations`):**
@@ -213,7 +213,7 @@ Implement `Qwen4Session` (`m.NewSession(table, position, state, opts)`) and sing
 3. **HIP Graph capture & replay (`EnableGraph`):**
    - Follow `engine/gpu/session.go:362-441` (`graphEnabled`, `graphMin`, `CaptureGraph(stream, s.dyn, true)`).
    - Note: `Decode` calls `s.stagePLE(token)` once before graph capture/replay or normal `plan.Execute`, so if graph capture/replay falls back to `plan.Execute`, `act.pleStaged` already holds the right rows and `plePrev` is still un-advanced until the step completes!
-   - `replayGraph` uploads `SetDynamic(stream, s.dyn, token, uint32(s.position))` after `stagePLE(token)`, calls `graph.Replay(stream, event)`, waits, downloads logits, advances `s.position++` and `s.advancePLE(token)`.
+   - `replayGraph` uploads `SetDynamic(stream, s.dyn, token, uint32(s.position))` after staging. Submit replay without a completion event and wait on the stream after a successful launch. This distinguishes a rejected launch, which can retry through the direct plan, from a failure after submission, which requires state recovery. Advance position and PLE token history only after completion.
 4. **`YQ4S` v1 Binary-Compatible `Snapshot()`, `Restore(data)`, `RestoreAt(data, pos)`, and `Reset()`:**
    - Emit and parse the **exact same `YQ4S` v1 binary format** as `model/qwen4exp/state.go:215-309`:
      - Header: `"YQ4S"` (4 B) + `uint32(1)` (4 B little-endian).

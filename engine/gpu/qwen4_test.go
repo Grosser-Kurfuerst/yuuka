@@ -1,0 +1,419 @@
+//go:build hip && linux
+
+package gpu
+
+import (
+	"bytes"
+	"math"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/yuuka-ai/yuuka/backend/hip"
+	"github.com/yuuka-ai/yuuka/gguf"
+	"github.com/yuuka-ai/yuuka/memory"
+	"github.com/yuuka-ai/yuuka/model/qwen4exp"
+	"github.com/yuuka-ai/yuuka/tensor"
+	"github.com/yuuka-ai/yuuka/tests/fixture"
+)
+
+func qwen4OK(t *testing.T, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func qwen4RequireHIP(t *testing.T) {
+	t.Helper()
+	dev, err := hip.Open(0)
+	if err != nil {
+		t.Skipf("HIP device unavailable: %v", err)
+	}
+	qwen4OK(t, dev.Close())
+}
+
+func qwen4Load(t *testing.T, path string) (*gguf.Reader, *qwen4exp.Model) {
+	t.Helper()
+	reader, err := gguf.Open(path)
+	qwen4OK(t, err)
+	t.Cleanup(func() { qwen4OK(t, reader.Close()) })
+	model, err := qwen4exp.Load(reader)
+	qwen4OK(t, err)
+	return reader, model
+}
+
+func qwen4Fixture(t *testing.T, omit ...string) (*gguf.Reader, *qwen4exp.Model) {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "qwen4exp.gguf")
+	qwen4OK(t, fixture.WriteTinyQwen4Exp4Layer(path, omit...))
+	return qwen4Load(t, path)
+}
+
+func qwen4Argmax(x []float32) int32 {
+	return int32(slices.Index(x, slices.Max(x)))
+}
+
+func qwen4Compare(t *testing.T, got, want []float32, limit float64) float64 {
+	t.Helper()
+	if len(got) != len(want) || len(got) == 0 {
+		t.Fatalf("logit or trace length %d, want %d", len(got), len(want))
+	}
+	var worst float64
+	for i, v := range got {
+		delta := math.Abs(float64(v) - float64(want[i]))
+		if !(delta <= limit) {
+			t.Fatalf("element %d: got %.8g, want %.8g, delta %.4g > %.4g", i, v, want[i], delta, limit)
+		}
+		worst = max(worst, delta)
+	}
+	return worst
+}
+
+func qwen4Bitwise(t *testing.T, a, b []float32) {
+	t.Helper()
+	qwen4Compare(t, a, b, 0)
+	for i, value := range a {
+		if math.Float32bits(value) != math.Float32bits(b[i]) {
+			t.Fatalf("element %d differs bitwise", i)
+		}
+	}
+}
+
+func qwen4Tokens(n int) []int32 {
+	tokens := make([]int32, n)
+	for i := range tokens {
+		if i%17 == 0 || i == 4 {
+			tokens[i] = 256
+		} else {
+			tokens[i] = int32((i*37 + i/11 + 3) % 256)
+		}
+	}
+	return tokens
+}
+
+func qwen4CPUTrace(t *testing.T, model *qwen4exp.Model, state *qwen4exp.State, tokens []int32) ([]float32, [][]float32) {
+	t.Helper()
+	last := state.Pos + len(tokens) - 1
+	layers := make([][]float32, len(model.Layers))
+	logits, err := model.ForwardTrace(tokens, state, qwen4exp.Trace{
+		Layer: func(pos, layer int, residual []float32) {
+			if pos == last {
+				layers[layer] = slices.Clone(residual)
+			}
+		},
+	})
+	qwen4OK(t, err)
+	return logits, layers
+}
+
+func TestQwen4ValidateAndMemoryGate(t *testing.T) {
+	qwen4RequireHIP(t)
+	reader, model := qwen4Fixture(t)
+	qwen4OK(t, validateQwen4ModelSupport(reader, model, 16))
+	if err := validateQwen4ModelSupport(reader, model, 15); err == nil || !strings.Contains(err.Error(), "ratio 4") {
+		t.Fatalf("wanted compression ratio rejection, got %v", err)
+	}
+	for _, dtype := range []tensor.DType{tensor.IQ3XXS, tensor.Q2_0} {
+		saved := model.Embedding.DType
+		model.Embedding.DType = dtype
+		err := validateQwen4ModelSupport(reader, model, 16)
+		model.Embedding.DType = saved
+		if err == nil || !strings.Contains(err.Error(), "unsupported HIP dtype") {
+			t.Fatalf("wanted dense dtype %v rejection, got %v", dtype, err)
+		}
+	}
+	usage := Qwen4MemoryUsage{BackboneDeviceBytes: 90, ActivationBytes: 5, TotalDeviceBytes: 95}
+	if err := admitQwen4Memory(usage, 100, 200); err == nil || !strings.Contains(err.Error(), "reserve=10") {
+		t.Fatalf("wanted UMA reserve rejection, got %v", err)
+	}
+	if err := admitQwen4Memory(usage, 200, 94); err == nil {
+		t.Fatal("admission ignored the device total")
+	}
+	qwen4OK(t, admitQwen4Memory(usage, 200, 95))
+}
+
+func TestQwen4GPUStagedWeightUpload(t *testing.T) {
+	qwen4RequireHIP(t)
+	reader, model := qwen4Fixture(t)
+	r, err := NewQwen4Runtime(reader, model, 16)
+	qwen4OK(t, err)
+	defer func() { qwen4OK(t, r.Close()) }()
+	const chunk = 4096
+	want := make([]byte, 3*chunk+193)
+	for i := range want {
+		want[i] = byte(i*37 + i/113)
+	}
+	m := r.model
+	stage, err := m.device.Alloc(chunk)
+	qwen4OK(t, err)
+	defer func() { qwen4OK(t, stage.Close()) }()
+	dst, err := m.device.Alloc(uint64(len(want)))
+	qwen4OK(t, err)
+	defer func() { qwen4OK(t, dst.Close()) }()
+	qwen4OK(t, m.uploadPackedChunks(dst, stage, make([]byte, chunk), want))
+	got := make([]byte, len(want))
+	qwen4OK(t, m.device.Download(got, dst))
+	if !bytes.Equal(got, want) {
+		t.Fatal("staged device upload changed packed bytes or the trailing chunk")
+	}
+}
+
+func TestQwen4GPUMatchesCPU(t *testing.T) {
+	qwen4RequireHIP(t)
+	reader, model := qwen4Fixture(t)
+	for _, tc := range []struct {
+		dtype tensor.DType
+		kv    memory.KVFormat
+		limit float64
+	}{{tensor.F32, memory.KVF32, 1e-3}, {tensor.F16, memory.KVF16, 5e-3}} {
+		t.Run(tc.dtype.String(), func(t *testing.T) {
+			cpu, err := qwen4exp.NewStateWithFormat(model.Config, 64, tc.kv)
+			qwen4OK(t, err)
+			gpu, err := NewQwen4RuntimeWithKVType(reader, model, 64, tc.dtype)
+			qwen4OK(t, err)
+			defer func() { qwen4OK(t, gpu.Close()) }()
+			tokens := qwen4Tokens(21)
+			want, wantLayers := qwen4CPUTrace(t, model, cpu, tokens)
+			got, layers, err := gpu.ForwardTrace(tokens)
+			qwen4OK(t, err)
+			if len(layers) != len(wantLayers) {
+				t.Fatalf("trace has %d layers, want %d", len(layers), len(wantLayers))
+			}
+			for i := range layers {
+				t.Logf("layer %d max abs %.4g", i, qwen4Compare(t, layers[i], wantLayers[i], tc.limit))
+			}
+			t.Logf("logits max abs %.4g", qwen4Compare(t, got, want, tc.limit))
+			for i := range 8 {
+				next := qwen4Argmax(want)
+				if qwen4Argmax(got) != next {
+					t.Fatalf("greedy step %d differs: %d vs %d", i, qwen4Argmax(got), next)
+				}
+				got, err = gpu.Step(next)
+				qwen4OK(t, err)
+				want, err = model.Step(next, cpu)
+				qwen4OK(t, err)
+				qwen4Compare(t, got, want, tc.limit)
+			}
+		})
+	}
+}
+
+func TestQwen4GPUGraphReplay(t *testing.T) {
+	qwen4RequireHIP(t)
+	reader, model := qwen4Fixture(t)
+	direct, err := NewQwen4Runtime(reader, model, 37)
+	qwen4OK(t, err)
+	defer func() { qwen4OK(t, direct.Close()) }()
+	graph, err := newQwen4Runtime(reader, model, 37, Options{EnableGraph: true, GraphMinSteps: 1})
+	qwen4OK(t, err)
+	defer func() { qwen4OK(t, graph.Close()) }()
+	prompt := qwen4Tokens(19)
+	want, err := direct.Forward(prompt)
+	qwen4OK(t, err)
+	got, err := graph.Forward(prompt)
+	qwen4OK(t, err)
+	if !graph.session.GraphActive() {
+		t.Fatal("decode graph capture did not activate after the first tail step")
+	}
+	for range 12 {
+		qwen4Bitwise(t, got, want)
+		token := qwen4Argmax(want)
+		want, err = direct.Step(token)
+		qwen4OK(t, err)
+		got, err = graph.Step(token)
+		qwen4OK(t, err)
+	}
+	qwen4Bitwise(t, got, want)
+	// A profiled submission must stage the same PLE rows and advance history.
+	ops, err := graph.ProfileStep(256)
+	qwen4OK(t, err)
+	if len(ops) == 0 {
+		t.Fatal("profiled step returned no timings")
+	}
+	_, err = direct.Step(256)
+	qwen4OK(t, err)
+	want, err = direct.Step(17)
+	qwen4OK(t, err)
+	got, err = graph.Step(17)
+	qwen4OK(t, err)
+	qwen4Bitwise(t, got, want)
+}
+
+func TestQwen4GPUReplayFallback(t *testing.T) {
+	qwen4RequireHIP(t)
+	reader, model := qwen4Fixture(t)
+	const capacity = 32
+	tokens := qwen4Tokens(22)
+	expected, err := NewQwen4Runtime(reader, model, capacity)
+	qwen4OK(t, err)
+	defer func() { qwen4OK(t, expected.Close()) }()
+	want, err := expected.PrefillLogits(tokens)
+	qwen4OK(t, err)
+	for _, tc := range []struct {
+		name string
+		fail func(*Qwen4Session) error
+	}{
+		{"parameters", func(s *Qwen4Session) error { return s.dyn.Close() }},
+		{"launch", func(s *Qwen4Session) error { return s.graph.Close() }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := newQwen4Runtime(reader, model, capacity, Options{EnableGraph: true})
+			qwen4OK(t, err)
+			defer func() { qwen4OK(t, got.Close()) }()
+			_, err = got.Forward(tokens[:19])
+			qwen4OK(t, err)
+			if !got.session.GraphActive() {
+				t.Fatal("expected graph before injected failure")
+			}
+			qwen4OK(t, tc.fail(got.session))
+			for i := 19; i < len(tokens); i++ {
+				row, err := got.Step(tokens[i])
+				qwen4OK(t, err)
+				qwen4Bitwise(t, row, want[i])
+			}
+			if got.session.GraphActive() || got.session.Position() != len(tokens) {
+				t.Fatal("graph fallback did not retire the graph or advance exactly once per step")
+			}
+		})
+	}
+}
+
+func TestQwen4GPUSnapshotAndReset(t *testing.T) {
+	qwen4RequireHIP(t)
+	// Tied output also exercises reuse of the embedding allocation.
+	reader, model := qwen4Fixture(t, "output.weight")
+	gpu, err := NewQwen4RuntimeWithKVType(reader, model, 32, tensor.F32)
+	qwen4OK(t, err)
+	defer func() { qwen4OK(t, gpu.Close()) }()
+	tokens := qwen4Tokens(13)
+	_, err = gpu.Forward(tokens[:7])
+	qwen4OK(t, err)
+	snapshot, position, err := gpu.SnapshotState()
+	qwen4OK(t, err)
+	if position != 7 {
+		t.Fatalf("snapshot position %d", position)
+	}
+	bad := slices.Clone(snapshot)
+	bad[len(bad)-int((4-1)*model.Config.IndexerHeadDim+1)*4] = 4
+	if err := gpu.RestoreState(bad, position); err == nil {
+		t.Fatal("malformed indexer tail was accepted")
+	}
+	unchanged, _, err := gpu.SnapshotState()
+	qwen4OK(t, err)
+	if !bytes.Equal(unchanged, snapshot) {
+		t.Fatal("invalid restore changed the snapshot state")
+	}
+	want, err := gpu.PrefillLogits(tokens[7:])
+	qwen4OK(t, err)
+	qwen4OK(t, gpu.RestoreState(snapshot, position))
+	got, err := gpu.PrefillLogits(tokens[7:])
+	qwen4OK(t, err)
+	for i := range want {
+		qwen4Bitwise(t, got[i], want[i])
+	}
+	cpu, err := qwen4exp.NewStateWithFormat(model.Config, 32, memory.KVF32)
+	qwen4OK(t, err)
+	_, err = model.Forward(tokens[:7], cpu)
+	qwen4OK(t, err)
+	qwen4OK(t, gpu.RestoreState(cpu.Snapshot(), position))
+	got, err = gpu.PrefillLogits(tokens[7:])
+	qwen4OK(t, err)
+	for i := range want {
+		qwen4Compare(t, got[i], want[i], 1e-5)
+	}
+	gpu.Reset()
+	gotReset, err := gpu.Forward(tokens)
+	qwen4OK(t, err)
+	qwen4Bitwise(t, gotReset, want[len(want)-1])
+}
+
+func TestQwen4GPUCopyBlock(t *testing.T) {
+	qwen4RequireHIP(t)
+	reader, model := qwen4Fixture(t)
+	const capacity = 32
+	gpu, err := OpenQwen4(reader, model, Options{BlockSize: 16, Blocks: 4, KVType: tensor.F32, KVTypeSet: true})
+	qwen4OK(t, err)
+	defer func() { qwen4OK(t, gpu.Close()) }()
+	source, fork := memory.NewTable(gpu.Allocator()), memory.NewTable(gpu.Allocator())
+	defer source.Release()
+	defer fork.Release()
+	qwen4OK(t, source.Cover(capacity))
+	qwen4OK(t, fork.Cover(capacity))
+	s, err := gpu.NewSession(source, 0, nil, SessionOptions{})
+	qwen4OK(t, err)
+	defer func() { qwen4OK(t, s.Close()) }()
+	prefix := qwen4Tokens(17)
+	_, err = s.forward(prefix)
+	qwen4OK(t, err)
+	snapshot, err := s.Snapshot()
+	qwen4OK(t, err)
+	for i, src := range source.Blocks() {
+		qwen4OK(t, gpu.CopyBlock(fork.Blocks()[i], src))
+	}
+	// The short context keeps every compressed key visible. Verify the nonzero
+	// first-page indexer data directly so a missing indexer copy cannot pass.
+	for i, pool := range gpu.poolIdx {
+		if pool == nil {
+			continue
+		}
+		raw := make([]byte, pool.Bytes())
+		qwen4OK(t, gpu.device.Download(raw, pool))
+		size := int(gpu.idxRow) * (gpu.blockSize / int(model.Config.CompressRatios[i]))
+		src := source.Blocks()[0] * size
+		dst := fork.Blocks()[0] * size
+		if bytes.Equal(raw[src:src+size], make([]byte, size)) || !bytes.Equal(raw[src:src+size], raw[dst:dst+size]) {
+			t.Fatal("indexer page copy did not preserve the populated source")
+		}
+	}
+	f, err := gpu.NewSession(fork, len(prefix), snapshot, SessionOptions{})
+	qwen4OK(t, err)
+	defer func() { qwen4OK(t, f.Close()) }()
+	branches := []struct {
+		session *Qwen4Session
+		tokens  []int32
+		cpu     *qwen4exp.State
+	}{{session: s, tokens: []int32{13, 70, 3, 58}}, {session: f, tokens: []int32{93, 22, 256, 65}}}
+	for i := range branches {
+		b := &branches[i]
+		b.cpu, err = qwen4exp.NewStateWithFormat(model.Config, capacity, memory.KVF32)
+		qwen4OK(t, err)
+		_, err = model.Forward(prefix, b.cpu)
+		qwen4OK(t, err)
+	}
+	for i := range branches[0].tokens {
+		for _, b := range branches {
+			got, err := b.session.Decode(b.tokens[i])
+			qwen4OK(t, err)
+			want, err := model.Step(b.tokens[i], b.cpu)
+			qwen4OK(t, err)
+			qwen4Compare(t, got, want, 1e-5)
+		}
+	}
+}
+
+func TestQwen4GPUQSAEvictionBoundary(t *testing.T) {
+	qwen4RequireHIP(t)
+	reader, model := qwen4Fixture(t)
+	cpu, err := qwen4exp.NewStateWithFormat(model.Config, 2064, memory.KVF32)
+	qwen4OK(t, err)
+	gpu, err := NewQwen4RuntimeWithKVType(reader, model, 2064, tensor.F32)
+	qwen4OK(t, err)
+	defer func() { qwen4OK(t, gpu.Close()) }()
+	tokens := qwen4Tokens(2053)
+	_, err = model.Prefill(tokens[:2050], cpu, false)
+	qwen4OK(t, err)
+	_, err = gpu.Forward(tokens[:2050])
+	qwen4OK(t, err)
+	for i := 2050; i < len(tokens); i++ {
+		want, err := model.Step(tokens[i], cpu)
+		qwen4OK(t, err)
+		got, err := gpu.Step(tokens[i])
+		qwen4OK(t, err)
+		t.Logf("visible %d max logit delta %.4g", i+1, qwen4Compare(t, got, want, 1e-3))
+		if qwen4Argmax(got) != qwen4Argmax(want) {
+			t.Fatalf("top-1 differs at visible length %d", i+1)
+		}
+	}
+}

@@ -26,7 +26,9 @@ func newPLEScratch(c *Config) pleScratch {
 	}
 }
 
-func pleRows(dst []uint64, p *PLEConfig, token int32, prev []int32) {
+// HashRows writes HeadCount PLE row indices using NGramSize-1 preceding
+// tokens in oldest-to-newest order. Use -1 for positions before the sequence.
+func (p *PLEConfig) HashRows(dst []uint64, token int32, prev []int32) {
 	eos := int32(p.EOSTokenID)
 	mixed := uint64(token) * p.LayerMultipliers[0]
 	cut := false
@@ -57,7 +59,7 @@ func (m *Model) applyPLE(w *PLE, history *pleState, s *scratch, token int32) err
 	if err != nil {
 		return err
 	}
-	pleRows(p.rows, &c.PLE, token, history.prev)
+	c.PLE.HashRows(p.rows, token, history.prev)
 	for i, row := range p.rows {
 		if err := lookupRow(p.emb[i*dim:(i+1)*dim], m.PLETable, row, stride); err != nil {
 			return fmt.Errorf("PLE table row %d: %w", row, err)

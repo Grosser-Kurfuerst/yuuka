@@ -1,0 +1,205 @@
+//go:build hip && linux
+
+package gpu
+
+import (
+	"fmt"
+	"math"
+
+	"github.com/yuuka-ai/yuuka/gguf"
+	"github.com/yuuka-ai/yuuka/model/qwen4exp"
+	"github.com/yuuka-ai/yuuka/tensor"
+)
+
+type qwen4WeightSpec struct {
+	name   string
+	dtype  tensor.DType
+	packed []byte
+	floats []float32
+}
+
+func (w qwen4WeightSpec) bytes() uint64 {
+	return uint64(len(w.packed)) + uint64(len(w.floats))*4
+}
+
+func validateQwen4ModelSupport(reader *gguf.Reader, model *qwen4exp.Model, blockSize int) error {
+	_, err := qwen4Weights(reader, model, blockSize)
+	return err
+}
+
+// qwen4Weights describes the exact device uploads. A single list drives
+// capability checks, admission, and residency.
+func qwen4Weights(reader *gguf.Reader, model *qwen4exp.Model, blockSize int) ([]qwen4WeightSpec, error) {
+	if reader == nil || model == nil || model.Config == nil || blockSize <= 0 || blockSize > math.MaxInt32 {
+		return nil, fmt.Errorf("gpu: qwen4exp needs a reader, loaded model, and positive block size")
+	}
+	c := model.Config
+	if int64(len(model.Layers)) != c.BlockCount || len(model.Layers) != len(c.CompressRatios) || len(model.Layers) == 0 {
+		return nil, fmt.Errorf("gpu: inconsistent qwen4exp layer count")
+	}
+	if c.ExpertCount <= 0 || c.ExpertCount > 1024 || c.ExpertUsedCount <= 0 || c.ExpertUsedCount > min(32, c.ExpertCount) {
+		return nil, fmt.Errorf("gpu: invalid qwen4exp router geometry %d/%d", c.ExpertUsedCount, c.ExpertCount)
+	}
+	if len(c.PLE.Layers) > 1 {
+		return nil, fmt.Errorf("gpu: qwen4exp decode supports one PLE staging layer")
+	}
+	for i, ratio := range c.CompressRatios {
+		if ratio < 0 || ratio == 1 || (ratio > 0 && int64(blockSize)%ratio != 0) {
+			return nil, fmt.Errorf("gpu: block size %d does not support layer %d compression ratio %d", blockSize, i, ratio)
+		}
+		layer := &model.Layers[i]
+		if (layer.QSA != nil) != (ratio > 0) || (layer.Recurrent != nil) != (ratio == 0) {
+			return nil, fmt.Errorf("gpu: layer %d mixer does not match its compression ratio", i)
+		}
+		wantPLE := len(c.PLE.Layers) == 1 && c.PLE.Layers[0] == int64(i)
+		if (layer.PLE != nil) != wantPLE {
+			return nil, fmt.Errorf("gpu: layer %d PLE presence does not match metadata", i)
+		}
+	}
+	switch model.PLETable.DType {
+	case tensor.IQ4NL, tensor.BF16, tensor.F16, tensor.F32:
+	default:
+		return nil, fmt.Errorf("gpu: unsupported PLE table dtype %s", model.PLETable.DType)
+	}
+	if model.PLETable.Cols != c.PLE.HeadDim {
+		return nil, fmt.Errorf("gpu: PLE table columns do not match PLE head width")
+	}
+	stride, err := model.PLETable.DType.RowBytes(c.PLE.HeadDim)
+	if err != nil {
+		return nil, fmt.Errorf("gpu: PLE table row: %w", err)
+	}
+	if model.PLETable.Rows <= 0 || uint64(len(model.PLETable.Data))%stride != 0 ||
+		uint64(len(model.PLETable.Data))/stride != uint64(model.PLETable.Rows) {
+		return nil, fmt.Errorf("gpu: invalid PLE table byte range")
+	}
+
+	var weights []qwen4WeightSpec
+	var weightErr error
+	addRaw := func(name string, data []byte, dtype tensor.DType) {
+		weights = append(weights, qwen4WeightSpec{name: name, packed: data, dtype: dtype})
+	}
+	addMatrix := func(name string, matrix tensor.Matrix, expert bool) {
+		if weightErr != nil {
+			return
+		}
+		if expert {
+			weightErr = validateMoEMatrix(name, matrix)
+		} else {
+			weightErr = validateMatrix(name, matrix)
+		}
+		if weightErr != nil {
+			return
+		}
+		info, ok := reader.Tensor(name)
+		if !ok || matrix.Rows <= 0 || info.DType != matrix.DType ||
+			info.Columns() != matrix.Cols || info.Rows() != matrix.Rows {
+			weightErr = fmt.Errorf("gpu: tensor %q does not match decoded model", name)
+			return
+		}
+		data, err := info.Data()
+		if err != nil {
+			weightErr = fmt.Errorf("gpu: tensor %q: %w", name, err)
+			return
+		}
+		addRaw(name, data, info.DType)
+	}
+	addSpecial := func(name string, alternate tensor.DType, cols, rows int64) {
+		if weightErr != nil {
+			return
+		}
+		info, ok := reader.Tensor(name)
+		if !ok {
+			weightErr = fmt.Errorf("gpu: missing tensor %q", name)
+			return
+		}
+		if info.Columns() != cols || info.Rows() != rows {
+			weightErr = fmt.Errorf("gpu: tensor %q does not match qwen4exp shape %d x %d", name, rows, cols)
+			return
+		}
+		if info.DType != tensor.F32 && info.DType != alternate {
+			weightErr = fmt.Errorf("gpu: tensor %q uses unsupported HIP dtype %s", name, info.DType)
+			return
+		}
+		data, err := info.Data()
+		if err != nil {
+			weightErr = fmt.Errorf("gpu: tensor %q: %w", name, err)
+			return
+		}
+		addRaw(name, data, info.DType)
+	}
+	addFloats := func(name string, values []float32) {
+		if weightErr != nil {
+			return
+		}
+		if len(values) == 0 {
+			weightErr = fmt.Errorf("gpu: missing decoded parameters %q", name)
+			return
+		}
+		weights = append(weights, qwen4WeightSpec{name: name, floats: values, dtype: tensor.F32})
+	}
+	addHC := func(prefix string, h qwen4exp.HyperConnection, inject bool) {
+		addFloats(prefix+"norm.weight", h.Norm)
+		addMatrix(prefix+"down.weight", h.Down, false)
+		addMatrix(prefix+"up.weight", h.Up, false)
+		if inject {
+			addMatrix(prefix+"inject.weight", h.Inject, false)
+		}
+	}
+	addMatrix("token_embd.weight", model.Embedding, false)
+	if _, untied := reader.Tensor("output.weight"); untied {
+		addMatrix("output.weight", model.Output, false)
+	}
+	addHC("output_hc_", model.OutputHC, false)
+	for i, layer := range model.Layers {
+		p := fmt.Sprintf("blk.%d.", i)
+		addHC(p+"hc_attn_", layer.AttnHC, true)
+		addHC(p+"hc_ffn_", layer.FFNHC, true)
+		if w := layer.PLE; w != nil {
+			addMatrix(p+"ple_key.weight", w.Key, false)
+			addMatrix(p+"ple_value.weight", w.Value, false)
+			addFloats(p+"ple_norm_key.weight", w.NormKey)
+			addFloats(p+"ple_norm_query.weight", w.NormQuery)
+			addFloats(p+"ple_norm_conv.weight", w.NormConv)
+			addSpecial(p+"ple_conv1d.weight", tensor.F16, c.PLE.ConvKernel, c.HCCount*c.HiddenSize)
+		}
+		if w := layer.Recurrent; w != nil {
+			addMatrix(p+"attn_qkv.weight", w.QKV, false)
+			addMatrix(p+"attn_gate.weight", w.Gate, false)
+			addMatrix(p+"ssm_out.weight", w.Out, false)
+			addMatrix(p+"ssm_alpha.weight", w.Alpha, false)
+			addMatrix(p+"ssm_beta.weight", w.Beta, false)
+			addFloats(p+"ssm_conv1d.weight", w.Conv)
+			addFloats(p+"ssm_dt.bias", w.DT)
+			addFloats(p+"ssm_a", w.A)
+			addFloats(p+"ssm_norm.weight", w.Norm)
+		} else {
+			w := layer.QSA
+			addMatrix(p+"attn_q.weight", w.Q, false)
+			addMatrix(p+"attn_k.weight", w.K, false)
+			addMatrix(p+"attn_v.weight", w.V, false)
+			addMatrix(p+"attn_output.weight", w.O, false)
+			addMatrix(p+"indexer.q_proj.weight", w.IndexerQ, false)
+			addMatrix(p+"indexer.k_proj.weight", w.IndexerK, false)
+			addFloats(p+"attn_q_norm.weight", w.QNorm)
+			addFloats(p+"attn_k_norm.weight", w.KNorm)
+			addFloats(p+"indexer.q_norm.weight", w.IndexerQNorm)
+			addFloats(p+"indexer.k_norm.weight", w.IndexerKNorm)
+		}
+		w := layer.MoE
+		addMatrix(p+"ffn_gate_inp.weight", w.Router, false)
+		addMatrix(p+"ffn_gate_shexp.weight", w.SharedGateMat, false)
+		addMatrix(p+"ffn_up_shexp.weight", w.SharedUp, false)
+		addMatrix(p+"ffn_down_shexp.weight", w.SharedDown, false)
+		addMatrix(p+"ffn_gate_exps.weight", w.GateExps, true)
+		addMatrix(p+"ffn_up_exps.weight", w.UpExps, true)
+		addMatrix(p+"ffn_down_exps.weight", w.DownExps, true)
+		addSpecial(p+"ffn_gate_inp_shexp.weight", tensor.BF16, c.HiddenSize, 1)
+		if weightErr != nil {
+			return nil, weightErr
+		}
+		if w.GateExps.DType != w.UpExps.DType {
+			return nil, fmt.Errorf("gpu: %s expert gate and up dtypes differ", p)
+		}
+	}
+	return weights, nil
+}

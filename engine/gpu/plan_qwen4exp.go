@@ -1,0 +1,252 @@
+//go:build hip && linux
+
+package gpu
+
+import (
+	"errors"
+	"fmt"
+	"math"
+
+	"github.com/yuuka-ai/yuuka/backend/hip"
+)
+
+func (m *Qwen4Model) addDecodeMatvec(p *hip.Plan, name string, x, out *hip.Buffer, nIn, nOut int64) error {
+	w, ok := m.weights[name]
+	if !ok {
+		return fmt.Errorf("gpu: missing qwen4exp device weight %q", name)
+	}
+	var err error
+	if !m.opts.ForceDecodeGemv && hip.SelectDecodeGemvPath(w.dtype, nIn, nOut, false) == hip.DecodeGemvStreaming {
+		err = p.AddLMHeadAt(w.buf, 0, x, 0, out, 0, nIn, nOut, 1, w.dtype)
+	} else {
+		err = p.AddGemv(w.buf, x, out, nIn, nOut, w.dtype)
+	}
+	if err != nil {
+		return fmt.Errorf("gpu: qwen4exp matvec %q: %w", name, err)
+	}
+	return nil
+}
+
+func (m *Qwen4Model) buildDecodePlan(s *Qwen4Session, trace bool) (_ *hip.Plan, err error) {
+	p, err := m.device.NewPlan()
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		if err != nil {
+			err = errors.Join(err, p.Close())
+		}
+	}()
+	a, c, hidden := &m.act, m.config, m.config.HiddenSize
+	emb := m.weights["token_embd.weight"]
+	rowBytes, err := emb.dtype.RowBytes(hidden)
+	if err != nil {
+		return nil, err
+	}
+	if err := errors.Join(
+		p.AddEmbedding(emb.buf, a.subIn, hidden, int64(rowBytes), emb.dtype),
+		p.AddHCReplicateAt(a.subIn, a.residual, 0, 0, hidden, c.HCCount, 1),
+	); err != nil {
+		return nil, fmt.Errorf("gpu: qwen4exp embedding: %w", err)
+	}
+	for i, ratio := range c.CompressRatios {
+		prefix := fmt.Sprintf("blk.%d.", i)
+		if s.pleConv[i] != nil {
+			if err := m.addQwen4PLE(p, s, i, prefix); err != nil {
+				return nil, fmt.Errorf("gpu: %sPLE: %w", prefix, err)
+			}
+		}
+		if err := m.addQwen4HCMix(p, prefix+"hc_attn_", true); err != nil {
+			return nil, err
+		}
+		if ratio == 0 {
+			err = m.addQwen4GDN(p, s, i, prefix)
+		} else {
+			err = m.addQwen4QSA(p, s, i, prefix, ratio)
+		}
+		if err != nil {
+			return nil, fmt.Errorf("gpu: %ssequence mixer: %w", prefix, err)
+		}
+		if err := p.AddHCWriteCombineAt(a.residual, a.subOut, a.hcInject, 0, 0, 0, hidden, c.HCCount, 1); err != nil {
+			return nil, fmt.Errorf("gpu: %sattention HC write: %w", prefix, err)
+		}
+		if err := m.addQwen4HCMix(p, prefix+"hc_ffn_", true); err != nil {
+			return nil, err
+		}
+		if err := m.addQwen4MoE(p, prefix); err != nil {
+			return nil, fmt.Errorf("gpu: %sMoE: %w", prefix, err)
+		}
+		if err := p.AddHCWriteCombineAt(a.residual, a.subOut, a.hcInject, 0, 0, 0, hidden, c.HCCount, 1); err != nil {
+			return nil, fmt.Errorf("gpu: %sFFN HC write: %w", prefix, err)
+		}
+		if trace {
+			if err := p.AddCopy(s.traceBufs[i], a.residual, m.width.hc); err != nil {
+				return nil, fmt.Errorf("gpu: %strace: %w", prefix, err)
+			}
+		}
+	}
+	p.MarkTail()
+	if err := m.addQwen4HCMix(p, "output_hc_", false); err != nil {
+		return nil, err
+	}
+	if err := m.addDecodeMatvec(p, m.outputName, a.subIn, a.logits, hidden, c.VocabSize); err != nil {
+		return nil, err
+	}
+	return p, nil
+}
+
+func (m *Qwen4Model) addQwen4HCMix(p *hip.Plan, prefix string, inject bool) error {
+	a, c, width := &m.act, m.config, m.width.hc
+	if err := p.AddHCNormAt(a.residual, m.weights[prefix+"norm.weight"].buf, a.hcNorm,
+		0, 0, 0, c.HiddenSize, c.HCCount, 1, float32(c.RMSNormEps)); err != nil {
+		return fmt.Errorf("gpu: %snorm: %w", prefix, err)
+	}
+	if inject {
+		if err := m.addDecodeMatvec(p, prefix+"inject.weight", a.hcNorm, a.hcInject, width, c.HCCount); err != nil {
+			return err
+		}
+	}
+	return errors.Join(
+		m.addDecodeMatvec(p, prefix+"down.weight", a.hcNorm, a.hcLowRank, width, c.HCLowRank),
+		p.AddHCScaleSiLUAt(a.hcLowRank, 0, c.HCLowRank, 1/float32(c.HCCount)),
+		m.addDecodeMatvec(p, prefix+"up.weight", a.hcLowRank, a.hcGate, c.HCLowRank, width),
+		p.AddHCReadMixAt(a.hcNorm, a.hcGate, a.subIn, 0, 0, 0, c.HiddenSize, c.HCCount, 1),
+	)
+}
+
+func (m *Qwen4Model) addQwen4PLE(p *hip.Plan, s *Qwen4Session, layer int, prefix string) error {
+	a, c := &m.act, m.config
+	w := func(name string) *hip.Buffer { return m.weights[prefix+name].buf }
+	eps := float32(c.RMSNormEps)
+	conv := m.weights[prefix+"ple_conv1d.weight"]
+	return errors.Join(
+		p.AddPLEDequantAt(a.pleStaged, a.pleEmb, 0, 0, c.HiddenSize, 1, m.pleTable.DType),
+		m.addDecodeMatvec(p, prefix+"ple_key.weight", a.pleEmb, a.pleKey, c.HiddenSize, m.width.hc),
+		m.addDecodeMatvec(p, prefix+"ple_value.weight", a.pleEmb, a.pleValue, c.HiddenSize, c.HiddenSize),
+		p.AddHCNormAt(a.pleKey, w("ple_norm_key.weight"), a.pleKey, 0, 0, 0, c.HiddenSize, c.HCCount, 1, eps),
+		p.AddHCNormAt(a.residual, w("ple_norm_query.weight"), a.pleQuery, 0, 0, 0, c.HiddenSize, c.HCCount, 1, eps),
+		p.AddPLEGateMulAt(a.pleKey, a.pleQuery, a.pleValue, a.pleGated, 0, 0, 0, 0, c.HiddenSize, c.HCCount, 1),
+		p.AddHCNormAt(a.pleGated, w("ple_norm_conv.weight"), a.pleNormConv, 0, 0, 0, c.HiddenSize, c.HCCount, 1, eps),
+		p.AddPLEConvAddAt(hip.PLEConvArgs{
+			Residual: a.residual, Gated: a.pleGated, Input: a.pleNormConv, History: s.pleConv[layer], Weights: conv.buf,
+			Width: m.width.hc, Rows: 1, Kernel: c.PLE.ConvKernel, Dilation: c.PLE.NGramSize, WeightDType: conv.dtype,
+		}),
+	)
+}
+
+func (m *Qwen4Model) addQwen4GDN(p *hip.Plan, s *Qwen4Session, layer int, prefix string) error {
+	a, c := &m.act, m.config
+	w := func(name string) *hip.Buffer { return m.weights[prefix+name].buf }
+	if err := errors.Join(
+		m.addDecodeMatvec(p, prefix+"attn_qkv.weight", a.subIn, a.qkv, c.HiddenSize, m.width.conv),
+		m.addDecodeMatvec(p, prefix+"attn_gate.weight", a.subIn, a.z, c.HiddenSize, c.SSMInnerSize),
+		m.addDecodeMatvec(p, prefix+"ssm_beta.weight", a.subIn, a.beta, c.HiddenSize, c.SSMTimeStepRank),
+		m.addDecodeMatvec(p, prefix+"ssm_alpha.weight", a.subIn, a.alpha, c.HiddenSize, c.SSMTimeStepRank),
+	); err != nil {
+		return err
+	}
+	keyBytes := uint64(m.width.key) * 4
+	groups, heads, state := int(c.SSMGroupCount), int(c.SSMTimeStepRank), int(c.SSMStateSize)
+	eps, scale := float32(c.RMSNormEps), float32(1/math.Sqrt(float64(state)))
+	if state == 128 && m.width.conv%256 == 0 && (2*m.width.key)%256 == 0 && !m.opts.LegacyDeltaNet {
+		if err := errors.Join(
+			p.AddConvL2Norm(s.conv[layer], w("ssm_conv1d.weight"), a.qkv, a.conv,
+				int(m.width.conv), int(c.SSMConvKernel), 2*int(m.width.key), int(m.width.key), state, eps, scale),
+			p.AddRecurrentTokenWithGate(s.recState[layer], a.conv, 0, a.conv, keyBytes, a.conv, 2*keyBytes,
+				a.alpha, a.beta, w("ssm_dt.bias"), w("ssm_a"), a.gdnNorm, w("ssm_norm.weight"),
+				a.z, groups, heads, state, eps, hip.GateSigmoid),
+		); err != nil {
+			return err
+		}
+	} else if err := errors.Join(
+		p.AddConv1D(s.conv[layer], w("ssm_conv1d.weight"), a.qkv, a.conv, int(m.width.conv), int(c.SSMConvKernel)),
+		p.AddL2NormAt(a.conv, 0, a.conv, 0, int64(groups), int64(state), eps, scale),
+		p.AddL2NormAt(a.conv, keyBytes, a.conv, keyBytes, int64(groups), int64(state), eps, 1),
+		p.AddGDNAt(s.recState[layer], a.conv, 0, a.conv, keyBytes, a.conv, 2*keyBytes,
+			a.alpha, a.beta, w("ssm_dt.bias"), w("ssm_a"), a.gdn, groups, heads, state),
+		p.AddGatedRMSNormWithGate(a.gdn, w("ssm_norm.weight"), a.z, a.gdnNorm,
+			int64(heads), int64(state), eps, hip.GateSigmoid),
+	); err != nil {
+		return err
+	}
+	return m.addDecodeMatvec(p, prefix+"ssm_out.weight", a.gdnNorm, a.subOut, c.SSMInnerSize, c.HiddenSize)
+}
+
+func (m *Qwen4Model) addQwen4QSA(p *hip.Plan, s *Qwen4Session, layer int, prefix string, ratio int64) error {
+	a, c, width := &m.act, m.config, m.width
+	w := func(name string) *hip.Buffer { return m.weights[prefix+name].buf }
+	heads, kvHeads, rot := int(c.HeadCount), int(c.KVHeadCount), int(c.RoPEDim)
+	dim, idxDim, idxHeads := c.HeadDim, c.IndexerHeadDim, c.IndexerHeadCount
+	eps, ropeBase := float32(c.RMSNormEps), float32(c.RoPEFreqBase)
+	capacity := uint32(s.tableBlocks * m.blockSize)
+	main := hip.QSAPaging{BlockSize: uint32(m.blockSize), Capacity: capacity, Ratio: ratio, DType: m.kvType}
+	index := main
+	index.DType = m.idxType
+	budget := c.IndexerTopK / ratio
+	return errors.Join(
+		m.addDecodeMatvec(p, prefix+"attn_q.weight", a.subIn, a.q, c.HiddenSize, 2*width.query),
+		m.addDecodeMatvec(p, prefix+"attn_k.weight", a.subIn, a.k, c.HiddenSize, width.kv),
+		m.addDecodeMatvec(p, prefix+"attn_v.weight", a.subIn, a.v, c.HiddenSize, width.kv),
+		p.AddRMSNormHeadsAt(a.q, 0, w("attn_q_norm.weight"), a.q, 0, heads, dim, 2*dim, eps),
+		p.AddRMSNormHeadsAt(a.k, 0, w("attn_k_norm.weight"), a.k, 0, kvHeads, dim, dim, eps),
+		p.AddRoPE(a.q, heads, int(2*dim), int(dim), rot, ropeBase),
+		p.AddRoPE(a.k, kvHeads, int(dim), int(dim), rot, ropeBase),
+		p.AddKVWritePagedFormatAt(a.k, a.v, m.poolK[layer], m.poolV[layer], s.tableBuf, width.kv, int64(capacity), m.blockSize, m.kvType),
+		m.addDecodeMatvec(p, prefix+"indexer.q_proj.weight", a.subIn, a.idxQ, c.HiddenSize, width.indexer),
+		m.addDecodeMatvec(p, prefix+"indexer.k_proj.weight", a.subIn, a.idxK, c.HiddenSize, idxDim),
+		p.AddRMSNormHeadsAt(a.idxQ, 0, w("indexer.q_norm.weight"), a.idxQ, 0, int(idxHeads), idxDim, idxDim, eps),
+		p.AddRoPE(a.idxQ, int(idxHeads), int(idxDim), int(idxDim), rot, ropeBase),
+		p.AddQSAIndexerWrite(hip.QSAIndexerWriteArgs{
+			RawK: a.idxK, Norm: w("indexer.k_norm.weight"), Tail: s.idxTail[layer], Pool: m.poolIdx[layer],
+			Table: s.tableBuf, Dim: idxDim, RotDim: int64(rot), Rows: 1, Epsilon: eps, RoPEBase: ropeBase, Paging: index,
+		}),
+		p.AddQSASelect(hip.QSASelectArgs{
+			Query: a.idxQ, Pool: m.poolIdx[layer], Table: s.tableBuf, Selected: a.idxSel, Scratch: a.idxScores,
+			Heads: idxHeads, Dim: idxDim, Budget: budget, Rows: 1, StripRows: 1, Paging: index,
+		}),
+		p.AddQSAAttention(hip.QSAAttentionArgs{
+			Query: a.q, KeyPool: m.poolK[layer], ValuePool: m.poolV[layer], Output: a.attn, Table: s.tableBuf,
+			Selected: a.idxSel, Scratch: a.qsaSplit, KVHeads: c.KVHeadCount, Heads: c.HeadCount, Dim: dim,
+			Budget: budget, Rows: 1, Scale: float32(1 / math.Sqrt(float64(dim))), Paging: main,
+		}),
+		m.addDecodeMatvec(p, prefix+"attn_output.weight", a.attn, a.subOut, width.query, c.HiddenSize),
+	)
+}
+
+func (m *Qwen4Model) addQwen4MoE(p *hip.Plan, prefix string) error {
+	a, c := &m.act, m.config
+	hidden, ffn, used, experts := c.HiddenSize, c.ExpertFFNSize, c.ExpertUsedCount, c.ExpertCount
+	gate := m.weights[prefix+"ffn_gate_exps.weight"]
+	up := m.weights[prefix+"ffn_up_exps.weight"]
+	down := m.weights[prefix+"ffn_down_exps.weight"]
+	if err := errors.Join(
+		m.addDecodeMatvec(p, prefix+"ffn_gate_inp.weight", a.subIn, a.moeLogits, hidden, experts),
+		p.AddMoERouteSelected(a.moeLogits, a.moeIDs, a.moeWeights, experts, used),
+		p.AddMoEGateUpSelected(a.subIn, a.moeIDs, gate.buf, up.buf, a.moeAct, hidden, ffn, 1, used, experts, gate.dtype),
+		p.AddMoEDownSelected(a.moeAct, a.moeIDs, down.buf, a.moeOut, ffn, hidden, 1, used, experts, down.dtype),
+		p.AddMoEReduceAddMode(a.subOut, a.moeOut, a.moeWeights, hidden, 1, used, true),
+	); err != nil {
+		return err
+	}
+	gate = m.weights[prefix+"ffn_gate_shexp.weight"]
+	up = m.weights[prefix+"ffn_up_shexp.weight"]
+	shared := c.SharedFFNSize
+	if !m.opts.NoPairFusion && !m.opts.ForceDecodeGemv && gate.dtype == up.dtype &&
+		hip.SelectDecodeGemvPath(gate.dtype, hidden, shared, false) == hip.DecodeGemvStreaming {
+		if err := p.AddGemvPairAt(gate.buf, 0, up.buf, 0, a.subIn, 0, a.sharedGate, 0, nil, 0,
+			hidden, shared, shared, gate.dtype, up.dtype, hip.PairSwiglu); err != nil {
+			return err
+		}
+	} else if err := errors.Join(
+		m.addDecodeMatvec(p, prefix+"ffn_gate_shexp.weight", a.subIn, a.sharedGate, hidden, shared),
+		m.addDecodeMatvec(p, prefix+"ffn_up_shexp.weight", a.subIn, a.sharedUp, hidden, shared),
+		p.AddSiluMul(a.sharedGate, a.sharedUp, a.sharedGate, shared),
+	); err != nil {
+		return err
+	}
+	w := m.weights[prefix+"ffn_gate_inp_shexp.weight"]
+	return errors.Join(
+		m.addDecodeMatvec(p, prefix+"ffn_down_shexp.weight", a.sharedGate, a.sharedOut, shared, hidden),
+		p.AddMoESharedAddTyped(a.subOut, a.sharedOut, w.buf, a.subIn, hidden, 1, w.dtype),
+	)
+}

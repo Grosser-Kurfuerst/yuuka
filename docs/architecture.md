@@ -194,7 +194,7 @@ Stream tokens / finish / release request resources
 Key rules:
 
 1. GGUF data is validated before any device allocation.
-2. Weights are uploaded once and stay resident for the model lifetime.
+2. Backbone weights are uploaded once and stay resident for the model lifetime.
 3. Prefill and decode share the KV cache but use different operator families:
    prefill runs chunked batched plans, decode runs single-token quantized GEMV
    with per-head attention. Sampling runs on the host over the logits each step
@@ -209,6 +209,13 @@ Key rules:
    at a time through the same operators, KV cache, and recurrent-state
    interfaces, so it stays an independent correctness oracle rather than a
    second optimized implementation.
+
+The `qwen4exp` HIP runtime builds a single-token decode plan. Prompt processing
+steps through that plan and runs the final projection only for the requested
+logit rows. Each step stages the PLE rows before direct submission or graph
+replay. The session commits token history and position after device completion.
+Replay waits on the stream, so a rejected graph launch can retry through the
+direct plan and a failure after submission requires state recovery.
 
 ## 6. Go and HIP boundary
 
@@ -291,6 +298,20 @@ logical position, never the physical block layout. Positions are resolved
 through the block table by attention and by KV writes. Recurrent convolution and
 matrix state are the exception: they stay contiguous per session and are
 snapshotted when a prefix is shared.
+
+The `qwen4exp` runtime keeps the PLE embedding table in the reader's host
+mapping and uploads only a token's packed rows into a reusable staging buffer.
+The device budget includes the packed backbone, main KV, compressed indexer
+pools, and activations. Open checks the budget against device memory and Linux
+`MemAvailable`, retaining an OS/runtime reserve. Startup copies packed weights
+through bounded reusable staging, with the temporary device span included in
+admission and released before sessions open. Keep the reader open through
+model close.
+
+The main KV and compressed indexer pools share the page table. Copying a page
+copies both tracks. A `YQ4S` v1 snapshot contains the non-paged PLE, recurrent,
+and incomplete indexer state. Restore requires the matching pages and
+absolute position.
 
 The storage format is a per-run choice among F32, F16, and Q8_0, using the same
 block table and the same kernel entry points. The block size is configurable.

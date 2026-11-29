@@ -1,4 +1,5 @@
 // Test-only driver for the locally built strix-llama.cpp reference.
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -126,7 +127,8 @@ int main(int argc, char **argv) {
     LayerTrace trace;
     trace.width = std::strtoul(argv[3], nullptr, 10);
     trace.fp32_products = std::strcmp(argv[4], "fp32") == 0;
-    if (trace.width == 0 || (!trace.fp32_products && std::strcmp(argv[4], "native") != 0)) {
+    const bool greedy = std::strcmp(argv[4], "greedy") == 0;
+    if (trace.width == 0 || (!greedy && !trace.fp32_products && std::strcmp(argv[4], "native") != 0)) {
         return 2;
     }
     trace.layers.resize(llama_model_n_layer(model.get()));
@@ -142,8 +144,10 @@ int main(int argc, char **argv) {
     params.type_k = GGML_TYPE_F16;
     params.type_v = GGML_TYPE_F16;
     params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;
-    params.cb_eval = trace_layer;
-    params.cb_eval_user_data = &trace;
+    if (!greedy) {
+        params.cb_eval = trace_layer;
+        params.cb_eval_user_data = &trace;
+    }
     std::unique_ptr<llama_context, decltype(&llama_free)> ctx(
         llama_init_from_model(model.get(), params), llama_free);
     if (!ctx) {
@@ -155,6 +159,20 @@ int main(int argc, char **argv) {
     }
     if (llama_decode(ctx.get(), llama_batch_get_one(tokens.data(), tokens.size())) != 0) {
         return 1;
+    }
+    if (greedy) {
+        constexpr int steps = 16;
+        const int vocab = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
+        for (int step = 0; step < steps; ++step) {
+            const float *logits = llama_get_logits_ith(ctx.get(), -1);
+            if (!logits) return 1;
+            llama_token next = std::max_element(logits, logits + vocab) - logits;
+            if (std::fwrite(&next, sizeof(next), 1, stdout) != 1) return 1;
+            if (step + 1 < steps && llama_decode(ctx.get(), llama_batch_get_one(&next, 1)) != 0) {
+                return 1;
+            }
+        }
+        return 0;
     }
     const auto *logits = llama_get_logits_ith(ctx.get(), -1);
     if (!logits || !write_floats(logits, llama_vocab_n_tokens(llama_model_get_vocab(model.get())))) {

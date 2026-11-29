@@ -136,7 +136,7 @@ func TestPLEHistoryAndConvolution(t *testing.T) {
 		{35, 12, -1, eos, eos},
 		{35, eos, 34, 34, eos},
 	} {
-		pleRows(ids, &p, tc.next, []int32{tc.old, tc.recent})
+		p.HashRows(ids, tc.next, []int32{tc.old, tc.recent})
 		bigram := uint64(tc.next)*p.LayerMultipliers[0] ^ uint64(tc.wantRecent)*p.LayerMultipliers[1]
 		trigram := bigram ^ uint64(tc.wantOld)*p.LayerMultipliers[2]
 		if ids[0] != bigram%101 || ids[1] != 101+trigram%97 {

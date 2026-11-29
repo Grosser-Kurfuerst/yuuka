@@ -1,0 +1,139 @@
+//go:build hip && linux
+
+package gpu
+
+import (
+	"errors"
+	"fmt"
+	"math"
+
+	"github.com/yuuka-ai/yuuka/backend/hip"
+	"github.com/yuuka-ai/yuuka/engine"
+	"github.com/yuuka-ai/yuuka/gguf"
+	"github.com/yuuka-ai/yuuka/memory"
+	"github.com/yuuka-ai/yuuka/model/qwen4exp"
+	"github.com/yuuka-ai/yuuka/tensor"
+)
+
+// Qwen4Runtime runs a single request through the qwen4exp HIP decode plan.
+// The caller keeps the GGUF reader open for the runtime's lifetime.
+type Qwen4Runtime struct {
+	model   *Qwen4Model
+	session *Qwen4Session
+	table   *memory.Table
+	closed  bool
+}
+
+var _ engine.Runtime = (*Qwen4Runtime)(nil)
+var _ engine.SpeculativeRuntime = (*Qwen4Runtime)(nil)
+
+// NewQwen4Runtime opens a single request with the default F16 KV format.
+func NewQwen4Runtime(reader *gguf.Reader, model *qwen4exp.Model, capacity int) (*Qwen4Runtime, error) {
+	return newQwen4Runtime(reader, model, capacity, Options{})
+}
+
+// NewQwen4RuntimeWithKVType opens a single request with explicit KV storage.
+func NewQwen4RuntimeWithKVType(reader *gguf.Reader, model *qwen4exp.Model, capacity int, kvType tensor.DType) (*Qwen4Runtime, error) {
+	return newQwen4Runtime(reader, model, capacity, Options{KVType: kvType, KVTypeSet: true})
+}
+
+func newQwen4Runtime(reader *gguf.Reader, model *qwen4exp.Model, capacity int, opts Options) (*Qwen4Runtime, error) {
+	if model == nil || model.Config == nil || capacity <= 0 || capacity > math.MaxInt32 || int64(capacity) > model.Config.ContextLength {
+		return nil, fmt.Errorf("gpu: invalid qwen4exp model or capacity %d", capacity)
+	}
+	alignment := int64(1)
+	for _, ratio := range model.Config.CompressRatios {
+		if ratio == 0 {
+			continue
+		}
+		if ratio < 2 || ratio > math.MaxInt32 {
+			return nil, fmt.Errorf("gpu: invalid qwen4exp compression ratio %d", ratio)
+		}
+		a, b := alignment, ratio
+		for b != 0 {
+			a, b = b, a%b
+		}
+		alignment = alignment / a * ratio
+		if alignment > math.MaxInt32 {
+			return nil, fmt.Errorf("gpu: qwen4exp page alignment exceeds the device plan range")
+		}
+	}
+	opts.BlockSize = ((min(16, capacity)-1)/int(alignment) + 1) * int(alignment)
+	opts.Blocks = (capacity-1)/opts.BlockSize + 1
+	m, err := OpenQwen4(reader, model, opts)
+	if err != nil {
+		return nil, err
+	}
+	table := memory.NewTable(m.alloc)
+	if err := table.Cover(capacity); err != nil {
+		table.Release()
+		return nil, errors.Join(err, m.Close())
+	}
+	s, err := m.NewSession(table, 0, nil, SessionOptions{Capacity: capacity, Trace: true})
+	if err != nil {
+		table.Release()
+		return nil, errors.Join(err, m.Close())
+	}
+	return &Qwen4Runtime{model: m, session: s, table: table}, nil
+}
+
+// Reset rewinds the request. Device reset failures are retained by the session
+// and reported on the next operation.
+func (r *Qwen4Runtime) Reset() { _ = r.session.Reset() }
+
+// Forward steps over a token sequence and returns logits for the last token.
+func (r *Qwen4Runtime) Forward(tokens []int32) ([]float32, error) { return r.session.forward(tokens) }
+
+// Step consumes one token and returns the session's logits.
+func (r *Qwen4Runtime) Step(token int32) ([]float32, error) { return r.session.Decode(token) }
+
+// ForwardTrace returns last-token logits and each layer's residual streams.
+func (r *Qwen4Runtime) ForwardTrace(tokens []int32) ([]float32, [][]float32, error) {
+	return r.session.ForwardTrace(tokens)
+}
+
+// ProfileStep advances one token and reports per-operation device timings.
+func (r *Qwen4Runtime) ProfileStep(token int32) ([]hip.OpTime, error) {
+	return r.session.ProfileStep(token)
+}
+
+// PrefillLogits returns independent logit rows for every token.
+func (r *Qwen4Runtime) PrefillLogits(tokens []int32) ([][]float32, error) {
+	return r.session.PrefillLogits(tokens)
+}
+
+// SnapshotState returns the YQ4S payload and its position.
+func (r *Qwen4Runtime) SnapshotState() ([]byte, int, error) {
+	r.model.stepMu.Lock()
+	defer r.model.stepMu.Unlock()
+	data, err := r.session.snapshot()
+	if err != nil {
+		return nil, 0, err
+	}
+	return data, r.session.position, nil
+}
+
+// RestoreState restores non-paged state and rewinds to position.
+func (r *Qwen4Runtime) RestoreState(data []byte, position int) error {
+	return r.session.RestoreAt(data, position)
+}
+
+// Capacity returns the logical context capacity.
+func (r *Qwen4Runtime) Capacity() int { return r.session.Capacity() }
+
+// VocabSize returns the model vocabulary size.
+func (r *Qwen4Runtime) VocabSize() int { return int(r.model.config.VocabSize) }
+
+// MemoryUsage returns the persistent model allocation budget.
+func (r *Qwen4Runtime) MemoryUsage() Qwen4MemoryUsage { return r.model.MemoryUsage() }
+
+// Close releases session, pages, and model resources.
+func (r *Qwen4Runtime) Close() error {
+	if r == nil || r.closed {
+		return nil
+	}
+	r.closed = true
+	err := r.session.Close()
+	r.table.Release()
+	return errors.Join(err, r.model.Close())
+}

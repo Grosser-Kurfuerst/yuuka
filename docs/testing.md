@@ -151,6 +151,12 @@ token IDs with F16 KV, reports native GGML error, and checks logits and every
 layer residual under matched FP32 activation precision. The matched run uses
 GGML's row decoders and graph with FP32 products for packed weights.
 
+For the HIP runtime, run `go test -v -tags hip ./engine/gpu -run '^TestQwen4'`
+on gfx1151 for synthetic layer traces, graph replay, snapshots, copy-on-write,
+and the first sparse-attention eviction. With the same GGUF and oracle
+environment, run `TestRealQwen4ExpGPUDecode` to check FP16 KV traces, UMA
+residency, 16 raw-token greedy matches, and bitwise graph replay.
+
 ### 3.5 Serving tests
 
 Serving tests are split by layer:
@@ -221,8 +227,9 @@ model output. A text-only comparison is insufficient.
 
 `qwen35moe` runs on the CPU reference and the HIP executor; the HIP planner
 rejects an expert dtype the MoE kernels cannot decode and any expert tensor
-whose row width violates the block layout. Architectures other than `qwen35` and
-`qwen35moe` are rejected at load time and have no test matrix entry.
+whose row width violates the block layout. The single-token `qwen4exp`
+runtime has its own synthetic and real-model tests in section 3. The loader
+rejects architectures outside the support table in [gguf.md](gguf.md).
 
 NPU support is a future task and is not part of acceptance. The `npu-probe`
 command remains a diagnostic check only.

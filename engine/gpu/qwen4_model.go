@@ -1,0 +1,466 @@
+//go:build hip && linux
+
+package gpu
+
+import (
+	"errors"
+	"fmt"
+	"math"
+	"os"
+	"strings"
+	"sync"
+
+	"github.com/yuuka-ai/yuuka/backend/hip"
+	"github.com/yuuka-ai/yuuka/gguf"
+	"github.com/yuuka-ai/yuuka/memory"
+	"github.com/yuuka-ai/yuuka/model/qwen4exp"
+	"github.com/yuuka-ai/yuuka/tensor"
+)
+
+// Qwen4MemoryUsage records persistent model allocation sizes and the host
+// mapping size. Session state and allocator overhead are separate.
+type Qwen4MemoryUsage struct {
+	BackboneDeviceBytes, PLEHostMmapBytes uint64
+	KVPoolBytes, IndexerPoolBytes         uint64
+	ActivationBytes, TotalDeviceBytes     uint64
+}
+
+type qwen4Activations struct {
+	residual, hcNorm, hcGate, hcLowRank, hcInject, subIn, subOut *hip.Buffer
+	pleStaged, pleEmb, pleKey, pleValue, pleQuery                *hip.Buffer
+	pleGated, pleNormConv                                        *hip.Buffer
+	qkv, z, beta, alpha, conv, gdn, gdnNorm                      *hip.Buffer
+	q, k, v, attn, idxQ, idxK, idxSel, idxScores, qsaSplit       *hip.Buffer
+	moeLogits, moeIDs, moeWeights, moeAct, moeOut                *hip.Buffer
+	sharedGate, sharedUp, sharedOut, logits                      *hip.Buffer
+}
+
+// Keep the host-to-device transfer bounded even for a full expert matrix.
+const qwen4UploadChunk = 16 << 20
+
+type qwen4BufferSpec struct {
+	target **hip.Buffer
+	bytes  uint64
+}
+
+type qwen4Widths struct {
+	hc, query, kv, indexer, conv, key int64
+}
+
+// Qwen4Model owns shared device weights, activations, and paged pools. Keep
+// the GGUF reader open until Close so sessions can stage rows from the host
+// PLE mapping. Close sessions before closing the model.
+type Qwen4Model struct {
+	config *qwen4exp.Config
+	width  qwen4Widths
+	usage  Qwen4MemoryUsage
+
+	device *hip.Device
+	stream *hip.Stream
+	event  *hip.Event
+	stepMu sync.Mutex
+	closed bool
+	active int
+
+	alloc             *memory.Allocator
+	blocks, blockSize int
+	kvType, idxType   tensor.DType
+	kvRow, idxRow     uint64
+	poolK, poolV      []*hip.Buffer
+	poolIdx           []*hip.Buffer
+
+	weights     map[string]weight
+	outputName  string
+	all         []*hip.Buffer
+	act         qwen4Activations
+	pleTable    tensor.Matrix
+	pleRowBytes uint64
+	opts        Options
+}
+
+// OpenQwen4 validates the loaded model and admits its device footprint before
+// allocating. The reader and model must describe the same GGUF weights.
+func OpenQwen4(reader *gguf.Reader, model *qwen4exp.Model, opts Options) (_ *Qwen4Model, err error) {
+	if opts.Blocks <= 0 || opts.BlockSize <= 0 || opts.Blocks > math.MaxInt32/opts.BlockSize {
+		return nil, fmt.Errorf("gpu: invalid qwen4exp paging geometry")
+	}
+	if opts.PrefillChunk > 1 {
+		return nil, fmt.Errorf("gpu: qwen4exp execution steps one token at a time")
+	}
+	weights, err := qwen4Weights(reader, model, opts.BlockSize)
+	if err != nil {
+		return nil, err
+	}
+	m := &Qwen4Model{
+		config: model.Config, blocks: opts.Blocks, blockSize: opts.BlockSize, opts: opts,
+		pleTable: model.PLETable, weights: make(map[string]weight, len(weights)), outputName: "token_embd.weight",
+	}
+	if _, ok := reader.Tensor("output.weight"); ok {
+		m.outputName = "output.weight"
+	}
+	m.pleRowBytes, err = model.PLETable.DType.RowBytes(model.Config.PLE.HeadDim)
+	if err != nil {
+		return nil, err
+	}
+	m.kvType = DefaultKVType
+	if opts.KVTypeSet {
+		m.kvType = opts.KVType
+	}
+	m.idxType = tensor.F16
+	if m.kvType == tensor.F32 {
+		m.idxType = tensor.F32
+	}
+	c := m.config
+	m.width = qwen4Widths{
+		hc: c.HCCount * c.HiddenSize, query: c.HeadCount * c.HeadDim,
+		kv: c.KVHeadCount * c.HeadDim, indexer: c.IndexerHeadCount * c.IndexerHeadDim,
+		key: c.SSMGroupCount * c.SSMStateSize,
+	}
+	m.width.conv = 2*m.width.key + c.SSMInnerSize
+	for _, width := range []int64{m.width.hc, 2 * m.width.query, m.width.kv, m.width.indexer, m.width.conv,
+		c.HCLowRank, c.VocabSize, c.ExpertFFNSize, c.SharedFFNSize, c.IndexerTopK} {
+		if width <= 0 || width > math.MaxInt32 {
+			return nil, fmt.Errorf("gpu: qwen4exp width %d exceeds the device plan range", width)
+		}
+	}
+	if m.kvRow, err = hip.KVRowBytes(m.kvType, m.width.kv); err != nil {
+		return nil, err
+	}
+	if m.idxRow, err = hip.KVRowBytes(m.idxType, c.IndexerHeadDim); err != nil {
+		return nil, err
+	}
+	acts, pools := m.activationSpecs(), m.poolSpecs()
+	var u = Qwen4MemoryUsage{PLEHostMmapBytes: uint64(len(m.pleTable.Data))}
+	add := func(target *uint64, bytes uint64) error {
+		if math.MaxUint64-*target < bytes || math.MaxUint64-u.TotalDeviceBytes < bytes {
+			return fmt.Errorf("gpu: qwen4exp device memory budget overflows")
+		}
+		*target += bytes
+		u.TotalDeviceBytes += bytes
+		return nil
+	}
+	var largestPacked int
+	for _, w := range weights {
+		largestPacked = max(largestPacked, len(w.packed))
+		if err := add(&u.BackboneDeviceBytes, w.bytes()); err != nil {
+			return nil, err
+		}
+	}
+	for _, spec := range acts {
+		if err := add(&u.ActivationBytes, spec.bytes); err != nil {
+			return nil, err
+		}
+	}
+	for i, spec := range pools {
+		target := &u.KVPoolBytes
+		if i%3 == 2 {
+			target = &u.IndexerPoolBytes
+		}
+		if err := add(target, spec.bytes); err != nil {
+			return nil, err
+		}
+	}
+	m.usage = u
+	m.device, err = hip.Open(0)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		if err != nil {
+			err = errors.Join(err, m.Close())
+		}
+	}()
+	available, err := qwen4MemAvailable()
+	if err != nil {
+		return nil, err
+	}
+	admission := u
+	if largestPacked > qwen4UploadChunk {
+		if admission.TotalDeviceBytes > math.MaxUint64-qwen4UploadChunk {
+			return nil, fmt.Errorf("gpu: qwen4exp upload memory budget overflows")
+		}
+		admission.TotalDeviceBytes += qwen4UploadChunk
+		admission.ActivationBytes += qwen4UploadChunk
+	}
+	if err := admitQwen4Memory(admission, available, m.device.Info().TotalMemory); err != nil {
+		return nil, err
+	}
+	m.alloc, err = memory.NewAllocator(m.blocks, m.blockSize)
+	if err != nil {
+		return nil, err
+	}
+	m.stream, err = m.device.NewStream()
+	if err != nil {
+		return nil, err
+	}
+	m.event, err = m.device.NewEvent()
+	if err != nil {
+		return nil, err
+	}
+	if err := m.uploadWeights(weights, largestPacked); err != nil {
+		return nil, err
+	}
+	for _, spec := range acts {
+		if err := m.allocSpec(spec, false); err != nil {
+			return nil, fmt.Errorf("gpu: allocate qwen4exp activations: %w", err)
+		}
+	}
+	for _, spec := range pools {
+		if err := m.allocSpec(spec, true); err != nil {
+			return nil, fmt.Errorf("gpu: allocate qwen4exp pools: %w", err)
+		}
+	}
+	if err := m.stream.Synchronize(); err != nil {
+		return nil, err
+	}
+	return m, nil
+}
+
+// uploadWeights copies packed bytes through bounded, reusable staging. Large
+// file-backed hipMemcpy inputs can spend minutes pinning mapped pages on UMA.
+// The synchronous host copy transfers only the reusable host chunk to HIP.
+func (m *Qwen4Model) uploadWeights(weights []qwen4WeightSpec, largestPacked int) (err error) {
+	host := make([]byte, min(largestPacked, qwen4UploadChunk))
+	var stage *hip.Buffer
+	if largestPacked > qwen4UploadChunk {
+		stage, err = m.device.Alloc(qwen4UploadChunk)
+		if err != nil {
+			return fmt.Errorf("gpu: allocate qwen4exp upload staging: %w", err)
+		}
+		defer func() { err = errors.Join(err, stage.Close()) }()
+	}
+	for _, w := range weights {
+		buf, err := m.device.Alloc(w.bytes())
+		if err != nil {
+			return fmt.Errorf("gpu: allocate %s: %w", w.name, err)
+		}
+		m.all = append(m.all, buf)
+		if w.packed == nil {
+			err = m.device.UploadFloats(buf, w.floats)
+		} else if len(w.packed) <= len(host) {
+			chunk := host[:len(w.packed)]
+			copy(chunk, w.packed)
+			err = m.device.Upload(buf, chunk)
+		} else {
+			err = m.uploadPackedChunks(buf, stage, host, w.packed)
+		}
+		if err != nil {
+			return fmt.Errorf("gpu: upload %s: %w", w.name, err)
+		}
+		m.weights[w.name] = weight{buf: buf, dtype: w.dtype}
+	}
+	return nil
+}
+
+func (m *Qwen4Model) uploadPackedChunks(dst, stage *hip.Buffer, host, packed []byte) error {
+	for off := 0; off < len(packed); {
+		n := min(len(host), len(packed)-off)
+		chunk := host[:n]
+		copy(chunk, packed[off:off+n])
+		if err := m.device.Upload(stage, chunk); err != nil {
+			return fmt.Errorf("stage at byte %d: %w", off, err)
+		}
+		if err := m.device.CopyBuffer(m.stream, dst, uint64(off), stage, 0, uint64(n), nil); err != nil {
+			return fmt.Errorf("copy at byte %d: %w", off, errors.Join(err, m.stream.Synchronize()))
+		}
+		if err := m.stream.Synchronize(); err != nil {
+			return fmt.Errorf("complete copy at byte %d: %w", off, err)
+		}
+		off += n
+	}
+	return nil
+}
+
+func qwen4MemAvailable() (uint64, error) {
+	data, err := os.ReadFile("/proc/meminfo")
+	if err != nil {
+		return 0, fmt.Errorf("gpu: read UMA memory availability: %w", err)
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		value, ok := strings.CutPrefix(line, "MemAvailable:")
+		if !ok {
+			continue
+		}
+		var kib uint64
+		if _, err := fmt.Sscanf(value, "%d kB", &kib); err != nil || kib > math.MaxUint64/1024 {
+			break
+		}
+		return kib * 1024, nil
+	}
+	return 0, fmt.Errorf("gpu: invalid MemAvailable in /proc/meminfo")
+}
+
+func admitQwen4Memory(u Qwen4MemoryUsage, available, deviceTotal uint64) error {
+	reserve := min(uint64(2<<30), available/10)
+	if u.TotalDeviceBytes > deviceTotal || u.TotalDeviceBytes > available-reserve {
+		return fmt.Errorf("gpu: qwen4exp UMA admission denied: backbone=%d kv=%d indexer=%d act=%d total=%d available=%d reserve=%d device_total=%d bytes",
+			u.BackboneDeviceBytes, u.KVPoolBytes, u.IndexerPoolBytes, u.ActivationBytes,
+			u.TotalDeviceBytes, available, reserve, deviceTotal)
+	}
+	return nil
+}
+
+func (m *Qwen4Model) activationSpecs() []qwen4BufferSpec {
+	a, c, w := &m.act, m.config, m.width
+	var out []qwen4BufferSpec
+	floats := func(dst **hip.Buffer, count int64) {
+		out = append(out, qwen4BufferSpec{dst, uint64(count) * 4})
+	}
+	for _, dst := range []**hip.Buffer{&a.residual, &a.hcNorm, &a.hcGate} {
+		floats(dst, w.hc)
+	}
+	floats(&a.hcLowRank, c.HCLowRank)
+	floats(&a.hcInject, c.HCCount)
+	floats(&a.subIn, c.HiddenSize)
+	floats(&a.subOut, c.HiddenSize)
+	if len(c.PLE.Layers) != 0 {
+		out = append(out, qwen4BufferSpec{&a.pleStaged, uint64(c.PLE.HeadCount) * m.pleRowBytes})
+		floats(&a.pleEmb, c.HiddenSize)
+		floats(&a.pleValue, c.HiddenSize)
+		for _, dst := range []**hip.Buffer{&a.pleKey, &a.pleQuery, &a.pleGated, &a.pleNormConv} {
+			floats(dst, w.hc)
+		}
+	}
+	var hasGDN bool
+	var maxBudget, maxBlocks int64
+	for _, ratio := range c.CompressRatios {
+		if ratio == 0 {
+			hasGDN = true
+		} else {
+			maxBudget = max(maxBudget, c.IndexerTopK/ratio)
+			maxBlocks = max(maxBlocks, int64(m.blocks*m.blockSize)/ratio)
+		}
+	}
+	if hasGDN {
+		floats(&a.qkv, w.conv)
+		floats(&a.conv, w.conv)
+		for _, dst := range []**hip.Buffer{&a.z, &a.gdn, &a.gdnNorm} {
+			floats(dst, c.SSMInnerSize)
+		}
+		floats(&a.beta, c.SSMTimeStepRank)
+		floats(&a.alpha, c.SSMTimeStepRank)
+	}
+	if maxBlocks > 0 {
+		floats(&a.q, 2*w.query)
+		floats(&a.k, w.kv)
+		floats(&a.v, w.kv)
+		floats(&a.attn, w.query)
+		floats(&a.idxQ, w.indexer)
+		floats(&a.idxK, c.IndexerHeadDim)
+		floats(&a.idxSel, maxBudget)
+		floats(&a.idxScores, maxBlocks)
+		floats(&a.qsaSplit, int64(hip.QSADecodeSplits)*c.HeadCount*(c.HeadDim+2))
+	}
+	floats(&a.moeLogits, c.ExpertCount)
+	floats(&a.moeIDs, c.ExpertUsedCount)
+	floats(&a.moeWeights, c.ExpertUsedCount)
+	floats(&a.moeAct, c.ExpertUsedCount*c.ExpertFFNSize)
+	floats(&a.moeOut, c.ExpertUsedCount*c.HiddenSize)
+	floats(&a.sharedGate, c.SharedFFNSize)
+	floats(&a.sharedUp, c.SharedFFNSize)
+	floats(&a.sharedOut, c.HiddenSize)
+	floats(&a.logits, c.VocabSize)
+	return out
+}
+
+func (m *Qwen4Model) poolSpecs() []qwen4BufferSpec {
+	n := len(m.config.CompressRatios)
+	m.poolK, m.poolV, m.poolIdx = make([]*hip.Buffer, n), make([]*hip.Buffer, n), make([]*hip.Buffer, n)
+	var out []qwen4BufferSpec
+	rows := uint64(m.blocks * m.blockSize)
+	for i, ratio := range m.config.CompressRatios {
+		if ratio > 0 {
+			out = append(out,
+				qwen4BufferSpec{&m.poolK[i], rows * m.kvRow},
+				qwen4BufferSpec{&m.poolV[i], rows * m.kvRow},
+				qwen4BufferSpec{&m.poolIdx[i], rows / uint64(ratio) * m.idxRow})
+		}
+	}
+	return out
+}
+
+func (m *Qwen4Model) allocSpec(spec qwen4BufferSpec, zero bool) error {
+	buf, err := m.device.Alloc(spec.bytes)
+	if err != nil {
+		return err
+	}
+	*spec.target = buf
+	m.all = append(m.all, buf)
+	if zero {
+		return m.device.Memset(m.stream, buf, 0, buf.Bytes())
+	}
+	return nil
+}
+
+// MemoryUsage returns the persistent residency budget calculated at open.
+func (m *Qwen4Model) MemoryUsage() Qwen4MemoryUsage { return m.usage }
+
+// Allocator returns the allocator shared by the model's KV and indexer pools.
+func (m *Qwen4Model) Allocator() *memory.Allocator { return m.alloc }
+
+// BlockSize returns the number of token positions in each page.
+func (m *Qwen4Model) BlockSize() int { return m.blockSize }
+
+// CopyBlock copies one physical page of main KV and compressed indexer keys.
+// It returns only after all submitted copies have finished.
+func (m *Qwen4Model) CopyBlock(dst, src int) error {
+	m.stepMu.Lock()
+	defer m.stepMu.Unlock()
+	if m.closed || dst < 0 || src < 0 || dst >= m.blocks || src >= m.blocks {
+		return fmt.Errorf("gpu: invalid qwen4exp page copy %d <- %d", dst, src)
+	}
+	if dst == src {
+		return nil
+	}
+	for i, ratio := range m.config.CompressRatios {
+		if ratio == 0 {
+			continue
+		}
+		kvBytes := uint64(m.blockSize) * m.kvRow
+		for _, page := range []struct {
+			buf   *hip.Buffer
+			bytes uint64
+		}{{m.poolK[i], kvBytes}, {m.poolV[i], kvBytes}, {m.poolIdx[i], uint64(m.blockSize/int(ratio)) * m.idxRow}} {
+			if err := m.device.CopyBuffer(m.stream, page.buf, uint64(dst)*page.bytes,
+				page.buf, uint64(src)*page.bytes, page.bytes, nil); err != nil {
+				return errors.Join(err, m.stream.Synchronize())
+			}
+		}
+	}
+	return m.stream.Synchronize()
+}
+
+// Close releases model resources after all sessions have closed.
+func (m *Qwen4Model) Close() error {
+	if m == nil {
+		return nil
+	}
+	m.stepMu.Lock()
+	defer m.stepMu.Unlock()
+	if m.closed {
+		return nil
+	}
+	if m.active != 0 {
+		return fmt.Errorf("gpu: qwen4exp model still has %d open sessions", m.active)
+	}
+	m.closed = true
+	var err error
+	if m.stream != nil {
+		err = m.stream.Synchronize()
+	}
+	for i := len(m.all) - 1; i >= 0; i-- {
+		err = errors.Join(err, m.all[i].Close())
+	}
+	m.all = nil
+	if m.event != nil {
+		err = errors.Join(err, m.event.Close())
+	}
+	if m.stream != nil {
+		err = errors.Join(err, m.stream.Close())
+	}
+	if m.device != nil {
+		err = errors.Join(err, m.device.Close())
+	}
+	m.pleTable = tensor.Matrix{}
+	return err
+}
