@@ -207,16 +207,15 @@ same string while producing different model behavior.
 | --- | --- | --- |
 | Qwen3.5 dense hybrid (`qwen35`) | RMSNorm, RoPE over validated MRoPE sections (text-only path), GQA with output gate, gated delta-net linear attention, convolution state, SwiGLU | CPU reference, HIP |
 | Qwen3.6 MoE hybrid (`qwen35moe`) | The `qwen35` hybrid attention and recurrent state with top-k routed experts and a sigmoid-gated shared expert | CPU reference, HIP |
+| Qwen3.8-Flash-Next (`qwen4exp`) | Hyper-connections, sparse attention, gated delta-net, routed and shared experts, and per-layer n-gram embeddings | Inspection only |
 
-`qwen35` and `qwen35moe` are the supported architectures. An architecture must
-not be treated as supported merely because an adapter exists or a synthetic
-fixture passes. Adding an architecture requires adapting its metadata, tensor
-layouts, forward pass, and backend execution, then validating it on a real GGUF
-model.
+`qwen35` and `qwen35moe` support inference. An inference adapter requires
+validated metadata, tensor layouts, a forward pass, and backend execution
+checked on a real GGUF model.
 
-All other architectures—including Llama, dense Qwen3, Qwen3 MoE, Gemma, and
-DeepSeek-style models—have no adapter. They fail at load time with an explicit
-unsupported-architecture error and have no CPU or HIP execution path.
+Architectures outside this table, including Llama, dense Qwen3, Qwen3 MoE,
+Gemma, and DeepSeek-style models, fail at load time with an explicit
+unsupported-architecture error.
 
 `qwen35` uses full attention every fourth layer and gated delta-net linear
 attention in the remaining layers. `qwen35.rope.dimension_sections` is validated
@@ -231,6 +230,13 @@ requires a scalar `expert_feed_forward_length` or a layer array whose entries
 are all equal; per-layer expert widths are rejected. The planner accepts an
 expert tensor only when the selected backend decodes its dtype; every other
 dtype is rejected during planning instead of falling back silently.
+
+The `qwen4exp` adapter validates the architecture metadata and exact tensor
+shapes across GGUF shards. It borrows packed matrix bytes from the reader's
+mapping, including the per-layer embedding table. It decodes vectors and
+depthwise convolution tensors during load. The adapter reports
+packed backbone and embedding-table bytes plus F16 cache budgets for the main
+key/value cache and the compressed indexer keys.
 
 ## 9. Quantization support by phase
 

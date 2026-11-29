@@ -1,0 +1,297 @@
+package qwen4exp
+
+import (
+	"fmt"
+
+	"github.com/yuuka-ai/yuuka/gguf"
+	"github.com/yuuka-ai/yuuka/tensor"
+)
+
+const pleTableName = "per_layer_token_embd.weight"
+
+// HyperConnection holds the weights for mixing residual streams and injecting
+// a sublayer result. The final output mix has no injection weights.
+type HyperConnection struct {
+	Norm             []float32
+	Down, Up, Inject tensor.Matrix
+}
+
+// PLE holds the projections, norms, and depthwise convolution of one PLE layer.
+type PLE struct {
+	Key, Value                   tensor.Matrix
+	NormKey, NormQuery, NormConv []float32
+	Conv                         []float32
+}
+
+// Recurrent holds the Gated DeltaNet weights of a recurrent layer.
+type Recurrent struct {
+	QKV, Gate, Out, Alpha, Beta tensor.Matrix
+	Conv, DT, A, Norm           []float32
+}
+
+// QSA holds the sparse attention projections, norms, and indexer weights.
+type QSA struct {
+	Q, K, V, O                 tensor.Matrix
+	QNorm, KNorm               []float32
+	IndexerQ, IndexerK         tensor.Matrix
+	IndexerQNorm, IndexerKNorm []float32
+}
+
+// MoE holds the router, shared expert, and routed experts. The last three
+// matrices expose rank-3 storage as contiguous rows grouped by expert.
+type MoE struct {
+	Router                              tensor.Matrix
+	SharedGate                          []float32
+	SharedGateMat, SharedUp, SharedDown tensor.Matrix
+	GateExps, UpExps, DownExps          tensor.Matrix
+}
+
+// Layer is one decoder block. Exactly one of QSA and Recurrent is present.
+// PLE is present only at the layer indices declared in metadata.
+type Layer struct {
+	AttnHC, FFNHC HyperConnection
+	PLE           *PLE
+	QSA           *QSA
+	Recurrent     *Recurrent
+	MoE           MoE
+}
+
+// Model owns decoded vectors and borrows read-only packed matrices from the
+// GGUF reader. The caller must keep the reader open while using the model.
+type Model struct {
+	Config            *Config
+	Embedding, Output tensor.Matrix
+	OutputHC          HyperConnection
+	PLETable          tensor.Matrix
+	Layers            []Layer
+
+	backboneBytes uint64
+}
+
+// MemoryBudget describes packed weight sizes and F16 cache payloads, excluding
+// allocator overhead and partial indexer blocks. IndexerF16BytesByRatio maps
+// each compression ratio to the combined bytes of one key per layer using it.
+type MemoryBudget struct {
+	BackboneBytes, PLETableBytes uint64
+	KVF16BytesPerToken           uint64
+	IndexerF16BytesByRatio       map[int64]uint64
+	IndexerF16BytesPerToken      float64
+}
+
+// MemorySummary returns the weight sizes and cache budgets for the topology.
+func (m *Model) MemorySummary() MemoryBudget {
+	c := m.Config
+	budget := MemoryBudget{
+		BackboneBytes:          m.backboneBytes,
+		PLETableBytes:          uint64(len(m.PLETable.Data)),
+		IndexerF16BytesByRatio: make(map[int64]uint64),
+	}
+	for _, ratio := range c.CompressRatios {
+		if ratio > 0 {
+			budget.KVF16BytesPerToken += 4 * uint64(c.kvWidth) // Key and value, 2 bytes each.
+			budget.IndexerF16BytesByRatio[ratio] += 2 * uint64(c.IndexerHeadDim)
+			budget.IndexerF16BytesPerToken += 2 * float64(c.IndexerHeadDim) / float64(ratio)
+		}
+	}
+	return budget
+}
+
+// Load validates tensor roles and shapes and binds packed matrices without
+// copying them. Only vectors and depthwise convolutions are decoded.
+func Load(r *gguf.Reader) (*Model, error) {
+	c, err := LoadConfig(r)
+	if err != nil {
+		return nil, err
+	}
+	m := &Model{Config: c}
+	l := tensorLoader{reader: r}
+	m.Embedding = l.lookup("token_embd.weight", c.HiddenSize, c.VocabSize)
+	if _, ok := r.Tensor("output.weight"); ok {
+		m.Output = l.matrix("output.weight", c.HiddenSize, c.VocabSize)
+	} else {
+		m.Output = m.Embedding
+	}
+	m.OutputHC = l.hyperConnection(c, "output_hc_", false)
+	var pleRows int64
+	if info, ok := r.Tensor(pleTableName); ok {
+		pleRows = info.Rows()
+	}
+	m.PLETable = l.lookup(pleTableName, c.PLE.HeadDim, pleRows)
+	if l.err != nil {
+		return nil, l.err
+	}
+	if uint64(m.PLETable.Rows) < c.PLE.minRows {
+		return nil, fmt.Errorf("%w: %s has %d rows, needs at least %d", gguf.ErrInvalidModel, pleTableName, m.PLETable.Rows, c.PLE.minRows)
+	}
+
+	m.Layers = make([]Layer, c.BlockCount)
+	for _, i := range c.PLE.Layers {
+		m.Layers[i].PLE = &PLE{}
+	}
+	for i, ratio := range c.CompressRatios {
+		l.prefix = fmt.Sprintf("blk.%d.", i)
+		layer := &m.Layers[i]
+		layer.AttnHC = l.hyperConnection(c, "hc_attn_", true)
+		layer.FFNHC = l.hyperConnection(c, "hc_ffn_", true)
+		if layer.PLE != nil {
+			*layer.PLE = PLE{
+				Key:       l.matrix("ple_key.weight", c.HiddenSize, c.hcWidth),
+				Value:     l.matrix("ple_value.weight", c.HiddenSize, c.HiddenSize),
+				NormKey:   l.floats("ple_norm_key.weight", c.hcWidth),
+				NormQuery: l.floats("ple_norm_query.weight", c.hcWidth),
+				NormConv:  l.floats("ple_norm_conv.weight", c.hcWidth),
+				Conv:      l.floats("ple_conv1d.weight", c.PLE.ConvKernel, c.hcWidth),
+			}
+		}
+		if ratio == 0 {
+			layer.Recurrent = &Recurrent{
+				QKV:   l.matrix("attn_qkv.weight", c.HiddenSize, c.convWidth),
+				Gate:  l.matrix("attn_gate.weight", c.HiddenSize, c.SSMInnerSize),
+				Out:   l.matrix("ssm_out.weight", c.SSMInnerSize, c.HiddenSize),
+				Alpha: l.matrix("ssm_alpha.weight", c.HiddenSize, c.SSMTimeStepRank),
+				Beta:  l.matrix("ssm_beta.weight", c.HiddenSize, c.SSMTimeStepRank),
+				Conv:  l.floats("ssm_conv1d.weight", c.SSMConvKernel, c.convWidth),
+				DT:    l.floats("ssm_dt.bias", c.SSMTimeStepRank),
+				A:     l.floats("ssm_a", c.SSMTimeStepRank),
+				Norm:  l.floats("ssm_norm.weight", c.SSMStateSize),
+			}
+		} else {
+			layer.QSA = &QSA{
+				Q:            l.matrix("attn_q.weight", c.HiddenSize, c.queryWidth*2),
+				K:            l.matrix("attn_k.weight", c.HiddenSize, c.kvWidth),
+				V:            l.matrix("attn_v.weight", c.HiddenSize, c.kvWidth),
+				O:            l.matrix("attn_output.weight", c.queryWidth, c.HiddenSize),
+				QNorm:        l.floats("attn_q_norm.weight", c.HeadDim),
+				KNorm:        l.floats("attn_k_norm.weight", c.HeadDim),
+				IndexerQ:     l.matrix("indexer.q_proj.weight", c.HiddenSize, c.indexerWidth),
+				IndexerK:     l.matrix("indexer.k_proj.weight", c.HiddenSize, c.IndexerHeadDim),
+				IndexerQNorm: l.floats("indexer.q_norm.weight", c.IndexerHeadDim),
+				IndexerKNorm: l.floats("indexer.k_norm.weight", c.IndexerHeadDim),
+			}
+		}
+		layer.MoE = MoE{
+			Router:        l.matrix("ffn_gate_inp.weight", c.HiddenSize, c.ExpertCount),
+			SharedGate:    l.floats("ffn_gate_inp_shexp.weight", c.HiddenSize),
+			SharedGateMat: l.matrix("ffn_gate_shexp.weight", c.HiddenSize, c.SharedFFNSize),
+			SharedUp:      l.matrix("ffn_up_shexp.weight", c.HiddenSize, c.SharedFFNSize),
+			SharedDown:    l.matrix("ffn_down_shexp.weight", c.SharedFFNSize, c.HiddenSize),
+			GateExps:      l.matrix("ffn_gate_exps.weight", c.HiddenSize, c.ExpertFFNSize, c.ExpertCount),
+			UpExps:        l.matrix("ffn_up_exps.weight", c.HiddenSize, c.ExpertFFNSize, c.ExpertCount),
+			DownExps:      l.matrix("ffn_down_exps.weight", c.ExpertFFNSize, c.HiddenSize, c.ExpertCount),
+		}
+		if l.err != nil {
+			return nil, l.err
+		}
+		if layer.MoE.GateExps.DType != layer.MoE.UpExps.DType {
+			return nil, fmt.Errorf("%w: %sffn_gate_exps.weight and %sffn_up_exps.weight have different dtypes (%s and %s)",
+				gguf.ErrInvalidModel, l.prefix, l.prefix, layer.MoE.GateExps.DType, layer.MoE.UpExps.DType)
+		}
+	}
+	for _, info := range r.Tensors() {
+		if info.Name != pleTableName {
+			m.backboneBytes += info.Bytes
+		}
+	}
+	return m, nil
+}
+
+// tensorLoader retains the first load error so each layer can bind its
+// tensors together without decoding any subsequent tensors after a failure.
+type tensorLoader struct {
+	reader *gguf.Reader
+	prefix string
+	err    error
+}
+
+func (l *tensorLoader) hyperConnection(c *Config, prefix string, inject bool) HyperConnection {
+	hc := HyperConnection{
+		Norm: l.floats(prefix+"norm.weight", c.hcWidth),
+		Down: l.matrix(prefix+"down.weight", c.hcWidth, c.HCLowRank),
+		Up:   l.matrix(prefix+"up.weight", c.HCLowRank, c.hcWidth),
+	}
+	if inject {
+		hc.Inject = l.matrix(prefix+"inject.weight", c.hcWidth, c.HCCount)
+	}
+	return hc
+}
+
+func (l *tensorLoader) shaped(name string, dims []int64) *gguf.Tensor {
+	if l.err != nil {
+		return nil
+	}
+	name = l.prefix + name
+	info, ok := l.reader.Tensor(name)
+	if !ok {
+		l.err = fmt.Errorf("%w: missing tensor %q", gguf.ErrInvalidModel, name)
+		return nil
+	}
+	if len(info.Dimensions) == len(dims) {
+		match := true
+		for i, dim := range dims {
+			if dim <= 0 || uint64(dim) != info.Dimensions[i] {
+				match = false
+				break
+			}
+		}
+		if match {
+			return info
+		}
+	}
+	l.err = fmt.Errorf("%w: tensor %q has shape %s, want %v", gguf.ErrInvalidModel, name, info.ShapeString(), dims)
+	return nil
+}
+
+func (l *tensorLoader) matrix(name string, dims ...int64) tensor.Matrix {
+	info := l.shaped(name, dims)
+	if info == nil {
+		return tensor.Matrix{}
+	}
+	return l.packedMatrix(info)
+}
+
+func (l *tensorLoader) lookup(name string, dims ...int64) tensor.Matrix {
+	info := l.shaped(name, dims)
+	if info == nil {
+		return tensor.Matrix{}
+	}
+	if !info.DType.LookupSupported() {
+		l.err = fmt.Errorf("tensor %q lookup: %w: %s", info.Name, tensor.ErrUnsupportedDType, info.DType)
+		return tensor.Matrix{}
+	}
+	return l.packedMatrix(info)
+}
+
+func (l *tensorLoader) packedMatrix(info *gguf.Tensor) tensor.Matrix {
+	m, err := info.Matrix()
+	if err == nil {
+		err = m.Validate()
+	}
+	if err != nil {
+		l.err = fmt.Errorf("tensor %q: %w", info.Name, err)
+	}
+	return m
+}
+
+func (l *tensorLoader) floats(name string, dims ...int64) []float32 {
+	info := l.shaped(name, dims)
+	if info == nil {
+		return nil
+	}
+	switch info.DType {
+	case tensor.F32, tensor.F16, tensor.BF16:
+	default:
+		l.err = fmt.Errorf("tensor %q requires F32, F16, or BF16: %w: %s", info.Name, tensor.ErrUnsupportedDType, info.DType)
+		return nil
+	}
+	data, err := info.Data()
+	if err != nil {
+		l.err = err
+		return nil
+	}
+	values := make([]float32, info.Elements())
+	if err := tensor.DequantizeRow(values, info.DType, data); err != nil {
+		l.err = fmt.Errorf("tensor %q: %w", info.Name, err)
+		return nil
+	}
+	return values
+}
