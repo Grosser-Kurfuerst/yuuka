@@ -5,6 +5,8 @@ import (
 	"strings"
 )
 
+const xhighReasoningInstruction = "Reasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer."
+
 // Message is one chat turn.
 type Message struct {
 	Role      string
@@ -43,6 +45,22 @@ func (t *Tokenizer) RenderChat(messages []Message, opts ChatOptions) (string, er
 	}
 
 	var out strings.Builder
+	preserveThinking := strings.Contains(t.template, "preserve_thinking")
+	addReasoningInstruction := opts.EnableThinking && strings.Contains(t.template, "reasoning_effort")
+	writeSystem := func(content string) {
+		out.WriteString("<|im_start|>system\n")
+		if addReasoningInstruction {
+			out.WriteString(xhighReasoningInstruction)
+			if content != "" {
+				out.WriteString("\n\n")
+			}
+		}
+		out.WriteString(content)
+		out.WriteString("<|im_end|>\n")
+	}
+	if addReasoningInstruction && messages[0].Role != "system" {
+		writeSystem("")
+	}
 	for i, message := range messages {
 		role := message.Role
 		content := strings.TrimSpace(message.Content)
@@ -51,9 +69,7 @@ func (t *Tokenizer) RenderChat(messages []Message, opts ChatOptions) (string, er
 			if i != 0 {
 				return "", fmt.Errorf("system message must be first")
 			}
-			out.WriteString("<|im_start|>system\n")
-			out.WriteString(content)
-			out.WriteString("<|im_end|>\n")
+			writeSystem(content)
 		case "user":
 			out.WriteString("<|im_start|>user\n")
 			out.WriteString(content)
@@ -68,7 +84,7 @@ func (t *Tokenizer) RenderChat(messages []Message, opts ChatOptions) (string, er
 				content = strings.TrimLeft(after, "\n")
 			}
 			out.WriteString("<|im_start|>assistant\n")
-			if i > lastUser {
+			if preserveThinking || i > lastUser {
 				out.WriteString("<think>\n")
 				out.WriteString(reasoning)
 				out.WriteString("\n</think>\n\n")

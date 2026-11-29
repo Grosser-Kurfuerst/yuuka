@@ -176,6 +176,10 @@ support the tokenizer families used by the target models:
   templates are validated for the Qwen marker, not executed;
 - BOS/EOS insertion rules and stop conditions.
 
+Qwen templates with `preserve_thinking` retain historical assistant reasoning.
+Templates with `reasoning_effort` add the default `xhigh` system instruction
+when thinking is enabled.
+
 The tokenizer contract is:
 
 - tokenization is language-agnostic and includes byte fallback where the
