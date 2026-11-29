@@ -54,6 +54,12 @@ __device__ __forceinline__ void write_q5k_word(uint32_t ql, uint32_t qh,
 template <uint32_t DType, int Span>
 __device__ __forceinline__ void decode_span(const uint8_t * row, int64_t k,
                                             int valid, __half * out) {
+    if constexpr (DType == YUUKA_DTYPE_IQ4_NL || DType == YUUKA_DTYPE_IQ4_XS) {
+        for (int j = 0; j < valid; ++j) {
+            out[j] = __float2half(packed_value(DType, row, k + j));
+        }
+        return;
+    }
     if (DType == YUUKA_DTYPE_Q4_0) {
         const uint8_t * blk = row + (k / 32) * 18;
         const float d = load_f16_device(blk);
@@ -227,7 +233,7 @@ __device__ __forceinline__ void load_b_tile(__half * tile, const uint8_t * w,
     constexpr int kRowsPerPass = kThreads / kThreadsPerRow;
     static_assert(BlockK % kThreadsPerRow == 0, "span must divide the K step");
     static_assert(kSpan == 8 || kSpan == 16, "span decoder supports 8 or 16 values");
-    if (DType == YUUKA_DTYPE_F32 || DType == YUUKA_DTYPE_F16) {
+    if (DType == YUUKA_DTYPE_F32 || DType == YUUKA_DTYPE_F16 || DType == YUUKA_DTYPE_BF16) {
         for (int idx = threadIdx.x; idx < kBlockN * BlockK; idx += kThreads) {
             const int s = idx / BlockK;
             const int c = idx % BlockK;
@@ -239,7 +245,7 @@ __device__ __forceinline__ void load_b_tile(__half * tile, const uint8_t * w,
                 if (DType == YUUKA_DTYPE_F32) {
                     value = reinterpret_cast<const float *>(row)[gk];
                 } else {
-                    value = load_f16_device(row + gk * 2);
+                    value = packed_value(DType, row, gk);
                 }
             }
             tile[s * BlockK + c] = __float2half(value);
@@ -551,28 +557,7 @@ __global__ void gemm_wmma_swiglu_kernel(float * out, const float * x,
     }
 }
 
-uint64_t packed_row_bytes(uint32_t dtype, uint64_t n_in) {
-    switch (dtype) {
-        case YUUKA_DTYPE_F32:
-            return n_in * 4;
-        case YUUKA_DTYPE_F16:
-            return n_in * 2;
-        case YUUKA_DTYPE_Q4_0:
-            return (n_in / 32) * 18;
-        case YUUKA_DTYPE_Q5_0:
-            return (n_in / 32) * 22;
-        case YUUKA_DTYPE_Q8_0:
-            return (n_in / 32) * 34;
-        case YUUKA_DTYPE_Q4_K:
-            return (n_in / 256) * 144;
-        case YUUKA_DTYPE_Q5_K:
-            return (n_in / 256) * 176;
-        case YUUKA_DTYPE_Q6_K:
-            return (n_in / 256) * 210;
-        default:
-            return 0;
-    }
-}
+
 
 template <uint32_t DType, int BlockM, int NFragments, int BlockK>
 void launch_wmma_tile(float * out, const float * x, const uint8_t * w,
@@ -963,7 +948,7 @@ void launch_gemm_wmma_f32out(float * out, const float * x, const void * w,
     if (n_in == 0 || n_out == 0 || batch == 0) {
         return;
     }
-    const uint64_t row_bytes = packed_row_bytes(dtype, n_in);
+    const uint64_t row_bytes = yuuka_packed_row_bytes(dtype, n_in);
     if (row_bytes == 0) {
         return;
     }
@@ -978,6 +963,18 @@ void launch_gemm_wmma_f32out(float * out, const float * x, const void * w,
             break;
         case YUUKA_DTYPE_F16:
             launch_wmma_selected<YUUKA_DTYPE_F16>(out, x, weights, in, on, m,
+                                                  row_bytes, stream);
+            break;
+        case YUUKA_DTYPE_BF16:
+            launch_wmma_selected<YUUKA_DTYPE_BF16>(out, x, weights, in, on, m,
+                                                  row_bytes, stream);
+            break;
+        case YUUKA_DTYPE_IQ4_NL:
+            launch_wmma_selected<YUUKA_DTYPE_IQ4_NL>(out, x, weights, in, on, m,
+                                                  row_bytes, stream);
+            break;
+        case YUUKA_DTYPE_IQ4_XS:
+            launch_wmma_selected<YUUKA_DTYPE_IQ4_XS>(out, x, weights, in, on, m,
                                                   row_bytes, stream);
             break;
         case YUUKA_DTYPE_Q4_0:
@@ -1016,7 +1013,7 @@ void launch_gemm_wmma_swiglu_f32out(float * out, const float * x,
     if (n_in == 0 || n_out == 0 || batch == 0) {
         return;
     }
-    const uint64_t row_bytes = packed_row_bytes(dtype, n_in);
+    const uint64_t row_bytes = yuuka_packed_row_bytes(dtype, n_in);
     if (row_bytes == 0) {
         return;
     }
@@ -1032,6 +1029,18 @@ void launch_gemm_wmma_swiglu_f32out(float * out, const float * x,
             break;
         case YUUKA_DTYPE_F16:
             launch_wmma_swiglu_selected<YUUKA_DTYPE_F16>(out, x, gate, up, in, on,
+                                                         m, row_bytes, stream);
+            break;
+        case YUUKA_DTYPE_BF16:
+            launch_wmma_swiglu_selected<YUUKA_DTYPE_BF16>(out, x, gate, up, in, on,
+                                                         m, row_bytes, stream);
+            break;
+        case YUUKA_DTYPE_IQ4_NL:
+            launch_wmma_swiglu_selected<YUUKA_DTYPE_IQ4_NL>(out, x, gate, up, in, on,
+                                                         m, row_bytes, stream);
+            break;
+        case YUUKA_DTYPE_IQ4_XS:
+            launch_wmma_swiglu_selected<YUUKA_DTYPE_IQ4_XS>(out, x, gate, up, in, on,
                                                          m, row_bytes, stream);
             break;
         case YUUKA_DTYPE_Q4_0:

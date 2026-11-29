@@ -146,6 +146,12 @@ func TestSelectMoEPrefillPath(t *testing.T) {
 		{"q4k output tail", tensor.Q4_K, 512, 8, 256, 2048, 500, false,
 			MoEPrefillF32Grouped, 0},
 		// The IQ codebooks take the same route at the same measured tiles.
+		{"iq4nl K640", tensor.IQ4NL, 64, 10, 512, 640, 2560, false,
+			MoEPrefillMMQ, 16},
+		{"q2_0 K640", tensor.Q2_0, 64, 10, 512, 640, 2560, false,
+			MoEPrefillMMQ, 16},
+		{"iq4xs K640 rejected", tensor.IQ4XS, 64, 10, 512, 640, 2560, false,
+			MoEPrefillF32Grouped, 0},
 		{"iq2xxs chunk 128", tensor.IQ2XXS, 128, 8, 256, 2048, 512, false,
 			MoEPrefillMMQ, 16},
 		{"iq2xxs chunk 512", tensor.IQ2XXS, 512, 8, 256, 2048, 512, false,
@@ -199,5 +205,16 @@ func TestPrefillAttentionMMAQ8Prefix(t *testing.T) {
 		if got != tc.want {
 			t.Errorf("rows=%d position=%d: chose WMMA=%t, want %t", tc.rows, tc.position, got, tc.want)
 		}
+	}
+}
+
+func TestSelectLMHeadNewDTypes(t *testing.T) {
+	for _, dtype := range []tensor.DType{tensor.BF16, tensor.IQ4NL, tensor.IQ4XS} {
+		if !SelectLMHeadPath(dtype, 16, 2560, 248320) {
+			t.Errorf("LM head rejected %s", dtype)
+		}
+	}
+	if !SelectLMHeadPath(tensor.BF16, 1, 320, 1024) || !SelectLMHeadPath(tensor.IQ4NL, 1, 640, 2560) {
+		t.Error("LM head rejected aligned short-width projections")
 	}
 }

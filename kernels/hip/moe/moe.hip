@@ -41,6 +41,10 @@ __device__ __forceinline__ float moe_packed_value(uint32_t dtype,
         return iq2s_value(row + (index / 256) * 82, static_cast<int>(index % 256));
     case YUUKA_DTYPE_IQ3_S:
         return iq3s_value(row + (index / 256) * 110, static_cast<int>(index % 256));
+    case YUUKA_DTYPE_IQ3_XXS:
+        return iq3xxs_value(row + (index / 256) * 98, static_cast<int>(index % 256));
+    case YUUKA_DTYPE_Q2_0:
+        return q2_0_value(row + (index / 64) * 18, static_cast<int>(index % 64));
     default:
         return packed_value(dtype, row, index);
     }
@@ -49,7 +53,7 @@ __device__ __forceinline__ float moe_packed_value(uint32_t dtype,
 // MoeCodebook selects the compile-time decode form of a launch. Generic keeps
 // the runtime dtype, so the eight general matvec dtypes share one
 // instantiation.
-enum class MoeCodebook { Generic, IQ2XXS, IQ2S, IQ3S };
+enum class MoeCodebook { Generic, IQ2XXS, IQ2S, IQ3S, IQ3XXS, IQ4NL, IQ4XS, Q2_0 };
 
 // moe_span8 decodes the eight values that start at base, which must be a
 // multiple of eight and inside the row. The IQ forms fetch one codebook entry
@@ -63,6 +67,14 @@ __device__ __forceinline__ void moe_span8(uint32_t dtype, const uint8_t * row,
         iq2s_span8(row + (base / 256) * 82, static_cast<int>(base % 256), out);
     } else if constexpr (kCodebook == MoeCodebook::IQ3S) {
         iq3s_span8(row + (base / 256) * 110, static_cast<int>(base % 256), out);
+    } else if constexpr (kCodebook == MoeCodebook::IQ3XXS) {
+        flash_span8<YUUKA_DTYPE_IQ3_XXS>(row + (base / 256) * 98, base % 256, out);
+    } else if constexpr (kCodebook == MoeCodebook::IQ4NL) {
+        flash_span8<YUUKA_DTYPE_IQ4_NL>(row + (base / 32) * 18, base % 32, out);
+    } else if constexpr (kCodebook == MoeCodebook::IQ4XS) {
+        flash_span8<YUUKA_DTYPE_IQ4_XS>(row + (base / 256) * 136, base % 256, out);
+    } else if constexpr (kCodebook == MoeCodebook::Q2_0) {
+        flash_span8<YUUKA_DTYPE_Q2_0>(row + (base / 64) * 18, base % 64, out);
     } else {
         #pragma unroll
         for (int k = 0; k < kLaneValues; ++k) {
@@ -791,14 +803,16 @@ __global__ void moe_down_selected_tuned_kernel(
     }
     const int expert = ids[slot];
     const float * x = act + static_cast<int64_t>(slot) * ffn;
-    const int64_t steps = ffn / kStepK;
     float acc[kSelectedRows];
     #pragma unroll
     for (int r = 0; r < kSelectedRows; ++r) {
         acc[r] = 0.0f;
     }
-    for (int64_t step = 0; step < steps; ++step) {
-        const int64_t idx = step * kStepK + kLaneValues * lane;
+    for (int64_t base = 0; base < ffn; base += kStepK) {
+        const int64_t idx = base + kLaneValues * lane;
+        if (idx + kLaneValues > ffn) {
+            continue;
+        }
         float xv[kLaneValues];
         load_values8(x + idx, xv);
         #pragma unroll
@@ -948,6 +962,14 @@ MoeCodebook moe_codebook(uint32_t dtype) {
         return MoeCodebook::IQ2S;
     case YUUKA_DTYPE_IQ3_S:
         return MoeCodebook::IQ3S;
+    case YUUKA_DTYPE_IQ3_XXS:
+        return MoeCodebook::IQ3XXS;
+    case YUUKA_DTYPE_IQ4_NL:
+        return MoeCodebook::IQ4NL;
+    case YUUKA_DTYPE_IQ4_XS:
+        return MoeCodebook::IQ4XS;
+    case YUUKA_DTYPE_Q2_0:
+        return MoeCodebook::Q2_0;
     default:
         return MoeCodebook::Generic;
     }
@@ -1101,6 +1123,18 @@ void launch_moe_gate_up_grouped(const float * norm, const void * gate_exps,
     case MoeCodebook::IQ3S:
         YUUKA_LAUNCH_MOE_GATE_UP_GROUPED(MoeCodebook::IQ3S, kAssignTileIQ);
         break;
+    case MoeCodebook::IQ3XXS:
+        YUUKA_LAUNCH_MOE_GATE_UP_GROUPED(MoeCodebook::IQ3XXS, kAssignTileIQ);
+        break;
+    case MoeCodebook::IQ4NL:
+        YUUKA_LAUNCH_MOE_GATE_UP_GROUPED(MoeCodebook::IQ4NL, kAssignTileIQ);
+        break;
+    case MoeCodebook::IQ4XS:
+        YUUKA_LAUNCH_MOE_GATE_UP_GROUPED(MoeCodebook::IQ4XS, kAssignTileIQ);
+        break;
+    case MoeCodebook::Q2_0:
+        YUUKA_LAUNCH_MOE_GATE_UP_GROUPED(MoeCodebook::Q2_0, kAssignTileIQ);
+        break;
     default:
         YUUKA_LAUNCH_MOE_GATE_UP_GROUPED(MoeCodebook::Generic, kAssignTileGeneric);
         break;
@@ -1133,6 +1167,18 @@ void launch_moe_down_grouped(const float * act, const void * down_exps,
         break;
     case MoeCodebook::IQ3S:
         YUUKA_LAUNCH_MOE_DOWN_GROUPED(MoeCodebook::IQ3S, kAssignTileIQ);
+        break;
+    case MoeCodebook::IQ3XXS:
+        YUUKA_LAUNCH_MOE_DOWN_GROUPED(MoeCodebook::IQ3XXS, kAssignTileIQ);
+        break;
+    case MoeCodebook::IQ4NL:
+        YUUKA_LAUNCH_MOE_DOWN_GROUPED(MoeCodebook::IQ4NL, kAssignTileIQ);
+        break;
+    case MoeCodebook::IQ4XS:
+        YUUKA_LAUNCH_MOE_DOWN_GROUPED(MoeCodebook::IQ4XS, kAssignTileIQ);
+        break;
+    case MoeCodebook::Q2_0:
+        YUUKA_LAUNCH_MOE_DOWN_GROUPED(MoeCodebook::Q2_0, kAssignTileIQ);
         break;
     default:
         YUUKA_LAUNCH_MOE_DOWN_GROUPED(MoeCodebook::Generic, kAssignTileGeneric);
@@ -1240,23 +1286,35 @@ void launch_moe_gate_up_selected(const float * norm, const int32_t * ids,
     }
     const auto * gate = static_cast<const uint8_t *>(gate_exps);
     const auto * up = static_cast<const uint8_t *>(up_exps);
-    if (rows == 1 && used == 8 && hidden == 2048 && ffn == 512 &&
-        dtype == YUUKA_DTYPE_IQ2_XXS && hidden % (32 * kLaneValues) == 0) {
+    const auto codebook = moe_codebook(dtype);
+    if (rows == 1 && hidden % kStepK == 0 && codebook != MoeCodebook::Generic) {
         const dim3 tuned_grid(
-            static_cast<unsigned>((ffn + kSelectedRowsPerBlock - 1) /
-                                  kSelectedRowsPerBlock),
+            static_cast<unsigned>((ffn + kSelectedRowsPerBlock - 1) / kSelectedRowsPerBlock),
             static_cast<unsigned>(used));
-        moe_gate_up_selected_tuned_kernel<MoeCodebook::IQ2XXS>
-            <<<tuned_grid, kSelectedThreads, 0, stream>>>(
-                norm, ids, gate, up, act, used, hidden, ffn, hidden_row_bytes);
-        return;
+        #define YUUKA_TUNED_CASE(KIND) \
+            case MoeCodebook::KIND: \
+                moe_gate_up_selected_tuned_kernel<MoeCodebook::KIND> \
+                    <<<tuned_grid, kSelectedThreads, 0, stream>>>(\
+                        norm, ids, gate, up, act, used, hidden, ffn, hidden_row_bytes); \
+                return
+        switch (codebook) {
+            YUUKA_TUNED_CASE(IQ2XXS);
+            YUUKA_TUNED_CASE(IQ2S);
+            YUUKA_TUNED_CASE(IQ3S);
+            YUUKA_TUNED_CASE(IQ3XXS);
+            YUUKA_TUNED_CASE(IQ4NL);
+            YUUKA_TUNED_CASE(IQ4XS);
+            YUUKA_TUNED_CASE(Q2_0);
+            case MoeCodebook::Generic: break;
+        }
+        #undef YUUKA_TUNED_CASE
     }
     const dim3 grid(static_cast<unsigned>((ffn + kWarps - 1) / kWarps),
                     static_cast<unsigned>(rows * used));
     #define YUUKA_LAUNCH_MOE_GATE_UP_SELECTED(CODEBOOK)                                \
         moe_gate_up_selected_kernel<CODEBOOK><<<grid, kThreads, 0, stream>>>(           \
             norm, ids, gate, up, act, rows, used, hidden, ffn, hidden_row_bytes, dtype)
-    switch (moe_codebook(dtype)) {
+    switch (codebook) {
     case MoeCodebook::IQ2XXS:
         YUUKA_LAUNCH_MOE_GATE_UP_SELECTED(MoeCodebook::IQ2XXS);
         break;
@@ -1265,6 +1323,18 @@ void launch_moe_gate_up_selected(const float * norm, const int32_t * ids,
         break;
     case MoeCodebook::IQ3S:
         YUUKA_LAUNCH_MOE_GATE_UP_SELECTED(MoeCodebook::IQ3S);
+        break;
+    case MoeCodebook::IQ3XXS:
+        YUUKA_LAUNCH_MOE_GATE_UP_SELECTED(MoeCodebook::IQ3XXS);
+        break;
+    case MoeCodebook::IQ4NL:
+        YUUKA_LAUNCH_MOE_GATE_UP_SELECTED(MoeCodebook::IQ4NL);
+        break;
+    case MoeCodebook::IQ4XS:
+        YUUKA_LAUNCH_MOE_GATE_UP_SELECTED(MoeCodebook::IQ4XS);
+        break;
+    case MoeCodebook::Q2_0:
+        YUUKA_LAUNCH_MOE_GATE_UP_SELECTED(MoeCodebook::Q2_0);
         break;
     default:
         YUUKA_LAUNCH_MOE_GATE_UP_SELECTED(MoeCodebook::Generic);
@@ -1282,30 +1352,35 @@ void launch_moe_down_selected(const float * act, const int32_t * ids,
         return;
     }
     const auto * down = static_cast<const uint8_t *>(down_exps);
-    if (rows == 1 && used == 8 && hidden == 2048 && ffn == 512 &&
-        (dtype == YUUKA_DTYPE_IQ2_S || dtype == YUUKA_DTYPE_IQ3_S) &&
-        ffn % (32 * kLaneValues) == 0) {
+    const auto codebook = moe_codebook(dtype);
+    if (rows == 1 && ffn % kLaneValues == 0 && codebook != MoeCodebook::Generic) {
         const dim3 tuned_grid(
-            static_cast<unsigned>((hidden + kSelectedRowsPerBlock - 1) /
-                                  kSelectedRowsPerBlock),
+            static_cast<unsigned>((hidden + kSelectedRowsPerBlock - 1) / kSelectedRowsPerBlock),
             static_cast<unsigned>(used));
-        if (dtype == YUUKA_DTYPE_IQ2_S) {
-            moe_down_selected_tuned_kernel<MoeCodebook::IQ2S>
-                <<<tuned_grid, kSelectedThreads, 0, stream>>>(
-                    act, ids, down, out, used, hidden, ffn, ffn_row_bytes);
-        } else {
-            moe_down_selected_tuned_kernel<MoeCodebook::IQ3S>
-                <<<tuned_grid, kSelectedThreads, 0, stream>>>(
-                    act, ids, down, out, used, hidden, ffn, ffn_row_bytes);
+        #define YUUKA_TUNED_CASE(KIND) \
+            case MoeCodebook::KIND: \
+                moe_down_selected_tuned_kernel<MoeCodebook::KIND> \
+                    <<<tuned_grid, kSelectedThreads, 0, stream>>>(\
+                        act, ids, down, out, used, hidden, ffn, ffn_row_bytes); \
+                return
+        switch (codebook) {
+            YUUKA_TUNED_CASE(IQ2XXS);
+            YUUKA_TUNED_CASE(IQ2S);
+            YUUKA_TUNED_CASE(IQ3S);
+            YUUKA_TUNED_CASE(IQ3XXS);
+            YUUKA_TUNED_CASE(IQ4NL);
+            YUUKA_TUNED_CASE(IQ4XS);
+            YUUKA_TUNED_CASE(Q2_0);
+            case MoeCodebook::Generic: break;
         }
-        return;
+        #undef YUUKA_TUNED_CASE
     }
     const dim3 grid(static_cast<unsigned>((hidden + kWarps - 1) / kWarps),
                     static_cast<unsigned>(rows * used));
     #define YUUKA_LAUNCH_MOE_DOWN_SELECTED(CODEBOOK)                                   \
         moe_down_selected_kernel<CODEBOOK><<<grid, kThreads, 0, stream>>>(              \
             act, ids, down, out, rows, used, hidden, ffn, ffn_row_bytes, dtype)
-    switch (moe_codebook(dtype)) {
+    switch (codebook) {
     case MoeCodebook::IQ2XXS:
         YUUKA_LAUNCH_MOE_DOWN_SELECTED(MoeCodebook::IQ2XXS);
         break;
@@ -1314,6 +1389,18 @@ void launch_moe_down_selected(const float * act, const int32_t * ids,
         break;
     case MoeCodebook::IQ3S:
         YUUKA_LAUNCH_MOE_DOWN_SELECTED(MoeCodebook::IQ3S);
+        break;
+    case MoeCodebook::IQ3XXS:
+        YUUKA_LAUNCH_MOE_DOWN_SELECTED(MoeCodebook::IQ3XXS);
+        break;
+    case MoeCodebook::IQ4NL:
+        YUUKA_LAUNCH_MOE_DOWN_SELECTED(MoeCodebook::IQ4NL);
+        break;
+    case MoeCodebook::IQ4XS:
+        YUUKA_LAUNCH_MOE_DOWN_SELECTED(MoeCodebook::IQ4XS);
+        break;
+    case MoeCodebook::Q2_0:
+        YUUKA_LAUNCH_MOE_DOWN_SELECTED(MoeCodebook::Q2_0);
         break;
     default:
         YUUKA_LAUNCH_MOE_DOWN_SELECTED(MoeCodebook::Generic);

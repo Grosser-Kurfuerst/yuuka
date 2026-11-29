@@ -87,7 +87,7 @@ All device decoders must match `tensor/quant.go` and `tensor/iq_tables.go` bit-f
 4. **`IQ3_XXS` (`{256, 98}`) — MoE + `dequant_f16` only:**
    - Add verbatim `k_iq3xxs_grid[256]` (`uint32_t`, matching `tensor/iq_tables.go`) to `iq_decode.cuh`, reusing `k_ksigns_iq2xs[128]`.
    - Block layout: `d = load_f16_device(blk)` (2 B), `qs[64]` (`blk + 2`, 64 B: 8 bytes per 32-value sub-block, each byte indexes a 4-value `k_iq3xxs_grid` entry), `scales_and_signs[32]` (`blk + 66`, 32 B: one `uint32_t aux32` per 32-value sub-block via `__builtin_memcpy` since `98` B is 2-byte aligned!).
-   - For sub-block `ib32 in 0..7`: `db = d * (0.5f + float(aux32 >> 28)) * 0.5f`. Each 8-value group `l in 0..3` uses `grid0 = k_iq3xxs_grid[qs[8*ib32 + 2*l]]` (4 bytes), `grid1 = k_iq3xxs_grid[qs[8*ib32 + 2*l + 1]]` (4 bytes), and `signs = k_ksigns_iq2xs[(aux32 >> (7*l)) & 127]`. Signed int8 digits are `±grid_byte` in `[-15, +15]`; scale is `db` (per-32, no minimum).
+   - For sub-block `ib32 in 0..7`: `db = d * (0.5f + float(aux32 >> 28)) * 0.5f`. Each 8-value group `l in 0..3` uses `grid0 = k_iq3xxs_grid[qs[8*ib32 + 2*l]]` (4 bytes), `grid1 = k_iq3xxs_grid[qs[8*ib32 + 2*l + 1]]` (4 bytes), and `signs = k_ksigns_iq2xs[(aux32 >> (7*l)) & 127]`. Signed int8 digits are `±grid_byte` with magnitudes from the codebook (up to `62`); scale is `db` (per-32, no minimum).
    - Implement `iq3xxs_value`, `iq3xxs_span8`, `iq3xxs_dot8`, `iq3xxs_dot32` in `iq_decode.cuh`.
 5. **`Q2_0` (`{64, 18}`) — MoE + `dequant_f16` only:**
    - Block layout (verified against `tensor/quant.go:82-90`): `d = load_f16_device(blk)` (2 B) + `qs[16]` (`blk + 2`, 16 B = 64 two-bit values). Element `j in 0..63` reads `q = (qs[j/4] >> (2 * (j % 4))) & 3`.
@@ -332,7 +332,7 @@ Every new dtype and kernel must be pinned against an independent host reference 
    - `MOE_SHARED_ADD` with `BF16` gate vector (`hidden = 2560`, `rows = 1` and `rows = 16`). Tolerance: `<= 1e-5`.
    - `MOE_REDUCE_ADD` overwrite mode (`u[0] = 1`, pre-filling output buffer with NaN/garbage to prove overwrite does not read old contents) for `(rows=1, used=10, hidden=2560)` and `rows = 16`.
    - Compact prefix-sum `MOE_ROUTE` (`experts = 512, used = 10, rows = 64`) verifying exact hit counts, non-overlapping prefix sums, and identical grouped / MMQ outputs vs legacy sparse buckets.
-   - Selected-expert decode (`rows = 1, used = 10, hidden = 2560, ffn = 640`) for `IQ3_XXS`, `IQ4_NL`, `IQ4_XS`, `Q2_0` (explicitly verifying all `640` channels of `down` with no truncation at `512`!).
+   - Selected-expert decode (`rows = 1, used = 10, hidden = 2560, ffn = 640`) for `IQ3_XXS` and `IQ4_XS` gate/up and `IQ4_NL` and `Q2_0` down. Verify the down projections consume all `640` input channels. The two 256-element block layouts require a divisible input width.
    - Int8 WMMA (`MOE_GATE_UP_MMQ` / `MOE_DOWN_MMQ`) for `IQ3_XXS` (`2560 -> 640`), `IQ4_XS` (`2560 -> 640`), `IQ4_NL` (`640 -> 2560`), and `Q2_0` (`640 -> 2560`) across tiles `16, 32, 64, 128` against host Q8_1 reference over `yuuka_dequant_f16`.
 5. **PLE tests (`tests/hip/ple_test.cpp`):**
    - `PLE_DEQUANT` on `IQ4_NL` (`rows = 1, 17`, `cols = 2560`) vs host decode (`<= 1e-6`).

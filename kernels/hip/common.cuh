@@ -8,6 +8,12 @@ __device__ __forceinline__ float load_f16_device(const void * ptr) {
     return __half2float(*reinterpret_cast<const __half *>(ptr));
 }
 
+__device__ __forceinline__ float load_bf16_device(const void * ptr) {
+    uint16_t bits;
+    __builtin_memcpy(&bits, ptr, sizeof(bits));
+    return __uint_as_float(static_cast<uint32_t>(bits) << 16);
+}
+
 // warp_reduce_sum reduces a value across a full 32-lane wave. Every lane
 // receives the total, so callers can use the result without a block barrier.
 __device__ __forceinline__ float warp_reduce_sum(float value) {

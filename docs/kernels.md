@@ -59,15 +59,17 @@ matvec family of section 4.
 | `Q4_0`, `Q5_0` | per-row, streaming | rocWMMA, batched matvec | grouped | no | yes |
 | `Q8_0` | per-row, streaming, int8 (opt-in) | rocWMMA, batched matvec | grouped | yes | yes |
 | `Q4_K`, `Q5_K`, `Q6_K` | per-row, streaming, int8 (opt-in) | rocWMMA, int8 MMQ, batched matvec | grouped, Q8_1 `dp4a`, int8 WMMA | no | yes |
+| `BF16` | per-row, streaming | rocWMMA, batched matvec | grouped | no | yes |
+| `IQ4_NL`, `IQ4_XS` | per-row, streaming | rocWMMA, batched matvec | grouped, int8 WMMA | no | yes |
+| `IQ3_XXS`, `Q2_0` | no | no | grouped, int8 WMMA | no | no |
 | `IQ2_XXS`, `IQ2_S`, `IQ3_S` | no | no | grouped, Q8_1 `dp4a`, int8 WMMA | no | no |
 
-The HIP MoE IQ codebooks are also decoded by the block dequantization operation, which
-expands one packed matrix to FP16 for tests and tooling. Every other family
-rejects them, so an IQ tensor outside the MoE family is a planning error rather
-than a silent zero.
+The block dequantization operation expands packed K-quants, IQ codebooks, and
+`Q2_0` to FP16 for tests and tooling. Dense weight operators reject the
+expert-only types `IQ2_XXS`, `IQ2_S`, `IQ3_S`, `IQ3_XXS`, and `Q2_0`.
+The int8 WMMA expert path accepts input widths divisible by 128 for
+`IQ4_NL` and `Q2_0`, and by 256 for the other supported types.
 
-`BF16`, `Q2_0`, `IQ3_XXS`, `IQ4_NL`, and `IQ4_XS` support CPU row decoding,
-embedding lookup, and matrix multiplication. HIP rejects these types.
 `Q4_1`, `Q5_1`, `Q2_K`, `Q3_K`, `Q8_K`, `IQ1_S`, and `IQ2_XS` have no device kernel.
 
 ### 3.1 KV formats

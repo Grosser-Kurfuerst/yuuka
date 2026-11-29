@@ -72,7 +72,7 @@ __global__ void lm_head_kernel(float * out, const float * x, const uint8_t * w,
     // instead of returning.
     const bool active = ch0 < n_out;
     const int j0 = 4 * lane;
-    const int64_t steps = n_in / kStepK;
+    const int64_t steps = (n_in + kStepK - 1) / kStepK;
     // The complete 16-row tile can stage four contiguous activations per
     // lane instead of issuing one scalar load per lane for each row.
     constexpr bool kKQuant = DType == YUUKA_DTYPE_Q4_K || DType == YUUKA_DTYPE_Q5_K ||
@@ -107,7 +107,7 @@ __global__ void lm_head_kernel(float * out, const float * x, const uint8_t * w,
                 const float * src = x + m * n_in + step * kStepK;
                 for (int idx = static_cast<int>(threadIdx.x); idx < kStepK;
                      idx += kThreads) {
-                    xs[m * kStepK + idx] = src[idx];
+                    xs[m * kStepK + idx] = step * kStepK + idx < n_in ? src[idx] : 0.0f;
                 }
             }
         }
@@ -117,6 +117,9 @@ __global__ void lm_head_kernel(float * out, const float * x, const uint8_t * w,
         #pragma unroll
         for (int half = 0; half < kStepK / 128; ++half) {
             const int base_j = half * 128 + j0;
+            if (step * kStepK + base_j >= n_in) {
+                continue;
+            }
             if (active) {
                 float wv[kChans][4];
                 #pragma unroll
@@ -192,7 +195,7 @@ __global__ void lm_head_pair_kernel(float * out0, float * out1, const float * x,
     const bool active0 = ch0 < n_out0;
     const bool active1 = ch0 < n_out1;
     const int j0 = 4 * lane;
-    const int64_t steps = n_in / kStepK;
+    const int64_t steps = (n_in + kStepK - 1) / kStepK;
     const uint8_t * base0 = active0 ? w0 + ch0 * row_bytes0 : w0;
     const uint8_t * base1 = active1 ? w1 + ch0 * row_bytes1 : w1;
 
@@ -207,12 +210,15 @@ __global__ void lm_head_pair_kernel(float * out0, float * out1, const float * x,
     for (int64_t step = 0; step < steps; ++step) {
         const float * src = x + step * kStepK;
         for (int idx = static_cast<int>(threadIdx.x); idx < kStepK; idx += kThreads) {
-            xs[idx] = src[idx];
+            xs[idx] = step * kStepK + idx < n_in ? src[idx] : 0.0f;
         }
         __syncthreads();
         #pragma unroll
         for (int half = 0; half < kStepK / 128; ++half) {
             const int base_j = half * 128 + j0;
+            if (step * kStepK + base_j >= n_in) {
+                continue;
+            }
             const float4 xv =
                 *reinterpret_cast<const float4 *>(xs + base_j);
             if (active0) {
@@ -332,6 +338,21 @@ void launch_lm_head_pair(float * out0, float * out1, const float * x,
                                                       n_out0, n_out1, row_bytes, swiglu,
                                                       stream);
             break;
+        case YUUKA_DTYPE_BF16:
+            launch_lm_head_pair_tile<YUUKA_DTYPE_BF16>(out0, out1, x, w0, w1, n_in,
+                                                      n_out0, n_out1, row_bytes, swiglu,
+                                                      stream);
+            break;
+        case YUUKA_DTYPE_IQ4_NL:
+            launch_lm_head_pair_tile<YUUKA_DTYPE_IQ4_NL>(out0, out1, x, w0, w1, n_in,
+                                                      n_out0, n_out1, row_bytes, swiglu,
+                                                      stream);
+            break;
+        case YUUKA_DTYPE_IQ4_XS:
+            launch_lm_head_pair_tile<YUUKA_DTYPE_IQ4_XS>(out0, out1, x, w0, w1, n_in,
+                                                      n_out0, n_out1, row_bytes, swiglu,
+                                                      stream);
+            break;
         case YUUKA_DTYPE_Q4_0:
             launch_lm_head_pair_tile<YUUKA_DTYPE_Q4_0>(out0, out1, x, w0, w1, n_in,
                                                        n_out0, n_out1, row_bytes, swiglu,
@@ -393,6 +414,18 @@ void dispatch_lm_head_tile(float * out, const float * x, const uint8_t * w,
             launch_lm_head_tile<YUUKA_DTYPE_F16>(out, x, w, res, n_in, n_out, rows,
                                                  row_bytes, stream);
             break;
+        case YUUKA_DTYPE_BF16:
+            launch_lm_head_tile<YUUKA_DTYPE_BF16>(out, x, w, res, n_in, n_out, rows,
+                                                 row_bytes, stream);
+            break;
+        case YUUKA_DTYPE_IQ4_NL:
+            launch_lm_head_tile<YUUKA_DTYPE_IQ4_NL>(out, x, w, res, n_in, n_out, rows,
+                                                 row_bytes, stream);
+            break;
+        case YUUKA_DTYPE_IQ4_XS:
+            launch_lm_head_tile<YUUKA_DTYPE_IQ4_XS>(out, x, w, res, n_in, n_out, rows,
+                                                 row_bytes, stream);
+            break;
         case YUUKA_DTYPE_Q4_0:
             launch_lm_head_tile<YUUKA_DTYPE_Q4_0>(out, x, w, res, n_in, n_out, rows,
                                                   row_bytes, stream);
@@ -437,7 +470,7 @@ void launch_lm_head_pair_f32out(float * out0, float * out1, const float * x,
                                 const void * w0, const void * w1, uint64_t n_in,
                                 uint64_t n_out0, uint64_t n_out1, uint32_t dtype,
                                 int swiglu, hipStream_t stream) {
-    if (n_in == 0 || n_out0 == 0 || n_out1 == 0 || n_in % kStepK != 0) {
+    if (n_in == 0 || n_out0 == 0 || n_out1 == 0 || n_in % (dtype == YUUKA_DTYPE_BF16 || dtype == YUUKA_DTYPE_IQ4_NL ? 32 : kStepK) != 0) {
         return;
     }
     const uint64_t row_bytes = yuuka_packed_row_bytes(dtype, n_in);
@@ -454,7 +487,7 @@ void launch_lm_head_residual_f32out(float * out, const float * x, const void * w
                                     const float * res, uint64_t n_in, uint64_t n_out,
                                     uint64_t rows, uint32_t dtype, hipStream_t stream) {
     if (n_in == 0 || n_out == 0 || rows == 0 || rows > kMaxRows ||
-        n_in % kStepK != 0) {
+        n_in % (dtype == YUUKA_DTYPE_BF16 || dtype == YUUKA_DTYPE_IQ4_NL ? 32 : kStepK) != 0) {
         return;
     }
     const uint64_t row_bytes = yuuka_packed_row_bytes(dtype, n_in);

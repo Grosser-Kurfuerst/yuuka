@@ -536,6 +536,50 @@ int main() {
         CHECK(sum_diff <= 5e-3f);
     }
 
+    // Two blocks per row exercise the 18- and 98-byte strides as well as
+    // both halves of nonlinear blocks and all two-bit codes.
+    for (uint32_t dtype : {YUUKA_DTYPE_IQ3_XXS, YUUKA_DTYPE_IQ4_NL,
+                           YUUKA_DTYPE_IQ4_XS, YUUKA_DTYPE_Q2_0}) {
+        const int elements = dtype == YUUKA_DTYPE_IQ4_NL ? 32 :
+                             dtype == YUUKA_DTYPE_Q2_0 ? 64 : 256;
+        const int bytes = dtype == YUUKA_DTYPE_IQ3_XXS ? 98 :
+                          dtype == YUUKA_DTYPE_IQ4_XS ? 136 : 18;
+        std::vector<uint8_t> packed(4 * bytes, 0);
+        std::vector<float> ref(4 * elements);
+        for (int b = 0; b < 4; ++b) {
+            auto * block = packed.data() + b * bytes;
+            block[1] = uint8_t(0x30 + 4 * b); // FP16 scales 1/8, 1/4, 1/2, 1.
+            const float d = std::ldexp(1.0f, b - 3);
+            if (dtype == YUUKA_DTYPE_IQ3_XXS) {
+                for (int group = 0; group < 8; ++group) {
+                    block[66 + group * 4 + 3] = uint8_t(group << 4);
+                }
+            } else if (dtype == YUUKA_DTYPE_IQ4_XS) {
+                block[2] = block[3] = 0xAA; // High scale bits 2 for all groups.
+                for (int i = 4; i < 8; ++i) block[i] = 0x11;
+                for (int i = 8; i < bytes; ++i) block[i] = 0xF0;
+            } else {
+                for (int i = 2; i < bytes; ++i) {
+                    block[i] = dtype == YUUKA_DTYPE_Q2_0 ? 0xE4 : 0xF0;
+                }
+            }
+            for (int i = 0; i < elements; ++i) {
+                float value;
+                if (dtype == YUUKA_DTYPE_IQ3_XXS) {
+                    value = 2.0f * (i / 32 + 0.5f);
+                } else if (dtype == YUUKA_DTYPE_Q2_0) {
+                    value = float(i % 4 - 1);
+                } else {
+                    value = i % 32 < 16 ? -127.0f : 113.0f;
+                }
+                ref[b * elements + i] = d * value;
+            }
+        }
+        const auto got = dequant(ctx, packed, 2 * elements, 2, dtype);
+        CHECK(got == ref);
+        std::printf("dequant added dtype %u: exact reference match\n", dtype);
+    }
+
     // The MoE pipeline needs 256-value blocks in every expert row, so the
     // expert FFN width and the hidden width are both one block.
     const int hidden = 256, ffn = 256, experts = 2, used = 1, rows = 1;

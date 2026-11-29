@@ -311,6 +311,9 @@ bool gemv_row_supported(uint32_t dtype, uint64_t n_in) {
     switch (dtype) {
         case YUUKA_DTYPE_F32:
         case YUUKA_DTYPE_F16:
+        case YUUKA_DTYPE_BF16:
+        case YUUKA_DTYPE_IQ4_NL:
+        case YUUKA_DTYPE_IQ4_XS:
         case YUUKA_DTYPE_Q4_0:
         case YUUKA_DTYPE_Q5_0:
         case YUUKA_DTYPE_Q8_0:
@@ -345,6 +348,18 @@ void launch_gemv_row_f32out(float * out, const float * x, const void * w,
             break;
         case YUUKA_DTYPE_F16:
             launch_gemv_row_dtype<YUUKA_DTYPE_F16>(out, x, weights, res, in, on, rb,
+                                                   stream);
+            break;
+        case YUUKA_DTYPE_BF16:
+            launch_gemv_row_dtype<YUUKA_DTYPE_BF16>(out, x, weights, res, in, on, rb,
+                                                   stream);
+            break;
+        case YUUKA_DTYPE_IQ4_NL:
+            launch_gemv_row_dtype<YUUKA_DTYPE_IQ4_NL>(out, x, weights, res, in, on, rb,
+                                                   stream);
+            break;
+        case YUUKA_DTYPE_IQ4_XS:
+            launch_gemv_row_dtype<YUUKA_DTYPE_IQ4_XS>(out, x, weights, res, in, on, rb,
                                                    stream);
             break;
         case YUUKA_DTYPE_Q4_0:
@@ -403,6 +418,24 @@ void launch_gemv_row_pair_f32out(float * out0, float * out1, const float * x,
             sigmoid ? launch_gemv_row_pair_dtype<YUUKA_DTYPE_F16, true>(
                           out0, out1, x, w0b, w1b, in, o0, o1, rb, stream)
                     : launch_gemv_row_pair_dtype<YUUKA_DTYPE_F16, false>(
+                          out0, out1, x, w0b, w1b, in, o0, o1, rb, stream);
+            break;
+        case YUUKA_DTYPE_BF16:
+            sigmoid ? launch_gemv_row_pair_dtype<YUUKA_DTYPE_BF16, true>(
+                          out0, out1, x, w0b, w1b, in, o0, o1, rb, stream)
+                    : launch_gemv_row_pair_dtype<YUUKA_DTYPE_BF16, false>(
+                          out0, out1, x, w0b, w1b, in, o0, o1, rb, stream);
+            break;
+        case YUUKA_DTYPE_IQ4_NL:
+            sigmoid ? launch_gemv_row_pair_dtype<YUUKA_DTYPE_IQ4_NL, true>(
+                          out0, out1, x, w0b, w1b, in, o0, o1, rb, stream)
+                    : launch_gemv_row_pair_dtype<YUUKA_DTYPE_IQ4_NL, false>(
+                          out0, out1, x, w0b, w1b, in, o0, o1, rb, stream);
+            break;
+        case YUUKA_DTYPE_IQ4_XS:
+            sigmoid ? launch_gemv_row_pair_dtype<YUUKA_DTYPE_IQ4_XS, true>(
+                          out0, out1, x, w0b, w1b, in, o0, o1, rb, stream)
+                    : launch_gemv_row_pair_dtype<YUUKA_DTYPE_IQ4_XS, false>(
                           out0, out1, x, w0b, w1b, in, o0, o1, rb, stream);
             break;
         case YUUKA_DTYPE_Q4_0:

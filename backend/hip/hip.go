@@ -46,7 +46,7 @@ type Device struct {
 }
 
 // RequiredABI is the shared-library ABI this package was compiled against.
-const RequiredABI = 14
+const RequiredABI = 15
 
 // Open opens a HIP device by index after checking the library ABI version.
 func Open(index int) (*Device, error) {
@@ -1224,8 +1224,8 @@ func (p *Plan) AddLMHeadAt(w *Buffer, wOff uint64, x *Buffer, xOff uint64, out *
 	if rows <= 0 || rows > MaxLMHeadRows {
 		return fmt.Errorf("hip: LM head row block %d is outside 1..%d", rows, MaxLMHeadRows)
 	}
-	if nIn%256 != 0 {
-		return fmt.Errorf("hip: LM head input width %d is not a multiple of 256", nIn)
+	if align := streamWidthAlignment(dtype); nIn%align != 0 {
+		return fmt.Errorf("hip: LM head input width %d is not a multiple of %d", nIn, align)
 	}
 	if wOff%16 != 0 || xOff%16 != 0 {
 		return fmt.Errorf("hip: LM head offset w=%d x=%d is not 16-byte aligned",
@@ -1804,21 +1804,13 @@ func (p *Plan) AddMoEDownQ8(actQ8, actDS, downExps, counts, assignRows, assignSl
 	return p.add(op)
 }
 
-// checkMoEMMQWeight reports whether the int8 WMMA expert route decodes the
-// expert dtype and can stage a whole row. The route stages the K-quants through
-// the shared MMQ tile staging and the IQ codebooks through the dot8 decoders of
-// kernels/hip/iq_decode.cuh; both pack 256-value blocks, so a K width that is
-// not a whole number of blocks has no decoder in this layout and must keep the
-// Q8_1 or FP32 grouped route.
+// checkMoEMMQWeight verifies the expert dtype and its K alignment.
 func checkMoEMMQWeight(dtype tensor.DType, nIn int64) error {
-	switch dtype {
-	case tensor.Q4_K, tensor.Q5_K, tensor.Q6_K,
-		tensor.IQ2XXS, tensor.IQ2S, tensor.IQ3S:
-	default:
-		return fmt.Errorf("hip: MMQ expert route serves K-quant and IQ2_XXS/IQ2_S/IQ3_S experts, got %s", dtype)
+	if !MoEMMQDType(dtype) {
+		return fmt.Errorf("hip: unsupported MMQ expert dtype %s", dtype)
 	}
-	if nIn%256 != 0 {
-		return fmt.Errorf("hip: MMQ expert K width %d is not a multiple of 256", nIn)
+	if align := MoEMMQMinK(dtype); nIn%align != 0 {
+		return fmt.Errorf("hip: MMQ expert K width %d is not a multiple of %d", nIn, align)
 	}
 	return nil
 }

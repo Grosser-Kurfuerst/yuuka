@@ -194,7 +194,7 @@ func TestIQDTypeCapabilities(t *testing.T) {
 			t.Fatalf("%s lost HIP MoE support", dtype)
 		}
 	}
-	for _, dtype := range []DType{Q2_K, Q3_K, Q8_K, IQ2XS, IQ3XXS, IQ1S, IQ4NL, IQ4XS} {
+	for _, dtype := range []DType{Q2_K, Q3_K, Q8_K, IQ2XS, IQ1S} {
 		if dtype.HIPMoESupported() {
 			t.Fatalf("%s incorrectly reports a HIP MoE kernel", dtype)
 		}
@@ -225,6 +225,9 @@ func TestIQGridDigitsAreNonZero(t *testing.T) {
 	}
 	for i, word := range iq2s_grid {
 		check("IQ2_S", i, word, 8)
+	}
+	for i, word := range iq3xxs_grid {
+		check("IQ3_XXS", i, uint64(word), 4)
 	}
 	for i, word := range iq3s_grid {
 		check("IQ3_S", i, uint64(word), 4)
@@ -382,10 +385,11 @@ func TestMatMulMatchesDequantizedDot(t *testing.T) {
 	}
 }
 
-func TestCPUOnlyDTypes(t *testing.T) {
+func TestFlashNextDTypeCapabilities(t *testing.T) {
 	for _, dtype := range []DType{BF16, Q2_0, IQ4NL, IQ4XS, IQ3XXS} {
-		if !dtype.Supported() || !dtype.LookupSupported() || dtype.HIPSupported() || dtype.HIPMoESupported() {
-			t.Errorf("%s must support CPU decoding and lookup only", dtype)
+		wantDense := dtype != Q2_0 && dtype != IQ3XXS
+		if !dtype.Supported() || !dtype.LookupSupported() || dtype.HIPSupported() != wantDense || !dtype.HIPMoESupported() {
+			t.Errorf("%s has incorrect CPU, HIP dense, or HIP expert capabilities", dtype)
 		}
 	}
 	if Q2_K.LookupSupported() {

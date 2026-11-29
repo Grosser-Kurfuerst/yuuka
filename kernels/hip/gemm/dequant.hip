@@ -21,6 +21,11 @@ __device__ __forceinline__ int64_t row_stride(uint32_t dtype, int64_t n_in) {
             return blocks * 176;
         case YUUKA_DTYPE_Q6_K:
             return blocks * 210;
+        case YUUKA_DTYPE_IQ3_XXS: return blocks * 98;
+        case YUUKA_DTYPE_Q2_0: return (n_in / 64) * 18;
+        case YUUKA_DTYPE_IQ4_NL:
+        case YUUKA_DTYPE_IQ4_XS:
+            return yuuka_packed_row_bytes(dtype, n_in);
         case YUUKA_DTYPE_IQ2_XXS:
             return blocks * 66;
         case YUUKA_DTYPE_IQ2_S:
@@ -56,6 +61,22 @@ __global__ void dequant_span_kernel(__half * dst, const uint8_t * w, int64_t n_i
         const int64_t col = (i % spans_per_row) * kSpan;
         const uint8_t * rowp = w + row * stride;
         __half * out = dst + row * n_in + col;
+        if (dtype == YUUKA_DTYPE_IQ3_XXS || dtype == YUUKA_DTYPE_Q2_0 ||
+            dtype == YUUKA_DTYPE_IQ4_NL || dtype == YUUKA_DTYPE_IQ4_XS) {
+            for (int j = 0; j < kSpan; ++j) {
+                const int64_t k = col + j;
+                float value;
+                if (dtype == YUUKA_DTYPE_IQ3_XXS) {
+                    value = iq3xxs_value(rowp + (k / 256) * 98, k % 256);
+                } else if (dtype == YUUKA_DTYPE_Q2_0) {
+                    value = q2_0_value(rowp + (k / 64) * 18, k % 64);
+                } else {
+                    value = packed_value(dtype, rowp, k);
+                }
+                out[j] = __float2half(value);
+            }
+            continue;
+        }
         if (dtype == YUUKA_DTYPE_IQ2_XXS || dtype == YUUKA_DTYPE_IQ2_S ||
             dtype == YUUKA_DTYPE_IQ3_S) {
             const int block_bytes = dtype == YUUKA_DTYPE_IQ2_XXS ? 66

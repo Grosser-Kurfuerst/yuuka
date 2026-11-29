@@ -99,6 +99,61 @@ __device__ __forceinline__ uint32_t load_u32_pair(const uint8_t * p) {
     return lo | (hi << 16);
 }
 
+// The IQ4 codebook is derived from ggml (MIT License), in the same order as
+// tensor/iq_tables.go. See kernels/hip/iq_decode.cuh for attribution.
+inline __device__ __constant__ int8_t k_values_iq4nl[16] = {
+    -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113
+};
+
+__device__ __forceinline__ int iq4_digit(const uint8_t * qs, int j) {
+    const int shift = (j & 16) >> 2;
+    return k_values_iq4nl[(qs[j & 15] >> shift) & 15];
+}
+
+__device__ __forceinline__ float iq4xs_scale(const uint8_t * blk, int sub) {
+    uint16_t hi;
+    __builtin_memcpy(&hi, blk + 2, sizeof(hi));
+    const int lo = (blk[4 + sub / 2] >> (4 * (sub & 1))) & 15;
+    const int scale = lo | (((hi >> (2 * sub)) & 3) << 4);
+    return load_f16_device(blk) * static_cast<float>(scale - 32);
+}
+
+__device__ __forceinline__ float iq4nl_value(const uint8_t * blk, int j) {
+    return load_f16_device(blk) * static_cast<float>(iq4_digit(blk + 2, j));
+}
+
+__device__ __forceinline__ float iq4xs_value(const uint8_t * blk, int j) {
+    const int sub = j / 32;
+    return iq4xs_scale(blk, sub) * static_cast<float>(iq4_digit(blk + 8 + sub * 16, j));
+}
+
+// The span is aligned to Span values and fits within one 16-nibble half.
+template <uint32_t DType, int Span>
+__device__ __forceinline__ void decode_iq4_span(const uint8_t * row, int64_t k,
+                                              float * out) {
+    const uint8_t * qs;
+    float scale;
+    if constexpr (DType == YUUKA_DTYPE_IQ4_NL) {
+        const uint8_t * blk = row + (k / 32) * 18;
+        qs = blk + 2;
+        scale = load_f16_device(blk);
+    } else {
+        const uint8_t * blk = row + (k / 256) * 136;
+        const int sub = (k % 256) / 32;
+        qs = blk + 8 + sub * 16;
+        scale = iq4xs_scale(blk, sub);
+    }
+    const int within = k & 31;
+    const int shift = (within & 16) >> 2;
+    uint32_t packed[Span / 4];
+    __builtin_memcpy(packed, qs + (within & 15), Span);
+    #pragma unroll
+    for (int j = 0; j < Span; ++j) {
+        const auto nibble = (packed[j / 4] >> (8 * (j % 4) + shift)) & 15;
+        out[j] = scale * static_cast<float>(k_values_iq4nl[nibble]);
+    }
+}
+
 // decode_span4 writes the four consecutive values of one packed weight row that
 // start at index k into w, in order. It is the vectorized form of the per-value
 // decoders above for callers that consume four neighbouring values at a time:
@@ -115,7 +170,14 @@ __device__ __forceinline__ uint32_t load_u32_pair(const uint8_t * p) {
 template <uint32_t DType>
 __device__ __forceinline__ void decode_span4(const uint8_t * row, int64_t k,
                                             float w[4]) {
-    if constexpr (DType == YUUKA_DTYPE_F32) {
+    if constexpr (DType == YUUKA_DTYPE_BF16) {
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            w[i] = load_bf16_device(row + 2 * (k + i));
+        }
+    } else if constexpr (DType == YUUKA_DTYPE_IQ4_NL || DType == YUUKA_DTYPE_IQ4_XS) {
+        decode_iq4_span<DType, 4>(row, k, w);
+    } else if constexpr (DType == YUUKA_DTYPE_F32) {
         const float4 v = *reinterpret_cast<const float4 *>(row + k * 4);
         w[0] = v.x;
         w[1] = v.y;
@@ -238,6 +300,12 @@ __device__ __forceinline__ float packed_value(uint32_t dtype, const uint8_t * ro
             return reinterpret_cast<const float *>(row)[index];
         case YUUKA_DTYPE_F16:
             return load_f16_device(row + index * 2);
+        case YUUKA_DTYPE_BF16:
+            return load_bf16_device(row + index * 2);
+        case YUUKA_DTYPE_IQ4_NL:
+            return iq4nl_value(row + (index / 32) * 18, static_cast<int>(index % 32));
+        case YUUKA_DTYPE_IQ4_XS:
+            return iq4xs_value(row + (index / 256) * 136, static_cast<int>(index % 256));
         case YUUKA_DTYPE_Q4_0: {
             const uint8_t * blk = row + (index / 32) * 18;
             const int64_t j = index % 32;
@@ -390,10 +458,13 @@ __device__ __forceinline__ void decode_span4_i8(const uint8_t * row, int64_t k,
 // yuuka_packed_row_bytes returns the byte width of one packed weight row, or zero for
 // a dtype this file does not decode. The kernel launchers and the Go planner
 // share the same table.
-inline uint64_t yuuka_packed_row_bytes(uint32_t dtype, uint64_t n_in) {
+__host__ __device__ inline uint64_t yuuka_packed_row_bytes(uint32_t dtype, uint64_t n_in) {
     switch (dtype) {
         case YUUKA_DTYPE_F32: return n_in * 4;
-        case YUUKA_DTYPE_F16: return n_in * 2;
+        case YUUKA_DTYPE_F16:
+        case YUUKA_DTYPE_BF16: return n_in * 2;
+        case YUUKA_DTYPE_IQ4_NL: return (n_in / 32) * 18;
+        case YUUKA_DTYPE_IQ4_XS: return (n_in / 256) * 136;
         case YUUKA_DTYPE_Q4_0: return (n_in / 32) * 18;
         case YUUKA_DTYPE_Q5_0: return (n_in / 32) * 22;
         case YUUKA_DTYPE_Q8_0: return (n_in / 32) * 34;
@@ -427,7 +498,14 @@ __device__ __forceinline__ void load_span16(const uint8_t * p, uint32_t words[4]
 template <uint32_t DType>
 __device__ __forceinline__ void decode_span16(const uint8_t * row, int64_t k,
                                               float w[16]) {
-    if constexpr (DType == YUUKA_DTYPE_F32) {
+    if constexpr (DType == YUUKA_DTYPE_BF16) {
+        #pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            w[i] = load_bf16_device(row + 2 * (k + i));
+        }
+    } else if constexpr (DType == YUUKA_DTYPE_IQ4_NL || DType == YUUKA_DTYPE_IQ4_XS) {
+        decode_iq4_span<DType, 16>(row, k, w);
+    } else if constexpr (DType == YUUKA_DTYPE_F32) {
         #pragma unroll
         for (int i = 0; i < 4; ++i) {
             const float4 v = *reinterpret_cast<const float4 *>(row + (k + 4 * i) * 4);

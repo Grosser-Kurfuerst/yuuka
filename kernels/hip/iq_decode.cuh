@@ -1,11 +1,11 @@
 // Codebooks derived from ggml (MIT License, Copyright (c) 2023-2026 The ggml
-// authors). They decode GGML IQ2_XXS, IQ2_S, and IQ3_S blocks on the device
+// authors). They decode GGML IQ2, IQ3, and IQ4 blocks on the device
 // and are a verbatim copy of the order and values in tensor/iq_tables.go.
 // Source: https://github.com/ggml-org/llama.cpp/blob/master/ggml/src/ggml-common.h
 
 #pragma once
 
-#include "common.cuh"
+#include "quant.cuh"
 
 namespace {
 
@@ -831,6 +831,125 @@ __device__ __forceinline__ void iq3s_span8(const uint8_t * blk, int j, float * o
         const uint32_t grid = k < 4 ? grid_lo : grid_hi;
         const float v = static_cast<float>((grid >> (8 * (k % 4))) & 0xFF);
         out[k] = ((sign_byte >> k) & 1) ? -db * v : db * v;
+    }
+}
+
+__device__ __constant__ uint32_t k_iq3xxs_grid[256] = {
+    0x04040404, 0x04040414, 0x04040424, 0x04040c0c, 0x04040c1c, 0x04040c3e, 0x04041404, 0x04041414,
+    0x04041c0c, 0x04042414, 0x04043e1c, 0x04043e2c, 0x040c040c, 0x040c041c, 0x040c0c04, 0x040c0c14,
+    0x040c140c, 0x040c142c, 0x040c1c04, 0x040c1c14, 0x040c240c, 0x040c2c24, 0x040c3e04, 0x04140404,
+    0x04140414, 0x04140424, 0x04140c0c, 0x04141404, 0x04141414, 0x04141c0c, 0x04141c1c, 0x04141c3e,
+    0x04142c0c, 0x04142c3e, 0x04143e2c, 0x041c040c, 0x041c043e, 0x041c0c04, 0x041c0c14, 0x041c142c,
+    0x041c3e04, 0x04240c1c, 0x04241c3e, 0x04242424, 0x04242c3e, 0x04243e1c, 0x04243e2c, 0x042c040c,
+    0x042c043e, 0x042c1c14, 0x042c2c14, 0x04341c2c, 0x04343424, 0x043e0c04, 0x043e0c24, 0x043e0c34,
+    0x043e241c, 0x043e340c, 0x0c04040c, 0x0c04041c, 0x0c040c04, 0x0c040c14, 0x0c04140c, 0x0c04141c,
+    0x0c041c04, 0x0c041c14, 0x0c041c24, 0x0c04243e, 0x0c042c04, 0x0c0c0404, 0x0c0c0414, 0x0c0c0c0c,
+    0x0c0c1404, 0x0c0c1414, 0x0c14040c, 0x0c14041c, 0x0c140c04, 0x0c140c14, 0x0c14140c, 0x0c141c04,
+    0x0c143e14, 0x0c1c0404, 0x0c1c0414, 0x0c1c1404, 0x0c1c1c0c, 0x0c1c2434, 0x0c1c3434, 0x0c24040c,
+    0x0c24042c, 0x0c242c04, 0x0c2c1404, 0x0c2c1424, 0x0c2c2434, 0x0c2c3e0c, 0x0c34042c, 0x0c3e1414,
+    0x0c3e2404, 0x14040404, 0x14040414, 0x14040c0c, 0x14040c1c, 0x14041404, 0x14041414, 0x14041434,
+    0x14041c0c, 0x14042414, 0x140c040c, 0x140c041c, 0x140c042c, 0x140c0c04, 0x140c0c14, 0x140c140c,
+    0x140c1c04, 0x140c341c, 0x140c343e, 0x140c3e04, 0x14140404, 0x14140414, 0x14140c0c, 0x14140c3e,
+    0x14141404, 0x14141414, 0x14141c3e, 0x14142404, 0x14142c2c, 0x141c040c, 0x141c0c04, 0x141c0c24,
+    0x141c3e04, 0x141c3e24, 0x14241c2c, 0x14242c1c, 0x142c041c, 0x142c143e, 0x142c240c, 0x142c3e24,
+    0x143e040c, 0x143e041c, 0x143e0c34, 0x143e242c, 0x1c04040c, 0x1c040c04, 0x1c040c14, 0x1c04140c,
+    0x1c04141c, 0x1c042c04, 0x1c04342c, 0x1c043e14, 0x1c0c0404, 0x1c0c0414, 0x1c0c1404, 0x1c0c1c0c,
+    0x1c0c2424, 0x1c0c2434, 0x1c14040c, 0x1c14041c, 0x1c140c04, 0x1c14142c, 0x1c142c14, 0x1c143e14,
+    0x1c1c0c0c, 0x1c1c1c1c, 0x1c241c04, 0x1c24243e, 0x1c243e14, 0x1c2c0404, 0x1c2c0434, 0x1c2c1414,
+    0x1c2c2c2c, 0x1c340c24, 0x1c341c34, 0x1c34341c, 0x1c3e1c1c, 0x1c3e3404, 0x24040424, 0x24040c3e,
+    0x24041c2c, 0x24041c3e, 0x24042c1c, 0x24042c3e, 0x240c3e24, 0x24141404, 0x24141c3e, 0x24142404,
+    0x24143404, 0x24143434, 0x241c043e, 0x241c242c, 0x24240424, 0x24242c0c, 0x24243424, 0x242c142c,
+    0x242c241c, 0x242c3e04, 0x243e042c, 0x243e0c04, 0x243e0c14, 0x243e1c04, 0x2c040c14, 0x2c04240c,
+    0x2c043e04, 0x2c0c0404, 0x2c0c0434, 0x2c0c1434, 0x2c0c2c2c, 0x2c140c24, 0x2c141c14, 0x2c143e14,
+    0x2c1c0414, 0x2c1c2c1c, 0x2c240c04, 0x2c24141c, 0x2c24143e, 0x2c243e14, 0x2c2c0414, 0x2c2c1c0c,
+    0x2c342c04, 0x2c3e1424, 0x2c3e2414, 0x34041424, 0x34042424, 0x34042434, 0x34043424, 0x340c140c,
+    0x340c340c, 0x34140c3e, 0x34143424, 0x341c1c04, 0x341c1c34, 0x34242424, 0x342c042c, 0x342c2c14,
+    0x34341c1c, 0x343e041c, 0x343e140c, 0x3e04041c, 0x3e04042c, 0x3e04043e, 0x3e040c04, 0x3e041c14,
+    0x3e042c14, 0x3e0c1434, 0x3e0c2404, 0x3e140c14, 0x3e14242c, 0x3e142c14, 0x3e1c0404, 0x3e1c0c2c,
+    0x3e1c1c1c, 0x3e1c3404, 0x3e24140c, 0x3e24240c, 0x3e2c0404, 0x3e2c0414, 0x3e2c1424, 0x3e341c04,
+};
+
+__device__ __forceinline__ uint32_t iq3xxs_aux(const uint8_t * blk, int sub) {
+    uint32_t aux;
+    __builtin_memcpy(&aux, blk + 66 + sub * 4, sizeof(aux));
+    return aux;
+}
+
+__device__ __forceinline__ float iq3xxs_scale(const uint8_t * blk, uint32_t aux) {
+    return load_f16_device(blk) * (0.5f + static_cast<float>(aux >> 28)) * 0.5f;
+}
+
+__device__ __forceinline__ float iq3xxs_value(const uint8_t * blk, int j) {
+    const uint32_t aux = iq3xxs_aux(blk, j / 32);
+    const uint32_t grid = k_iq3xxs_grid[blk[2 + j / 4]];
+    const int signs = k_ksigns_iq2xs[(aux >> (7 * ((j / 8) & 3))) & 127];
+    const float digit = static_cast<float>((grid >> (8 * (j & 3))) & 255);
+    return iq3xxs_scale(blk, aux) * (((signs >> (j & 7)) & 1) ? -digit : digit);
+}
+
+__device__ __forceinline__ int q2_0_digit(const uint8_t * blk, int j) {
+    return ((blk[2 + j / 4] >> (2 * (j & 3))) & 3) - 1;
+}
+
+__device__ __forceinline__ float q2_0_value(const uint8_t * blk, int j) {
+    return load_f16_device(blk) * static_cast<float>(q2_0_digit(blk, j));
+}
+
+// The new codebooks use a single weight scale per 32 values. Q2_0 reuses
+// the same scale in the two groups of its 64-value block.
+template <uint32_t DType>
+__device__ __forceinline__ void flash_dot8(
+    const uint8_t * blk, int j, int32_t (&w)[2], float & scale) {
+    if constexpr (DType == YUUKA_DTYPE_IQ3_XXS) {
+        const uint32_t aux = iq3xxs_aux(blk, j / 32);
+        const auto * masks = k_sign_masks.iq2xxs[(aux >> (7 * ((j / 8) & 3))) & 127];
+        w[0] = iq_sign_bytes(k_iq3xxs_grid[blk[2 + j / 4]], masks[0]);
+        w[1] = iq_sign_bytes(k_iq3xxs_grid[blk[3 + j / 4]], masks[1]);
+        scale = iq3xxs_scale(blk, aux);
+    } else {
+        const uint8_t * qs = blk + 2;
+        if constexpr (DType == YUUKA_DTYPE_IQ4_XS) {
+            qs = blk + 8 + 16 * (j / 32);
+            scale = iq4xs_scale(blk, j / 32);
+        } else {
+            scale = load_f16_device(blk);
+        }
+        int values[8];
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            if constexpr (DType == YUUKA_DTYPE_Q2_0) {
+                values[i] = q2_0_digit(blk, j + i);
+            } else {
+                values[i] = iq4_digit(qs, j + i);
+            }
+        }
+        w[0] = iq_pack4_i8(values[0], values[1], values[2], values[3]);
+        w[1] = iq_pack4_i8(values[4], values[5], values[6], values[7]);
+    }
+}
+
+template <uint32_t DType>
+__device__ __forceinline__ void flash_dot32(
+    const uint8_t * blk, int j, int32_t (&w)[8], float & scale0, float & scale1) {
+    #pragma unroll
+    for (int n = 0; n < 4; ++n) {
+        int32_t span[2];
+        flash_dot8<DType>(blk, j + 8 * n, span, scale0);
+        w[2 * n] = span[0];
+        w[2 * n + 1] = span[1];
+    }
+    scale1 = scale0;
+}
+
+template <uint32_t DType>
+__device__ __forceinline__ void flash_span8(const uint8_t * blk, int j, float * out) {
+    int32_t words[2];
+    float scale;
+    flash_dot8<DType>(blk, j, words, scale);
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const uint32_t word = static_cast<uint32_t>(words[i / 4]);
+        out[i] = scale * static_cast<float>(static_cast<int8_t>(word >> (8 * (i & 3))));
     }
 }
 

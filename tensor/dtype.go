@@ -198,22 +198,20 @@ func (d DType) LookupSupported() bool {
 // HIPSupported reports whether the HIP backend has kernels for the dtype.
 func (d DType) HIPSupported() bool {
 	switch d {
-	case F32, F16, Q4_0, Q5_0, Q8_0, Q4_K, Q5_K, Q6_K:
+	case F32, F16, BF16, IQ4NL, IQ4XS, Q4_0, Q5_0, Q8_0, Q4_K, Q5_K, Q6_K:
 		return true
 	default:
 		return false
 	}
 }
 
-// HIPMoESupported reports whether the HIP grouped/selected MoE kernels decode
-// this dtype. It is narrower than HIPSupported and wider than the decode GEMV
-// family: IQ2_XXS, IQ2_S, and IQ3_S are available to MoE expert tensors only, so
-// a general GEMV, GEMM, or LM head keeps failing explicitly on them.
+// HIPMoESupported reports whether the HIP grouped and selected expert kernels
+// decode this dtype. The additional expert formats stay outside dense HIP ops.
 func (d DType) HIPMoESupported() bool {
 	switch d {
-	case F32, F16, Q4_0, Q5_0, Q8_0, Q4_K, Q5_K, Q6_K, IQ2XXS, IQ2S, IQ3S:
+	case IQ2XXS, IQ2S, IQ3S, IQ3XXS, Q2_0:
 		return true
 	default:
-		return false
+		return d.HIPSupported()
 	}
 }

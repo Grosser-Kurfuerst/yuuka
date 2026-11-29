@@ -296,6 +296,44 @@ int main() {
                     "MOE_ROUTE_SELECTED offset") && ok;
     }
     {
+        yuuka_buffer * weights = nullptr;
+        yuuka_buffer * out = nullptr;
+        if (yuuka_buffer_alloc(device, 4 + 2 * 136, &weights) == YUUKA_OK &&
+            yuuka_buffer_alloc(device, 256 * sizeof(float), &out) == YUUKA_OK) {
+            yuuka_op op = make_op(YUUKA_OP_EMBEDDING_BATCH, roomy);
+            op.buf[0] = weights;
+            op.buf[1] = out;
+            op.off[0] = 4;
+            op.n[0] = 256;
+            op.n[1] = 1;
+            op.n[2] = 136;
+            op.n[3] = 2;
+            op.u[0] = YUUKA_DTYPE_IQ4_XS;
+            ok = expect(yuuka_plan_add(plan, &op), YUUKA_OK, "embedding offset exact fit") && ok;
+            op.off[0] = 5;
+            ok = expect(yuuka_plan_add(plan, &op), YUUKA_ERR_INVALID_ARGUMENT,
+                        "embedding offset one byte short") && ok;
+        } else {
+            std::fprintf(stderr, "embedding validation setup: %s\n", yuuka_last_error());
+            ok = false;
+        }
+        yuuka_buffer_free(out);
+        yuuka_buffer_free(weights);
+    }
+    for (uint32_t dtype : {YUUKA_DTYPE_IQ2_XXS, YUUKA_DTYPE_IQ2_S, YUUKA_DTYPE_IQ3_S,
+                           YUUKA_DTYPE_IQ3_XXS, YUUKA_DTYPE_Q2_0}) {
+        for (uint32_t code : {YUUKA_OP_GEMV, YUUKA_OP_GEMV_BATCH, YUUKA_OP_GEMM,
+                              YUUKA_OP_LM_HEAD, YUUKA_OP_EMBEDDING,
+                              YUUKA_OP_EMBEDDING_BATCH}) {
+            yuuka_op op = make_op(code, roomy);
+            op.n[0] = 256;
+            op.n[1] = op.n[2] = op.n[3] = 1;
+            op.u[0] = dtype;
+            ok = expect(yuuka_plan_add(plan, &op), YUUKA_ERR_UNSUPPORTED,
+                        "dense op rejects expert-only dtype") && ok;
+        }
+    }
+    {
         // The streaming LM head keeps one accumulator per row per channel in
         // registers, so a row block above the cap has no kernel.
         yuuka_op op = make_op(YUUKA_OP_LM_HEAD, roomy);

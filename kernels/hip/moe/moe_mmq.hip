@@ -53,7 +53,9 @@ constexpr int kMaxTileJ = 128;
 template <uint32_t DType>
 constexpr bool is_iq_codebook() {
     return DType == YUUKA_DTYPE_IQ2_XXS || DType == YUUKA_DTYPE_IQ2_S ||
-           DType == YUUKA_DTYPE_IQ3_S;
+           DType == YUUKA_DTYPE_IQ3_S || DType == YUUKA_DTYPE_IQ3_XXS ||
+           DType == YUUKA_DTYPE_IQ4_NL || DType == YUUKA_DTYPE_IQ4_XS ||
+           DType == YUUKA_DTYPE_Q2_0;
 }
 
 // iq_scale_per_16 reports whether a codebook carries one weight scale per 16
@@ -79,9 +81,13 @@ __device__ __forceinline__ void stage_iq_weights(int8_t * tile_a, float * scale_
     constexpr int kPairsPerStep = kStepK / 32;
     constexpr int kTasks = kTileI * kPairsPerStep;
     constexpr int kTasksPerThread = (kTasks + kThreads - 1) / kThreads;
-    constexpr uint64_t kBlockBytes = DType == YUUKA_DTYPE_IQ2_XXS ? 66
-                                   : DType == YUUKA_DTYPE_IQ2_S   ? 82
-                                                                  : 110;
+    constexpr int kBlockValues = DType == YUUKA_DTYPE_IQ4_NL ? 32 :
+                                 DType == YUUKA_DTYPE_Q2_0 ? 64 : 256;
+    constexpr uint64_t kBlockBytes = DType == YUUKA_DTYPE_IQ2_XXS ? 66 :
+                                     DType == YUUKA_DTYPE_IQ2_S ? 82 :
+                                     DType == YUUKA_DTYPE_IQ3_S ? 110 :
+                                     DType == YUUKA_DTYPE_IQ3_XXS ? 98 :
+                                     DType == YUUKA_DTYPE_IQ4_XS ? 136 : 18;
     #pragma unroll
     for (int i = 0; i < kTasksPerThread; ++i) {
         const int task = threadIdx.x + i * kThreads;
@@ -108,8 +114,8 @@ __device__ __forceinline__ void stage_iq_weights(int8_t * tile_a, float * scale_
         }
         const uint8_t * row_ptr = w + gn * row_bytes;
         const int64_t k = k0 + static_cast<int64_t>(pair) * 32;
-        const int j = static_cast<int>(k % 256);
-        const uint8_t * blk = row_ptr + (k / 256) * kBlockBytes;
+        const int j = static_cast<int>(k % kBlockValues);
+        const uint8_t * blk = row_ptr + (k / kBlockValues) * kBlockBytes;
         int32_t w8[8];
         float scale_lo = 0.0f;
         float scale_hi = 0.0f;
@@ -117,10 +123,10 @@ __device__ __forceinline__ void stage_iq_weights(int8_t * tile_a, float * scale_
             iq2xxs_dot32(blk, j, w8, scale_lo, scale_hi);
         } else if constexpr (DType == YUUKA_DTYPE_IQ2_S) {
             iq2s_dot32(blk, j, w8, scale_lo, scale_hi);
-        } else {
-            static_assert(DType == YUUKA_DTYPE_IQ3_S,
-                          "the IQ expert staging serves IQ2_XXS, IQ2_S, and IQ3_S");
+        } else if constexpr (DType == YUUKA_DTYPE_IQ3_S) {
             iq3s_dot32(blk, j, w8, scale_lo, scale_hi);
+        } else {
+            flash_dot32<DType>(blk, j, w8, scale_lo, scale_hi);
         }
         // Runs 0 and 2 fill the first WMMA half's lane slot (values 0..7 and
         // 16..23) and runs 1 and 3 the second (values 8..15 and 24..31).
@@ -642,6 +648,22 @@ int launch_moe_mmq(float * out, const int8_t * xs, const float2 * xds,
     YUUKA_MOE_MMQ_CASE(YUUKA_DTYPE_IQ3_S, 32)
     YUUKA_MOE_MMQ_CASE(YUUKA_DTYPE_IQ3_S, 64)
     YUUKA_MOE_MMQ_CASE(YUUKA_DTYPE_IQ3_S, 128)
+    YUUKA_MOE_MMQ_CASE(YUUKA_DTYPE_IQ3_XXS, 16)
+    YUUKA_MOE_MMQ_CASE(YUUKA_DTYPE_IQ3_XXS, 32)
+    YUUKA_MOE_MMQ_CASE(YUUKA_DTYPE_IQ3_XXS, 64)
+    YUUKA_MOE_MMQ_CASE(YUUKA_DTYPE_IQ3_XXS, 128)
+    YUUKA_MOE_MMQ_CASE(YUUKA_DTYPE_IQ4_NL, 16)
+    YUUKA_MOE_MMQ_CASE(YUUKA_DTYPE_IQ4_NL, 32)
+    YUUKA_MOE_MMQ_CASE(YUUKA_DTYPE_IQ4_NL, 64)
+    YUUKA_MOE_MMQ_CASE(YUUKA_DTYPE_IQ4_NL, 128)
+    YUUKA_MOE_MMQ_CASE(YUUKA_DTYPE_IQ4_XS, 16)
+    YUUKA_MOE_MMQ_CASE(YUUKA_DTYPE_IQ4_XS, 32)
+    YUUKA_MOE_MMQ_CASE(YUUKA_DTYPE_IQ4_XS, 64)
+    YUUKA_MOE_MMQ_CASE(YUUKA_DTYPE_IQ4_XS, 128)
+    YUUKA_MOE_MMQ_CASE(YUUKA_DTYPE_Q2_0, 16)
+    YUUKA_MOE_MMQ_CASE(YUUKA_DTYPE_Q2_0, 32)
+    YUUKA_MOE_MMQ_CASE(YUUKA_DTYPE_Q2_0, 64)
+    YUUKA_MOE_MMQ_CASE(YUUKA_DTYPE_Q2_0, 128)
     #undef YUUKA_MOE_MMQ_CASE
     // Unreached for a validated plan: the C ABI rejects an unsupported dtype
     // or tile width before the op is submitted.

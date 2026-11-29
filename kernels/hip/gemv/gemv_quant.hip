@@ -1,3 +1,4 @@
+#include "../quant.cuh"
 #include "../yuuka_kernels.h"
 
 #include <hip/hip_fp16.h>
@@ -8,17 +9,6 @@ constexpr int kThreads = 256;
 
 __device__ __forceinline__ float load_f16(const void * ptr) {
     return __half2float(*reinterpret_cast<const __half *>(ptr));
-}
-
-__device__ __forceinline__ void get_scale_min_k4(int j, const uint8_t * q,
-                                                 uint8_t & d, uint8_t & m) {
-    if (j < 4) {
-        d = q[j] & 63;
-        m = q[j + 4] & 63;
-    } else {
-        d = static_cast<uint8_t>((q[j + 4] & 0xF) | ((q[j - 4] >> 6) << 4));
-        m = static_cast<uint8_t>((q[j + 4] >> 4) | ((q[j] >> 6) << 4));
-    }
 }
 
 __device__ __forceinline__ float block_reduce(float value) {
@@ -189,7 +179,7 @@ __global__ void gemv_q6_k_kernel(float * out, const float * x, const void * w,
 }
 
 
-enum class GemvKind { F32, F16, Q4_0, Q5_0, Q8_0, Q4_K, Q5_K, Q6_K };
+enum class GemvKind { F32, F16, Q4_0, Q5_0, Q8_0, Q4_K, Q5_K, Q6_K, BF16, IQ4_NL, IQ4_XS };
 
 template <GemvKind Kind>
 __device__ __forceinline__ float weight_at(const uint8_t * row, int64_t i);
@@ -217,6 +207,9 @@ __global__ void gemv_packed_kernel(float * out, const float * x, const void * w,
 
 template <GemvKind Kind>
 __device__ __forceinline__ int64_t batch_row_bytes(int64_t n_in) {
+    if constexpr (Kind == GemvKind::BF16) return n_in * 2;
+    if constexpr (Kind == GemvKind::IQ4_NL) return (n_in / 32) * 18;
+    if constexpr (Kind == GemvKind::IQ4_XS) return (n_in / 256) * 136;
     if constexpr (Kind == GemvKind::F32) return n_in * 4;
     if constexpr (Kind == GemvKind::F16) return n_in * 2;
     if constexpr (Kind == GemvKind::Q4_0) return (n_in / 32) * 18;
@@ -237,7 +230,13 @@ __device__ __forceinline__ float k_scale(const uint8_t * blk, int sub, bool min)
 
 template <GemvKind Kind>
 __device__ __forceinline__ float weight_at(const uint8_t * row, int64_t i) {
-    if constexpr (Kind == GemvKind::F32) {
+    if constexpr (Kind == GemvKind::BF16) {
+        return load_bf16_device(row + 2 * i);
+    } else if constexpr (Kind == GemvKind::IQ4_NL) {
+        return iq4nl_value(row + (i / 32) * 18, i % 32);
+    } else if constexpr (Kind == GemvKind::IQ4_XS) {
+        return iq4xs_value(row + (i / 256) * 136, i % 256);
+    } else if constexpr (Kind == GemvKind::F32) {
         return reinterpret_cast<const float *>(row)[i];
     } else if constexpr (Kind == GemvKind::F16) {
         return load_f16(row + i * 2);
@@ -353,6 +352,25 @@ __global__ void gemv_batch_kernel(float * out, const float * x, const void * w,
 } // namespace
 
 namespace yuuka {
+
+void launch_gemv_bf16_iq4(float * out, const float * x, const void * w,
+                           uint64_t n_in, uint64_t n_out, uint64_t batch,
+                           uint32_t dtype, hipStream_t stream) {
+    switch (dtype) {
+        case YUUKA_DTYPE_BF16:
+            gemv_batch_kernel<GemvKind::BF16><<<static_cast<unsigned>(n_out), kThreads, 0, stream>>>(
+                out, x, w, n_in, n_out, batch);
+            break;
+        case YUUKA_DTYPE_IQ4_NL:
+            gemv_batch_kernel<GemvKind::IQ4_NL><<<static_cast<unsigned>(n_out), kThreads, 0, stream>>>(
+                out, x, w, n_in, n_out, batch);
+            break;
+        case YUUKA_DTYPE_IQ4_XS:
+            gemv_batch_kernel<GemvKind::IQ4_XS><<<static_cast<unsigned>(n_out), kThreads, 0, stream>>>(
+                out, x, w, n_in, n_out, batch);
+            break;
+    }
+}
 
 void launch_gemv_f32(float * out, const float * x, const float * w,
                      uint64_t n_in, uint64_t n_out, hipStream_t stream) {

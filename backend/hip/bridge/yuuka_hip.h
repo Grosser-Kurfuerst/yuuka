@@ -8,7 +8,7 @@
 extern "C" {
 #endif
 
-#define YUUKA_HIP_ABI_VERSION 14
+#define YUUKA_HIP_ABI_VERSION 15
 
 #if defined(_WIN32)
 #define YUUKA_API __declspec(dllexport)
@@ -212,12 +212,15 @@ typedef enum yuuka_dtype {
     YUUKA_DTYPE_Q4_K = 12,
     YUUKA_DTYPE_Q5_K = 13,
     YUUKA_DTYPE_Q6_K = 14,
-    /* IQ2_XXS, IQ2_S, and IQ3_S are decode-supported only by the MoE expert
-     * kernels and by yuuka_dequant_f16; every other kernel family rejects
-     * them so a general matvec cannot read them as zero. */
+    /* IQ2_XXS, IQ2_S, IQ3_S, IQ3_XXS and Q2_0 are MoE/dequant only. */
     YUUKA_DTYPE_IQ2_XXS = 16,
+    YUUKA_DTYPE_IQ3_XXS = 18,
+    YUUKA_DTYPE_IQ4_NL = 20,
     YUUKA_DTYPE_IQ3_S = 21,
-    YUUKA_DTYPE_IQ2_S = 22
+    YUUKA_DTYPE_IQ2_S = 22,
+    YUUKA_DTYPE_IQ4_XS = 23,
+    YUUKA_DTYPE_BF16 = 30,
+    YUUKA_DTYPE_Q2_0 = 42
 } yuuka_dtype;
 
 YUUKA_API yuuka_status yuuka_gemv(yuuka_stream * stream, yuuka_buffer * out,
@@ -293,9 +296,9 @@ YUUKA_API yuuka_status yuuka_gemm_blas(yuuka_stream * stream, yuuka_buffer * out
  * x and out are row-major [rows, n_in] and [rows, n_out]. Every packed weight
  * element is read once and reused across all rows, so the call runs at the
  * streaming weight bandwidth; rows is limited to 16, which covers the last-row
- * chunk tail and the speculative verification row block. Every dtype in
- * yuuka_dtype is supported and n_in must be a multiple of 256. This is the
- * prefill form of the output projection only: the decode path keeps its GEMV.
+ * chunk tail and the speculative verification row block. Supports dense GEMV
+ * dtypes. The K alignment is 32 for BF16 and IQ4_NL, and 256 for other types.
+ * The same operation also accepts a single row for decode.
  */
 YUUKA_API yuuka_status yuuka_lm_head(yuuka_stream * stream, yuuka_buffer * out,
                         const yuuka_buffer * x, const yuuka_buffer * w,
@@ -306,11 +309,10 @@ YUUKA_API yuuka_status yuuka_lm_head(yuuka_stream * stream, yuuka_buffer * out,
  *
  * dst[n_out, n_in] = dequant(src[n_out, n_in])
  *
- * src is a packed Q4_K, Q5_K, Q6_K, IQ2_XXS, IQ2_S, or IQ3_S matrix with dtype
- * row strides; n_in must be a multiple of 256 and dst must hold n_in*n_out*2
- * bytes. The decoded values are the FP16 values the prefill and MoE paths
- * decode, so feeding dst to yuuka_gemm_blas isolates the accumulation from the
- * dequantization.
+ * src is a packed Q4_K, Q5_K, Q6_K, IQ2_XXS, IQ2_S, IQ3_S, IQ3_XXS, IQ4_NL,
+ * IQ4_XS, or Q2_0 matrix. K must contain whole storage blocks: 32 values for
+ * IQ4_NL, 64 for Q2_0, and 256 for the other types. The destination holds
+ * n_in*n_out*2 bytes. This operation rounds decoded weights to FP16.
  */
 YUUKA_API yuuka_status yuuka_dequant_f16(yuuka_stream * stream, yuuka_buffer * dst,
                         const yuuka_buffer * src, uint64_t n_in, uint64_t n_out,

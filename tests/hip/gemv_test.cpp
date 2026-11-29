@@ -194,6 +194,43 @@ float dot_f16(const uint8_t * row, const float * x, int64_t n) {
     return sum;
 }
 
+float dot_bf16(const uint8_t * row, const float * x, int64_t n) {
+    double sum = 0.0;
+    for (int64_t i = 0; i < n; ++i) {
+        const uint32_t bits = (uint32_t(row[2 * i]) << 16) |
+                              (uint32_t(row[2 * i + 1]) << 24);
+        float value;
+        std::memcpy(&value, &bits, sizeof(value));
+        sum += double(x[i]) * value;
+    }
+    return float(sum);
+}
+
+template <bool kExtraScales>
+float dot_iq4(const uint8_t * row, const float * x, int64_t n) {
+    constexpr int digit[16] = {-127, -104, -83, -65, -49, -35, -22, -10,
+                                1, 13, 25, 38, 53, 69, 89, 113};
+    constexpr int block_values = kExtraScales ? 256 : 32;
+    constexpr int block_bytes = kExtraScales ? 136 : 18;
+    double sum = 0.0;
+    for (int64_t j = 0; j < n; ++j) {
+        const uint8_t * blk = row + (j / block_values) * block_bytes;
+        float scale = half_to_float(uint16_t(blk[0] | (blk[1] << 8)));
+        const int idx = int(j % 32);
+        const uint8_t * digits = blk + 2;
+        if constexpr (kExtraScales) {
+            const int group = int(j % 256) / 32;
+            const unsigned hi = blk[2] | (unsigned(blk[3]) << 8);
+            const int lo = (blk[4 + group / 2] >> (4 * (group % 2))) & 15;
+            scale *= float(lo + 16 * int((hi >> (2 * group)) & 3) - 32);
+            digits = blk + 8 + group * 16;
+        }
+        const uint8_t packed = digits[idx % 16];
+        sum += double(x[j]) * scale * digit[idx < 16 ? packed & 15 : packed >> 4];
+    }
+    return float(sum);
+}
+
 uint16_t float_to_half(float value) {
     uint32_t bits;
     std::memcpy(&bits, &value, sizeof(bits));
@@ -241,6 +278,9 @@ bool make_case(yuuka_dtype dtype, const char * name, int64_t n_in, Case & tc) {
     tc.dtype = dtype;
     switch (dtype) {
         case YUUKA_DTYPE_F32: tc.row_bytes = int(n_in * 4); tc.ref = dot_f32; break;
+        case YUUKA_DTYPE_BF16: tc.row_bytes = int(n_in * 2); tc.ref = dot_bf16; break;
+        case YUUKA_DTYPE_IQ4_NL: tc.row_bytes = int(n_in / 32 * 18); tc.ref = dot_iq4<false>; break;
+        case YUUKA_DTYPE_IQ4_XS: tc.row_bytes = int(n_in / 256 * 136); tc.ref = dot_iq4<true>; break;
         case YUUKA_DTYPE_F16: tc.row_bytes = int(n_in * 2); tc.ref = dot_f16; break;
         case YUUKA_DTYPE_Q4_0: tc.row_bytes = int(n_in / 32 * 18); tc.ref = dot_q4_0; break;
         case YUUKA_DTYPE_Q5_0: tc.row_bytes = int(n_in / 32 * 22); tc.ref = dot_q5_0; break;
@@ -259,6 +299,22 @@ void fill_weights(uint8_t * base, yuuka_dtype dtype, int64_t n_in, std::mt19937 
         for (int64_t i = 0; i < n_in; ++i) {
             const float value = dist(rng) * 0.1f;
             std::memcpy(base + i * 4, &value, sizeof(value));
+        }
+    } else if (dtype == YUUKA_DTYPE_BF16) {
+        for (int64_t i = 0; i < n_in; ++i) {
+            const float value = dist(rng) * 0.1f;
+            uint32_t bits;
+            std::memcpy(&bits, &value, sizeof(bits));
+            base[2 * i] = uint8_t(bits >> 16);
+            base[2 * i + 1] = uint8_t(bits >> 24);
+        }
+    } else if (dtype == YUUKA_DTYPE_IQ4_NL || dtype == YUUKA_DTYPE_IQ4_XS) {
+        const int block_values = dtype == YUUKA_DTYPE_IQ4_XS ? 256 : 32;
+        const int block_bytes = dtype == YUUKA_DTYPE_IQ4_XS ? 136 : 18;
+        for (int64_t b = 0; b < n_in / block_values; ++b) {
+            uint8_t * blk = base + b * block_bytes;
+            put_half(blk, dtype == YUUKA_DTYPE_IQ4_XS ? 0x1p-16f : 0x1p-12f);
+            for (int i = 2; i < block_bytes; ++i) blk[i] = uint8_t(rng());
         }
     } else if (dtype == YUUKA_DTYPE_F16) {
         for (int64_t i = 0; i < n_in; ++i) put_half(base + i * 2, dist(rng) * 0.1f);
@@ -684,6 +740,19 @@ int main() {
     ok = ok && run_case(device, stream, event, YUUKA_DTYPE_F16, "F16", 35, 1, rng);
     ok = ok && run_case(device, stream, event, YUUKA_DTYPE_F16, "F16", 37, 7, rng);
     ok = ok && run_case(device, stream, event, YUUKA_DTYPE_F16, "F16", 512, 17, rng);
+    const struct {
+        yuuka_dtype dtype;
+        const char * name;
+        int64_t width;
+    } added[] = {
+        {YUUKA_DTYPE_BF16, "BF16", 320}, {YUUKA_DTYPE_BF16, "BF16", 2560},
+        {YUUKA_DTYPE_IQ4_NL, "IQ4_NL", 640}, {YUUKA_DTYPE_IQ4_XS, "IQ4_XS", 2560},
+    };
+    for (const auto & item : added) {
+        ok = run_case(device, stream, event, item.dtype, item.name, item.width, 19, rng) && ok;
+        ok = run_batch_case(device, stream, event, item.dtype, item.name,
+                            item.width, 19, 3, rng) && ok;
+    }
     for (int64_t width : q8_widths) {
         ok = ok && run_case(device, stream, event, YUUKA_DTYPE_Q4_0, "Q4_0", width, 1, rng);
         ok = ok && run_case(device, stream, event, YUUKA_DTYPE_Q4_0, "Q4_0", width, 17, rng);

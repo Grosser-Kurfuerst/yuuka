@@ -64,12 +64,15 @@ bool check_gemv_shapes(uint64_t n_in, uint32_t dtype) {
     switch (dtype) {
         case YUUKA_DTYPE_F32:
         case YUUKA_DTYPE_F16:
+        case YUUKA_DTYPE_BF16:
             return n_in != 0;
         case YUUKA_DTYPE_Q4_0:
+        case YUUKA_DTYPE_IQ4_NL:
         case YUUKA_DTYPE_Q5_0:
         case YUUKA_DTYPE_Q8_0:
             return n_in % 32 == 0;
         case YUUKA_DTYPE_Q4_K:
+        case YUUKA_DTYPE_IQ4_XS:
         case YUUKA_DTYPE_Q5_K:
         case YUUKA_DTYPE_Q6_K:
             return n_in % 256 == 0;
@@ -84,8 +87,10 @@ bool checked_row_bytes(uint64_t n_in, uint32_t dtype, uint64_t * out) {
         case YUUKA_DTYPE_F32:
             return !__builtin_mul_overflow(n_in, uint64_t(4), out);
         case YUUKA_DTYPE_F16:
+        case YUUKA_DTYPE_BF16:
             return !__builtin_mul_overflow(n_in, uint64_t(2), out);
         case YUUKA_DTYPE_Q4_0:
+        case YUUKA_DTYPE_IQ4_NL:
             blocks = n_in / 32;
             return !__builtin_mul_overflow(blocks, uint64_t(18), out);
         case YUUKA_DTYPE_Q5_0:
@@ -103,6 +108,8 @@ bool checked_row_bytes(uint64_t n_in, uint32_t dtype, uint64_t * out) {
         case YUUKA_DTYPE_Q6_K:
             blocks = n_in / 256;
             return !__builtin_mul_overflow(blocks, uint64_t(210), out);
+        case YUUKA_DTYPE_IQ4_XS:
+            return !__builtin_mul_overflow(n_in / 256, uint64_t(136), out);
         default:
             return false;
     }
@@ -128,6 +135,10 @@ bool check_moe_iq_dtype(uint64_t n_in, uint32_t dtype) {
 // validation keeps using check_gemv_shapes so those paths stay closed.
 bool check_moe_dtype(uint64_t n_in, uint32_t dtype) {
     switch (dtype) {
+        case YUUKA_DTYPE_IQ3_XXS:
+            return n_in % 256 == 0;
+        case YUUKA_DTYPE_Q2_0:
+            return n_in % 64 == 0;
         case YUUKA_DTYPE_IQ2_XXS:
         case YUUKA_DTYPE_IQ2_S:
         case YUUKA_DTYPE_IQ3_S:
@@ -142,6 +153,10 @@ bool check_moe_dtype(uint64_t n_in, uint32_t dtype) {
 bool moe_row_bytes(uint64_t n_in, uint32_t dtype, uint64_t * out) {
     uint64_t blocks = 0;
     switch (dtype) {
+        case YUUKA_DTYPE_IQ3_XXS:
+            return !__builtin_mul_overflow(n_in / 256, uint64_t(98), out);
+        case YUUKA_DTYPE_Q2_0:
+            return !__builtin_mul_overflow(n_in / 64, uint64_t(18), out);
         case YUUKA_DTYPE_IQ2_XXS:
             blocks = n_in / 256;
             return !__builtin_mul_overflow(blocks, uint64_t(66), out);
@@ -344,9 +359,15 @@ yuuka_status validate_gemv_plan_op(const yuuka_op & op, bool batched) {
     return YUUKA_OK;
 }
 
+bool check_stream_width(uint64_t n_in, uint32_t dtype) {
+    const uint64_t alignment =
+        dtype == YUUKA_DTYPE_BF16 || dtype == YUUKA_DTYPE_IQ4_NL ? 32 : 256;
+    return check_gemv_shapes(n_in, dtype) && n_in % alignment == 0;
+}
+
 // validate_lm_head_plan_op checks the streaming LM head operation. It accepts
-// the same dtypes as the GEMV family, requires a 256-wide K step so that every
-// step is one quantization block, and caps the row block at 16 because the
+// the same dtypes as the GEMV family, with the streaming K alignment, and
+// caps the row block at 16 because the
 // accumulators live in registers.
 yuuka_status validate_lm_head_plan_op(const yuuka_op & op) {
     for (int i = 0; i < 3; ++i) {
@@ -358,7 +379,7 @@ yuuka_status validate_lm_head_plan_op(const yuuka_op & op) {
     const uint64_t n_out = op.n[1];
     const uint64_t rows = op.n[2];
     const uint32_t dtype = op.u[0];
-    if (!check_gemv_shapes(n_in, dtype) || n_in % 256 != 0) {
+    if (!check_stream_width(n_in, dtype)) {
         return fail(YUUKA_ERR_UNSUPPORTED,
                     "unsupported lm head dtype %u or input width %llu",
                     dtype, static_cast<unsigned long long>(n_in));
@@ -413,7 +434,7 @@ yuuka_status check_stream_matvec_shapes(const yuuka_op & op, uint64_t max_rows,
     const uint64_t n_in = op.n[0];
     const uint64_t n_out = op.n[1];
     const uint64_t rows = op.n[2];
-    if (!check_gemv_shapes(n_in, op.u[0]) || n_in % 256 != 0) {
+    if (!check_stream_width(n_in, op.u[0])) {
         return fail(YUUKA_ERR_UNSUPPORTED, "unsupported dtype %u or input width %llu",
                     op.u[0], static_cast<unsigned long long>(n_in));
     }
@@ -489,7 +510,7 @@ yuuka_status validate_gemv_pair_plan_op(const yuuka_op & op) {
         return fail(YUUKA_ERR_INVALID_ARGUMENT, "gemv pair buffer 4 is null");
     }
     const uint64_t n_in = op.n[0];
-    if (!check_gemv_shapes(n_in, op.u[0]) || n_in % 256 != 0) {
+    if (!check_stream_width(n_in, op.u[0])) {
         return fail(YUUKA_ERR_UNSUPPORTED, "unsupported gemv pair dtype %u or input"
                                           " width %llu",
                     op.u[0], static_cast<unsigned long long>(n_in));
@@ -1013,22 +1034,6 @@ yuuka_status validate_recurrent_chunk_plan_op(const yuuka_op & op) {
     return YUUKA_OK;
 }
 
-bool embedding_dtype_supported(uint32_t dtype) {
-    switch (dtype) {
-        case YUUKA_DTYPE_F32:
-        case YUUKA_DTYPE_F16:
-        case YUUKA_DTYPE_Q4_0:
-        case YUUKA_DTYPE_Q5_0:
-        case YUUKA_DTYPE_Q8_0:
-        case YUUKA_DTYPE_Q4_K:
-        case YUUKA_DTYPE_Q5_K:
-        case YUUKA_DTYPE_Q6_K:
-            return true;
-        default:
-            return false;
-    }
-}
-
 yuuka_status validate_embedding_plan_op(const yuuka_op & op) {
     const uint64_t cols = op.n[0];
     const uint64_t row_bytes = op.n[1];
@@ -1036,7 +1041,7 @@ yuuka_status validate_embedding_plan_op(const yuuka_op & op) {
     if (cols == 0 || row_bytes == 0 || op.buf[0] == nullptr || op.buf[1] == nullptr) {
         return fail(YUUKA_ERR_INVALID_ARGUMENT, "invalid embedding arguments");
     }
-    if (!embedding_dtype_supported(dtype)) {
+    if (!check_gemv_shapes(cols, dtype)) {
         return fail(YUUKA_ERR_UNSUPPORTED, "unsupported embedding dtype %u", dtype);
     }
     uint64_t expected_row = 0;
@@ -1065,7 +1070,7 @@ yuuka_status validate_embedding_batch_plan_op(const yuuka_op & op) {
         op.buf[1] == nullptr || op.buf[2] == nullptr) {
         return fail(YUUKA_ERR_INVALID_ARGUMENT, "invalid batch embedding arguments");
     }
-    if (!embedding_dtype_supported(dtype)) {
+    if (!check_gemv_shapes(cols, dtype)) {
         return fail(YUUKA_ERR_UNSUPPORTED, "unsupported batch embedding dtype %u", dtype);
     }
     uint64_t expected_row = 0;
@@ -1086,7 +1091,7 @@ yuuka_status validate_embedding_batch_plan_op(const yuuka_op & op) {
     }
     uint64_t weight_bytes = 0;
     if (__builtin_mul_overflow(row_bytes, vocab, &weight_bytes) ||
-        !buffer_range_ok(op.buf[0], 0, weight_bytes)) {
+        !buffer_range_ok(op.buf[0], op.off[0], weight_bytes)) {
         return fail(YUUKA_ERR_INVALID_ARGUMENT,
                     "batch embedding weight buffer is too small");
     }
@@ -1121,19 +1126,21 @@ yuuka_status validate_dequant_plan_op(const yuuka_op & op) {
     const uint64_t n_out = op.n[1];
     const uint32_t dtype = op.u[0];
     const bool iq = dtype == YUUKA_DTYPE_IQ2_XXS || dtype == YUUKA_DTYPE_IQ2_S ||
-                    dtype == YUUKA_DTYPE_IQ3_S;
+                    dtype == YUUKA_DTYPE_IQ3_S || dtype == YUUKA_DTYPE_IQ3_XXS ||
+                    dtype == YUUKA_DTYPE_IQ4_NL || dtype == YUUKA_DTYPE_IQ4_XS ||
+                    dtype == YUUKA_DTYPE_Q2_0;
     if (!iq && dtype != YUUKA_DTYPE_Q4_K && dtype != YUUKA_DTYPE_Q5_K &&
         dtype != YUUKA_DTYPE_Q6_K) {
         return fail(YUUKA_ERR_UNSUPPORTED,
-                    "dequant supports K-quants and IQ2/IQ3 only, got %u", dtype);
+                    "unsupported dequant dtype, got %u", dtype);
     }
     if (n_in == 0 || n_out == 0) {
         return fail(YUUKA_ERR_INVALID_ARGUMENT, "dequant dimensions must be positive");
     }
     if (!check_moe_dtype(n_in, dtype)) {
         return fail(YUUKA_ERR_UNSUPPORTED,
-                    "dequant input width %llu is not a multiple of 256",
-                    static_cast<unsigned long long>(n_in));
+                    "invalid dequant input width %llu for dtype %u",
+                    static_cast<unsigned long long>(n_in), dtype);
     }
     uint64_t row_bytes = 0;
     uint64_t src_bytes = 0;
@@ -2019,9 +2026,14 @@ yuuka_status validate_moe_gate_up_q8_plan_op(const yuuka_op & op) {
 // dtype. They stage the K-quants through the shared MMQ tile staging and the IQ
 // codebooks through the dot8 decoders of kernels/hip/iq_decode.cuh, so the
 // served set is the union of both decode families. Every codebook packs
-// 256-value blocks, which is why the K width must be a whole number of them.
+// packed blocks. IQ4_NL and Q2_0 can also complete a 128-value step.
 bool check_moe_mmq_dtype(uint64_t n_in, uint32_t dtype) {
     switch (dtype) {
+        case YUUKA_DTYPE_IQ4_NL:
+        case YUUKA_DTYPE_Q2_0:
+            return n_in % 128 == 0;
+        case YUUKA_DTYPE_IQ3_XXS:
+        case YUUKA_DTYPE_IQ4_XS:
         case YUUKA_DTYPE_Q4_K:
         case YUUKA_DTYPE_Q5_K:
         case YUUKA_DTYPE_Q6_K:
@@ -2423,6 +2435,11 @@ yuuka_status launch_gemv_batch_dispatch(yuuka_op const & op, hipStream_t stream)
         case YUUKA_DTYPE_F16:
             yuuka::launch_gemv_batch_f16(out, x, w, n_in, n_out, batch, stream);
             break;
+        case YUUKA_DTYPE_BF16:
+        case YUUKA_DTYPE_IQ4_NL:
+        case YUUKA_DTYPE_IQ4_XS:
+            yuuka::launch_gemv_bf16_iq4(out, x, w, n_in, n_out, batch, op.u[0], stream);
+            break;
         case YUUKA_DTYPE_Q4_0:
             yuuka::launch_gemv_batch_q4_0(out, x, w, n_in, n_out, batch, stream);
             break;
@@ -2504,7 +2521,7 @@ yuuka_status launch_lm_head_dispatch(yuuka_op const & op, hipStream_t stream) {
     const uint64_t n_in = op.n[0];
     const uint64_t n_out = op.n[1];
     const uint64_t rows = op.n[2];
-    if (n_in == 0 || n_out == 0 || rows == 0 || rows > 16 || n_in % 256 != 0) {
+    if (n_in == 0 || n_out == 0 || rows == 0 || rows > 16 || !check_stream_width(n_in, op.u[0])) {
         return fail(YUUKA_ERR_INVALID_ARGUMENT,
                     "invalid lm head shape %llu -> %llu for %llu rows",
                     static_cast<unsigned long long>(n_in),
@@ -2531,6 +2548,11 @@ yuuka_status launch_gemv_dispatch(yuuka_op const & op, hipStream_t stream) {
             break;
         case YUUKA_DTYPE_F16:
             yuuka::launch_gemv_f16(out, x, w, n_in, n_out, stream);
+            break;
+        case YUUKA_DTYPE_BF16:
+        case YUUKA_DTYPE_IQ4_NL:
+        case YUUKA_DTYPE_IQ4_XS:
+            yuuka::launch_gemv_bf16_iq4(out, x, w, n_in, n_out, 1, op.u[0], stream);
             break;
         case YUUKA_DTYPE_Q4_0:
             yuuka::launch_gemv_q4_0(out, x, w, n_in, n_out, stream);
@@ -3640,6 +3662,11 @@ YUUKA_API yuuka_status yuuka_gemv_batch(yuuka_stream * stream, yuuka_buffer * ou
         switch (dtype) {
             case YUUKA_DTYPE_F32: yuuka::launch_gemv_batch_f32(out_ptr, x_ptr, static_cast<const float *>(w->ptr), n_in, n_out, batch, stream->stream); break;
             case YUUKA_DTYPE_F16: yuuka::launch_gemv_batch_f16(out_ptr, x_ptr, w->ptr, n_in, n_out, batch, stream->stream); break;
+            case YUUKA_DTYPE_BF16:
+            case YUUKA_DTYPE_IQ4_NL:
+            case YUUKA_DTYPE_IQ4_XS:
+                yuuka::launch_gemv_bf16_iq4(out_ptr, x_ptr, w->ptr, n_in, n_out, batch, dtype, stream->stream);
+                break;
             case YUUKA_DTYPE_Q4_0: yuuka::launch_gemv_batch_q4_0(out_ptr, x_ptr, w->ptr, n_in, n_out, batch, stream->stream); break;
             case YUUKA_DTYPE_Q5_0: yuuka::launch_gemv_batch_q5_0(out_ptr, x_ptr, w->ptr, n_in, n_out, batch, stream->stream); break;
             case YUUKA_DTYPE_Q8_0: yuuka::launch_gemv_batch_q8_0(out_ptr, x_ptr, w->ptr, n_in, n_out, batch, stream->stream); break;
@@ -3771,6 +3798,11 @@ YUUKA_API yuuka_status yuuka_gemv(yuuka_stream * stream, yuuka_buffer * out,
             case YUUKA_DTYPE_F16:
                 yuuka::launch_gemv_f16(out_ptr, x_ptr, w->ptr, n_in, n_out,
                                        stream->stream);
+                break;
+            case YUUKA_DTYPE_BF16:
+            case YUUKA_DTYPE_IQ4_NL:
+            case YUUKA_DTYPE_IQ4_XS:
+                yuuka::launch_gemv_bf16_iq4(out_ptr, x_ptr, w->ptr, n_in, n_out, 1, dtype, stream->stream);
                 break;
             case YUUKA_DTYPE_Q4_0:
                 yuuka::launch_gemv_q4_0(out_ptr, x_ptr, w->ptr, n_in, n_out,

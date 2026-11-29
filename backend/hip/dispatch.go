@@ -126,7 +126,7 @@ const MoEMMQMaxTileJ = 128
 // int8 WMMA route, its assignment tile width.
 //
 // The int8 WMMA route serves the K-quant and the IQ expert dtypes when every
-// weight row is a whole number of 256-value blocks and the output width fills
+// weight row satisfies MoEMMQMinK and the output width fills
 // the 128-channel tile; its assignment tile width comes from the measured table
 // in moeAssignmentTile. Both quantized routes require at least
 // MoEPrefillMinRows rows: below that the Q8_1 activation pass and the grouped
@@ -147,7 +147,7 @@ func SelectMoEPrefillPath(dtype tensor.DType, rows, used, experts, nIn, nOut int
 	if rows < MoEPrefillMinRows {
 		return MoEPrefillF32Grouped, 0
 	}
-	if !forceQ8 && MoEMMQDType(dtype) && nIn%256 == 0 && nOut%128 == 0 {
+	if !forceQ8 && MoEMMQDType(dtype) && nIn%MoEMMQMinK(dtype) == 0 && nOut%128 == 0 {
 		return MoEPrefillMMQ, moeAssignmentTile(rows)
 	}
 	switch dtype {
@@ -159,6 +159,14 @@ func SelectMoEPrefillPath(dtype tensor.DType, rows, used, experts, nIn, nOut int
 	return MoEPrefillF32Grouped, 0
 }
 
+// MoEMMQMinK returns the input alignment for a supported int8 WMMA expert dtype.
+func MoEMMQMinK(dtype tensor.DType) int64 {
+	if dtype == tensor.IQ4NL || dtype == tensor.Q2_0 {
+		return 128
+	}
+	return 256
+}
+
 // MoEMMQDType reports whether the int8 WMMA expert route decodes a weight
 // dtype: the K-quants through the shared MMQ tile staging and the IQ codebooks
 // through its IQ span decoder. The shape rules are separate; see
@@ -166,7 +174,7 @@ func SelectMoEPrefillPath(dtype tensor.DType, rows, used, experts, nIn, nOut int
 func MoEMMQDType(dtype tensor.DType) bool {
 	switch dtype {
 	case tensor.Q4_K, tensor.Q5_K, tensor.Q6_K,
-		tensor.IQ2XXS, tensor.IQ2S, tensor.IQ3S:
+		tensor.IQ2XXS, tensor.IQ2S, tensor.IQ3S, tensor.IQ3XXS, tensor.IQ4NL, tensor.IQ4XS, tensor.Q2_0:
 		return true
 	default:
 		return false
@@ -219,19 +227,15 @@ func moeAssignmentTile(rows int64) int64 {
 // does not cover keeps the per-row GEMV, which stays the documented fallback
 // rather than a silent substitution.
 func SelectLMHeadPath(dtype tensor.DType, rows, nIn, nOut int64) bool {
-	if rows <= 0 || rows > MaxLMHeadRows {
-		return false
+	return rows > 0 && rows <= MaxLMHeadRows && nIn > 0 &&
+		nOut >= lmHeadMinOutputsFor(dtype) && nIn%streamWidthAlignment(dtype) == 0 && dtype.HIPSupported()
+}
+
+func streamWidthAlignment(dtype tensor.DType) int64 {
+	if dtype == tensor.BF16 || dtype == tensor.IQ4NL {
+		return 32
 	}
-	if nIn <= 0 || nOut < lmHeadMinOutputsFor(dtype) || nIn%256 != 0 {
-		return false
-	}
-	switch dtype {
-	case tensor.F32, tensor.F16, tensor.Q4_0, tensor.Q5_0, tensor.Q8_0,
-		tensor.Q4_K, tensor.Q5_K, tensor.Q6_K:
-		return true
-	default:
-		return false
-	}
+	return 256
 }
 
 // lmHeadMinOutputsFor is the measured crossover below which the per-row GEMV is
