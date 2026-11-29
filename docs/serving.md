@@ -273,6 +273,10 @@ capability result and falls back to the selected backend; it is diagnostic only,
 and NPU support is a future task. Serving uses `yuuka-server`, which also
 accepts `--kv-type` and `--npu`.
 
+`yuuka inspect` accepts `qwen4exp` GGUF shards and reports the model topology,
+packed weight sizes, and F16 cache budgets. For this architecture, `yuuka run`
+and `yuuka bench` return an unsupported-execution error.
+
 ### 9.2 HTTP
 
 The server targets an OpenAI-compatible subset and rejects unknown JSON fields:

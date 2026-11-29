@@ -21,6 +21,7 @@ import (
 	"github.com/yuuka-ai/yuuka/engine"
 	"github.com/yuuka-ai/yuuka/gguf"
 	"github.com/yuuka-ai/yuuka/model/qwen35"
+	"github.com/yuuka-ai/yuuka/model/qwen4exp"
 	"github.com/yuuka-ai/yuuka/tensor"
 	"github.com/yuuka-ai/yuuka/tokenizer"
 )
@@ -67,6 +68,7 @@ type loadedModel struct {
 	reader    *gguf.Reader
 	tokenizer *tokenizer.Tokenizer
 	qwen      *qwen35.Model
+	qwen4     *qwen4exp.Model
 	arch      string
 }
 
@@ -106,24 +108,23 @@ func load(path string) (*loadedModel, error) {
 	}
 	tok, err := tokenizer.NewFromGGUF(r)
 	if err != nil {
-		_ = r.Close()
-		return nil, err
+		return nil, errors.Join(err, r.Close())
 	}
 	arch, err := r.String("general.architecture")
 	if err != nil {
-		_ = r.Close()
-		return nil, err
+		return nil, errors.Join(err, r.Close())
 	}
 	loaded := &loadedModel{reader: r, tokenizer: tok, arch: arch}
 	switch arch {
 	case qwen35.Architecture, qwen35.MoEArchitecture:
 		loaded.qwen, err = qwen35.Load(r)
+	case qwen4exp.Architecture:
+		loaded.qwen4, err = qwen4exp.Load(r)
 	default:
 		err = fmt.Errorf("model architecture %q is not supported", arch)
 	}
 	if err != nil {
-		_ = r.Close()
-		return nil, err
+		return nil, errors.Join(err, r.Close())
 	}
 	return loaded, nil
 }
@@ -142,7 +143,7 @@ func (l *loadedModel) cpuEngine(capacity int, sampler *engine.Sampler, format qw
 	return engine.NewWithKVFormat(l.qwen, l.tokenizer, capacity, sampler, format)
 }
 
-func runInspect(args []string) error {
+func runInspect(args []string) (err error) {
 	fs := flag.NewFlagSet("inspect", flag.ContinueOnError)
 	modelPath := fs.String("model", "", "GGUF model path")
 	tensors := fs.Bool("tensors", false, "list every tensor")
@@ -154,29 +155,20 @@ func runInspect(args []string) error {
 	if err != nil {
 		return err
 	}
-	defer l.Close()
+	defer func() {
+		if closeErr := l.Close(); closeErr != nil {
+			err = errors.Join(err, closeErr)
+		}
+	}()
 	fmt.Printf("model: %s\n", l.reader.Path())
 	fmt.Printf("gguf_version: %d\n", l.reader.Version())
 	fmt.Printf("alignment: %d\n", l.reader.Alignment())
 	fmt.Printf("architecture: %s\n", l.arch)
 	fmt.Printf("tensors: %d\n", len(l.reader.Tensors()))
-	cfg := l.qwen.Config
-	fmt.Printf("layers: %d (full_attention=%d, recurrent=%d)\n",
-		cfg.BlockCount, len(cfg.FullAttentionLayers()), cfg.BlockCount-len(cfg.FullAttentionLayers()))
-	if cfg.IsMoE() {
-		fmt.Printf("hidden: %d  vocab: %d\n", cfg.HiddenSize, cfg.VocabSize)
+	if l.qwen4 != nil {
+		printQwen4Topology(l.qwen4)
 	} else {
-		fmt.Printf("hidden: %d  ffn: %d  vocab: %d\n", cfg.HiddenSize, cfg.FFNSize, cfg.VocabSize)
-	}
-	fmt.Printf("attention: heads=%d kv_heads=%d head_dim=%d rope_dim=%d\n",
-		cfg.HeadCount, cfg.KVHeadCount, cfg.HeadDim, cfg.RoPEDim)
-	fmt.Printf("ssm: conv=%d state=%d groups=%d time_step_rank=%d inner=%d\n",
-		cfg.SSMConvKernel, cfg.SSMStateSize, cfg.SSMGroupCount, cfg.SSMTimeStepRank, cfg.SSMInnerSize)
-	fmt.Printf("context: %d  rms_eps: %g  rope_base: %g\n",
-		cfg.ContextLength, cfg.RMSNormEps, cfg.RoPEFreqBase)
-	if cfg.IsMoE() {
-		fmt.Printf("moe: experts=%d used=%d expert_ffn=%d shared_ffn=%d\n",
-			cfg.ExpertCount, cfg.ExpertUsedCount, cfg.ExpertFFNSize, cfg.SharedFFNSize)
+		printQwen35Topology(l.qwen.Config)
 	}
 	fmt.Printf("tokenizer: model=%s pre=%s vocab=%d eos=%d\n",
 		l.tokenizerModel(), l.tokenizerPre(), l.tokenizer.VocabSize(), l.tokenizer.EOSToken())
@@ -204,6 +196,52 @@ func runInspect(args []string) error {
 		fmt.Printf("sha256: %s\n", sum)
 	}
 	return nil
+}
+
+func printQwen35Topology(cfg *qwen35.Config) {
+	fmt.Printf("layers: %d (full_attention=%d, recurrent=%d)\n",
+		cfg.BlockCount, len(cfg.FullAttentionLayers()), cfg.BlockCount-len(cfg.FullAttentionLayers()))
+	if cfg.IsMoE() {
+		fmt.Printf("hidden: %d  vocab: %d\n", cfg.HiddenSize, cfg.VocabSize)
+	} else {
+		fmt.Printf("hidden: %d  ffn: %d  vocab: %d\n", cfg.HiddenSize, cfg.FFNSize, cfg.VocabSize)
+	}
+	fmt.Printf("attention: heads=%d kv_heads=%d head_dim=%d rope_dim=%d\n",
+		cfg.HeadCount, cfg.KVHeadCount, cfg.HeadDim, cfg.RoPEDim)
+	fmt.Printf("ssm: conv=%d state=%d groups=%d time_step_rank=%d inner=%d\n",
+		cfg.SSMConvKernel, cfg.SSMStateSize, cfg.SSMGroupCount, cfg.SSMTimeStepRank, cfg.SSMInnerSize)
+	fmt.Printf("context: %d  rms_eps: %g  rope_base: %g\n",
+		cfg.ContextLength, cfg.RMSNormEps, cfg.RoPEFreqBase)
+	if cfg.IsMoE() {
+		fmt.Printf("moe: experts=%d used=%d expert_ffn=%d shared_ffn=%d\n",
+			cfg.ExpertCount, cfg.ExpertUsedCount, cfg.ExpertFFNSize, cfg.SharedFFNSize)
+	}
+}
+
+func printQwen4Topology(m *qwen4exp.Model) {
+	cfg := m.Config
+	qsa := 0
+	for _, layer := range m.Layers {
+		if layer.QSA != nil {
+			qsa++
+		}
+	}
+	fmt.Printf("layers: %d (qsa=%d, recurrent=%d)\n", len(m.Layers), qsa, len(m.Layers)-qsa)
+	fmt.Printf("hidden: %d  vocab: %d\n", cfg.HiddenSize, cfg.VocabSize)
+	fmt.Printf("hc: streams=%d low_rank=%d\n", cfg.HCCount, cfg.HCLowRank)
+	fmt.Printf("attention: heads=%d kv_heads=%d head_dim=%d rope_dim=%d indexer_heads=%d indexer_dim=%d top_k=%d\n",
+		cfg.HeadCount, cfg.KVHeadCount, cfg.HeadDim, cfg.RoPEDim, cfg.IndexerHeadCount, cfg.IndexerHeadDim, cfg.IndexerTopK)
+	fmt.Printf("ssm: conv=%d state=%d groups=%d time_step_rank=%d inner=%d\n",
+		cfg.SSMConvKernel, cfg.SSMStateSize, cfg.SSMGroupCount, cfg.SSMTimeStepRank, cfg.SSMInnerSize)
+	fmt.Printf("context: %d  rms_eps: %.6g  rope_base: %g\n", cfg.ContextLength, cfg.RMSNormEps, cfg.RoPEFreqBase)
+	fmt.Printf("ple: layers=%v ngram=%d heads=%d head_dim=%d conv=%d eos=%d rows=%d\n",
+		cfg.PLE.Layers, cfg.PLE.NGramSize, cfg.PLE.HeadCount, cfg.PLE.HeadDim, cfg.PLE.ConvKernel, cfg.PLE.EOSTokenID, m.PLETable.Rows)
+	fmt.Printf("moe: experts=%d used=%d expert_ffn=%d shared_ffn=%d\n",
+		cfg.ExpertCount, cfg.ExpertUsedCount, cfg.ExpertFFNSize, cfg.SharedFFNSize)
+	budget := m.MemorySummary()
+	const gib = 1 << 30
+	fmt.Printf("memory: backbone=%.3f GiB  ple_table=%.3f GiB  kv_f16=%d B/tok  indexer_f16=%g B/tok\n",
+		float64(budget.BackboneBytes)/gib, float64(budget.PLETableBytes)/gib, budget.KVF16BytesPerToken, budget.IndexerF16BytesPerToken)
 }
 
 // Small helpers avoid exporting display-only metadata from the reader.
@@ -263,6 +301,9 @@ func runGenerate(args []string) error {
 	l, err := load(*modelPath)
 	if err != nil {
 		return err
+	}
+	if l.qwen4 != nil {
+		return errors.Join(fmt.Errorf("architecture %q execution is not implemented yet", l.arch), l.Close())
 	}
 	defer l.Close()
 	text := *prompt
@@ -371,6 +412,9 @@ func runBench(args []string) error {
 	l, err := load(*modelPath)
 	if err != nil {
 		return err
+	}
+	if l.qwen4 != nil {
+		return errors.Join(fmt.Errorf("architecture %q execution is not implemented yet", l.arch), l.Close())
 	}
 	defer l.Close()
 	corpus := strings.Repeat("The quick brown fox jumps over the lazy dog. ", (*promptTokens+8)/8+2)

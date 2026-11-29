@@ -111,3 +111,26 @@ func TestCPUEngineLoadsQwen35MoE(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestQwen4ExecutionIsRejected(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "tiny-qwen4exp.gguf")
+	if err := fixture.WriteTinyQwen4Exp(path); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name string
+		run  func([]string) error
+		args []string
+	}{
+		{"run", runGenerate, []string{"--prompt", "hi"}},
+		{"bench", runBench, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := tc.run(append([]string{"--model", path}, tc.args...))
+			const want = "architecture \"qwen4exp\" execution is not implemented yet"
+			if err == nil || err.Error() != want {
+				t.Fatalf("want %q, got %v", want, err)
+			}
+		})
+	}
+}
