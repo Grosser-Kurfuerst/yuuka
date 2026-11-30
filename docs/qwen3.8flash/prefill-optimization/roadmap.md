@@ -24,7 +24,7 @@ Baseline 512-row prefill attribution (`1399.22 ms` profiled across `3,216` ops):
 
 ### Goals and execution discipline
 
-- **Throughput target:** Reach **`~580–660 tok/s`** across `512–8192` tokens after Phases `P1`–`P3` (eliminating long-context degradation), and **`~680–800 tok/s`** after Phase `P4`.
+- **Throughput target:** Reach **`~580–660 tok/s`** across `512–8192` tokens after Phases `P1`–`P3`, **`~630–710 tok/s`** through `P4`–`P4b`, and **surpass `strix-llama.cpp` across all canonical lengths at matched `chunk = 512`** (`>= 820 tok/s` at 512, `>= 780 tok/s` at 2048, `>= 720 tok/s` at 8192) after Phases `P5a`–`P5b`.
 - **Verification host:** Every build, CTest, Go `-race -tags hip` test, real-model gate, attribution profile, and `strix-llama.cpp` comparison runs inside the `gfx1151` `AI` container (`/data/models/qwen3.8/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00001-of-00002.gguf`).
 - **One phase, one attribution:** Each phase is specified in its own handoff document (`p1.md`..`p4.md`), implemented as atomic Conventional Commits, and accepted on `AI` with measured before/after attribution before starting the next phase.
 - **Zero regressions & strict correctness:** Keep `qwen35` and `qwen35moe` tests and tolerances untouched; preserve `64/64` token-matched greedy parity across both aligned chunk lengths (`128, 512, 2048, 8192`) and realistic irregular prompt lengths (`73, 347, 513, 1337, 2113, 4127`), plus `TestRealQwen4ExpGPU(Decode|Prefill)` across every phase.
@@ -150,26 +150,58 @@ Baseline 512-row prefill attribution (`1399.22 ms` profiled across `3,216` ops):
 
 ---
 
-### Deferred optional follow-up (Post-P2 Decision Gate): MIT `adelj88/rocm_wmma_gemm` for narrow-`K` `BF16` shapes
+### Phase P4b: Cross-op HC fusion, LDS-tiled `qsa_select`, and `moe_down` Direct WMMA
 
-Not scheduled in `P2`. Re-evaluate **only after P2 `AI` attribution is measured**:
+**Goal & requirements:**
+- Close the remaining Phase P4 `hc < 35 ms` gate (single-op `float4` hit the `4.48 GB` DRAM round-trip floor on `hc_read_mix`), eliminate the `52.95 ms` `qsa_select` cliff at `8192` tokens, upgrade `moe_down_mmq` (`156.06 ms`, 39/48 `IQ4_NL` + 9/48 `Q2_0`) to native `gfx1151` Direct int8 WMMA, and guard the 23-spill `IQ2_S J=16` fused path until `P5a`.
+- Perform one clean C ABI bump (`16 -> 17`) adding `YUUKA_OP_HC_WRITE_NORM = 65` and `YUUKA_OP_HC_UP_READ_MIX = 66`, plus optional BF16 secondary output on `YUUKA_OP_HC_NORM = 54`. Phases `P5a` and `P5b` stay on ABI `17`.
 
-- **Trigger condition:** If `rocBLAS BF16` still leaves `> 40 ms` on narrow-`K` / rectangular `BF16` projections (notably `hc_up` `320 -> 10240`, run in both HC branches of 48 layers). The initial `128 -> 10240` estimate used `rocm_wmma_gemm` measurements of `1.63–1.83×` over `rocBLAS` on `gfx1151`.
-- **Scope if triggered:** Vendor only the 4 MIT-licensed core headers (`kernel/{common,fragment,load,kernel}.hpp` + MIT `LICENSE` attribution), instantiate only `(row, col, row)` `f32_bf16` for 2–3 tuned `qwen4exp` tile configs, and gate dispatch strictly to the shapes proven faster than `rocBLAS BF16` on `AI`.
+**Acceptance criteria (`AI` container):** See [p4b.md](p4b.md) (`hc < 28 ms`, 8192 `qsa_select <= 6 ms`, `moe_down_mmq <= 135 ms`, 512 tok `>= 695 tok/s`, 8192 tok `>= 640 tok/s`, 10-length `64/64` greedy parity).
+**Estimated scale:** ~`450–580` lines across `9` files.
+
+---
+
+### Phase P5a: Flattened MoE tile scheduling, zero-spill `kStepK=64` fused `gate_up`, vectorized `IQ4` LUT, and FFN tail vectorization
+
+**Goal & requirements:**
+- Eliminate the real-model MoE super-expert straggler bottleneck measured on `AI` (`58.5%` empty experts, `median max(count) = 194`, `p90 = 419`, `max = 506` out of 512 tokens, causing `2.135x` weight re-reads and 13–32 serial `J=16` passes on 5 CUs while 35 CUs idle): replace 1-block-per-expert mapping with zero-scratch in-kernel flattened work-tile scheduling over `counts[0..E-1]` (`J = 32/64`, 100% HIP-Graph capturable).
+- Cut `fused=1` VGPRs from `190–192` (`23` spills on `IQ2_S J=16`) to `<= 128` (`0` spills, 2× CU occupancy) using single-LDS `kStepK = 64` and a shared 2-phase gate/up loop; replace `IQ4_NL`/`IQ4_XS` byte-wise `k_values_iq4nl` global loads (`64`/`132` `gload_b8`/step) with a register/LDS 16-byte LUT and single-header `flash_dot32`; vectorize `moe_reduce_add` and `moe_shared_add` with `float4`.
+
+**Acceptance criteria (`AI` container):** See [p5a.md](p5a.md) (`moe_gate_up + moe_down + moe_reduce <= 305 ms`, `0` VGPR spills and `<= 128` VGPRs on fused `IQ2_S`/`IQ3_S`/`IQ3_XXS`/`IQ4_XS`, `gload_b8 == 0` on `IQ4_NL down`, 512 tok `>= 790–840 tok/s`, 8192 tok `>= 700–740 tok/s`, 10-length `64/64` greedy parity).
+**Estimated scale:** ~`320–450` lines across `6` files (zero ABI bump).
+
+---
+
+### Phase P5b: `hc_down` occupancy, `ssm_alpha/beta` 4-channel sharing, native-WMMA sparse QSA, and final benchmark refresh
+
+**Goal & requirements:**
+- Capture the remaining `30–55 ms` at 512 rows and `45–70 ms/chunk` at 8192 tokens so `yuuka` cleanly beats `strix-llama.cpp` across all canonical lengths (`128 / 512 / 2048 / 8192`) at matched `chunk = 512`: boost `hc_down` (`39.1 -> <= 26 ms`) with `TileM = 32` / unroll tuning, share `float4` activation loads across 4 channels in `gemm_bf16_narrow_kernel` (`ssm_alpha/beta` `11.3 -> <= 6.5 ms`), move sparse `qsa_attention` (`56.2 -> <= 42 ms`) from `rocWMMA` to native `gfx1151` FP16 WMMA + XOR LDS, and refresh official benchmark/kernel docs (explicitly rejecting `chunked WY` GDN after measuring `154.44 ms` vs `41.15 ms` `prepared` on 48-head `qwen4exp`).
+
+**Acceptance criteria (`AI` container):** See [p5b.md](p5b.md) (beat `strix-llama.cpp` at `128 / 512 / 2048 / 8192` at matched `chunk = 512`: `> 460 / >= 820 / >= 780 / >= 720 tok/s`, 10-length `64/64` greedy parity, zero regressions, zero `qwen3.8flash` doc leaks).
+**Estimated scale:** ~`250–340` lines across `6` files (zero ABI bump).
+
+---
+
+### Deferred optional follow-up (Post-P2 Decision Gate — Retired by P2b): MIT `adelj88/rocm_wmma_gemm` for narrow-`K` `BF16` shapes
+
+Superseded by native `gfx1151` `BF16` Direct-WMMA in [P2b](p2b.md) (`hc_down + hc_up + ple_key` dropped from `146.6 ms` to `58.0 ms` with zero external dependencies).
 
 ---
 
 ## 3. Summary table
 
-| Phase | Core deliverable | Main bottleneck retired | Est. net lines | Expected 512-row speed | Expected 8192-row speed |
+| Phase | Core deliverable | Main bottleneck retired | Est. net lines | Measured / Target 512-row speed | Measured / Target 8192-row speed |
 | --- | --- | --- | ---: | ---: | ---: |
 | Baseline | `f4c0d04` | — | — | `377 tok/s` (`1359 ms`) | `285 tok/s` |
-| **P1** | Single-launch FP32-tile `BF16` router + dense-regime QSA → `attention_wmma` | `196 ms` / `1,504`-op router split + `61 ms` dense QSA | 220–300 | `~455 tok/s` (`~1130 ms`) | `~325 tok/s` |
-| **P2** | `rocBLAS BF16` dense GEMM + narrow-`N` `BF16` + `IQ4_NL` dense `MMQ` | `hc_inject` / `hc_down` / `ffn_down_shexp` (`dense_gemm` `554 -> 406 ms`) | 350–450 | `514 tok/s` (`996 ms`) | `358 tok/s` |
-| **P2b** | Stage P2.1: dense `IQ4_XS` `MMQ` + `qwen4exp` K-quant `direct_mmq`; Stage P2.2: native `gfx1151` `BF16` Direct-WMMA + Split-K (`hc_down`/`hc_up`/`ple_key`) | Remaining `58 ms` `IQ4_XS` + `156 ms` generic K-quant `MMQ` + `147 ms` rectangular `BF16` (`dense_gemm -> < 280 ms`) | 260–340 | **`~605–635 tok/s`** | `~410 tok/s` |
-| **P3** | Sparse `qsa_attention` vectorized `kv_load` + bank-free LDS + 12-head WMMA | `~400 ms/chunk` long-context sparse QSA cliff | 250–350 | `~580–630 tok/s` | **`~550–605 tok/s`** |
-| **P4** | `hc.hip` `float4` + `moe_mmq` fused SwiGLU/Q8_1 epilogue & ISA tuning + report | `66 ms` scalar HC + `457 ms` MoE MMQ bandwidth/traffic | 300–450 | **`~680–800 tok/s`** | **`~640–740 tok/s`** |
-| **Total** | End-to-end `qwen4exp` prefill optimization on `gfx1151` | — | **~1,120–1,550** | — | — |
+| **P1** (done) | Single-launch FP32-tile `BF16` router + dense-regime QSA → `attention_wmma` | `196 ms` / `1,504`-op router split + `61 ms` dense QSA | 220–300 | `455 tok/s` (`1126 ms`) | `329 tok/s` |
+| **P2** (done) | `rocBLAS BF16` dense GEMM + narrow-`N` `BF16` + `IQ4_NL` dense `MMQ` | `hc_inject` / `hc_down` / `ffn_down_shexp` (`dense_gemm` `554 -> 406 ms`) | 350–450 | `510 tok/s` (`1004 ms`) | `358 tok/s` |
+| **P2b** (done) | Stage P2.1: dense `IQ4_XS` `MMQ` + `qwen4exp` K-quant `direct_mmq`; Stage P2.2: native `gfx1151` `BF16` Direct-WMMA + Split-K | `IQ4_XS` (`58 -> 19 ms`) + K-quant `direct_mmq` + rectangular `BF16` (`147 -> 58 ms`; `dense_gemm -> 243 ms`) | 260–340 | `600 tok/s` (`853 ms`) | `398 tok/s` |
+| **P3** (done) | Sparse `qsa_attention` vectorized `kv_load` + bank-free LDS + 12-head WMMA | Long-context sparse QSA (`513.4 -> 56.5 ms`, 9.09×) | 250–350 | `581 tok/s` | `517 tok/s` (`-11.1%`) |
+| **P4** (done) | `hc.hip` `float4` + `moe_mmq` fused SwiGLU/Q8_1 epilogue & ISA audit + report | Scalar HC (`69.5 -> 55.3 ms`) + MoE gate/up + quant (`299.4 -> 268.8 ms`) | 300–450 | `633 tok/s` (`809 ms`) | `562 tok/s` |
+| **P4b** | Cross-op HC fusion (`ABI 17`) + LDS-tiled `qsa_select` + `moe_down` Direct WMMA + `IQ2_S J=16` guard | `4.0 GB` `hcGate` + `4.0 GB` `residual`/`hcNorm` round-trips + `53 ms` `qsa_select` + `rocWMMA` `moe_down` | 450–580 | **`~695–715 tok/s`** | **`~640–660 tok/s`** |
+| **P5a** | Flattened MoE work-tile scheduling + zero-spill `kStepK=64` fused `gate_up` + vectorized `IQ4` LUT + `float4` FFN tail | Super-expert CU stragglers (`max=506`, `2.135×` re-reads) + `192 VGPR` / `23`-spill `IQ2_S` + `64/132` `gload_b8` | 320–450 | **`~790–840 tok/s`** | **`~700–740 tok/s`** |
+| **P5b** | `hc_down` `TileM=32` occupancy + `ssm_alpha/beta` 4-ch sharing + native-WMMA sparse QSA + official report | `39 ms` narrow `hc_down` + `11 ms` `alpha/beta` + `56 ms` `rocWMMA` sparse QSA | 250–340 | **`~835–880 tok/s`** | **`~740–785 tok/s`** |
+| **Reference** | `strix-llama.cpp` (matched `chunk = 512`, F16 KV) | — | — | `807 tok/s` (`635 ms`) | `694 tok/s` |
 
 ---
 
@@ -177,6 +209,6 @@ Not scheduled in `P2`. Re-evaluate **only after P2 `AI` attribution is measured*
 
 Each phase follows the established cycle on `model/qwen3.8flash-next`:
 
-1. Author a self-contained handoff spec in this directory (`p1.md`, `p2.md`, `p3.md`, `p4.md`) verified against exact repository signatures and registered in [README.md](README.md).
+1. Author a self-contained handoff spec in this directory (`p1.md`..`p5b.md`) verified against exact repository signatures and registered in [README.md](README.md).
 2. Implement in atomic Conventional Commits with zero CJK characters and zero regressions.
-3. Accept on the `AI` container (`gfx1151`) with full CTest, Go race/HIP tests, real `79 GiB` correctness gates, and measured attribution deltas before writing the next phase spec.
+3. Accept on the `AI` container (`gfx1151`) with full CTest, Go race/HIP tests, real `79 GiB` correctness gates, 10-length aligned + irregular `64/64` greedy parity, and measured attribution deltas before starting the next phase.
