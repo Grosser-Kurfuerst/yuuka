@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstring>
 #include <initializer_list>
+#include <mutex>
 #include <new>
 #include <string>
 #include <vector>
@@ -28,6 +29,8 @@ struct yuuka_stream {
     // Pinned staging for the two-int32 dynamic parameter update. Reused after
     // the previous replay has completed; calls are serialized per stream.
     int32_t * dynamic_staging;
+    void * bf16_blas = nullptr;
+    std::mutex bf16_blas_mutex{};
 };
 
 struct yuuka_event {
@@ -652,6 +655,28 @@ yuuka_status validate_gemv_i8_plan_op(const yuuka_op & op) {
     return YUUKA_OK;
 }
 
+struct plan_span {
+    uint64_t bytes;
+    uint64_t alignment;
+    bool writable = false;
+};
+
+yuuka_status validate_plan_spans(const yuuka_op & op, std::initializer_list<plan_span> spans) {
+    const auto * all = spans.begin();
+    for (size_t i = 0; i < spans.size(); ++i) {
+        if (!aligned_op_range(op, int(i), all[i].bytes, all[i].alignment)) {
+            return fail(YUUKA_ERR_INVALID_ARGUMENT, "op %u has an invalid buffer %zu", op.code, i);
+        }
+        for (size_t j = 0; j < i; ++j) {
+            if ((all[i].writable || all[j].writable) && op.buf[i] == op.buf[j] &&
+                op.off[i] < op.off[j] + all[j].bytes && op.off[j] < op.off[i] + all[i].bytes) {
+                return fail(YUUKA_ERR_INVALID_ARGUMENT, "op %u buffers %zu and %zu overlap", op.code, i, j);
+            }
+        }
+    }
+    return YUUKA_OK;
+}
+
 // validate_gemm_plan_op checks a prefill GEMM operation. Path AUTO and WMMA
 // read FP32 activations and accept every supported weight dtype. Path BLAS is
 // the rocBLAS FP16 baseline and therefore requires FP16 activations.
@@ -688,16 +713,16 @@ yuuka_status validate_gemm_plan_op(const yuuka_op & op) {
         }
     }
     if (path == YUUKA_GEMM_PATH_BLAS) {
-        if (dtype != YUUKA_DTYPE_F16) {
+        if (dtype != YUUKA_DTYPE_F16 && dtype != YUUKA_DTYPE_BF16) {
             return fail(YUUKA_ERR_UNSUPPORTED,
-                        "rocBLAS route requires F16 weights, got %u", dtype);
+                        "rocBLAS route requires F16 or BF16 weights, got %u", dtype);
         }
         if (n_in > 0x7fffffffULL || n_out > 0x7fffffffULL || batch > 0x7fffffffULL) {
             return fail(YUUKA_ERR_UNSUPPORTED, "rocBLAS dimensions exceed int32");
         }
         if (op.buf[3] == nullptr) {
             return fail(YUUKA_ERR_INVALID_ARGUMENT,
-                        "rocBLAS route requires an FP16 scratch buffer");
+                        "rocBLAS route requires a 16-bit scratch buffer");
         }
     }
     if (n_in == 0 || n_out == 0 || batch == 0) {
@@ -737,7 +762,11 @@ yuuka_status validate_gemm_plan_op(const yuuka_op & op) {
         if (__builtin_mul_overflow(output_elements, uint64_t(2), &scratch_bytes) ||
             !buffer_range_ok(op.buf[3], op.off[3], scratch_bytes)) {
             return fail(YUUKA_ERR_INVALID_ARGUMENT,
-                        "rocBLAS FP16 scratch buffer is too small");
+                        "rocBLAS 16-bit scratch buffer is too small");
+        }
+        if (dtype == YUUKA_DTYPE_BF16) {
+            return validate_plan_spans(op, {{weight_bytes, 2}, {input_bytes, 2},
+                {output_bytes, 4, true}, {scratch_bytes, 2, true}});
         }
     }
     if (path == YUUKA_GEMM_PATH_MMQ) {
@@ -1435,28 +1464,6 @@ yuuka_status validate_l2norm_plan_op(const yuuka_op & op) {
         !buffer_range_ok(op.buf[0], op.off[0], bytes) ||
         !buffer_range_ok(op.buf[2], op.off[2], bytes)) {
         return fail(YUUKA_ERR_INVALID_ARGUMENT, "L2Norm buffer is too small");
-    }
-    return YUUKA_OK;
-}
-
-struct plan_span {
-    uint64_t bytes;
-    uint64_t alignment;
-    bool writable = false;
-};
-
-yuuka_status validate_plan_spans(const yuuka_op & op, std::initializer_list<plan_span> spans) {
-    const auto * all = spans.begin();
-    for (size_t i = 0; i < spans.size(); ++i) {
-        if (!aligned_op_range(op, int(i), all[i].bytes, all[i].alignment)) {
-            return fail(YUUKA_ERR_INVALID_ARGUMENT, "op %u has an invalid buffer %zu", op.code, i);
-        }
-        for (size_t j = 0; j < i; ++j) {
-            if ((all[i].writable || all[j].writable) && op.buf[i] == op.buf[j] &&
-                op.off[i] < op.off[j] + all[j].bytes && op.off[j] < op.off[i] + all[i].bytes) {
-                return fail(YUUKA_ERR_INVALID_ARGUMENT, "op %u buffers %zu and %zu overlap", op.code, i, j);
-            }
-        }
     }
     return YUUKA_OK;
 }
@@ -2753,7 +2760,8 @@ yuuka_status launch_gemv_batch_dispatch(yuuka_op const & op, hipStream_t stream)
     return YUUKA_OK;
 }
 
-yuuka_status launch_gemm_dispatch(yuuka_op const & op, hipStream_t stream) {
+yuuka_status launch_gemm_dispatch(yuuka_op const & op, yuuka_stream * owner) {
+    const hipStream_t stream = owner->stream;
     auto * out = op_ptr<float>(op, 2);
     const void * w = op_ptr<const void>(op, 0);
     const uint64_t n_in = op.n[0];
@@ -2764,8 +2772,20 @@ yuuka_status launch_gemm_dispatch(yuuka_op const & op, hipStream_t stream) {
     if (path == YUUKA_GEMM_PATH_BLAS) {
         const void * x16 = op_ptr<const void>(op, 1);
         void * out16 = op_ptr<void>(op, 3);
-        const int status = yuuka::launch_gemm_blas_f16(out, out16, x16, w, n_in,
-                                                       n_out, batch, stream);
+        int status;
+        if (dtype == YUUKA_DTYPE_BF16) {
+            const std::lock_guard<std::mutex> lock(owner->bf16_blas_mutex);
+            if (owner->bf16_blas == nullptr) {
+                status = yuuka::create_gemm_blas_handle(stream, &owner->bf16_blas);
+                if (status != 0) {
+                    return fail(YUUKA_ERR_DEVICE, "rocBLAS handle creation failed with status %d", status);
+                }
+            }
+            status = yuuka::launch_gemm_blas_bf16(owner->bf16_blas, out, out16, x16, w,
+                                                  n_in, n_out, batch, stream);
+        } else {
+            status = yuuka::launch_gemm_blas_f16(out, out16, x16, w, n_in, n_out, batch, stream);
+        }
         if (status != 0) {
             return fail(YUUKA_ERR_DEVICE, "rocBLAS gemm failed with status %d", status);
         }
@@ -2909,7 +2929,8 @@ yuuka_status launch_qsa_op(const yuuka_op & op, uint32_t position,
 }
 
 yuuka_status execute_op(yuuka_op const & op, int32_t token, uint32_t position,
-                        hipStream_t stream, const int32_t * dynamic = nullptr) {
+                        yuuka_stream * owner, const int32_t * dynamic = nullptr) {
+    const hipStream_t stream = owner->stream;
     switch (op.code) {
         case YUUKA_OP_GEMV: {
             yuuka_status status = launch_gemv_dispatch(op, stream);
@@ -2919,7 +2940,7 @@ yuuka_status execute_op(yuuka_op const & op, int32_t token, uint32_t position,
             break;
         }
         case YUUKA_OP_GEMM: {
-            yuuka_status status = launch_gemm_dispatch(op, stream);
+            yuuka_status status = launch_gemm_dispatch(op, owner);
             if (status != YUUKA_OK) {
                 return status;
             }
@@ -3041,6 +3062,10 @@ yuuka_status execute_op(yuuka_op const & op, int32_t token, uint32_t position,
                 op_ptr<void>(op, 1), op_ptr<const float>(op, 0), op.n[0], stream);
             break;
         }
+        case YUUKA_OP_CAST_BF16:
+            yuuka::launch_cast_f32_to_bf16(
+                op_ptr<void>(op, 1), op_ptr<const float>(op, 0), op.n[0], stream);
+            break;
         case YUUKA_OP_DEQUANT_F16: {
             yuuka::launch_dequant_f16(op_ptr<void>(op, 1), op_ptr<const void>(op, 0),
                                       op.n[0], op.n[1], op.u[0], stream);
@@ -3750,6 +3775,15 @@ YUUKA_API yuuka_status yuuka_stream_create(yuuka_device * dev, yuuka_stream ** o
 YUUKA_API void yuuka_stream_destroy(yuuka_stream * stream) {
     if (stream == nullptr) {
         return;
+    }
+    if (stream->bf16_blas != nullptr) {
+        const hipError_t err = hipStreamSynchronize(stream->stream);
+        const int status = yuuka::destroy_gemm_blas_handle(stream->bf16_blas);
+        if (err != hipSuccess) {
+            g_last_error = std::string("BF16 rocBLAS stream synchronize: ") + hip_error(err);
+        } else if (status != 0) {
+            g_last_error = "BF16 rocBLAS handle destruction failed with status " + std::to_string(status);
+        }
     }
     if (stream->stream != nullptr) {
         hipError_t err = hipStreamDestroy(stream->stream);
@@ -4522,6 +4556,10 @@ YUUKA_API yuuka_status yuuka_graph_create(yuuka_plan * plan, yuuka_stream * stre
             if ((op.flags & YUUKA_OP_FLAG_TAIL) != 0 && run_tail == 0) {
                 continue;
             }
+            if (op.code == YUUKA_OP_GEMM && op.u[0] == YUUKA_DTYPE_BF16 &&
+                op.u[1] == YUUKA_GEMM_PATH_BLAS) {
+                return fail(YUUKA_ERR_UNSUPPORTED, "BF16 rocBLAS workspace is stream-owned");
+            }
             if (!op_is_graph_capturable(op)) {
                 return fail(YUUKA_ERR_UNSUPPORTED,
                             "plan op %u is position-dependent and has no "
@@ -4552,7 +4590,7 @@ YUUKA_API yuuka_status yuuka_graph_create(yuuka_plan * plan, yuuka_stream * stre
                 }
             }
             const int32_t * dynamic_ptr = reinterpret_cast<const int32_t *>(dynamic->ptr);
-            yuuka_status status = execute_op(op, 0, 0, stream->stream, dynamic_ptr);
+            yuuka_status status = execute_op(op, 0, 0, stream, dynamic_ptr);
             if (status != YUUKA_OK) {
                 hipGraph_t abandoned = nullptr;
                 (void)hipStreamEndCapture(stream->stream, &abandoned);
@@ -4639,7 +4677,7 @@ YUUKA_API yuuka_status yuuka_plan_add(yuuka_plan * plan, const yuuka_op * op) {
         if (plan == nullptr || op == nullptr) {
             return fail(YUUKA_ERR_INVALID_ARGUMENT, "plan or op is null");
         }
-        if (op->code < YUUKA_OP_GEMV || op->code > YUUKA_OP_QSA_ATTENTION) {
+        if (op->code < YUUKA_OP_GEMV || op->code > YUUKA_OP_CAST_BF16) {
             return fail(YUUKA_ERR_UNSUPPORTED, "unknown op code %u", op->code);
         }
         yuuka_status status = YUUKA_OK;
@@ -4682,6 +4720,12 @@ YUUKA_API yuuka_status yuuka_plan_add(yuuka_plan * plan, const yuuka_op * op) {
                 break;
             case YUUKA_OP_CAST_F16:
                 status = validate_cast_plan_op(*op);
+                break;
+            case YUUKA_OP_CAST_BF16:
+                status = validate_cast_plan_op(*op);
+                if (status == YUUKA_OK) {
+                    status = validate_plan_spans(*op, {{op->n[0] * 4, 4}, {op->n[0] * 2, 2, true}});
+                }
                 break;
             case YUUKA_OP_DEQUANT_F16:
                 status = validate_dequant_plan_op(*op);
@@ -4895,7 +4939,7 @@ YUUKA_API yuuka_status yuuka_plan_execute_profiled(
                 cleanup();
                 return fail(YUUKA_ERR_DEVICE, "profile event record: %s", hip_error(err));
             }
-            yuuka_status status = execute_op(op, token, position, stream->stream);
+            yuuka_status status = execute_op(op, token, position, stream);
             if (status != YUUKA_OK) {
                 cleanup();
                 return status;
@@ -4949,7 +4993,7 @@ YUUKA_API yuuka_status yuuka_plan_execute(yuuka_plan * plan, yuuka_stream * stre
                     return fail(YUUKA_ERR_INVALID_ARGUMENT, "plan op %u has a null buffer", op.code);
                 }
             }
-            yuuka_status status = execute_op(op, token, position, stream->stream);
+            yuuka_status status = execute_op(op, token, position, stream);
             if (status != YUUKA_OK) {
                 return status;
             }

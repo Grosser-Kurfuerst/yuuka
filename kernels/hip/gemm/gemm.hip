@@ -98,6 +98,40 @@ __device__ __forceinline__ float expand_bf16(uint16_t bits) {
     return __uint_as_float(uint32_t(bits) << 16);
 }
 
+// A wave owns one output channel and reuses its weight vector across eight rows.
+constexpr int kNarrowRows = 8;
+
+__global__ void gemm_bf16_narrow_kernel(float * out, const float4 * x,
+                                        const uint2 * weights, int64_t vectors,
+                                        int64_t channels, int64_t rows) {
+    const int64_t first = int64_t(blockIdx.x) * kNarrowRows;
+    const int64_t col = int64_t(blockIdx.y) * blockDim.y + threadIdx.y;
+    if (col >= channels) return;
+    float sum[kNarrowRows] = {};
+    for (int64_t k = threadIdx.x; k < vectors; k += 32) {
+        const uint2 bits = weights[col * vectors + k];
+        const float w0 = expand_bf16(uint16_t(bits.x));
+        const float w1 = expand_bf16(uint16_t(bits.x >> 16));
+        const float w2 = expand_bf16(uint16_t(bits.y));
+        const float w3 = expand_bf16(uint16_t(bits.y >> 16));
+        #pragma unroll
+        for (int r = 0; r < kNarrowRows; ++r) {
+            if (first + r < rows) {
+                const float4 v = x[(first + r) * vectors + k];
+                sum[r] = fmaf(v.x, w0, sum[r]);
+                sum[r] = fmaf(v.y, w1, sum[r]);
+                sum[r] = fmaf(v.z, w2, sum[r]);
+                sum[r] = fmaf(v.w, w3, sum[r]);
+            }
+        }
+    }
+    #pragma unroll
+    for (int r = 0; r < kNarrowRows; ++r) {
+        const float value = warp_reduce_sum(sum[r]);
+        if (threadIdx.x == 0 && first + r < rows) out[(first + r) * channels + col] = value;
+    }
+}
+
 // Each channel accumulates FP32 activations and BF16 weights in ascending K
 // order. Only the aligned path uses vector loads from global memory.
 template <bool Aligned>
@@ -234,13 +268,22 @@ void launch_gemm_f16(float * out, const float * x, const void * w,
 void launch_gemm_bf16(float * out, const float * x, const void * w,
                       uint64_t n_in, uint64_t n_out, uint64_t batch,
                       hipStream_t stream) {
+    const bool vector_aligned = reinterpret_cast<uintptr_t>(x) % alignof(float4) == 0 &&
+                                reinterpret_cast<uintptr_t>(w) % alignof(uint2) == 0;
+    if (n_out <= 32 && n_in % 4 == 0 && vector_aligned) {
+        const unsigned waves = n_out <= 4 ? 4 : 8;
+        const dim3 grid((batch + kNarrowRows - 1) / kNarrowRows, (n_out + waves - 1) / waves);
+        gemm_bf16_narrow_kernel<<<grid, dim3(32, waves), 0, stream>>>(
+            out, reinterpret_cast<const float4 *>(x), static_cast<const uint2 *>(w),
+            n_in / 4, n_out, batch);
+        return;
+    }
     const dim3 grid(static_cast<unsigned>((n_out + kRouterCols - 1) / kRouterCols),
                     static_cast<unsigned>((batch + kRouterRows - 1) / kRouterRows));
     const dim3 block(16, 16);
     const auto * packed = static_cast<const uint8_t *>(w);
     if (n_in % kRouterStep == 0 && n_out % kRouterCols == 0 && batch % kRouterRows == 0 &&
-        reinterpret_cast<uintptr_t>(x) % alignof(float4) == 0 &&
-        reinterpret_cast<uintptr_t>(w) % alignof(uint2) == 0) {
+        vector_aligned) {
         gemm_bf16_router_tile_kernel<true><<<grid, block, 0, stream>>>(
             out, x, packed, n_in, n_out, batch);
     } else {

@@ -59,7 +59,7 @@ matvec family of section 4.
 | `Q4_0`, `Q5_0` | per-row, streaming | rocWMMA, batched matvec | grouped | no | yes |
 | `Q8_0` | per-row, streaming, int8 (opt-in) | rocWMMA, batched matvec | grouped | yes | yes |
 | `Q4_K`, `Q5_K`, `Q6_K` | per-row, streaming, int8 (opt-in) | rocWMMA, int8 MMQ, batched matvec | grouped, Q8_1 `dp4a`, int8 WMMA | no | yes |
-| `BF16` | per-row, streaming | rocWMMA, batched matvec | grouped | no | yes |
+| `BF16` | per-row, streaming | rocWMMA, rocBLAS, FP32-activation AUTO, batched matvec | grouped | no | yes |
 | `IQ4_NL`, `IQ4_XS` | per-row, streaming | rocWMMA, batched matvec | grouped, int8 WMMA | no | yes |
 | `IQ3_XXS`, `Q2_0` | no | no | grouped, int8 WMMA | no | no |
 | `IQ2_XXS`, `IQ2_S`, `IQ3_S` | no | no | grouped, Q8_1 `dp4a`, int8 WMMA | no | no |
@@ -91,7 +91,7 @@ include the format so blocks are never reused across formats.
 | Quantized matvec | Decode | `out[n] = W[n,k] · x[k]` over packed weights; per-row and streaming forms, with an opt-in int8 arithmetic |
 | Batched matvec | Prefill, small row blocks | Reuses each decoded weight element across the row block |
 | rocWMMA GEMM | Prefill | FP16 operands, FP32 accumulate, every matvec weight dtype |
-| rocBLAS GEMM | Prefill, `F16` weights | FP16 activation and destination scratch, FP32 compute, one cast to FP32 |
+| rocBLAS GEMM | Prefill, `F16` or `BF16` weights | Matching 16-bit activations and FP32 compute. F16 uses output scratch and a cast. BF16 prefers direct FP32 output |
 | Int8 MMQ GEMM | Prefill | Q8_1 activations, int8 matrix instructions with exact int32 accumulation, FP32 weight scales; K-quants |
 | Embedding | Both | Row gather of packed weights into FP32 |
 | Norm, RoPE, elementwise | Both | RMSNorm, head RMSNorm, L2 norm, gated RMSNorm, RoPE, SiLU·mul, add, copy, scale |
@@ -103,7 +103,10 @@ include the format so blocks are never reused across formats.
 | MoE routing | Both | Top-k selection with normalized weights; binned and one-row selected forms |
 | MoE experts | Both | Grouped kernels over binned assignments; selected kernels for one token |
 | MoE combine | Both | Weighted reduce-add into the residual stream, and the sigmoid-gated shared expert |
-| Dequantize, cast | Both | Block dequantization for K-quants and IQ codebooks; F32↔F16 casts for the rocBLAS route |
+| Dequantize, cast | Both | Block dequantization for K-quants and IQ codebooks; F32↔F16 and F32↔BF16 casts for rocBLAS |
+
+BF16 rocBLAS prefill caches its handle on the submitting stream. A BF16 BLAS
+operation has stream-owned workspace and is excluded from graph capture.
 
 ## 5. Selection rules
 

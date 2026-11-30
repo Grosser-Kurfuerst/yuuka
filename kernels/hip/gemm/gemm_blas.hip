@@ -6,9 +6,7 @@
 
 namespace {
 
-// The baseline handle is process-lifetime state. The current executor submits
-// on one stream from one thread, so a shared handle with an explicit stream is
-// sufficient. Concurrent use would need one handle per stream.
+// Process-lifetime handle for the existing F16 route.
 rocblas_handle cached_handle() {
     static rocblas_handle handle = nullptr;
     static std::once_flag once;
@@ -62,6 +60,50 @@ int launch_gemm_blas_f16(float * out, void * out16, const void * x16,
     }
     launch_cast_f16_to_f32(out, out16, n_out * batch, stream);
     return 0;
+}
+
+int create_gemm_blas_handle(hipStream_t stream, void ** out) {
+    rocblas_handle handle = nullptr;
+    rocblas_status status = rocblas_create_handle(&handle);
+    if (status == rocblas_status_success) {
+        status = rocblas_set_stream(handle, stream);
+        if (status != rocblas_status_success) {
+            const rocblas_status cleanup = rocblas_destroy_handle(handle);
+            if (cleanup != rocblas_status_success) return static_cast<int>(cleanup);
+        } else {
+            *out = handle;
+        }
+    }
+    return static_cast<int>(status);
+}
+
+int destroy_gemm_blas_handle(void * handle) {
+    return static_cast<int>(rocblas_destroy_handle(static_cast<rocblas_handle>(handle)));
+}
+
+int launch_gemm_blas_bf16(void * opaque, float * out, void * scratch, const void * x,
+                          const void * w, uint64_t n_in, uint64_t n_out, uint64_t batch,
+                          hipStream_t stream) {
+    const auto handle = static_cast<rocblas_handle>(opaque);
+
+    const float alpha = 1.0f, beta = 0.0f;
+    const auto m = static_cast<rocblas_int>(n_out);
+    const auto n = static_cast<rocblas_int>(batch);
+    const auto k = static_cast<rocblas_int>(n_in);
+    const auto submit = [&](void * dst, rocblas_datatype type) {
+        return rocblas_gemm_ex(handle, rocblas_operation_transpose, rocblas_operation_none,
+            m, n, k, &alpha, w, rocblas_datatype_bf16_r, k, x, rocblas_datatype_bf16_r, k,
+            &beta, dst, type, m, dst, type, m, rocblas_datatype_f32_r,
+            rocblas_gemm_algo_standard, 0, 0);
+    };
+    rocblas_status status = submit(out, rocblas_datatype_f32_r);
+    if (status == rocblas_status_not_implemented) {
+        status = submit(scratch, rocblas_datatype_bf16_r);
+        if (status == rocblas_status_success) {
+            launch_cast_bf16_to_f32(out, scratch, n_out * batch, stream);
+        }
+    }
+    return static_cast<int>(status);
 }
 
 } // namespace yuuka

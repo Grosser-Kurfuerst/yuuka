@@ -87,6 +87,13 @@ void launch_cast_f32_to_f16(void * dst, const float * src, uint64_t n,
                             hipStream_t stream);
 void launch_cast_f16_to_f32(void * dst, const void * src, uint64_t n,
                             hipStream_t stream);
+int create_gemm_blas_handle(hipStream_t stream, void ** out);
+int destroy_gemm_blas_handle(void * handle);
+int launch_gemm_blas_bf16(void * handle, float * out, void * scratch, const void * x,
+                          const void * w, uint64_t n_in, uint64_t n_out, uint64_t batch,
+                          hipStream_t stream);
+void launch_cast_f32_to_bf16(void * dst, const float * src, uint64_t n, hipStream_t stream);
+void launch_cast_bf16_to_f32(float * dst, const void * src, uint64_t n, hipStream_t stream);
 
 /* Int8 MMQ prefill family.
  *

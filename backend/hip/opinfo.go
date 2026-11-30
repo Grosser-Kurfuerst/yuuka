@@ -73,6 +73,7 @@ const (
 	OpQSAIndexerWrite       uint32 = uint32(C.YUUKA_OP_QSA_INDEXER_WRITE)
 	OpQSASelect             uint32 = uint32(C.YUUKA_OP_QSA_SELECT)
 	OpQSAAttention          uint32 = uint32(C.YUUKA_OP_QSA_ATTENTION)
+	OpCastBF16              uint32 = uint32(C.YUUKA_OP_CAST_BF16)
 )
 
 // opFlagTail mirrors YUUKA_OP_FLAG_TAIL.
@@ -81,7 +82,7 @@ const opFlagTail = 0x1
 // MaxOpCode is the highest op code the bound ABI declares. The shadow covers
 // every code in 1..MaxOpCode, and opinfo_test.go fails when one of them has no
 // name or role.
-const MaxOpCode = OpQSAAttention
+const MaxOpCode = OpCastBF16
 
 // OpRole names what a plan operation holds in one of its buffer slots. The role
 // is a property of the ABI opcode, so it is recorded once per code in opRoles
@@ -197,6 +198,8 @@ func OpName(code uint32) string {
 		return "embedding_batch"
 	case OpCastF16:
 		return "cast_f16"
+	case OpCastBF16:
+		return "cast_bf16"
 	case OpKVWritePaged:
 		return "kv_write_paged"
 	case OpAttentionPaged:
@@ -336,7 +339,7 @@ func opRoles(code uint32) [3]OpRole {
 		return [3]OpRole{RoleState, RoleState, RoleActivation}
 	case OpEmbeddingBatch:
 		return [3]OpRole{RoleWeight, RoleOutput, RoleTable}
-	case OpCastF16, OpDequantF16:
+	case OpCastF16, OpCastBF16, OpDequantF16:
 		return [3]OpRole{RoleActivation, RoleOutput, RoleUnused}
 	case OpKVWritePaged, OpKVWriteBatchPaged:
 		// k, v, k pool, v pool, table.

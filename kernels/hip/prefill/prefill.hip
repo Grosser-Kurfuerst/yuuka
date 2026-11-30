@@ -3,6 +3,8 @@
 #include "../quant.cuh"
 #include "../yuuka_kernels.h"
 
+#include <algorithm>
+
 namespace {
 
 constexpr int kThreads = 256;
@@ -582,7 +584,35 @@ __global__ void cast_f16_to_f32_kernel(float * dst, const __half * src, int64_t 
     }
 }
 
+__device__ __forceinline__ uint16_t bf16_rne(float value) {
+    uint32_t bits = __float_as_uint(value);
+    if ((bits & 0x7fffffffu) > 0x7f800000u) {
+        return uint16_t((bits >> 16) | 0x0040u);
+    }
+    return uint16_t((bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16);
+}
 
+template <bool Vectorized>
+__global__ void cast_f32_to_bf16_kernel(uint16_t * dst, const float * src, uint64_t count) {
+    for (uint64_t i = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+         i < count; i += uint64_t(gridDim.x) * blockDim.x) {
+        if constexpr (Vectorized) {
+            const float4 v = reinterpret_cast<const float4 *>(src)[i];
+            reinterpret_cast<uint2 *>(dst)[i] = make_uint2(
+                uint32_t(bf16_rne(v.x)) | (uint32_t(bf16_rne(v.y)) << 16),
+                uint32_t(bf16_rne(v.z)) | (uint32_t(bf16_rne(v.w)) << 16));
+        } else {
+            dst[i] = bf16_rne(src[i]);
+        }
+    }
+}
+
+__global__ void cast_bf16_to_f32_kernel(float * dst, const uint16_t * src, uint64_t n) {
+    for (uint64_t i = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+         i < n; i += uint64_t(gridDim.x) * blockDim.x) {
+        dst[i] = __uint_as_float(uint32_t(src[i]) << 16);
+    }
+}
 __device__ __forceinline__ int64_t paged_kv_row(const int32_t * block_table,
                                                 int block_size, int pos) {
     const int block = block_table[pos / block_size];
@@ -982,6 +1012,27 @@ void launch_cast_f16_to_f32(void * dst, const void * src, uint64_t n,
     cast_f16_to_f32_kernel<<<blocks, kThreads, 0, stream>>>(
         static_cast<float *>(dst), static_cast<const __half *>(src),
         static_cast<int64_t>(n));
+}
+
+void launch_cast_f32_to_bf16(void * dst, const float * src, uint64_t n, hipStream_t stream) {
+    if (n == 0) return;
+    const bool vectorized = n % 4 == 0 && reinterpret_cast<uintptr_t>(src) % alignof(float4) == 0 &&
+                            reinterpret_cast<uintptr_t>(dst) % alignof(uint2) == 0;
+    const uint64_t count = vectorized ? n / 4 : n;
+    const unsigned blocks = static_cast<unsigned>(std::min<uint64_t>((count - 1) / kThreads + 1, 65535));
+    auto * packed = static_cast<uint16_t *>(dst);
+    if (vectorized) {
+        cast_f32_to_bf16_kernel<true><<<blocks, kThreads, 0, stream>>>(packed, src, count);
+    } else {
+        cast_f32_to_bf16_kernel<false><<<blocks, kThreads, 0, stream>>>(packed, src, count);
+    }
+}
+
+void launch_cast_bf16_to_f32(float * dst, const void * src, uint64_t n, hipStream_t stream) {
+    if (n == 0) return;
+    const unsigned blocks = static_cast<unsigned>(std::min<uint64_t>((n - 1) / kThreads + 1, 65535));
+    cast_bf16_to_f32_kernel<<<blocks, kThreads, 0, stream>>>(
+        dst, static_cast<const uint16_t *>(src), n);
 }
 
 } // namespace yuuka

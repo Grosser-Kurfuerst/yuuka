@@ -8,7 +8,7 @@
 extern "C" {
 #endif
 
-#define YUUKA_HIP_ABI_VERSION 15
+#define YUUKA_HIP_ABI_VERSION 16
 
 /* Output activation for gated RMSNorm and recurrent operators. */
 #define YUUKA_GATE_SILU 0u
@@ -170,7 +170,8 @@ typedef enum yuuka_op_code {
     YUUKA_OP_PLE_CONV_ADD = 60,
     YUUKA_OP_QSA_INDEXER_WRITE = 61,
     YUUKA_OP_QSA_SELECT = 62,
-    YUUKA_OP_QSA_ATTENTION = 63
+    YUUKA_OP_QSA_ATTENTION = 63,
+    YUUKA_OP_CAST_BF16 = 64
 } yuuka_op_code;
 
 #define YUUKA_OP_FLAG_TAIL 0x1u
@@ -185,9 +186,9 @@ typedef enum yuuka_op_code {
 #define YUUKA_OP_FLAG_PREFILL_SPLIT_4 0x18u
 
 /* GEMM implementation selection carried in yuuka_op.u[1]. AUTO uses the
- * compiled default for the dtype. BLAS is the rocBLAS route and requires FP16
- * weights, an FP16 x, and an FP16 scratch buffer that receives the FP32-accumulated
- * product before it is cast to the FP32 result. WMMA is the custom rocWMMA
+ * compiled default for the dtype. BLAS uses matching F16 or BF16 weights,
+ * activations and scratch, with FP32 accumulation. F16 uses the scratch before
+ * casting to FP32. BF16 writes FP32 directly when available. WMMA is the custom rocWMMA
  * kernel, which accepts FP32 x and every supported weight dtype. MMQ is the
  * int8 route: Q4_K/Q5_K/Q6_K weights, Q8_1 activations in buf[1], their
  * float2 block scales in buf[3], and FP32 output. */
@@ -372,7 +373,7 @@ YUUKA_API yuuka_status yuuka_gemv_batch(yuuka_stream * stream, yuuka_buffer * ou
  * RECURRENT_TOKEN), the fused decode matvec pair (GEMV_RESIDUAL and
  * GEMV_PAIR), and the chunked prefill family are validated when
  * added: RMSNORM_BATCH, RMSNORM_HEADS_BATCH, ROPE_BATCH, KV_WRITE_BATCH,
- * ATTENTION_PREFILL, RECURRENT_CHUNK, EMBEDDING_BATCH, CAST_F16,
+ * ATTENTION_PREFILL, RECURRENT_CHUNK, EMBEDDING_BATCH, CAST_F16, CAST_BF16,
  * DEQUANT_F16, QUANT_Q8_1, and SILU_MUL_QUANT_Q8_1. Unsupported
  * dtypes and widths that violate the quantization block layout fail with
  * YUUKA_ERR_UNSUPPORTED; invalid dimensions, batch sizes, and undersized
@@ -411,6 +412,7 @@ YUUKA_API yuuka_status yuuka_gemv_batch(yuuka_stream * stream, yuuka_buffer * ou
  *   EMBEDDING_BATCH:     buf0 weight table, buf1 out, buf2 int32 tokens;
  *                        n={cols,rows,row_bytes,vocab}; u[0]=dtype
  *   CAST_F16:            buf0 FP32 src, buf1 FP16 dst; n[0]=elements
+ *   CAST_BF16:           buf0 FP32 src, buf1 BF16 dst; n[0]=elements
  *   DEQUANT_F16:         buf0 packed weights, buf1 FP16 dst;
  *                        n[0]=n_in, n[1]=n_out, u[0]=dtype
  *   QUANT_Q8_1:          buf0 FP32 src, buf1 int8 dst, buf2 float2 block

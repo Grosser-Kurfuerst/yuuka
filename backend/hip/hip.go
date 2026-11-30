@@ -46,7 +46,7 @@ type Device struct {
 }
 
 // RequiredABI is the shared-library ABI this package was compiled against.
-const RequiredABI = 15
+const RequiredABI = 16
 
 // Open opens a HIP device by index after checking the library ABI version.
 func Open(index int) (*Device, error) {
@@ -1048,13 +1048,23 @@ func (p *Plan) AddGemmPathAt(w *Buffer, wOff uint64, x *Buffer, xOff uint64, out
 // accumulates in FP32 and rounds each output once, so only the FP16 form of the
 // result is lost.
 func (p *Plan) AddGemmBlasAt(w *Buffer, wOff uint64, x16, out16, out *Buffer, outOff uint64, nIn, nOut, batch int64) error {
+	return p.AddGemmBlasTypedAt(w, wOff, x16, out16, out, outOff, nIn, nOut, batch, tensor.F16)
+}
+
+// AddGemmBlasTypedAt appends FP32-accumulating rocBLAS GEMM with matching F16
+// or BF16 weights, activations, and 16-bit output scratch. BF16 prefers direct
+// FP32 output and uses scratch only when that output type is unavailable.
+func (p *Plan) AddGemmBlasTypedAt(w *Buffer, wOff uint64, x16, out16, out *Buffer, outOff uint64, nIn, nOut, batch int64, dtype tensor.DType) error {
 	if nIn <= 0 || nOut <= 0 || batch <= 0 {
 		return errors.New("hip: GEMM dimensions must be positive")
+	}
+	if dtype != tensor.F16 && dtype != tensor.BF16 {
+		return fmt.Errorf("hip: unsupported rocBLAS GEMM dtype %s", dtype)
 	}
 	if err := p.check(w, x16, out16, out); err != nil {
 		return err
 	}
-	want, err := tensor.F16.RowBytes(nIn)
+	want, err := dtype.RowBytes(nIn)
 	if err != nil {
 		return fmt.Errorf("hip: rocBLAS GEMM shape: %w", err)
 	}
@@ -1080,7 +1090,7 @@ func (p *Plan) AddGemmBlasAt(w *Buffer, wOff uint64, x16, out16, out *Buffer, ou
 	op.n[0] = C.uint64_t(nIn)
 	op.n[1] = C.uint64_t(nOut)
 	op.n[2] = C.uint64_t(batch)
-	op.u[0] = C.uint32_t(tensor.F16)
+	op.u[0] = C.uint32_t(dtype)
 	op.u[1] = C.uint32_t(gemmPathBLAS)
 	return p.add(op)
 }
@@ -2448,13 +2458,22 @@ func (p *Plan) AddEmbeddingBatchAt(weights, out, tokens *Buffer, outOff uint64, 
 
 // AddCastF16At appends an FP32-to-FP16 conversion of n contiguous elements.
 func (p *Plan) AddCastF16At(src *Buffer, srcOff uint64, dst *Buffer, dstOff uint64, n int64) error {
+	return p.addCast16At(C.YUUKA_OP_CAST_F16, src, srcOff, dst, dstOff, n)
+}
+
+// AddCastBF16At appends a round-to-nearest-even FP32-to-BF16 conversion.
+func (p *Plan) AddCastBF16At(src *Buffer, srcOff uint64, dst *Buffer, dstOff uint64, n int64) error {
+	return p.addCast16At(C.YUUKA_OP_CAST_BF16, src, srcOff, dst, dstOff, n)
+}
+
+func (p *Plan) addCast16At(code C.uint32_t, src *Buffer, srcOff uint64, dst *Buffer, dstOff uint64, n int64) error {
 	if n <= 0 {
 		return errors.New("hip: cast element count must be positive")
 	}
 	if err := p.check(src, dst); err != nil {
 		return err
 	}
-	op := C.yuuka_op{code: C.YUUKA_OP_CAST_F16}
+	op := C.yuuka_op{code: code}
 	op.buf[0] = src.ptr
 	op.buf[1] = dst.ptr
 	op.off[0] = C.uint64_t(srcOff)
