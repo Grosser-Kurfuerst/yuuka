@@ -243,6 +243,14 @@ Event -> Go completion -> sampling/streaming
 - Keep kernel launch parameters and device pointers inside the backend; Go sees
   handles, sizes, and status values.
 
+ABI 17 lets a prefill HC norm write a packed BF16 copy alongside its FP32
+output. The fused HC write/norm operation supplies both views for the next
+sublayer, where the down projection reads BF16 and the injection gate reads
+FP32. The fused up/mix operation writes the mixed row into the existing plan
+buffer. Compact MoE tiling and native sparse QSA reuse device-local LDS
+within their existing operations. The operator and dispatch details are
+described in the [kernel contracts](kernels.md#57-hyper-connections).
+
 ### 6.2 Memory safety rules
 
 - GPU asynchronous work must not hold raw pointers into Go-managed memory unless

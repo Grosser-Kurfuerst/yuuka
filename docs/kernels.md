@@ -161,6 +161,11 @@ swizzling. Partial row tiles are masked.
 
 The qwen4exp planner uses narrow FP32-activation BF16 GEMM for `N < 64`
 above 16 rows, and the BF16 BLAS route for `N >= 64` from 32 rows.
+Aligned outputs between 8 and 60 channels divisible by four reuse each
+activation vector across four channels. The wave evaluates four rows
+at a time and preserves the per-output FP32 accumulation and reduction
+order. Four-channel HC inject uses its dedicated projection for the
+aligned full-row shape.
 On gfx1151 it uses native BF16 WMMA when K and N are multiples of 64
 and both operands are 16-byte aligned. Narrow outputs can split a deep
 K from 128 rows and reduce the FP32 partials in fixed order. This
@@ -345,9 +350,11 @@ shape maps three four-head workgroups to each KV head. With a
 A chunk reaching 2052 visible tokens runs sparse QSA throughout.
 With four-token groups, 12 query heads per KV head, width 256, and at least
 64 rows, the aligned F16, F32, and Q8_0 sparse paths share each 16-key LDS
-tile across the 12 query heads for both WMMA products. A chunk whose last
-row is the first to evict uses scalar sparse QSA. Other small or misaligned
-shapes use the scalar route as well.
+tile across the 12 query heads for both WMMA products. gfx1151 uses native
+FP16 WMMA with FP32 accumulators, XOR-swizzled Q/K layout, and paired-key
+V staging in the same KV tile. Other supported targets use rocWMMA.
+A chunk whose last row is the first to evict uses scalar sparse QSA.
+Other small or misaligned shapes use the scalar route as well.
 
 The PLE gate and QSA indexer scores preserve ordered FP32 dot products.
 Cancellation can change the sign of the PLE clamp or move a block across the

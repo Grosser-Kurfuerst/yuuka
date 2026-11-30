@@ -371,14 +371,156 @@ fixture-backed Qwen3.5 and Qwen3.6 checks passed two CPU and 23 GPU tests
 and subtests with zero skips. The HIP CLI smoke with `--chat --graph`
 returned `4` and ended with a stop token.
 
+## HC, MoE and sparse QSA follow-up
+
+The December 1, 2026 measurements use the runtime in the commit that adds
+this section. They use the same model shard hashes, strix revision,
+gfx1151 AI container, ROCm 10.1.0, and Go 1.24.4 as the release comparison.
+The CPU governor was `performance` and GPU DPM was `auto`. Each timed
+comparison runs one request with F16 KV, one warmup, three measured
+repetitions, and 64 greedy decode steps. Prefill and TTFT include return
+to the host. The principal comparison sets both engines' chunk or batch
+cap to 512.
+
+The fixed raw-ID stream hashes to
+`e613216db780a72fdbe796b31c63b4afabf273199dbc67f799b5c082d18e3e30`.
+The diverse stream uses `docs/architecture.md`, `docs/kernels.md`,
+`docs/gguf.md`, `docs/serving.md`, `docs/testing.md`, and `AGENTS.md`
+from commit `c95d916` in that order. Join the file bytes with one LF
+separator. The text SHA-256 is
+`362d81a9a8e79f5bca875434a6faac0f45500e5bff23be7c02fc92465f74dd0f`.
+Use the GGUF tokenizer's raw `Encode` and serialize its first 8192 IDs
+as little-endian int32. The resulting `diverse.i32` SHA-256 is
+`2670a440755edcf5b0a2c2cb187ac2995ff177428d416646f1d2e9397f8bb417`.
+
+The HC inject trial with BF16 activations diverged from the preceding
+runtime on diverse text. The retained FP32 path restored the same
+greedy output at 347, 512, and 1337 tokens. The flattened MoE schedule
+kept the dual buckets. The uniform J=16 schedule measured 575.19 tok/s
+on the fixed 512-token input versus 647.37 tok/s for the retained
+schedule. On diverse 1337-token input it measured 547.73 versus
+586.62 tok/s. IQ2_S gate/up remains split because the skewed sweep
+measured 5.77 ms split versus 6.75 ms fused including quantization.
+
+A trial using a 16-byte LDS IQ4 lookup lowered the J=16 down kernel
+from 159 to 87 VGPRs and the fused gate/up kernel from 118 to 112.
+Both used zero VGPR spills and zero global byte loads. The skewed
+512-row IQ4_XS/IQ4_NL sweep fell from 10.96 to 10.00 ms and the
+native IQ MoE CTest passed. The 512-token end-to-end trial diverged
+from the register path at the first generated token on both corpora,
+with 0/64 fixed and 1/64 diverse matching positions and a different
+final argmax in both cases. The measured 770.86 and 712.63 tok/s
+are diagnostic for that rejected trial. The shipped kernel uses the
+verified register lookup.
+
+The native sparse kernel uses 20,144 bytes of static LDS in the gfx1151
+code-object metadata. A second 8,192-byte KV tile would raise that to
+28,336 bytes and lower the LDS residency limit from three workgroups to
+two, so sparse QSA keeps one KV tile. The prepared GDN kernel remains selected.
+The 20-run device median at 512 rows was 41.15 ms over 36 prepared
+layers versus 154.44 ms for chunkwise WY on the same 48-head shape.
+The down-projection trial with 32-row tiles used 101.28 ms at 512 rows
+versus 64.96 ms for 64-row tiles in the same model profile. Four Split-K
+slices with 64-row tiles took 72.79 ms. The retained path keeps the
+64-row tiles and prior split policy.
+
+### Fixed corpus, matched chunk 512
+
+All ten lengths match strix and the P5a control at 64/64 greedy output
+tokens and the same final argmax.
+
+| Prompt tokens | Yuuka prefill, tok/s | Strix prefill, tok/s | Yuuka decode, tok/s | Strix decode, tok/s | Yuuka TTFT, ms | Strix TTFT, ms |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 73 | 268.25 | 278.85 | 23.83 | 25.83 | 272.34 | 261.85 |
+| 128 | 458.72 | 417.24 | 23.78 | 25.82 | 279.24 | 306.84 |
+| 347 | 605.32 | 711.58 | 23.59 | 25.86 | 573.46 | 487.71 |
+| 512 | 629.57 | 791.58 | 23.46 | 25.83 | 813.47 | 646.87 |
+| 513 | 636.66 | 741.32 | 23.49 | 25.99 | 805.98 | 692.07 |
+| 1337 | 638.81 | 740.02 | 22.86 | 25.92 | 2093.16 | 1806.75 |
+| 2048 | 641.95 | 778.05 | 21.86 | 24.33 | 3190.52 | 2632.29 |
+| 2113 | 602.03 | 729.66 | 21.86 | 24.40 | 3510.01 | 2895.92 |
+| 4127 | 602.08 | 711.43 | 21.89 | 24.27 | 6854.74 | 5801.07 |
+| 8192 | 637.11 | 728.63 | 21.80 | 24.02 | 12858.34 | 11243.01 |
+
+The four canonical prompts remain below the 460, 820, 780, and 720 tok/s
+targets. Yuuka leads strix at 128 tokens. The 8192-token result is
+1.2% higher than the 512-token result.
+
+A separate paired replay alternated P5a and P5b on the same inputs and
+preserved both 64-token continuations and final argmaxes. At 512 tokens it
+measured 653.05 versus 654.78 tok/s, and at 8192 it measured 623.94 versus
+634.24 tok/s. This replay compares runtime versions. The matched strix
+comparison uses the measurements in the table.
+
+### Diverse corpus, matched chunk 512
+
+All eight lengths match the P5a and P4b continuations at 64/64 positions
+and the same final argmax. Strix measurements use the same recorded IDs
+and the reference runs from the P5a verification. The last two columns
+compare generated token positions against strix. The final argmax differs
+from strix at each of these lengths.
+
+| Prompt tokens | P5a prefill, tok/s | P5b prefill, tok/s | Strix prefill, tok/s | Matching output positions | First differing output position |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 73 | 240.61 | 246.27 | 260.63 | 19/64 | 20 |
+| 347 | 553.37 | 551.91 | 607.90 | 62/64 | 63 |
+| 512 | 614.79 | 624.66 | 752.72 | 30/64 | 31 |
+| 1337 | 586.62 | 607.77 | 701.41 | 17/64 | 17 |
+| 2048 | 623.06 | 622.49 | 724.24 | 4/64 | 5 |
+| 2113 | 571.15 | 595.53 | 711.99 | 1/64 | 2 |
+| 4127 | 584.44 | 560.51 | 670.15 | 15/64 | 16 |
+| 8192 | 563.39 | 579.51 | 662.57 | 41/64 | 38 |
+
+The diverse throughput and reference parity gates remain open.
+
+### Graph replay, chunk 512
+
+Both graph runs activated replay and matched direct execution at all 64
+generated positions and the final argmax.
+
+| Prompt tokens | Graph prefill, tok/s | Graph decode, tok/s | Graph TTFT, ms |
+| ---: | ---: | ---: | ---: |
+| 512 | 651.85 | 23.14 | 785.67 |
+| 8192 | 605.72 | 21.60 | 13524.74 |
+
+### Service mode, fixed corpus
+
+This Yuuka-only comparison uses direct execution with F16 KV. All three
+1024-row chunk runs match the corresponding 512-row runs at 64/64 output
+tokens and the final argmax.
+
+| Prompt tokens | Chunk 512 prefill, tok/s | Chunk 1024 prefill, tok/s | Chunk 512 TTFT, ms | Chunk 1024 TTFT, ms |
+| ---: | ---: | ---: | ---: | ---: |
+| 2048 | 641.95 | 665.71 | 3190.52 | 3076.64 |
+| 4127 | 602.08 | 626.93 | 6854.74 | 6583.09 |
+| 8192 | 637.11 | 636.40 | 12858.34 | 12872.61 |
+
+The prefix-cache benchmark used 512 shared tokens, a 64-token suffix, and
+16 outputs. Median TTFT was 1148.05 ms cold and 326.03 ms on a prefix hit.
+Both modes peaked at 37 KV pages and retained 36 after the request. The
+CLI graph chat smoke generated eight tokens and reached its stop condition.
+
+### Device attribution
+
+| Operation group | Profile condition | P5a, ms | P5b, ms |
+| --- | --- | ---: | ---: |
+| HC down | 512 rows, position 0 | 63.36 | 63.98 |
+| SSM alpha and beta | 512 rows, position 0 | 11.27 | 4.73 |
+| Sparse QSA | 512 rows, position 7680 | 56.56 | 60.32 |
+| QSA selection | 512 rows, position 7680 | 7.25 | 7.68 |
+
+The SSM projection sum meets the 6.5 ms limit. HC down and sparse
+attention remain above 26 ms and 42 ms, respectively.
+
 ## Reproduction
 
 Build from the commit containing this report and its benchmark runners.
 The recorded runtime commit identifies the inference implementation under
 measurement. Use
 `MODEL_1` and `MODEL_2` for the absolute shard paths, `STRIX_ROOT` for
-the reference checkout at the recorded commit, and `RESULTS` for a writable
-output directory. The reference build must contain the HIP-enabled shared
+the reference checkout at the recorded commit, `DIVERSE_TOKENS` for the
+diverse token stream described above, and `RESULTS` for a writable output
+directory. The reference build must contain the HIP-enabled shared
 libraries in `build/bin`.
 
 ```bash
@@ -410,15 +552,31 @@ c++ -std=c++17 -O3 -Wall -Wextra -Werror -I"$STRIX_ROOT/include" \
   -prompt 8192 -write-tokens
 sha256sum "$RESULTS/prompt.i32"
 measure=bench/prefill-compare/measure.py
-for n in 128 512 2048 8192; do
+for n in 73 128 347 512 513 1337 2048 2113 4127 8192; do
   python3 "$measure" "$RESULTS" "strix-$n" "$RESULTS/strix-compare" \
     "$MODEL_1" "$RESULTS/prompt.i32" "$n" 512 1 3 "$RESULTS/strix-$n.f32" 64 greedy
   python3 "$measure" "$RESULTS" "yuuka-direct-$n" "$RESULTS/yuuka-compare" \
     -model "$MODEL_1" -tokens "$RESULTS/prompt.i32" -prompt "$n" -chunk 512 \
     -warmup 1 -reps 3 -decode 64 -decode-greedy
-  python3 "$measure" "$RESULTS" "yuuka-graph-$n" "$RESULTS/yuuka-compare" \
-    -model "$MODEL_1" -tokens "$RESULTS/prompt.i32" -prompt "$n" -chunk 512 \
-    -warmup 1 -reps 3 -decode 64 -decode-greedy -graph
+  if [ "$n" = 512 ] || [ "$n" = 8192 ]; then
+    python3 "$measure" "$RESULTS" "yuuka-graph-$n" "$RESULTS/yuuka-compare" \
+      -model "$MODEL_1" -tokens "$RESULTS/prompt.i32" -prompt "$n" -chunk 512 \
+      -warmup 1 -reps 3 -decode 64 -decode-greedy -graph
+  fi
+done
+
+for n in 73 347 512 1337 2048 2113 4127 8192; do
+  python3 "$measure" "$RESULTS" "strix-diverse-$n" "$RESULTS/strix-compare" \
+    "$MODEL_1" "$DIVERSE_TOKENS" "$n" 512 1 3 "$RESULTS/strix-diverse-$n.f32" 64 greedy
+  python3 "$measure" "$RESULTS" "yuuka-diverse-$n" "$RESULTS/yuuka-compare" \
+    -model "$MODEL_1" -tokens "$DIVERSE_TOKENS" -prompt "$n" -chunk 512 \
+    -warmup 1 -reps 3 -decode 64 -decode-greedy
+done
+
+for n in 2048 4127 8192; do
+  python3 "$measure" "$RESULTS" "yuuka-service-1024-$n" "$RESULTS/yuuka-compare" \
+    -model "$MODEL_1" -tokens "$RESULTS/prompt.i32" -prompt "$n" -chunk 1024 \
+    -warmup 1 -reps 3 -decode 64 -decode-greedy
 done
 
 go test -c -tags hip -o "$RESULTS/qwen4-gpu.test" ./engine/gpu
@@ -429,29 +587,42 @@ python3 "$measure" "$RESULTS" prefix-ttft "$RESULTS/qwen4-serving.test" \
   -test.v -test.run '^$' -test.bench '^BenchmarkRealQwen4GPUPrefixTTFT$' -test.benchtime 1x
 YUUKA_QWEN4_PROFILE_PREFIX=7680 "$RESULTS/qwen4-gpu.test" \
   -test.v -test.run '^$' -test.bench '^BenchmarkRealQwen4GPUAttribution$' -test.benchtime 1x
-for j in 16 32 64; do
-  for pair in iq3xxs:iq4nl iq4xs:q2_0; do
-    build/yuuka_moe_sweep --compact --route mmq \
-      --dtype "${pair%:*}" --down-dtype "${pair#*:}" \
-      --experts 512 --used 10 --hidden 2560 --ffn 640 \
-      --rows 16,64,128,256,512,1024,2048 --tile-j "$j"
-  done
-done
-
-# Compare the split and fused modes at the measured Qwen4 widths.
-for mode in split fused; do
-  flags=()
-  if [ "$mode" = fused ]; then flags+=(--fused); fi
-  for pair in iq3xxs:iq4nl iq4xs:q2_0 iq2s:iq4nl; do
-    for j in 16 32 64; do
-      build/yuuka_moe_sweep --compact --route mmq "${flags[@]}" \
+go build -tags hip -o "$RESULTS/yuuka" ./cmd/yuuka
+"$RESULTS/yuuka" run --model "$MODEL_1" --backend hip --graph --chat \
+  --prompt 'What is the capital of France?' --temperature 0 --max-tokens 16 --chunk-size 512
+# Screen the current flattened schedules. Policy 0 uses dual buckets.
+for policy in 0 16 32; do
+  variant="$RESULTS/flat-$policy"
+  cmake -S . -B "$variant" -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_HIP_ARCHITECTURES=gfx1151 \
+    -DCMAKE_HIP_FLAGS="-DYUUKA_MOE_FLAT_POLICY=$policy"
+  cmake --build "$variant" --target yuuka_moe_sweep -j"$(nproc)"
+  for mode in split fused; do
+    flags=()
+    if [ "$mode" = fused ]; then flags+=(--fused); fi
+    for pair in iq2s:iq4nl iq3s:q2_0; do
+      "$variant/yuuka_moe_sweep" --compact --route mmq --diverse-skew "${flags[@]}" \
         --dtype "${pair%:*}" --down-dtype "${pair#*:}" \
         --experts 512 --used 10 --hidden 2560 --ffn 640 \
-        --rows 512,1024,2048 --tile-j "$j"
+        --rows 347,512 --tile-j 16
     done
   done
+  for n in 347 512 1337; do
+    LD_LIBRARY_PATH="$variant:${LD_LIBRARY_PATH:-}" "$RESULTS/yuuka-compare" \
+      -model "$MODEL_1" -tokens "$DIVERSE_TOKENS" -prompt "$n" -chunk 512 \
+      -warmup 1 -reps 3 -decode 64 -decode-greedy
+  done
+  LD_LIBRARY_PATH="$variant:${LD_LIBRARY_PATH:-}" "$RESULTS/yuuka-compare" \
+    -model "$MODEL_1" -tokens "$RESULTS/prompt.i32" -prompt 512 -chunk 512 \
+    -warmup 1 -reps 3 -decode 64 -decode-greedy
 done
 ```
+
+The historical per-expert tile sweep belongs to its recorded runtime.
+To repeat its `--tile-j 16|32|64` comparison, use the earlier checkout
+from the relevant table. In the current compact route that flag
+supplies the planner tile width and the build policy selects the
+flattened schedule used in the commands above.
 
 Divide prompt length and 64 by the medians of `samples_ns` and
 `decode_samples_ns` in seconds, respectively. Use the median of

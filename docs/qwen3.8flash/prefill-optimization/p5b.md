@@ -168,3 +168,98 @@ Only if needed after 2.1–2.3 (or if clean and `< 80` lines):
        `> 735 tok/s` at `512`, `> 685 tok/s` at `1337`).
   4. Local hygiene: `gofmt`, `git diff --check`, zero `qwen3.8flash` references
      outside `docs/qwen3.8flash/`.
+
+## 4. AI implementation results
+
+The HC and narrow-projection sweep uses one native op at a time on gfx1151
+with a fixed buffer layout, five warmups and 21 timed device-event samples.
+It compares the median and verifies repeated-output determinism. The
+`hc_down` shape uses BF16 input and the native Split-K scratch contract.
+
+| Rows | M64 control, ms | M32, ms | M32/unroll 700, ms | M32/four slices, ms |
+| ---: | ---: | ---: | ---: | ---: |
+| 73 | 0.165 | 0.190 | 0.188 | 0.184 |
+| 128 | 0.057 | 0.048 | 0.049 | 0.048 |
+| 347 | 0.141 | 0.160 | 0.156 | 0.159 |
+| 512 | 0.193 | 0.208 | 0.209 | 0.200 |
+| 1024 | 0.410 | 0.490 | 0.493 | 0.485 |
+
+The four-slice candidates apply the override at 512 and 1024 rows. The
+`hc_up_read_mix` 512-row median was 0.195 ms in the control and 0.189 ms
+with the higher unroll threshold, while the 1024-row median increased
+from 0.498 to 0.509 ms. The real 512-row attribution measured 64.96 ms
+for all 95 down projections at M64, 101.28 ms at M32, 101.55 ms at M32
+with four slices, and 72.79 ms at M64 with four slices. M64 retains its
+prior split table, including one slice below 128 rows. The 26 ms down
+gate remains open.
+
+At 512 rows, the narrow 2560-to-48 op fell from 0.116 ms to 0.041 ms in
+the standalone sweep. The four-channel kernel reuses each FP32 activation
+across four BF16 weight rows and preserves the per-channel reduction
+order. Against the ordered FP32 reference, the largest CTest absolute
+error across the 73-, 128-, 347-, and 512-row cases was `8.11e-6`.
+The 512-row model attribution measured 4.61 ms for alpha and beta
+combined in the M64 candidate, below the 6.5 ms gate.
+
+The initial native sparse path passed the F16, F32, and Q8_0 KV fixtures,
+including the scalar alignment fallback, and the non-gfx1151 path
+compiled for gfx1100. The native F16 kernel uses 20,144 bytes of LDS
+and no spilled vector registers.
+
+A second native PV layout packed eight consecutive keys into a vector
+for each output column. It reduced the F16 register allocation from
+181 to 132 VGPRs and passed the same QSA tests. In the final-512-row
+model profile at position 7680 it took 60.90 ms, compared with 57.41 ms
+for paired-key staging. The paired-key layout was retained. The two
+read-only code reviews returned no blocking issues.
+
+| Device attribution | P5a, ms | P5b, ms | P5b gate, ms |
+| --- | ---: | ---: | ---: |
+| HC down, 512 rows | 63.36 | 63.98 | <= 26 |
+| SSM alpha plus beta, 512 rows | 11.27 | 4.73 | <= 6.5 |
+| Sparse QSA, 512 rows at position 7680 | 56.56 | 60.32 | <= 42 |
+
+The narrow projections met their attribution gate. The retained sparse
+kernel remained above its latency target in the full-plan profile.
+GDN uses the measured prepared recurrence on the 48-head model.
+
+The final matched fixed-corpus run retained 64/64 greedy tokens and the
+same final argmax versus P5a and strix at all ten lengths. It measured
+458.72, 629.57, 641.95, and 637.11 tok/s at 128, 512, 2048, and 8192
+tokens, respectively. All four remain below their throughput gates.
+The 8192-token throughput was 1.2% higher than at 512 tokens.
+The [model benchmark report](../../benchmarks/qwen3.8_flash_next_iq3_s.md#hc-moe-and-sparse-qsa-follow-up)
+lists the full comparison, decode rates, and TTFT.
+
+The eight diverse-corpus runs match P5a at 64/64 greedy output positions
+and the same final argmax. The strix mismatches also occur on the P4b
+control. P5b measured 551.91, 624.66, and 607.77 tok/s at 347, 512, and
+1337 tokens. The diverse speed and strix parity criteria remain open.
+
+Graph replay activated at 512 and 8192 tokens and produced the same
+64-token continuations and final argmaxes as direct execution. The
+1024-row service trials matched the 512-row outputs at 2048, 4127, and
+8192 tokens. The serving benchmark measured median TTFT of 1148.05 ms
+cold and 326.03 ms with a 512-token prefix hit. The CLI graph chat smoke
+reached its stop condition after eight output tokens.
+
+The third read-only review found that the legacy `--tile-j` reproduction
+loops selected the same flattened policy in the current runtime. The
+report now configures separate builds with `YUUKA_MOE_FLAT_POLICY` and
+uses the skewed synthetic and matched-corpus cases. The AI CMake
+configuration confirmed that the HIP compilation flags carry the
+requested policy. This documentation-only fix followed the last review.
+
+The final Release build had no warnings and passed 16/16 native CTests.
+Go build and vet passed with and without HIP, and the CPU Go race suite
+passed. The real Qwen4 GPU decode matched 16/16 tokens and graph logits
+bit for bit. The prefill run covered the 2060-token eviction boundary
+and its final-layer crop logit delta was zero.
+
+The fixture-enabled HIP race command hit its 30-minute package timeout
+during a later short-prefill case. Its Qwen3.6 256-token CPU-oracle
+comparison had already passed in 1,467.70 seconds, and both old-model
+CPU goldens passed in the same command. A standard HIP race run then
+passed, and all 111 remaining GPU test cases and subcases passed with
+the old-model fixtures in a separate run. Optional Qwen4 CPU and
+SentencePiece fixtures are outside these acceptance checks.

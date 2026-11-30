@@ -169,6 +169,50 @@ __global__ void gemm_bf16_narrow_kernel(float * out, const float4 * x,
     }
 }
 
+constexpr int kNarrow4Rows = 4;
+constexpr int kNarrow4Waves = 4;
+
+// Reuse each activation across a four-channel group. Each output keeps the
+// same consecutive FMA updates and wave reduction as the one-channel path.
+__global__ void gemm_bf16_narrow_4ch_kernel(float * out, const float4 * x,
+                                            const uint2 * weights, int64_t vectors,
+                                            int64_t channels, int64_t rows) {
+    const int64_t first = int64_t(blockIdx.x) * kNarrow4Rows;
+    const int64_t col = (int64_t(blockIdx.y) * kNarrow4Waves + threadIdx.y) * 4;
+    if (col >= channels) return;
+    float sum[kNarrow4Rows][4]{};
+    for (int64_t k = threadIdx.x; k < vectors; k += 32) {
+        float4 act[kNarrow4Rows]{};
+        #pragma unroll
+        for (int r = 0; r < kNarrow4Rows; ++r) {
+            if (first + r < rows) act[r] = x[(first + r) * vectors + k];
+        }
+        #pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            const uint2 bits = weights[(col + c) * vectors + k];
+            const float w0 = expand_bf16(uint16_t(bits.x));
+            const float w1 = expand_bf16(uint16_t(bits.x >> 16));
+            const float w2 = expand_bf16(uint16_t(bits.y));
+            const float w3 = expand_bf16(uint16_t(bits.y >> 16));
+            #pragma unroll
+            for (int r = 0; r < kNarrow4Rows; ++r) {
+                sum[r][c] = fmaf(act[r].x, w0, sum[r][c]);
+                sum[r][c] = fmaf(act[r].y, w1, sum[r][c]);
+                sum[r][c] = fmaf(act[r].z, w2, sum[r][c]);
+                sum[r][c] = fmaf(act[r].w, w3, sum[r][c]);
+            }
+        }
+    }
+    #pragma unroll
+    for (int r = 0; r < kNarrow4Rows; ++r) {
+        #pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            const float value = warp_reduce_sum(sum[r][c]);
+            if (threadIdx.x == 0 && first + r < rows) out[(first + r) * channels + col + c] = value;
+        }
+    }
+}
+
 // Each channel accumulates FP32 activations and BF16 weights in ascending K
 // order. Only the aligned path uses vector loads from global memory.
 template <bool Aligned>
@@ -311,6 +355,15 @@ void launch_gemm_bf16(float * out, const float * x, const void * w,
         if (n_out == 4 && batch >= 128 && batch % 8 == 0) {
             gemm_bf16_four_channels_kernel<<<batch / 8, 128, 0, stream>>>(
                 out, reinterpret_cast<const float4 *>(x), reinterpret_cast<const uint2 *>(w), n_in / 4);
+            return;
+        }
+        if (n_out > 4 && n_out % 4 == 0) {
+            constexpr int channels_per_block = kNarrow4Waves * 4;
+            const dim3 grid((batch + kNarrow4Rows - 1) / kNarrow4Rows,
+                            (n_out + channels_per_block - 1) / channels_per_block);
+            gemm_bf16_narrow_4ch_kernel<<<grid, dim3(32, kNarrow4Waves), 0, stream>>>(
+                out, reinterpret_cast<const float4 *>(x), static_cast<const uint2 *>(w),
+                n_in / 4, n_out, batch);
             return;
         }
         const unsigned waves = n_out <= 4 ? 4 : 8;

@@ -336,11 +336,25 @@ __device__ __forceinline__ int64_t selected_row(const int32_t * selected,
 
 constexpr int kSparseKeys = 16;
 constexpr int kSparseThreads = 128;
+#if defined(__gfx1151__)
+constexpr int kHalfStride = kHeadTile;
+using SparseOperand = _Float16 __attribute__((ext_vector_type(16)));
+using SparseAccum = float __attribute__((ext_vector_type(8)));
+using SparseWords = uint32_t __attribute__((ext_vector_type(8)));
+
+__device__ __forceinline__ SparseOperand sparse_operand(uint4 a, uint4 b) {
+    const SparseWords words{a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
+    return __builtin_bit_cast(SparseOperand, words);
+}
+#else
 constexpr int kHalfStride = kHeadTile + 16;
 using FragA = rocwmma::fragment<rocwmma::matrix_a, 16, 16, 16, __half, rocwmma::row_major>;
 using FragBCol = rocwmma::fragment<rocwmma::matrix_b, 16, 16, 16, __half, rocwmma::col_major>;
 using FragBRow = rocwmma::fragment<rocwmma::matrix_b, 16, 16, 16, __half, rocwmma::row_major>;
 using FragAcc = rocwmma::fragment<rocwmma::accumulator, 16, 16, 16, float>;
+#endif
+
+using SparseTile = __half[kSparseKeys][kHalfStride];
 
 __device__ __forceinline__ void pack_half4(__half * dst, float4 v) {
     auto * pairs = reinterpret_cast<__half2 *>(dst);
@@ -348,8 +362,41 @@ __device__ __forceinline__ void pack_half4(__half * dst, float4 v) {
     pairs[1] = __floats2half2_rn(v.z, v.w);
 }
 
+__device__ __forceinline__ int sparse_key_col(int row, int col) {
+#if defined(__gfx1151__)
+    return col ^ ((row & 7) * 8);
+#else
+    (void)row;
+    return col;
+#endif
+}
+
 template <uint32_t DType>
-__device__ __forceinline__ void stage_sparse_kv(__half (&tile)[kSparseKeys][kHalfStride],
+__device__ __forceinline__ uint2 sparse_packed4(const void * pool, int64_t row,
+                                               int64_t col, int64_t kv_dim) {
+    if constexpr (DType == YUUKA_DTYPE_F16) {
+        return static_cast<const uint2 *>(pool)[(row * kv_dim + col) / 4];
+    } else {
+        float4 value;
+        if constexpr (DType == YUUKA_DTYPE_F32) {
+            value = static_cast<const float4 *>(pool)[(row * kv_dim + col) / 4];
+        } else {
+            const auto * block = static_cast<const uint8_t *>(pool) +
+                (row * (kv_dim / 32) + col / 32) * 34;
+            const float scale = load_f16_device(block);
+            const auto * qs = reinterpret_cast<const uint16_t *>(block + 2 + col % 32);
+            const uint16_t lo = qs[0], hi = qs[1];
+            value = make_float4(scale * int8_t(lo), scale * int8_t(lo >> 8),
+                                scale * int8_t(hi), scale * int8_t(hi >> 8));
+        }
+        const __half2 a = __floats2half2_rn(value.x, value.y);
+        const __half2 b = __floats2half2_rn(value.z, value.w);
+        return make_uint2(__builtin_bit_cast(uint32_t, a), __builtin_bit_cast(uint32_t, b));
+    }
+}
+
+template <uint32_t DType>
+__device__ __forceinline__ void stage_sparse_kv(SparseTile & tile,
                                                 const void * pool, const int64_t * physical,
                                                 int count, int64_t column, int64_t kv_dim) {
     constexpr int kVec = DType == YUUKA_DTYPE_F16 ? 8 : 4;
@@ -357,7 +404,7 @@ __device__ __forceinline__ void stage_sparse_kv(__half (&tile)[kSparseKeys][kHal
     for (int i = threadIdx.x; i < kSparseKeys * kVectors; i += kSparseThreads) {
         const int key = i / kVectors;
         const int d = (i % kVectors) * kVec;
-        __half * dst = tile[key] + d;
+        __half * dst = tile[key] + sparse_key_col(key, d);
         if constexpr (DType == YUUKA_DTYPE_F16) {
             uint4 packed{};
             if (key < count) {
@@ -365,25 +412,56 @@ __device__ __forceinline__ void stage_sparse_kv(__half (&tile)[kSparseKeys][kHal
             }
             *reinterpret_cast<uint4 *>(dst) = packed;
         } else {
-            float4 value{};
-            if (key < count) {
-                if constexpr (DType == YUUKA_DTYPE_F32) {
-                    value = static_cast<const float4 *>(pool)[(physical[key] * kv_dim + column + d) / 4];
-                } else {
-                    const int64_t col = column + d;
-                    const auto * block = static_cast<const uint8_t *>(pool) +
-                        (physical[key] * (kv_dim / 32) + col / 32) * 34;
-                    const float scale = load_f16_device(block);
-                    const auto * qs = reinterpret_cast<const uint16_t *>(block + 2 + col % 32);
-                    const uint16_t lo = qs[0], hi = qs[1];
-                    value = make_float4(scale * int8_t(lo), scale * int8_t(lo >> 8),
-                                        scale * int8_t(hi), scale * int8_t(hi >> 8));
-                }
-            }
-            pack_half4(dst, value);
+            *reinterpret_cast<uint2 *>(dst) = key < count
+                ? sparse_packed4<DType>(pool, physical[key], column + d, kv_dim) : uint2{};
         }
     }
 }
+
+#if defined(__gfx1151__)
+__device__ __forceinline__ SparseOperand sparse_qk_operand(const SparseTile & tile,
+                                                          int row, int col, int half_wave) {
+    const auto * vectors = reinterpret_cast<const uint4 *>(tile[row]);
+    return sparse_operand(vectors[sparse_key_col(row, col + half_wave * 8) / 8],
+                          vectors[sparse_key_col(row, col + (half_wave ^ 1) * 8) / 8]);
+}
+
+__device__ __forceinline__ int sparse_value_offset(int pair, int col) {
+    return pair * kHeadTile + (col ^ (pair * 4));
+}
+
+// Transpose pairs of keys into words so PV reads eight LDS words per lane.
+// The same allocation holds the row-major key tile before softmax.
+template <uint32_t DType>
+__device__ __forceinline__ void stage_sparse_values(SparseTile & tile, const void * pool,
+    const int64_t * physical, int count, int64_t column, int64_t kv_dim) {
+    static_assert(sizeof(SparseTile) == (kSparseKeys / 2) * kHeadTile * sizeof(uint32_t));
+    auto * words = reinterpret_cast<uint32_t *>(tile);
+    for (int i = threadIdx.x; i < (kSparseKeys / 2) * (kHeadTile / 4); i += kSparseThreads) {
+        const int pair = i / (kHeadTile / 4);
+        const int d = i % (kHeadTile / 4) * 4;
+        const int key = 2 * pair;
+        const uint2 a = key < count
+            ? sparse_packed4<DType>(pool, physical[key], column + d, kv_dim) : uint2{};
+        const uint2 b = key + 1 < count
+            ? sparse_packed4<DType>(pool, physical[key + 1], column + d, kv_dim) : uint2{};
+        *reinterpret_cast<uint4 *>(words + sparse_value_offset(pair, d)) = make_uint4(
+            (a.x & 0xffffu) | (b.x << 16), (a.x >> 16) | (b.x & 0xffff0000u),
+            (a.y & 0xffffu) | (b.y << 16), (a.y >> 16) | (b.y & 0xffff0000u));
+    }
+}
+
+__device__ __forceinline__ SparseOperand sparse_pv_operand(const SparseTile & tile,
+                                                           int col, int half_wave) {
+    const auto * words = reinterpret_cast<const uint32_t *>(tile);
+    const int a = 4 * half_wave, b = a ^ 4;
+    return sparse_operand(
+        make_uint4(words[sparse_value_offset(a, col)], words[sparse_value_offset(a + 1, col)],
+                   words[sparse_value_offset(a + 2, col)], words[sparse_value_offset(a + 3, col)]),
+        make_uint4(words[sparse_value_offset(b, col)], words[sparse_value_offset(b + 1, col)],
+                   words[sparse_value_offset(b + 2, col)], words[sparse_value_offset(b + 3, col)]));
+}
+#endif
 
 // A block covers all 12 query heads for a single row and KV head. Its waves
 // split QK over K columns, then split PV over output columns. The key and
@@ -407,8 +485,7 @@ __global__ void attention_sparse_wmma(const float * q, const void * keys, const 
     const int64_t kv_dim = int64_t(kv_heads) * kHeadTile;
     const int64_t kv_column = int64_t(kv_head) * kHeadTile;
 
-    __shared__ __align__(16) __half qh[16][kHalfStride];
-    __shared__ __align__(16) __half tile[kSparseKeys][kHalfStride];
+    __shared__ __align__(16) SparseTile qh, tile;
     __shared__ int64_t physical[kSparseKeys];
     __shared__ float partial[4][kHeadsPerBlock][kSparseKeys];
     __shared__ __align__(16) __half prob[16][kSparseKeys];
@@ -421,7 +498,7 @@ __global__ void attention_sparse_wmma(const float * q, const void * keys, const 
         if (h < kHeadsPerBlock) {
             value = reinterpret_cast<const float4 *>(q)[(2 * h * kHeadTile + d) / 4];
         }
-        pack_half4(qh[h] + d, value);
+        pack_half4(qh[h] + sparse_key_col(h, d), value);
     }
     if (threadIdx.x < (16 - kHeadsPerBlock) * kSparseKeys) {
         prob[kHeadsPerBlock + threadIdx.x / kSparseKeys][threadIdx.x % kSparseKeys] = __float2half(0.0f);
@@ -440,21 +517,35 @@ __global__ void attention_sparse_wmma(const float * q, const void * keys, const 
         stage_sparse_kv<DType>(tile, keys, physical, count, kv_column, kv_dim);
         __syncthreads();
 
+#if defined(__gfx1151__)
+        SparseAccum score{};
+#else
         FragAcc score;
         rocwmma::fill_fragment(score, 0.0f);
+#endif
         #pragma unroll
         for (int k = 0; k < 4; ++k) {
             const int d = warp * 64 + k * 16;
+#if defined(__gfx1151__)
+            const auto a = sparse_qk_operand(tile, low_lane, d, half_wave);
+            const auto b = sparse_qk_operand(qh, low_lane, d, half_wave);
+            score = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, score);
+#else
             FragA a;
             FragBCol b;
             rocwmma::load_matrix_sync(a, &tile[0][d], kHalfStride);
             rocwmma::load_matrix_sync(b, &qh[0][d], kHalfStride);
             rocwmma::mma_sync(score, a, b, score);
+#endif
         }
         if (low_lane < kHeadsPerBlock) {
             #pragma unroll
             for (int e = 0; e < 8; ++e) {
+#if defined(__gfx1151__)
+                partial[warp][low_lane][2 * e + half_wave] = score[e];
+#else
                 partial[warp][low_lane][2 * e + half_wave] = score.x[e];
+#endif
             }
         }
         __syncthreads();
@@ -481,21 +572,40 @@ __global__ void attention_sparse_wmma(const float * q, const void * keys, const 
             if (half_wave == 0) prob[h][low_lane] = __float2half(weight);
             if (lane == 0) rescale[h] = keep;
         }
+#if defined(__gfx1151__)
+        stage_sparse_values<DType>(tile, values, physical, count, kv_column, kv_dim);
+#else
         stage_sparse_kv<DType>(tile, values, physical, count, kv_column, kv_dim);
+#endif
         __syncthreads();
 
+#if defined(__gfx1151__)
+        const auto * packed_prob = reinterpret_cast<const uint4 *>(prob[low_lane]);
+        const auto p = sparse_operand(packed_prob[half_wave], packed_prob[half_wave ^ 1]);
+#else
         FragA p;
         rocwmma::load_matrix_sync(p, &prob[0][0], kSparseKeys);
+#endif
         #pragma unroll
         for (int i = 0; i < 4; ++i) {
+#if defined(__gfx1151__)
+            const auto v = sparse_pv_operand(tile, warp * 64 + i * 16 + low_lane, half_wave);
+            const auto product = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(p, v, SparseAccum{});
+#else
             FragBRow v;
             FragAcc product;
             rocwmma::load_matrix_sync(v, &tile[0][warp * 64 + i * 16], kHalfStride);
             rocwmma::fill_fragment(product, 0.0f);
             rocwmma::mma_sync(product, p, v, product);
+#endif
             #pragma unroll
             for (int e = 0; e < 6; ++e) {
-                acc[i][e] = acc[i][e] * rescale[2 * e + half_wave] + product.x[e];
+#if defined(__gfx1151__)
+                const float value = product[e];
+#else
+                const float value = product.x[e];
+#endif
+                acc[i][e] = acc[i][e] * rescale[2 * e + half_wave] + value;
             }
         }
         __syncthreads();
