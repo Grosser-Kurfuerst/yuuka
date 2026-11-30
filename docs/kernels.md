@@ -282,6 +282,13 @@ scores by lowest block ID. Attention consumes those selected blocks and the
 open tail, uses online softmax, and applies the sigmoid output gate. The indexer
 pool accepts FP32 or FP16 values, while the main KV pool also accepts Q8_0.
 
+Multi-row QSA can use the gated paged WMMA prefill kernel when the last
+query sees at most the selection budget of complete blocks. The dispatch
+uses the WMMA KV alignment and size requirements. The 256-wide 12:1 QSA
+shape maps three four-head workgroups to each KV head. With a
+4-token group and a 512-block budget, 2051 visible tokens are still dense.
+A chunk reaching 2052 visible tokens runs sparse QSA throughout.
+
 The PLE gate and QSA indexer scores preserve ordered FP32 dot products.
 Cancellation can change the sign of the PLE clamp or move a block across the
 QSA selection cutoff.

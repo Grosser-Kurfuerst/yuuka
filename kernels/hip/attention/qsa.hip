@@ -385,6 +385,25 @@ hipError_t launch_qsa_attention(const float * q, const void * keys, const void *
                                  float * out, const int32_t * table, const int32_t * selected,
                                  float * scratch, int heads, int kv_heads, int dim, int budget,
                                  float scale, QSAWindow window, hipStream_t stream) {
+    if (scratch == nullptr && window.dynamic == nullptr && window.rows > 1) {
+        const int64_t start = int64_t(window.position) + window.displacement;
+        const int64_t end_visible = start + window.rows;
+        // The selector returns every completed block when they fit in budget.
+        // WMMA's vector loads also require more alignment than scalar QSA.
+        const size_t pool_alignment = window.dtype == YUUKA_DTYPE_F32 ? alignof(float4) :
+            window.dtype == YUUKA_DTYPE_F16 ? alignof(uint2) : alignof(uint16_t);
+        const uintptr_t pools = reinterpret_cast<uintptr_t>(keys) | reinterpret_cast<uintptr_t>(values);
+        if (end_visible <= window.capacity && end_visible / window.ratio <= budget &&
+            int64_t(heads) * dim * 2 <= INT32_MAX && pools % pool_alignment == 0 &&
+            attention_wmma_supported(heads, kv_heads, dim, window.block_size,
+                                     window.dtype, /*allow_ratio12=*/true) &&
+            attention_wmma_preferred(window.rows, int(start), window.dtype)) {
+            return launch_attention_prefill_paged_wmma_f32(
+                out, q, keys, values, table, window.block_size, kv_heads, heads,
+                dim, kv_heads * dim, window.rows, int(start), scale, window.dtype,
+                /*dense=*/0, stream, /*allow_ratio12=*/true);
+        }
+    }
     const int group = heads / kv_heads;
     const int head_tiles = (group - 1) / kHeadsPerBlock + 1;
     const int dim_tiles = (dim - 1) / kHeadTile + 1;

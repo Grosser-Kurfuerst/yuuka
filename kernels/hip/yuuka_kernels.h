@@ -353,15 +353,15 @@ size_t attention_wmma_shared_bytes(int head_dim);
 bool attention_wmma_preferred(int rows, int position, uint32_t dtype);
 
 // attention_wmma_supported reports whether the FP16 MMA prefill attention kernel
-// covers a shape and KV format.
+// covers a shape and KV format. QSA opts into 256-wide 12:1 GQA.
 bool attention_wmma_supported(int heads, int kv_heads, int head_dim,
-                              int block_size, uint32_t dtype);
+                              int block_size, uint32_t dtype, bool allow_ratio12 = false);
 
 hipError_t launch_attention_prefill_paged_wmma_f32(
     float * out, const float * q, const void * k_pool, const void * v_pool,
     const int32_t * block_table, int block_size, int kv_heads, int heads,
     int head_dim, int kv_dim, int rows, int position, float scale,
-    uint32_t dtype, int dense, hipStream_t stream);
+    uint32_t dtype, int dense, hipStream_t stream, bool allow_ratio12 = false);
 
 hipError_t launch_attention_prefill_paged_f32(float * out, const float * q,
                                         const void * k_pool, const void * v_pool,

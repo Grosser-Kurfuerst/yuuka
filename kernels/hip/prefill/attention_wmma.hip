@@ -147,8 +147,8 @@ __global__ void attention_prefill_paged_wmma_kernel(
     const int lane = tid & 31;
     // One workgroup serves four logical query heads. At a 4:1 GQA ratio those
     // four share the workgroup's KV head; at 8:1 two consecutive workgroups
-    // share it, so the grouping template keeps the KV index separate from the
-    // logical head used for Q, output, gate, and partial offsets.
+    // share it. Dense 12:1 QSA uses three groups per KV head. Keep the KV index
+    // separate from the logical head used for Q, output, gate, and partials.
     const int q_head_base = kWmmaHeads * blockIdx.x;
     const int kvh = blockIdx.x / GroupsOfFour;
     const int head = q_head_base + wave;
@@ -444,7 +444,12 @@ hipError_t launch_attention_wmma_width(
     float * out, const float * q, const void * k_pool, const void * v_pool,
     const int32_t * block_table, int block_size, int heads, int head_dim,
     int kv_dim, int rows, int position, float scale, int dense, dim3 grid,
-    size_t shared, hipStream_t stream) {
+    size_t shared, hipStream_t stream, int groups) {
+    if (groups == 3) {
+        return launch_attention_wmma_dtype<DType, 256, 3>(
+            out, q, k_pool, v_pool, block_table, block_size, heads, kv_dim,
+            rows, position, scale, dense, grid, shared, stream);
+    }
     if (head_dim == 64) {
         return launch_attention_wmma_dtype<DType, 64>(
             out, q, k_pool, v_pool, block_table, block_size, heads, kv_dim, rows,
@@ -458,6 +463,16 @@ hipError_t launch_attention_wmma_width(
             out, q, k_pool, v_pool, block_table, block_size, heads, kv_dim, rows,
             position, scale, dense, grid, shared, stream);
     }
+}
+
+int attention_wmma_groups(int heads, int kv_heads, int head_dim, uint32_t dtype,
+                          bool allow_ratio12) {
+    if (kv_heads <= 0 || heads % kv_heads != 0) return 0;
+    const int ratio = heads / kv_heads;
+    if (ratio == kWmmaHeads) return 1;
+    if (head_dim == 256 && ratio == 2 * kWmmaHeads && dtype == YUUKA_DTYPE_F16) return 2;
+    if (head_dim == 256 && ratio == 3 * kWmmaHeads && allow_ratio12) return 3;
+    return 0;
 }
 
 }  // namespace
@@ -567,35 +582,27 @@ bool attention_wmma_preferred(int rows, int position, uint32_t dtype) {
 }
 
 bool attention_wmma_supported(int heads, int kv_heads, int head_dim,
-                              int block_size, uint32_t dtype) {
-    if (block_size <= 0 || kv_heads <= 0 || head_dim <= 0) {
+                              int block_size, uint32_t dtype, bool allow_ratio12) {
+    if (block_size <= 0) {
         return false;
     }
     if (dtype != YUUKA_DTYPE_F32 && dtype != YUUKA_DTYPE_F16 &&
         dtype != YUUKA_DTYPE_Q8_0) {
         return false;
     }
-    const bool ratio4 = heads == kv_heads * kWmmaHeads;
-    const bool ratio8 = dtype == YUUKA_DTYPE_F16 && head_dim == 256 &&
-                        heads == kv_heads * 2 * kWmmaHeads;
-    if (!ratio4 && !ratio8) {
-        return false;
-    }
     if (head_dim != 64 && head_dim != 128 && head_dim != 256) {
         return false;
     }
-    return attention_wmma_shared_bytes(head_dim) <= 64 * 1024;
+    return attention_wmma_groups(heads, kv_heads, head_dim, dtype, allow_ratio12) != 0 &&
+           attention_wmma_shared_bytes(head_dim) <= 64 * 1024;
 }
 
 hipError_t launch_attention_prefill_paged_wmma_f32(
     float * out, const float * q, const void * k_pool, const void * v_pool,
     const int32_t * block_table, int block_size, int kv_heads, int heads,
     int head_dim, int kv_dim, int rows, int position, float scale, uint32_t dtype,
-    int dense, hipStream_t stream) {
-    const int groups = heads == kv_heads * kWmmaHeads
-        ? 1
-        : (dtype == YUUKA_DTYPE_F16 && head_dim == 256 &&
-           heads == kv_heads * 2 * kWmmaHeads ? 2 : 0);
+    int dense, hipStream_t stream, bool allow_ratio12) {
+    const int groups = attention_wmma_groups(heads, kv_heads, head_dim, dtype, allow_ratio12);
     if (groups == 0) {
         return hipErrorInvalidValue;
     }
@@ -603,33 +610,23 @@ hipError_t launch_attention_prefill_paged_wmma_f32(
     const dim3 grid(static_cast<unsigned>((heads + kWmmaHeads - 1) / kWmmaHeads),
                     static_cast<unsigned>((rows + kWmmaQTile - 1) / kWmmaQTile));
     if (dtype == YUUKA_DTYPE_F16) {
-        if (head_dim == 64) {
-            return launch_attention_wmma_dtype<YUUKA_DTYPE_F16, 64>(
-                out, q, k_pool, v_pool, block_table, block_size, heads, kv_dim,
-                rows, position, scale, dense, grid, shared, stream);
-        }
-        if (head_dim == 128) {
-            return launch_attention_wmma_dtype<YUUKA_DTYPE_F16, 128>(
-                out, q, k_pool, v_pool, block_table, block_size, heads, kv_dim,
-                rows, position, scale, dense, grid, shared, stream);
-        }
         if (groups == 2) {
             return launch_attention_wmma_dtype<YUUKA_DTYPE_F16, 256, 2>(
                 out, q, k_pool, v_pool, block_table, block_size, heads, kv_dim,
                 rows, position, scale, dense, grid, shared, stream);
         }
-        return launch_attention_wmma_dtype<YUUKA_DTYPE_F16, 256>(
-            out, q, k_pool, v_pool, block_table, block_size, heads, kv_dim,
-            rows, position, scale, dense, grid, shared, stream);
+        return launch_attention_wmma_width<YUUKA_DTYPE_F16>(
+            out, q, k_pool, v_pool, block_table, block_size, heads, head_dim, kv_dim,
+            rows, position, scale, dense, grid, shared, stream, groups);
     }
     if (dtype == YUUKA_DTYPE_Q8_0) {
         return launch_attention_wmma_width<YUUKA_DTYPE_Q8_0>(
             out, q, k_pool, v_pool, block_table, block_size, heads, head_dim, kv_dim,
-            rows, position, scale, dense, grid, shared, stream);
+            rows, position, scale, dense, grid, shared, stream, groups);
     }
     return launch_attention_wmma_width<YUUKA_DTYPE_F32>(
         out, q, k_pool, v_pool, block_table, block_size, heads, head_dim, kv_dim,
-        rows, position, scale, dense, grid, shared, stream);
+        rows, position, scale, dense, grid, shared, stream, groups);
 }
 
 }  // namespace yuuka

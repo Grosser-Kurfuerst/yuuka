@@ -608,7 +608,10 @@ YUUKA_API yuuka_status yuuka_gemv_batch(yuuka_stream * stream, yuuka_buffer * ou
  *               Only the first min((position+1)/ratio,budget) IDs are written.
  *   QSA_ATTENTION: buf0 gated Q [rows,heads,2*head_dim], buf1 K pool, buf2 V pool,
  *                  buf3 output [rows,heads,head_dim], buf4 block table, buf5 selected
- *                  blocks. Optional buf6 F32 [8,heads,head_dim+2] for split decode.
+ *                  blocks in ascending order as produced by QSA_SELECT. When
+ *                  every visible block fits in budget, prefill may use causal
+ *                  attention over the entire prefix. Optional buf6 F32
+ *                  [8,heads,head_dim+2] for split decode.
  *                  n={kv_heads,heads,head_dim,ratio,budget,rows};
  *                  u={block_size,capacity,pool_dtype,displacement}; f[0]=scale.
  * Indexer pools support F32 and F16; main KV also supports Q8_0.

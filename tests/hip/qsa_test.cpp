@@ -208,7 +208,7 @@ struct AttentionFixture {
     }
 
     yuuka_buffer * upload_paged(Fixture & f, const std::vector<float> & data,
-                                int width, int page_width, uint32_t format, float scale) {
+                                int width, int page_width, uint32_t format, float scale) const {
         const int rows = int(data.size() / width);
         std::vector<float> paged(data.size());
         for (int r = 0; r < rows; ++r) {
@@ -498,6 +498,110 @@ void prefill(Fixture & f, const AttentionFixture & a) {
     std::printf("QSA dtype=%u: decode, split, graphs and %d-row strips pass\n", a.dtype, rows);
 }
 
+void prefill_dense_wmma(Fixture & f, const AttentionFixture & a, int position,
+                        int rows, bool use_wmma, bool shift_pool = false) {
+    constexpr int displacement = 3, strip = 8;
+    const size_t output_row = size_t(a.heads) * a.dim;
+    const int end_visible = position + displacement + rows;
+    const auto iq = a.index_query(0);
+    std::vector<float> queries, index_queries, expected;
+    std::vector<std::vector<int32_t>> ids;
+    for (int r = 0; r < rows; ++r) {
+        const int visible = position + displacement + r + 1;
+        const auto q = a.query(visible);
+        queries.insert(queries.end(), q.begin(), q.end());
+        index_queries.insert(index_queries.end(), iq.begin(), iq.end());
+        ids.push_back(a.select_ref(visible, iq));
+        const auto ref = a.attention_ref(visible, q, ids.back());
+        expected.insert(expected.end(), ref.begin(), ref.end());
+    }
+    if (end_visible == 2052 && (ids.back().front() != 1 || ids.back().back() != budget)) {
+        throw std::runtime_error("first eviction fixture must exclude block zero");
+    }
+    auto * query = f.upload(queries);
+    auto * selected = f.alloc(rows * budget * sizeof(int32_t));
+    auto * out = f.upload(std::vector<float>(expected.size(), std::numeric_limits<float>::quiet_NaN()));
+    auto * plan = f.plan();
+    const auto select = a.select_op(f.upload(index_queries), selected,
+                                    f.alloc(strip * capacity / ratio * sizeof(float)),
+                                    rows, strip, displacement);
+    auto attend = a.attention_op(query, out, selected, nullptr, rows, displacement);
+    if (shift_pool) {
+        // Shift F32 keys and F16 values independently. Both offsets still
+        // satisfy QSA's scalar alignment contract.
+        const int slot = a.dtype == YUUKA_DTYPE_F32 ? 1 : 2;
+        const size_t offset = a.dtype == YUUKA_DTYPE_F32 ? sizeof(float) : sizeof(uint16_t);
+        auto * pool = attend.buf[slot];
+        const size_t bytes = yuuka_buffer_size(pool);
+        std::vector<uint8_t> shifted(bytes + offset);
+        check(yuuka_memcpy_d2h(shifted.data() + offset, pool, bytes), "download QSA pool to shift");
+        attend.buf[slot] = f.upload(shifted);
+        attend.off[slot] = offset;
+    }
+    check(yuuka_plan_add(plan, &select), "add dense-window selection");
+    check(yuuka_plan_add(plan, &attend), "add dense-window QSA attention");
+    f.execute(plan, position);
+    const auto actual_ids = f.download<int32_t>(selected, rows * budget);
+    for (int r = 0; r < rows; ++r) {
+        const auto first = actual_ids.begin() + r * budget;
+        check_ids(std::vector<int32_t>(first, first + budget), ids[r],
+                  position + displacement + r + 1);
+    }
+    const auto actual = f.download<float>(out, expected.size());
+    compare("QSA attention vs CPU", actual, expected, a.dtype == YUUKA_DTYPE_Q8_0 ? 5e-3f : 2e-3f);
+
+    // Check which route ran as well as the numerical bound. In the dense
+    // window a 4:1 gated operation with repeated KV heads provides a control
+    // for the 12:1 WMMA grouping.
+    // The fallback's last row matches a separate single-row scalar call.
+    auto * control_plan = f.plan();
+    auto control = attend;
+    const size_t control_size = use_wmma ? expected.size() : output_row;
+    control.buf[3] = f.alloc(control_size * sizeof(float));
+    if (use_wmma) {
+        const int control_kv_heads = a.heads / 4;
+        const int groups = control_kv_heads / a.kv_heads;
+        const int width = control_kv_heads * a.dim;
+        const auto repeated_pool = [&](const std::vector<float> & source, float scale) {
+            std::vector<float> repeated(size_t(capacity) * width);
+            for (int row = 0; row < capacity; ++row) {
+                for (int h = 0; h < control_kv_heads; ++h) {
+                    std::copy_n(source.data() + (row * a.kv_heads + h / groups) * a.dim,
+                                a.dim, repeated.data() + (row * control_kv_heads + h) * a.dim);
+                }
+            }
+            return a.upload_paged(f, repeated, width, block_size, a.dtype, scale);
+        };
+        control.code = YUUKA_OP_ATTENTION_PREFILL_PAGED;
+        control.buf[1] = repeated_pool(a.keys, 1.0f / 64);
+        control.buf[2] = repeated_pool(a.values, 1.0f / 128);
+        control.buf[5] = nullptr;
+        control.n[0] = control_kv_heads;
+        control.n[3] = width;
+        control.n[4] = rows;
+        control.n[5] = displacement;
+        control.u[3] = 0;
+    } else {
+        control.off[0] = (rows - 1) * output_row * 2 * sizeof(float);
+        control.off[5] = (rows - 1) * budget * sizeof(int32_t);
+        control.n[5] = 1;
+        control.u[3] += rows - 1;
+    }
+    check(yuuka_plan_add(control_plan, &control), "add attention dispatch control");
+    f.execute(control_plan, position);
+    const auto control_out = f.download<float>(control.buf[3], control_size);
+    compare("QSA attention route", std::vector<float>(actual.end() - control_size, actual.end()),
+            control_out, 0.0f);
+
+    float max_abs = 0.0f;
+    for (size_t i = 0; i < actual.size(); ++i) {
+        max_abs = std::max(max_abs, std::fabs(actual[i] - expected[i]));
+    }
+    std::printf("QSA dtype=%u rows=%d visible=%d route=%s%s max abs %.9g\n", a.dtype, rows,
+                end_visible, use_wmma ? "WMMA" : "scalar", shift_pool ? " shifted pool" : "",
+                max_abs);
+}
+
 } // namespace
 
 int main() {
@@ -514,6 +618,10 @@ int main() {
             const AttentionFixture a(f, 24, 2, 256, dtype);
             decode(f, a, {2, 3, 4, 2047, 2048, 2049, 2051, 2052, 2053});
             prefill(f, a);
+            prefill_dense_wmma(f, a, 0, 79, dtype != YUUKA_DTYPE_Q8_0);
+            prefill_dense_wmma(f, a, 1920, 128, true);
+            prefill_dense_wmma(f, a, 1985, 64, false);
+            if (dtype != YUUKA_DTYPE_Q8_0) prefill_dense_wmma(f, a, 0, 79, false, true);
         }
         // A different head count and width exercise the residual head tile and
         // the second K/output tile without relying on the default model shape.

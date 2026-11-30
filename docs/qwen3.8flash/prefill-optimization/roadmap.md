@@ -39,19 +39,19 @@ Baseline 512-row prefill attribution (`1399.22 ms` profiled across `3,216` ops):
 
 **Goal & requirements:**
 - Eliminate the 32-way `AddGemvBatchAt` router split (`196.43 ms`, `1,504` ops) while preserving exact FP32 activation arithmetic and ascending-K accumulation order so top-10 expert routing never flips.
-- Route `YUUKA_OP_QSA_ATTENTION` to the existing WMMA Flash Attention kernel ([attention_wmma.hip](../../../kernels/hip/prefill/attention_wmma.hip)) whenever `position + rows <= budget * ratio` (`<= 2048`, where every historical block is visible and QSA is mathematically identical to standard causal 4:1 GQA with interleaved sigmoid output gate), with zero plan rebuilds.
+- Route eligible `YUUKA_OP_QSA_ATTENTION` chunks to the existing WMMA Flash Attention kernel ([attention_wmma.hip](../../../kernels/hip/prefill/attention_wmma.hip)) when the last query sees at most the selection budget of complete blocks (`<= 2051` visible tokens for the real model). Enable three four-head groups per KV head for the real `12:1` GQA geometry with the interleaved sigmoid output gate and no plan rebuilds.
 
 **Concrete change points & steps:**
 1. **`kernels/hip/gemm/gemm.hip`:**
    - Generalize the `gemm_f32_router_tile_kernel` pattern (`64x64` FP32 LDS tile, strict ascending-K FP32 accumulation, single pass over weights, clean boundary handling for non-64-multiple `batch`) into `launch_gemm_bf16_f32act` for `BF16` weights with `FP32` activations.
 2. **`backend/hip/bridge/bridge.cpp`:**
    - Dispatch `YUUKA_GEMM_PATH_AUTO` + `YUUKA_DTYPE_BF16` to `launch_gemm_bf16_f32act`.
-   - In `launch_qsa_op` (`YUUKA_OP_QSA_ATTENTION`), when `rows >= 64`, `partial == nullptr` (prefill), `position + rows <= budget * ratio`, and the GQA geometry (`4:1`, `HeadDim in {64, 128, 256}`, `F16`/`F32`/`Q8_0` KV) matches `attention_wmma.hip`, dispatch directly to `launch_attention_prefill_paged_wmma` (with `Dense = false` for interleaved `[Q, gate]` sigmoid gating).
+   - In the QSA launcher, check the dense window, KV alignment, preferred tile sizes, and supported GQA geometry before dispatching to `launch_attention_prefill_paged_wmma_f32` with gating enabled. See [P1](p1.md) for the exact guards and the 256-wide `12:1` specialization.
 3. **`engine/gpu/plan_qwen4exp_prefill.go`:**
    - Replace the `for i := 0; i < rows; i += hip.MaxLMHeadRows` `BF16` router loop with a single `AddGemmPathAt(..., hip.GemmAuto)` call.
 4. **`tests/hip/gemm_test.cpp` & `tests/hip/qsa_test.cpp`:**
    - Add `BF16` FP32-tile GEMM correctness tests (aligned `512` and unaligned `17/79/129` batch sizes, max abs `<= 1e-5` vs scalar FP32 reference).
-   - Add QSA dense-regime (`position + rows <= budget * ratio`) vs scalar QSA parity tests across `F16`, `F32`, and `Q8_0` KV.
+   - Add QSA dense-window, first-eviction, and scalar fallback parity tests across `F16`, `F32`, and `Q8_0` KV.
 
 **Acceptance criteria (`AI` container):**
 - Release CMake build (`0` warnings) + `ctest --test-dir build --output-on-failure` `16/16` pass.
