@@ -103,15 +103,15 @@ Baseline 512-row prefill attribution (`1399.22 ms` profiled across `3,216` ops):
 - Apply verified `gfx1151` microarchitecture principles to sparse `qsa_attention`:
   1. Vectorized `half2` / `uint4` K/V global loads instead of scalar per-element `kv_load`.
   2. Bank-conflict-free LDS layout (`stride = dim + 32` halves for `F16` staging, single LDS buffer to maximize occupancy).
-  3. 4-head GQA WMMA scoring & output accumulation over groups of 4 selected blocks (`4 blocks × 4 tokens/block = 16 K tokens` per `16×16×16` WMMA step), without wasting registers on CDNA-style VALU/WMMA overlap (`v_wmma_f32_16x16x16_f16` does not co-execute with VALU on `gfx1151`).
+  3. 12-head GQA WMMA scoring & output accumulation over groups of 4 selected blocks (`4 blocks × 4 tokens/block = 16 K tokens` per `16×16×16` WMMA step, filling `12/16 = 75%` of the tile while reading each K/V tile once across all 12 query heads), without wasting registers on CDNA-style VALU/WMMA overlap (`v_wmma_f32_16x16x16_f16` does not co-execute with VALU on `gfx1151`).
   4. Keep the vectorized `kv_load` and bank-conflict-free LDS shared with `rows == 1` split decode so long-context decode benefits automatically.
 
 **Concrete change points & steps:**
 1. **`kernels/hip/attention/qsa.hip`:**
-   - Add a vectorized + bank-free LDS WMMA path for sparse multi-row prefill (`rows > 1`, `F16`/`F32`/`Q8_0` KV, `4:1` GQA, `HeadDim = 256`, `ratio = 4`) and vectorize `kv_load` / LDS padding in the single-row split-decode path.
-   - Keep the generic scalar path for non-matching synthetic shapes (`HeadDim < 64`, arbitrary ratios).
+   - Add a vectorized + bank-free LDS WMMA path for sparse multi-row prefill (`rows >= 64`, `F16`/`F32`/`Q8_0` KV, `12:1` GQA `24/2`, `HeadDim = 256`, `ratio = 4`) and vectorize `kv_load` / LDS padding in the single-row split-decode path.
+   - Keep the generic scalar path for short chunks (`rows < 64`) and non-matching synthetic shapes (`HeadDim < 64`, arbitrary ratios).
 2. **`tests/hip/qsa_test.cpp`:**
-   - Extend `hip_qsa_correctness` to exercise `visible > 2048` sparse eviction with `rows = 1, 17, 128, 512` across `F16`, `F32`, and `Q8_0` KV against the CPU reference.
+   - Extend `hip_qsa_correctness` to exercise `visible > 2048` sparse eviction (`24/2/256`) with `rows = 1, 17, 64, 128, 512` across `F16`, `F32`, and `Q8_0` KV against the CPU reference.
 
 **Acceptance criteria (`AI` container):**
 - Release CMake build (`0` warnings) + `ctest` all pass (including `hip_qsa_correctness` at `> 2048` visible tokens).
@@ -166,7 +166,7 @@ Not scheduled in `P2`. Re-evaluate **only after P2 `AI` attribution is measured*
 | Baseline | `f4c0d04` | — | — | `377 tok/s` (`1359 ms`) | `285 tok/s` |
 | **P1** | Single-launch FP32-tile `BF16` router + dense-regime QSA → `attention_wmma` | `196 ms` / `1,504`-op router split + `61 ms` dense QSA | 220–300 | `~455 tok/s` (`~1130 ms`) | `~325 tok/s` |
 | **P2** | `rocBLAS BF16` dense GEMM + narrow-`N` `BF16` + `IQ4_NL` dense `MMQ` | `533 ms` scalar-unpacked `BF16`/`IQ4_NL` Dense GEMM | 350–450 | `~570–620 tok/s` (`~825–900 ms`) | `~415 tok/s` |
-| **P3** | Sparse `qsa_attention` vectorized `kv_load` + bank-free LDS + 4-head WMMA | `~400 ms/chunk` long-context sparse QSA cliff | 250–350 | `~580–630 tok/s` | **`~550–605 tok/s`** |
+| **P3** | Sparse `qsa_attention` vectorized `kv_load` + bank-free LDS + 12-head WMMA | `~400 ms/chunk` long-context sparse QSA cliff | 250–350 | `~580–630 tok/s` | **`~550–605 tok/s`** |
 | **P4** | `hc.hip` `float4` + `moe_mmq` fused SwiGLU/Q8_1 epilogue & ISA tuning + report | `66 ms` scalar HC + `457 ms` MoE MMQ bandwidth/traffic | 300–450 | **`~680–800 tok/s`** | **`~640–740 tok/s`** |
 | **Total** | End-to-end `qwen4exp` prefill optimization on `gfx1151` | — | **~1,120–1,550** | — | — |
 
