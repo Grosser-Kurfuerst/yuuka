@@ -83,7 +83,7 @@ type Qwen4Model struct {
 	prefillRows          int
 	prefillGen           uint64
 	specLogits           *hip.Buffer
-	prefillF16           bool
+	prefillBLAS          bool
 	disableLastLayerCrop bool
 }
 
@@ -148,8 +148,8 @@ func OpenQwen4(reader *gguf.Reader, model *qwen4exp.Model, opts Options) (_ *Qwe
 	var largestPacked int
 	for _, w := range weights {
 		largestPacked = max(largestPacked, len(w.packed))
-		if w.dtype == tensor.F16 && w.prefillMatrix {
-			m.prefillF16 = true
+		if (w.dtype == tensor.F16 || w.dtype == tensor.BF16) && w.prefillMatrix {
+			m.prefillBLAS = true
 		}
 		if err := add(&u.BackboneDeviceBytes, w.bytes()); err != nil {
 			return nil, err

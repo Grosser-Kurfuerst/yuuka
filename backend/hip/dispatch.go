@@ -14,13 +14,15 @@ const (
 	PrefillBatchedGemv PrefillPath = iota
 	// PrefillWMMA is the custom rocWMMA GEMM with FP32 activations.
 	PrefillWMMA
-	// PrefillBLAS is the rocBLAS route for F16 weights.
+	// PrefillBLAS uses rocBLAS with matching F16 or BF16 operands.
 	PrefillBLAS
 	// PrefillMMQ is the int8 MMQ route: Q8_1 activations, int8-decoded
 	// K-quant weights, exact int32 accumulation, and FP32 weight scales.
 	PrefillMMQ
 	// PrefillStreaming streams packed weights across a small FP32 row block.
 	PrefillStreaming
+	// PrefillTile selects the FP32-activation AUTO kernel for narrow BF16 weights.
+	PrefillTile
 )
 
 // String returns the diagnostic name of a prefill path.
@@ -36,6 +38,8 @@ func (p PrefillPath) String() string {
 		return "mmq"
 	case PrefillStreaming:
 		return "streaming"
+	case PrefillTile:
+		return "tile"
 	default:
 		return "unknown"
 	}

@@ -89,7 +89,7 @@ func (m *Qwen4Model) prefillSpecs(rows int) []qwen4BufferSpec {
 	maxIn := max(w.hc, c.HiddenSize, w.query, c.SSMInnerSize, c.SharedFFNSize, c.HCLowRank)
 	add(&p.xQ8, uint64(r*maxIn))
 	add(&p.xDS, uint64(r*((maxIn+31)/32))*8)
-	if m.prefillF16 {
+	if m.prefillBLAS {
 		maxOut := max(maxIn, w.conv, 2*w.query, w.indexer, c.ExpertCount)
 		add(&p.xF16, uint64(r*maxIn)*2)
 		add(&p.yF16, uint64(r*maxOut)*2)

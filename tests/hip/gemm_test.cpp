@@ -349,7 +349,7 @@ bool run_bf16_case(yuuka_device * device, yuuka_stream * stream, yuuka_event * e
             }
             expected[size_t(col)] = sum;
             const float error = std::fabs(actual[col] - sum);
-            const float tolerance = n_out <= 32 ? 1e-4f * (1.0f + std::fabs(sum)) : 1e-5f;
+            const float tolerance = n_out < 64 ? 1e-4f * (1.0f + std::fabs(sum)) : 1e-5f;
             if (!(error <= tolerance)) {
                 std::fprintf(stderr, "BF16 row %lld col %lld: got %.9g expected %.9g\n",
                              static_cast<long long>(row), static_cast<long long>(col),
@@ -410,6 +410,7 @@ int main() {
               run_bf16_case(device, stream, event, 2560, 512, 64, Bf16Route::AutoShifted) &&
               run_bf16_case(device, stream, event, 10240, 4, 512, Bf16Route::Auto) &&
               run_bf16_case(device, stream, event, 2560, 32, 512, Bf16Route::Auto) &&
+              run_bf16_case(device, stream, event, 2560, 48, 512, Bf16Route::Auto) &&
               run_bf16_case(device, stream, event, 2560, 4, 79, Bf16Route::Auto) &&
               run_bf16_case(device, stream, event, 128, 31, 65, Bf16Route::Auto);
 

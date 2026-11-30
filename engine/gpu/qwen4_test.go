@@ -539,3 +539,35 @@ func TestQwen4GPUChunkedPrefillEvictionBoundary(t *testing.T) {
 		t.Fatalf("profile returned %d operations and advanced to %d", len(ops), r.session.Position())
 	}
 }
+
+func TestSelectQwen4PrefillPath(t *testing.T) {
+	cases := []struct {
+		name          string
+		dtype         tensor.DType
+		rows, in, out int64
+		want          hip.PrefillPath
+	}{
+		{"bf16 inject", tensor.BF16, 512, 10240, 4, hip.PrefillTile},
+		{"bf16 narrow 32", tensor.BF16, 17, 2560, 32, hip.PrefillTile},
+		{"bf16 recurrent gate", tensor.BF16, 512, 2560, 48, hip.PrefillTile},
+		{"bf16 down below BLAS", tensor.BF16, 17, 10240, 320, hip.PrefillWMMA},
+		{"bf16 down BLAS", tensor.BF16, 32, 10240, 320, hip.PrefillBLAS},
+		{"bf16 up below WMMA range", tensor.BF16, 127, 320, 10240, hip.PrefillBLAS},
+		{"bf16 up WMMA starts", tensor.BF16, 128, 320, 10240, hip.PrefillWMMA},
+		{"bf16 up WMMA", tensor.BF16, 512, 320, 10240, hip.PrefillWMMA},
+		{"bf16 up above WMMA range", tensor.BF16, 513, 320, 10240, hip.PrefillBLAS},
+		{"bf16 indexer BLAS", tensor.BF16, 128, 2560, 512, hip.PrefillBLAS},
+		{"iq4nl short", tensor.IQ4NL, 16, 640, 2560, hip.PrefillStreaming},
+		{"iq4nl medium", tensor.IQ4NL, 64, 640, 2560, hip.PrefillWMMA},
+		{"iq4nl mmq 128", tensor.IQ4NL, 128, 640, 2560, hip.PrefillMMQ},
+		{"iq4nl mmq 512", tensor.IQ4NL, 512, 640, 2560, hip.PrefillMMQ},
+		{"iq4nl unaligned K", tensor.IQ4NL, 512, 672, 2560, hip.PrefillWMMA},
+	}
+	for _, test := range cases {
+		t.Run(test.name, func(t *testing.T) {
+			if got := selectQwen4PrefillPath(test.dtype, test.rows, test.in, test.out); got != test.want {
+				t.Fatalf("prefill path = %s, want %s", got, test.want)
+			}
+		})
+	}
+}

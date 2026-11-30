@@ -15,7 +15,7 @@ This roadmap plans the HIP chunked prefill optimization track for **`ISTA-DASLab
 
 Baseline 512-row prefill attribution (`1399.22 ms` profiled across `3,216` ops):
 
-- **Dense GEMM**: `533.29 ms` (`38.11%`) — dominated by 386 `BF16` dense matrices running scalar-unpacked `wmma_gemm.hip`, narrow-output `BF16` projections (`hc_inject` `N=4`, `ssm_alpha/beta` `N=32`), and 48 `IQ4_NL` `ffn_down_shexp` (`640 -> 2560`) matrices falling outside K-quant `MMQ`.
+- **Dense GEMM**: `533.29 ms` (`38.11%`) — dominated by 386 `BF16` dense matrices running scalar-unpacked `wmma_gemm.hip`, narrow-output `BF16` projections (`hc_inject` `N=4`, `ssm_alpha/beta` `N=48`), and 48 `IQ4_NL` `ffn_down_shexp` (`640 -> 2560`) matrices falling outside K-quant `MMQ`.
 - **MoE routed experts (`moe_gate_up_mmq` + `moe_down_mmq`)**: `457.26 ms` (`32.68%` = `297.38 + 159.87 ms`) — `512` experts at `top-10` average only `10` tokens/expert per 512-row chunk, plus `~1.15 GiB` of FP32 `moeGate`/`moeUp` round-trip traffic between `gate_up` and `SiluMulQuantQ8_1`.
 - **Batched GEMV**: `196.43 ms` (`14.04%`) — 47 `BF16` routers (`2560 -> 512`) split into `32` launches of `<= 16` rows (`1,504` ops total), re-reading `3.76 GiB` of router weights and running 16 serialized block tree reductions per launch.
 - **Hyper-connections (`hc.hip`)**: `65.84 ms` (`4.71%`) — scalar float loads/stores over `20 MiB` 4-stream residuals (`> 15 GiB` total traffic per 512-row chunk).
@@ -68,7 +68,7 @@ Baseline 512-row prefill attribution (`1399.22 ms` profiled across `3,216` ops):
 **Goal & requirements:**
 - Cut the `533.29 ms` Dense GEMM stage without introducing external third-party code yet:
   1. Route eligible `BF16` dense matrices (`hc_down`, `hc_up`, `indexer.{q,k}_proj`, `ple_{key,value}`) through the already-linked `rocBLAS 5.7` (`rocblas_gemm_ex` with `rocblas_datatype_bf16_r` inputs and `rocblas_datatype_f32_r` compute & direct output), sharing one `FP32 -> BF16` activation cast per projection group.
-  2. Keep ultra-narrow `BF16` projections (`hc_inject` `N=4`, `ssm_alpha/beta` `N=32`) off 64-wide WMMA tiles by routing them to a compact FP32/vectorized small-`N` kernel.
+  2. Keep ultra-narrow `BF16` projections (`hc_inject` `N=4`, `ssm_alpha/beta` `N=48`) off 64-wide WMMA tiles by routing them to a compact FP32/vectorized small-`N` kernel.
   3. Add `IQ4_NL` (`K % 128 == 0`) support to dense `mmq_gemm.hip` so all 48 `ffn_down_shexp` (`640 -> 2560`) matrices use int8 WMMA instead of scalar-unpacked `wmma_gemm.hip`.
 - Establish clean `AI` measurements for `rocBLAS BF16` on every `qwen4exp` `BF16` shape class so we have hard numbers to decide whether the deferred MIT `adelj88/rocm_wmma_gemm` follow-up is justified.
 
@@ -79,13 +79,13 @@ Baseline 512-row prefill attribution (`1399.22 ms` profiled across `3,216` ops):
    - Extend dense int8 MMQ to decode `YUUKA_DTYPE_IQ4_NL` (`K % 128 == 0`), reusing the verified `IQ4_NL` int8 span decode logic from `moe_mmq.hip`.
 3. **`backend/hip/bridge/yuuka_hip.h`, `bridge.cpp`, `backend/hip/hip.go`, `backend/hip/dispatch.go`:**
    - Bump `YUUKA_HIP_ABI_VERSION` (`15 -> 16`) if adding `YUUKA_OP_CAST_BF16` (or extend `YUUKA_OP_CAST_F16` / `YUUKA_GEMM_PATH_BLAS` cleanly).
-   - Update `SelectPrefillPath` for `BF16` (`rocBLAS` above measured row/output thresholds; narrow-`N` / small-`M` fast path below) and `IQ4_NL` (`PrefillMMQ` when `nIn % 128 == 0 && nOut >= 64 && rows >= 128`).
+   - Extend the `qwen4exp` prefill selector for `BF16` (`rocBLAS` above measured row/output thresholds; narrow-`N` / small-`M` fast path below) and `IQ4_NL` (`PrefillMMQ` when `nIn % 128 == 0 && nOut >= 64 && rows >= 128`).
 4. **`engine/gpu/qwen4_prefill.go` & `engine/gpu/plan_qwen4exp_prefill.go`:**
    - Allocate reusable `pf.xBF16` (`rows * maxBF16In * 2`, `~10 MiB` at 512 rows, included in UMA admission) only when the model has `BF16` projections.
    - Share a single `AddCastBF16At` across projection groups reading the same input buffer (`hc_down` + `hc_inject`, `ple_key` + `ple_value`, `indexer.q_proj` + `indexer.k_proj`).
    - Keep `ffn_gate_inp.weight` (router) strictly on the Phase P1 FP32-activation `GemmAuto` path!
 5. **`tests/hip/gemm_test.cpp` & `tests/hip/ops_test.cpp`:**
-   - Add `CastBF16`, `rocBLAS BF16` (square + `10240<->128` + `2560->2048` + unaligned rows), narrow-`N` `BF16`, and `IQ4_NL` dense `MMQ` (`640 -> 2560`) CTests.
+   - Add `CastBF16`, `rocBLAS BF16` (`10240<->320`, `2560->512`, and unaligned rows), narrow-`N` `BF16`, and `IQ4_NL` dense `MMQ` (`640 -> 2560`) CTests.
 
 **Acceptance criteria (`AI` container):**
 - Release CMake build (`0` warnings) + `ctest` all pass.
@@ -154,7 +154,7 @@ Baseline 512-row prefill attribution (`1399.22 ms` profiled across `3,216` ops):
 
 Not scheduled in `P2`. Re-evaluate **only after P2 `AI` attribution is measured**:
 
-- **Trigger condition:** If `rocBLAS BF16` still leaves `> 40 ms` on narrow-`K` / rectangular `BF16` projections (notably `hc_up` `128 -> 10240`, `96` layers × `2`, where `rocm_wmma_gemm` measured `1.63–1.83×` over `rocBLAS` on `gfx1151`).
+- **Trigger condition:** If `rocBLAS BF16` still leaves `> 40 ms` on narrow-`K` / rectangular `BF16` projections (notably `hc_up` `320 -> 10240`, run in both HC branches of 48 layers). The initial `128 -> 10240` estimate used `rocm_wmma_gemm` measurements of `1.63–1.83×` over `rocBLAS` on `gfx1151`.
 - **Scope if triggered:** Vendor only the 4 MIT-licensed core headers (`kernel/{common,fragment,load,kernel}.hpp` + MIT `LICENSE` attribution), instantiate only `(row, col, row)` `f32_bf16` for 2–3 tuned `qwen4exp` tile configs, and gate dispatch strictly to the shapes proven faster than `rocBLAS BF16` on `AI`.
 
 ---

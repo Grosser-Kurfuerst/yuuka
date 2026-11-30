@@ -100,6 +100,8 @@ func TestSelectPrefillPath(t *testing.T) {
 		{"f16 tall large wmma", tensor.F16, 128, 9216, 2560, PrefillWMMA},
 		{"f16 wide large rocblas", tensor.F16, 128, 2560, 9216, PrefillBLAS},
 		{"f32 wide", tensor.F32, 8, 2560, 9216, PrefillWMMA},
+		{"legacy bf16 router", tensor.BF16, 512, 2560, 512, PrefillWMMA},
+		{"legacy iq4nl aligned", tensor.IQ4NL, 512, 640, 2560, PrefillWMMA},
 	}
 	for _, c := range cases {
 		got := SelectPrefillPath(c.dtype, c.rows, c.nIn, c.nOut)

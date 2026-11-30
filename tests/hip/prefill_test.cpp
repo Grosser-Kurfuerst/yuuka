@@ -2879,8 +2879,8 @@ int main() {
                        640, 2560, 512, iq4_rng) && ok;
     ok = test_gemm_mmq(device, stream, event, YUUKA_DTYPE_IQ4_NL, "MMQ IQ4_NL tail",
                        640, 192, 129, iq4_rng) && ok;
-    ok = test_gemm_blas_bf16(device, stream, event, 10240, 128, 512, true) && ok;
-    ok = test_gemm_blas_bf16(device, stream, event, 128, 10240, 512) && ok;
+    ok = test_gemm_blas_bf16(device, stream, event, 10240, 320, 512, true) && ok;
+    ok = test_gemm_blas_bf16(device, stream, event, 320, 10240, 512) && ok;
     ok = test_gemm_blas_bf16(device, stream, event, 2560, 512, 128) && ok;
     ok = test_gemm_blas_bf16(device, stream, event, 320, 192, 79) && ok;
     const struct {

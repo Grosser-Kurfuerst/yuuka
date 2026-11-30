@@ -17,21 +17,39 @@ type qwen4Projection struct {
 	width int64
 }
 
-// Small batches keep the decode activation precision for all-row verification.
 func selectQwen4PrefillPath(dtype tensor.DType, rows, nIn, nOut int64) hip.PrefillPath {
+	// Small batches keep the decode activation precision for all-row verification.
 	if rows <= hip.MaxLMHeadRows {
 		if hip.SelectLMHeadPath(dtype, rows, nIn, nOut) {
 			return hip.PrefillStreaming
 		}
 		return hip.PrefillBatchedGemv
 	}
+	switch dtype {
+	case tensor.BF16:
+		if nOut < 64 {
+			return hip.PrefillTile
+		}
+		// The HC up projection is faster on WMMA in the measured row range.
+		if nIn == 320 && nOut == 10240 && rows >= 128 && rows <= 512 {
+			return hip.PrefillWMMA
+		}
+		if rows >= 32 {
+			return hip.PrefillBLAS
+		}
+	case tensor.IQ4NL:
+		if nIn%128 == 0 && nOut >= 64 && rows >= 128 {
+			return hip.PrefillMMQ
+		}
+	}
 	return hip.SelectPrefillPath(dtype, rows, nIn, nOut)
 }
 
-// addQwen4Projections shares Q8_1 staging among projections of the same input.
+// addQwen4Projections shares Q8_1 staging and BLAS casts for the same input.
 // ready means the caller already quantized that exact input and row count.
 func (m *Qwen4Model) addQwen4Projections(p *hip.Plan, x *hip.Buffer, off uint64, nIn, rows int64, ready bool, projections ...qwen4Projection) error {
 	pf := &m.prefill
+	var castDType tensor.DType
 	for _, proj := range projections {
 		if rows == 1 {
 			if err := m.addDecodeMatvecAt(p, proj.name, x, off, proj.out, 0, nIn, proj.width); err != nil {
@@ -55,10 +73,20 @@ func (m *Qwen4Model) addQwen4Projections(p *hip.Plan, x *hip.Buffer, off uint64,
 			}
 			err = p.AddGemmMmqAt(w.buf, 0, pf.xQ8, pf.xDS, proj.out, 0, nIn, nOut, rows, w.dtype)
 		case hip.PrefillBLAS:
-			if err := p.AddCastF16At(x, off, pf.xF16, 0, rows*nIn); err != nil {
-				return err
+			if castDType != w.dtype {
+				if w.dtype == tensor.BF16 {
+					err = p.AddCastBF16At(x, off, pf.xF16, 0, rows*nIn)
+				} else {
+					err = p.AddCastF16At(x, off, pf.xF16, 0, rows*nIn)
+				}
+				if err != nil {
+					return fmt.Errorf("gpu: qwen4exp prefill cast for %q: %w", proj.name, err)
+				}
+				castDType = w.dtype
 			}
-			err = p.AddGemmBlasAt(w.buf, 0, pf.xF16, pf.yF16, proj.out, 0, nIn, nOut, rows)
+			err = p.AddGemmBlasTypedAt(w.buf, 0, pf.xF16, pf.yF16, proj.out, 0, nIn, nOut, rows, w.dtype)
+		case hip.PrefillTile:
+			err = p.AddGemmPathAt(w.buf, 0, x, off, proj.out, 0, nIn, nOut, rows, w.dtype, hip.GemmAuto)
 		case hip.PrefillWMMA:
 			err = p.AddGemmPathAt(w.buf, 0, x, off, proj.out, 0, nIn, nOut, rows, w.dtype, hip.GemmWMMA)
 		default:

@@ -98,6 +98,43 @@ __device__ __forceinline__ float expand_bf16(uint16_t bits) {
     return __uint_as_float(uint32_t(bits) << 16);
 }
 
+// For four output channels, sharing each activation across the whole output
+// avoids four waves loading the same long row.
+__global__ void gemm_bf16_four_channels_kernel(float * __restrict__ out,
+                                               const float4 * __restrict__ x,
+                                               const uint2 * __restrict__ w,
+                                               int64_t vectors) {
+    const int lane = threadIdx.x % 32;
+    const int64_t row = int64_t(blockIdx.x) * 8 + 2 * (threadIdx.x / 32);
+    float sum[2][4] = {};
+    for (int64_t k = lane; k < vectors; k += 32) {
+        const float4 act[2] = {x[row * vectors + k], x[(row + 1) * vectors + k]};
+        #pragma unroll
+        for (int col = 0; col < 4; ++col) {
+            const uint2 bits = w[col * vectors + k];
+            const float w0 = expand_bf16(uint16_t(bits.x));
+            const float w1 = expand_bf16(uint16_t(bits.x >> 16));
+            const float w2 = expand_bf16(uint16_t(bits.y));
+            const float w3 = expand_bf16(uint16_t(bits.y >> 16));
+            #pragma unroll
+            for (int r = 0; r < 2; ++r) {
+                sum[r][col] = fmaf(act[r].x, w0, sum[r][col]);
+                sum[r][col] = fmaf(act[r].y, w1, sum[r][col]);
+                sum[r][col] = fmaf(act[r].z, w2, sum[r][col]);
+                sum[r][col] = fmaf(act[r].w, w3, sum[r][col]);
+            }
+        }
+    }
+    #pragma unroll
+    for (int r = 0; r < 2; ++r) {
+        #pragma unroll
+        for (int col = 0; col < 4; ++col) {
+            const float value = warp_reduce_sum(sum[r][col]);
+            if (lane == 0) out[(row + r) * 4 + col] = value;
+        }
+    }
+}
+
 // A wave owns one output channel and reuses its weight vector across eight rows.
 constexpr int kNarrowRows = 8;
 
@@ -270,7 +307,12 @@ void launch_gemm_bf16(float * out, const float * x, const void * w,
                       hipStream_t stream) {
     const bool vector_aligned = reinterpret_cast<uintptr_t>(x) % alignof(float4) == 0 &&
                                 reinterpret_cast<uintptr_t>(w) % alignof(uint2) == 0;
-    if (n_out <= 32 && n_in % 4 == 0 && vector_aligned) {
+    if (n_out < kRouterCols && n_in % 4 == 0 && vector_aligned) {
+        if (n_out == 4 && batch >= 128 && batch % 8 == 0) {
+            gemm_bf16_four_channels_kernel<<<batch / 8, 128, 0, stream>>>(
+                out, reinterpret_cast<const float4 *>(x), reinterpret_cast<const uint2 *>(w), n_in / 4);
+            return;
+        }
         const unsigned waves = n_out <= 4 ? 4 : 8;
         const dim3 grid((batch + kNarrowRows - 1) / kNarrowRows, (n_out + waves - 1) / waves);
         gemm_bf16_narrow_kernel<<<grid, dim3(32, waves), 0, stream>>>(

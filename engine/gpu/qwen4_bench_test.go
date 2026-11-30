@@ -3,8 +3,10 @@
 package gpu
 
 import (
+	"fmt"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -35,12 +37,29 @@ func BenchmarkRealQwen4GPUAttribution(b *testing.B) {
 	tok, err := tokenizer.NewFromGGUF(reader)
 	require(err)
 	const chunk = 512
-	tokens, err := tok.Encode(strings.Repeat("The quick brown fox jumps over the lazy dog. ", chunk))
+	prefix := 0
+	if value := os.Getenv("YUUKA_QWEN4_PROFILE_PREFIX"); value != "" {
+		prefix, err = strconv.Atoi(value)
+		require(err)
+		if prefix < 0 || int64(prefix) > model.Config.ContextLength-chunk-64 {
+			b.Fatalf("profile prefix %d exceeds the model capacity", prefix)
+		}
+	}
+	tokens, err := tok.Encode(strings.Repeat("The quick brown fox jumps over the lazy dog. ", prefix+chunk))
 	require(err)
-	r, err := NewQwen4RuntimeWithOptions(reader, model, chunk+64, Options{PrefillChunk: chunk})
+	r, err := NewQwen4RuntimeWithOptions(reader, model, prefix+chunk+64, Options{PrefillChunk: chunk})
 	require(err)
 	defer func() { require(r.Close()) }()
 
+	weightNames := make(map[uintptr]string, len(r.model.weights))
+	for name, w := range r.model.weights {
+		weightNames[w.buf.ID()] = name
+	}
+	hcNames := strings.NewReplacer("hc_attn_", "hc_", "hc_ffn_", "hc_")
+	type shapeTiming struct {
+		count int
+		nanos uint64
+	}
 	logProfile := func(label string, ops []hip.OpTime, plan *hip.Plan, wall time.Duration) {
 		info := plan.Ops()
 		if len(info) != len(ops) {
@@ -48,6 +67,7 @@ func BenchmarkRealQwen4GPUAttribution(b *testing.B) {
 		}
 		var total uint64
 		bins := make(map[string]uint64)
+		shapes := make(map[string]shapeTiming)
 		for i, op := range ops {
 			name := hip.OpName(op.Code)
 			switch {
@@ -56,7 +76,21 @@ func BenchmarkRealQwen4GPUAttribution(b *testing.B) {
 			case strings.HasPrefix(name, "ple_"):
 				name = "ple"
 			case name == "gemm" || name == "gemm_swiglu":
+				tensorName := weightNames[info[i].Bufs[0]]
+				if strings.HasPrefix(tensorName, "blk.") {
+					_, tensorName, _ = strings.Cut(strings.TrimPrefix(tensorName, "blk."), ".")
+				}
+				projection := hcNames.Replace(strings.TrimSuffix(tensorName, ".weight"))
+				key := fmt.Sprintf("%s %s %d->%d dtype=%d", name, projection,
+					info[i].N[0], info[i].N[1], info[i].U[0])
+				if op.Code == hip.OpGemm {
+					key += fmt.Sprintf(" route=%d", info[i].U[1])
+				}
 				name = "dense_gemm"
+				t := shapes[key]
+				t.count++
+				t.nanos += op.Nanos
+				shapes[key] = t
 			case name == "lm_head" && info[i].N[1] != model.Config.VocabSize:
 				name = "streaming_gemv"
 			}
@@ -76,16 +110,36 @@ func BenchmarkRealQwen4GPUAttribution(b *testing.B) {
 			b.Logf("%s %s ms=%.4f share=%.4f%%", label, name, float64(bins[name])/1e6,
 				100*float64(bins[name])/float64(total))
 		}
+		names = names[:0]
+		for name := range shapes {
+			names = append(names, name)
+		}
+		slices.Sort(names)
+		for _, name := range names {
+			t := shapes[name]
+			b.Logf("%s projection %s ops=%d ms=%.4f", label, name, t.count, float64(t.nanos)/1e6)
+		}
+	}
+	resetPrefix := func() {
+		require(r.session.Reset())
+		if prefix > 0 {
+			_, err := r.session.Prefill(tokens[:prefix], false)
+			require(err)
+		}
+	}
+	profileRows := []int{128, chunk}
+	if prefix > 0 {
+		profileRows = []int{chunk}
 	}
 	b.StartTimer()
 	for range b.N {
-		for _, rows := range []int{128, chunk} {
-			input := tokens[:rows]
-			require(r.session.Reset())
+		for _, rows := range profileRows {
+			input := tokens[prefix : prefix+rows]
+			resetPrefix()
 			warm, err := r.Forward(input)
 			require(err)
 			next := qwen4Argmax(warm)
-			require(r.session.Reset())
+			resetPrefix()
 			start := time.Now()
 			ops, err := r.ProfileChunk(input, true)
 			require(err)
@@ -93,13 +147,19 @@ func BenchmarkRealQwen4GPUAttribution(b *testing.B) {
 			if rows == chunk {
 				label = "prefill512"
 			}
+			if prefix > 0 {
+				label = fmt.Sprintf("%s_at_%d", label, prefix)
+			}
 			logProfile(label, ops, r.session.prefillPlans[rows], time.Since(start))
 			if rows == chunk {
 				start = time.Now()
 				ops, err = r.ProfileStep(next)
 				require(err)
-				logProfile("decode512", ops, r.session.plan, time.Since(start))
+				logProfile(fmt.Sprintf("decode%d", prefix+rows), ops, r.session.plan, time.Since(start))
 			}
+		}
+		if prefix > 0 {
+			continue
 		}
 		for _, disabled := range []bool{false, true} {
 			r.model.disableLastLayerCrop = disabled

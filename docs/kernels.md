@@ -154,6 +154,14 @@ shapes on gfx1151, including a Direct FP16 form for short chunks and a Direct
 MMQ form for measured cells. Every other cell keeps the generic tile. The
 measured cell set is recorded in the model reports.
 
+The qwen4exp planner uses narrow FP32-activation BF16 GEMM for `N < 64`
+above 16 rows, and BF16 rocBLAS for `N >= 64` from 32 rows. The
+`320 → 10240` HC up projection uses WMMA from 128 through 512 rows based
+on the measured shape sweep. Projections of the same input and dtype share
+one activation cast. The MoE router keeps FP32 activations. Dense IQ4_NL uses
+MMQ from 128 rows when `K % 128 == 0` and `N >= 64`. Small batches retain
+decode activation precision.
+
 The prefill output tail is an `N >> M` shape with a small row block. It uses the
 streaming matvec whenever the row count, dtype, K alignment, and the output
 width predicate hold, and one per-row matvec per row otherwise.
