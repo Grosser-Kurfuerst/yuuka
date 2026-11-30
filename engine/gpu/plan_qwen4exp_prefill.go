@@ -30,10 +30,6 @@ func selectQwen4PrefillPath(dtype tensor.DType, rows, nIn, nOut int64) hip.Prefi
 		if nOut < 64 {
 			return hip.PrefillTile
 		}
-		// The HC up projection is faster on WMMA in the measured row range.
-		if nIn == 320 && nOut == 10240 && rows >= 128 && rows <= 512 {
-			return hip.PrefillWMMA
-		}
 		if rows >= 32 {
 			return hip.PrefillBLAS
 		}
@@ -88,7 +84,11 @@ func (m *Qwen4Model) addQwen4Projections(p *hip.Plan, x *hip.Buffer, off uint64,
 				}
 				castDType = w.dtype
 			}
-			err = p.AddGemmBlasTypedAt(w.buf, 0, pf.xF16, pf.yF16, proj.out, 0, nIn, nOut, rows, w.dtype)
+			if w.dtype == tensor.BF16 {
+				err = p.AddGemmBF16At(w.buf, 0, pf.xF16, pf.yF16, proj.out, 0, nIn, nOut, rows)
+			} else {
+				err = p.AddGemmBlasAt(w.buf, 0, pf.xF16, pf.yF16, proj.out, 0, nIn, nOut, rows)
+			}
 		case hip.PrefillTile:
 			err = p.AddGemmPathAt(w.buf, 0, x, off, proj.out, 0, nIn, nOut, rows, w.dtype, hip.GemmAuto)
 		case hip.PrefillWMMA:

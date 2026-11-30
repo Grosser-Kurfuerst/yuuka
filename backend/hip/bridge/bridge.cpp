@@ -766,6 +766,12 @@ yuuka_status validate_gemm_plan_op(const yuuka_op & op) {
                         "rocBLAS 16-bit scratch buffer is too small");
         }
         if (dtype == YUUKA_DTYPE_BF16) {
+            if ((op.flags & YUUKA_OP_FLAG_BF16_SCRATCH) != 0) {
+                if (op.n[3] < scratch_bytes) {
+                    return fail(YUUKA_ERR_INVALID_ARGUMENT, "BF16 GEMM scratch reservation is too small");
+                }
+                scratch_bytes = op.n[3];
+            }
             return validate_plan_spans(op, {{weight_bytes, 2}, {input_bytes, 2},
                 {output_bytes, 4, true}, {scratch_bytes, 2, true}});
         }
@@ -2780,6 +2786,17 @@ yuuka_status launch_gemm_dispatch(yuuka_op const & op, yuuka_stream * owner) {
         void * out16 = op_ptr<void>(op, 3);
         int status;
         if (dtype == YUUKA_DTYPE_BF16) {
+            // The plan may reserve more than the legacy 16-bit scratch span.
+            const uint64_t scratch_bytes = (op.flags & YUUKA_OP_FLAG_BF16_SCRATCH) != 0
+                ? op.n[3] : n_out * batch * 2;
+            if (yuuka::launch_gemm_bf16_wmma_direct(out, out16, scratch_bytes, x16, w,
+                                                    n_in, n_out, batch, stream)) {
+                const hipError_t err = hipGetLastError();
+                if (err != hipSuccess) {
+                    return fail(YUUKA_ERR_DEVICE, "BF16 WMMA launch: %s", hip_error(err));
+                }
+                return YUUKA_OK;
+            }
             const std::lock_guard<std::mutex> lock(owner->bf16_blas_mutex);
             if (owner->bf16_blas == nullptr) {
                 status = yuuka::create_gemm_blas_handle(stream, &owner->bf16_blas);

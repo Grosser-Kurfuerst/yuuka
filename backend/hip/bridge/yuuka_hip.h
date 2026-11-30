@@ -184,11 +184,15 @@ typedef enum yuuka_op_code {
 #define YUUKA_OP_FLAG_PREFILL_SPLIT_1 0x08u
 #define YUUKA_OP_FLAG_PREFILL_SPLIT_2 0x10u
 #define YUUKA_OP_FLAG_PREFILL_SPLIT_4 0x18u
+// BF16 GEMM reserves n[3] writable bytes starting at off[3].
+#define YUUKA_OP_FLAG_BF16_SCRATCH 0x20u
 
 /* GEMM implementation selection carried in yuuka_op.u[1]. AUTO uses the
  * compiled default for the dtype. BLAS uses matching F16 or BF16 weights,
  * activations and scratch, with FP32 accumulation. F16 uses the scratch before
- * casting to FP32. BF16 writes FP32 directly when available. WMMA is the custom rocWMMA
+ * casting to FP32. BF16 may use native WMMA or rocBLAS. With BF16_SCRATCH,
+ * n[3] declares a writable scratch span in bytes starting at off[3].
+ * Otherwise BF16 reserves the legacy 2*n[1]*n[2] bytes. WMMA is the custom rocWMMA
  * kernel, which accepts FP32 x and every supported weight dtype. MMQ is the
  * int8 route: Q4_K/Q5_K/Q6_K, IQ4_NL, or IQ4_XS weights, Q8_1 activations in buf[1], their
  * float2 block scales in buf[3], and FP32 output. */

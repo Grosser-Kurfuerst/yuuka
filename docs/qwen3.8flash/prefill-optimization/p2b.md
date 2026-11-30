@@ -268,7 +268,7 @@ Notice `k8 in 0..7` (`StepK = 64 -> 8` vectors of 8 BF16s) and `TileRows in {64,
    - **Epilogue:** Direct FP32 global stores (`gm = m0 + m_base + ti * 16 + 2 * e + half_wave`,
      `gn = n0 + n_base + tj * 16 + (lane & 15)`, guarded by `if (gm < batch)`).
 
-2. **Config B — Deep-K / Narrow-N Split-K Tile (`TileM = 64, TileN = 64, StepK = 64, SplitK = 4` or `1`):**
+2. **Config B — Deep-K / Narrow-N Split-K Tile (`TileM = 64, TileN = 64, StepK = 64`):**
    - **Targets:** `hc_down` (`10240 -> 320`, 95 ops — currently `93.57 ms` on
      `rocBLAS`!), `indexer.k_proj` (`2560 -> 128`), and any `n_in % 64 == 0 &&
      n_out % 64 == 0` matrix with `n_out < 512`.
@@ -276,16 +276,18 @@ Notice `k8 in 0..7` (`StepK = 64 -> 8` vectors of 8 BF16s) and `TileRows in {64,
      wave = `32 x 16` output, only **`16` VGPRs**!).
    - **LDS:** `inputs (8 KiB) + weights (8 KiB) = 16 KiB` -> **4 resident blocks
      = 32 waves/CU** on `gfx1151`!
-   - **Deterministic Split-K (`SplitK = 4`, configurable to `2`/`4`/`8` during
-     `AI` sweep; pick the measured winner on `10240 -> 320` at `M = 128, 347, 512`):**
+   - **Deterministic Split-K:** The AI sweep for `10240 -> 320` selects
+     8 slices at 128 rows, 4 from 129 through 384 rows, and 2 above
+     384 rows. Below 128 rows, use native WMMA with one K slice to
+     preserve greedy token parity on the short prompt.
      - Enabled when `n_in >= 2048 && n_in % (split_k * 64) == 0 &&
        scratch_bytes >= uint64_t(split_k) * batch * n_out * sizeof(float) &&
        (uintptr_t(scratch) & 15u) == 0`.
        (Check `qwen4exp`: `pf.yF16` is `10 MiB` at `512` rows and `20 MiB` at
-       `1024` rows, while `split_k = 4` on `hc_down` `512 x 320` needs only
-       `4 * 512 * 320 * 4 B = 2.62 MiB` — 4x headroom with zero extra memory!)
-     - Grid: `dim3(n_out / 64, (batch + 63) / 64, split_k)` (`5 x 8 x 4 = 160`
-       blocks = **4 blocks/CU across all 40 CUs** for `hc_down`!).
+       `1024` rows. The selected `split_k = 2` on `hc_down` at 512 rows
+       needs `2 * 512 * 320 * 4 B = 1.25 MiB` within that allocation.)
+     - Grid: `dim3(n_out / 64, (batch + 63) / 64, split_k)` (`5 x 8 x 2 = 80`
+       blocks for `hc_down` at 512 rows).
      - Each slice `s = blockIdx.z` runs `k_begin = s * (n_in / split_k)` to
        `k_end = (s + 1) * (n_in / split_k)` and writes FP32 partials to
        `partial + s * (batch * n_out) + gm * n_out + gn`.
@@ -294,10 +296,8 @@ Notice `k8 in 0..7` (`StepK = 64 -> 8` vectors of 8 BF16s) and `TileRows in {64,
        `(batch * n_out) % 4 == 0 && (uintptr_t(out) & 15u) == 0` with scalar
        fallback, summing slice `0..split_k-1` in fixed ascending order into
        `out` — zero atomics, bit-deterministic across runs!).
-     - If `scratch_bytes` is smaller than the Split-K FP32 requirement (e.g., a
-       unit test allocating only `2 * batch * n_out` bytes for `op.buf[3]`), or
-       `n_in < 2048`, launch `SplitK = 1` writing directly to `out` (still
-       4 blocks/CU LDS residency and pure `uint4` BF16 loads!).
+     - If K is too short or does not divide evenly, or the scratch reservation
+       is small or unaligned, launch `SplitK = 1` writing directly to `out`.
 
 ### 3.2 Integration & Dispatch (`yuuka_kernels.h`, `bridge.cpp`, `plan_qwen4exp_prefill.go`)
 
@@ -321,19 +321,22 @@ Notice `k8 in 0..7` (`StepK = 64 -> 8` vectors of 8 BF16s) and `TileRows in {64,
    attempt the native direct path **before** acquiring `owner->bf16_blas_mutex`
    or creating a `rocBLAS` handle:
    ```cpp
-   const bool dedicated_scratch =
-       op.buf[3] != op.buf[0] && op.buf[3] != op.buf[1] && op.buf[3] != op.buf[2];
    const uint64_t scratch_avail =
-       dedicated_scratch ? (op.buf[3]->bytes - op.off[3]) : (n_out * batch * 2);
+       (op.flags & YUUKA_OP_FLAG_BF16_SCRATCH) != 0
+           ? op.n[3] : (n_out * batch * 2);
    if (yuuka::launch_gemm_bf16_wmma_direct(out, out16, scratch_avail, x16, w,
                                            n_in, n_out, batch, stream)) {
        return YUUKA_OK;
    }
    ```
    Otherwise execute the existing `launch_gemm_blas_bf16(...)` path untouched!
-   (Guarding `dedicated_scratch` ensures Split-K can safely use the full
-   `pf.yF16` buffer in `qwen4exp` without ever writing outside the validated
-   `2 * n_out * batch` span if a caller sub-slices a shared buffer.)
+   Check the HIP launch status on the native route before reporting success.
+   With the explicit `BF16_SCRATCH` flag, BF16 GEMM uses `n[3]` to declare the
+   writable reservation starting at `off[3]`. The bridge validates its size
+   and checks it against the input and output spans before dispatch. Calls
+   without the flag keep the existing 16-bit scratch span. The Qwen4 planner reserves its
+   dedicated `pf.yF16` explicitly, since the allocation alone does not
+   describe a caller's writable range.
 
 3. **`engine/gpu/plan_qwen4exp_prefill.go:33-36` (`selectQwen4PrefillPath`):**
    - Measure `hc_up` (`320 -> 10240`) with `PrefillBLAS` (`CastBF16` + native
@@ -459,3 +462,82 @@ The Release build and all 16 CTests passed, as did Go build, vet, and race
 tests with and without HIP. Real-model GPU decode matched all 16 greedy
 tokens and graph logits bitwise. Chunked prefill passed the 2060-token
 eviction case and final-layer crop comparison with zero logit delta.
+
+### P2.2 — Native BF16
+
+A standalone HIP plan timed the BF16 cast and GEMM together with host
+submission and wait. Each variant used four warmups and 20 timed
+executions per trial, with medians across three trials. For
+`hc_down` (`10240 → 320`), the fastest measured split counts and times
+were:
+
+| Rows | P2.1 rocBLAS (ms) | Fastest Split-K count | Native (ms) |
+| ---: | ---: | ---: | ---: |
+| 73 | 0.441 | 8 | 0.066 |
+| 128 | 0.455 | 8 | 0.071 |
+| 347 | 0.615 | 4 | 0.153 |
+| 512 | 0.878 | 2 | 0.336 |
+| 1024 | 1.790 | 2 | 1.198 |
+
+At 73 tokens, the 2-, 4-, and 8-slice paths each diverged from the
+baseline at greedy token 28. The first 27 generated IDs matched. Running
+the same native kernels on one K slice below 128 rows restored parity.
+This preserves native BF16 for irregular short chunks with a single FP32
+accumulation.
+
+For `hc_up` (`320 → 10240`), the real-model A/B changed only the
+projection route. The values below sum GPU events for the 95 affected
+projections in a prefill plan with final-layer crop enabled. The standalone
+plan sweep also favored native BF16 at each row count when including
+the additional activation cast.
+
+| Rows | Previous FP16 WMMA (ms) | Native BF16 WMMA (ms) |
+| ---: | ---: | ---: |
+| 73 | 14.54 | 5.80 |
+| 128 | 16.25 | 7.00 |
+| 347 | 38.90 | 14.61 |
+| 512 | 49.12 | 17.98 |
+| 1024 | 83.41 | 28.90 |
+
+After the short-prompt correction, two repetitions of the warm attribution
+sweep produced the following 512-row results. Throughput uses three
+unprofiled prefill samples with crop enabled after each attribution sweep.
+
+| Metric | P2b gate | Warm run 1 | Warm run 2 |
+| --- | ---: | ---: | ---: |
+| `dense_gemm` GPU time (ms) | < 280 | 242.75 | 244.31 |
+| `hc_down` + `hc_up` + `ple_key` (ms) | ≤ 75 | 58.17 | 57.95 |
+| Prefill (tok/s) | ≥ 585 | 594.35 | 595.50 |
+
+### Matched-input prefill and decode
+
+These runs used the same token prefixes and F16 KV on one request, a
+512-row chunk limit, one warmup, three timed repetitions, and 64 greedy
+decode steps. Throughput uses the median duration. Both P2b stages matched
+the P2 baseline and strix-llama.cpp on all 64 generated IDs and the final
+argmax for each length.
+
+| Prompt tokens | P2 prefill (tok/s) | P2.1 prefill (tok/s) | Final prefill (tok/s) | strix prefill (tok/s) | P2 → final decode (tok/s) |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 73 | 242.33 | 234.74 | 276.45 | 287.97 | 23.89 → 24.10 |
+| 128 | 331.42 | 356.86 | 446.43 | 419.09 | 23.88 → 24.00 |
+| 347 | 458.41 | 464.23 | 544.99 | 689.85 | 23.63 → 23.72 |
+| 512 | 507.78 | 506.19 | 600.37 | 803.46 | 23.38 → 23.47 |
+| 513 | 478.38 | 502.28 | 571.46 | 768.99 | 23.43 → 23.47 |
+| 1337 | 477.12 | 525.02 | 582.66 | 774.15 | 22.39 → 22.50 |
+| 2048 | 506.07 | 530.29 | 588.55 | 801.98 | 21.35 → 21.40 |
+| 2113 | 458.33 | 498.59 | 555.73 | 724.09 | 21.25 → 21.32 |
+
+One earlier matched-input run measured 569.26 tok/s at 512 tokens with
+the same 512-row dispatch. Use the warm runs above for the warm-boost
+performance gate. The input token file has SHA-256
+`e613216db780a72fdbe796b31c63b4afabf273199dbc67f799b5c082d18e3e30`.
+Raw AI logs are in `/var/tmp/yuuka-prefill-p2b.sdi1fA` with
+`base-`, `p21-`, `p22f-`, and `ref-` filename prefixes.
+
+The final Release build reported zero compiler warnings. All 16 CTests,
+Go build and vet with and without HIP, and both uncached Go race suites
+passed. The Qwen3.8 real-model GPU tests passed 16/16 decode steps and
+bitwise graph logits, 2060-token eviction, and a final-layer crop logit
+delta of zero. The Qwen3.5 and Qwen3.6 regression set passed all seven GPU
+and two CPU cases without skips.

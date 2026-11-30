@@ -1,0 +1,202 @@
+#include "../yuuka_kernels.h"
+
+#if defined(YUUKA_DIRECT_BF16_WMMA)
+namespace {
+
+constexpr int kThreads = 256;
+constexpr int kTileM = 64;
+constexpr int kStep = 64;
+
+#if defined(__gfx1151__)
+constexpr int kSpans = kStep / 8;
+using Operand = short __attribute__((ext_vector_type(16)));
+using Accum = float __attribute__((ext_vector_type(8)));
+using Words = uint32_t __attribute__((ext_vector_type(8)));
+
+template <int TileRows>
+__device__ __forceinline__ int bf16_tile_offset(int row, int span) {
+    return span * TileRows + (row ^ span);
+}
+
+template <int TileRows>
+__device__ __forceinline__ Operand load_operand(const uint4 * tile, int row,
+                                                int k16, int half_wave) {
+    // The two lane halves present their eight K values in opposite order.
+    const uint4 a = tile[bf16_tile_offset<TileRows>(row, 2 * k16 + half_wave)];
+    const uint4 b = tile[bf16_tile_offset<TileRows>(row, 2 * k16 + (half_wave ^ 1))];
+    const Words words{a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
+    return __builtin_bit_cast(Operand, words);
+}
+
+template <int TileRows, bool MaskRows>
+__device__ __forceinline__ void stage_tile(uint4 * tile, const uint4 * src,
+                                         int64_t r0, int64_t rows,
+                                         int64_t k0, int64_t width) {
+    for (int i = threadIdx.x; i < TileRows * kSpans; i += kThreads) {
+        const int row = i / kSpans;
+        const int span = i % kSpans;
+        uint4 value{};
+        if (!MaskRows || r0 + row < rows) {
+            value = src[(r0 + row) * (width / 8) + k0 / 8 + span];
+        }
+        tile[bf16_tile_offset<TileRows>(row, span)] = value;
+    }
+}
+#endif
+
+template <int TileN>
+__global__ void gemm_bf16_direct(float * out, const uint4 * x, const uint4 * w,
+                                 int64_t width, int64_t channels, int64_t rows) {
+#if defined(__gfx1151__)
+    constexpr int kNFrags = TileN / 64;
+    const int warp = threadIdx.x / 32;
+    const int lane = threadIdx.x % 32;
+    const int half_wave = lane >> 4;
+    const int m_wave = warp / 4 * 32;
+    const int n_wave = warp % 4 * kNFrags * 16;
+    const int64_t m0 = int64_t(blockIdx.y) * kTileM;
+    const int64_t n0 = int64_t(blockIdx.x) * TileN;
+    const int64_t slice_width = width / gridDim.z;
+    const int64_t k_begin = blockIdx.z * slice_width;
+    const int64_t k_end = k_begin + slice_width;
+
+    __shared__ uint4 input_tile[kTileM * kSpans];
+    __shared__ uint4 weight_tile[TileN * kSpans];
+    Accum sums[2][kNFrags]{};
+    for (int64_t k = k_begin; k < k_end; k += kStep) {
+        stage_tile<kTileM, true>(input_tile, x, m0, rows, k, width);
+        stage_tile<TileN, false>(weight_tile, w, n0, channels, k, width);
+        __syncthreads();
+        #pragma unroll
+        for (int k16 = 0; k16 < kStep / 16; ++k16) {
+            Operand b[kNFrags];
+            #pragma unroll
+            for (int j = 0; j < kNFrags; ++j) {
+                b[j] = load_operand<TileN>(weight_tile, n_wave + j * 16 + (lane & 15),
+                                            k16, half_wave);
+            }
+            #pragma unroll
+            for (int i = 0; i < 2; ++i) {
+                const Operand a = load_operand<kTileM>(
+                    input_tile, m_wave + i * 16 + (lane & 15), k16, half_wave);
+                #pragma unroll
+                for (int j = 0; j < kNFrags; ++j) {
+                    sums[i][j] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b[j], sums[i][j]);
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    float * slice = out + int64_t(blockIdx.z) * rows * channels;
+    #pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        #pragma unroll
+        for (int e = 0; e < 8; ++e) {
+            const int64_t row = m0 + m_wave + i * 16 + 2 * e + half_wave;
+            if (row < rows) {
+                #pragma unroll
+                for (int j = 0; j < kNFrags; ++j) {
+                    const int64_t col = n0 + n_wave + j * 16 + (lane & 15);
+                    slice[row * channels + col] = sums[i][j][e];
+                }
+            }
+        }
+    }
+#else
+    (void)out;
+    (void)x;
+    (void)w;
+    (void)width;
+    (void)channels;
+    (void)rows;
+#endif
+}
+
+template <typename Value>
+__global__ void splitk_reduce(Value * out, const Value * partial, uint64_t items, int splits) {
+    for (uint64_t i = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+         i < items; i += uint64_t(gridDim.x) * blockDim.x) {
+        Value sum = partial[i];
+        for (int s = 1; s < splits; ++s) {
+            const Value value = partial[uint64_t(s) * items + i];
+            if constexpr (sizeof(Value) == sizeof(float4)) {
+                sum.x += value.x;
+                sum.y += value.y;
+                sum.z += value.z;
+                sum.w += value.w;
+            } else {
+                sum += value;
+            }
+        }
+        out[i] = sum;
+    }
+}
+
+template <typename Value>
+void launch_reduce(Value * out, const Value * partial, uint64_t items, int splits,
+                   hipStream_t stream) {
+    const uint64_t blocks = (items + kThreads - 1) / kThreads;
+    splitk_reduce<<<static_cast<unsigned>(blocks < 65535 ? blocks : 65535), kThreads, 0, stream>>>(
+        out, partial, items, splits);
+}
+
+} // namespace
+#endif
+
+namespace yuuka {
+
+bool launch_gemm_bf16_wmma_direct(float * out, void * scratch, uint64_t scratch_bytes,
+                                 const void * x, const void * w, uint64_t n_in,
+                                 uint64_t n_out, uint64_t batch, hipStream_t stream) {
+#if defined(YUUKA_DIRECT_BF16_WMMA)
+    if (n_in == 0 || n_in % kStep != 0 || n_out == 0 || n_out % 64 != 0 || batch < 32 ||
+        (reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(w)) % alignof(uint4) != 0) {
+        return false;
+    }
+    const auto * input = static_cast<const uint4 *>(x);
+    const auto * weights = static_cast<const uint4 *>(w);
+    const uint64_t row_tiles = (batch + kTileM - 1) / kTileM;
+    if (n_out >= 512 && n_out % 128 == 0) {
+        gemm_bf16_direct<128><<<dim3(n_out / 128, row_tiles), kThreads, 0, stream>>>(
+            out, input, weights, n_in, n_out, batch);
+        return true;
+    }
+
+    // Keep one accumulation for short prompts to preserve greedy parity.
+    // Larger tiles can fill the device with fewer K slices.
+    const int preferred_splits = batch == 128 ? 8 : batch <= 384 ? 4 : 2;
+    const uint64_t elements = batch * n_out;
+    const bool can_split = batch >= 128 && n_out < 512 && n_in >= 2048 &&
+        n_in % (preferred_splits * kStep) == 0 &&
+        elements <= scratch_bytes / (preferred_splits * sizeof(float)) &&
+        reinterpret_cast<uintptr_t>(scratch) % alignof(float4) == 0;
+    const int splits = can_split ? preferred_splits : 1;
+    auto * partial = static_cast<float *>(scratch);
+    gemm_bf16_direct<64><<<dim3(n_out / 64, row_tiles, splits), kThreads, 0, stream>>>(
+        can_split ? partial : out, input, weights, n_in, n_out, batch);
+    if (can_split && hipPeekAtLastError() == hipSuccess) {
+        // Each native tile has a multiple of four output elements.
+        if (reinterpret_cast<uintptr_t>(out) % alignof(float4) == 0) {
+            launch_reduce(reinterpret_cast<float4 *>(out), reinterpret_cast<const float4 *>(partial),
+                          elements / 4, splits, stream);
+        } else {
+            launch_reduce(out, partial, elements, splits, stream);
+        }
+    }
+    return true;
+#else
+    (void)out;
+    (void)scratch;
+    (void)scratch_bytes;
+    (void)x;
+    (void)w;
+    (void)n_in;
+    (void)n_out;
+    (void)batch;
+    (void)stream;
+    return false;
+#endif
+}
+
+} // namespace yuuka

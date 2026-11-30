@@ -1051,10 +1051,19 @@ func (p *Plan) AddGemmBlasAt(w *Buffer, wOff uint64, x16, out16, out *Buffer, ou
 	return p.AddGemmBlasTypedAt(w, wOff, x16, out16, out, outOff, nIn, nOut, batch, tensor.F16)
 }
 
-// AddGemmBlasTypedAt appends FP32-accumulating rocBLAS GEMM with matching F16
-// or BF16 weights, activations, and 16-bit output scratch. BF16 prefers direct
-// FP32 output and uses scratch only when that output type is unavailable.
+// AddGemmBlasTypedAt appends FP32-accumulating GEMM with matching F16 or BF16
+// weights and activations. It reserves a 16-bit output span in out16.
 func (p *Plan) AddGemmBlasTypedAt(w *Buffer, wOff uint64, x16, out16, out *Buffer, outOff uint64, nIn, nOut, batch int64, dtype tensor.DType) error {
+	return p.addGemmBlasTypedAt(w, wOff, x16, out16, out, outOff, nIn, nOut, batch, dtype, false)
+}
+
+// AddGemmBF16At appends FP32-accumulating BF16 GEMM. It reserves the entire
+// scratch buffer for writes by this operation, including native Split-K.
+func (p *Plan) AddGemmBF16At(w *Buffer, wOff uint64, x16, scratch, out *Buffer, outOff uint64, nIn, nOut, batch int64) error {
+	return p.addGemmBlasTypedAt(w, wOff, x16, scratch, out, outOff, nIn, nOut, batch, tensor.BF16, true)
+}
+
+func (p *Plan) addGemmBlasTypedAt(w *Buffer, wOff uint64, x16, out16, out *Buffer, outOff uint64, nIn, nOut, batch int64, dtype tensor.DType, reserveScratch bool) error {
 	if nIn <= 0 || nOut <= 0 || batch <= 0 {
 		return errors.New("hip: GEMM dimensions must be positive")
 	}
@@ -1090,6 +1099,10 @@ func (p *Plan) AddGemmBlasTypedAt(w *Buffer, wOff uint64, x16, out16, out *Buffe
 	op.n[0] = C.uint64_t(nIn)
 	op.n[1] = C.uint64_t(nOut)
 	op.n[2] = C.uint64_t(batch)
+	if reserveScratch {
+		op.flags = C.YUUKA_OP_FLAG_BF16_SCRATCH
+		op.n[3] = C.uint64_t(out16.bytes)
+	}
 	op.u[0] = C.uint32_t(dtype)
 	op.u[1] = C.uint32_t(gemmPathBLAS)
 	return p.add(op)

@@ -1264,13 +1264,18 @@ bool test_bf16_cast(yuuka_device * device, yuuka_stream * stream, yuuka_event * 
 }
 
 bool test_gemm_blas_bf16(yuuka_device * device, yuuka_stream * stream, yuuka_event * event,
-                        int64_t k, int64_t n, int64_t rows, bool check_streams = false) {
+                        int64_t k, int64_t n, int64_t rows, bool check_streams = false,
+                        int reserved_splits = 0) {
     std::mt19937 rng(6412);
     std::uniform_real_distribution<float> dist(-0.125f, 0.125f);
     std::vector<float> input(size_t(rows * k));
     std::vector<uint16_t> weights(size_t(n * k));
     std::vector<float> out(size_t(rows * n));
-    std::vector<uint16_t> scratch(out.size(), 0x7fc1);
+    constexpr uint16_t sentinel = 0x7fc1;
+    const size_t scratch_values = out.size() * (reserved_splits == 0 ? 1 : 2 * reserved_splits);
+    std::vector<uint16_t> scratch(scratch_values + 8, sentinel);
+    // Exercise scalar Split-K reduction as well as the aligned vector form.
+    const uint64_t output_offset = reserved_splits != 0 && rows == 347 ? sizeof(float) : 0;
     for (auto & v : input) v = dist(rng);
     for (auto & v : weights) v = pack_bf16(dist(rng));
     Buffer x, w, casted, output, temp;
@@ -1278,7 +1283,7 @@ bool test_gemm_blas_bf16(yuuka_device * device, yuuka_stream * stream, yuuka_eve
     bool ok = alloc(device, x, input.size() * 4) && upload_vec(x, input) &&
               alloc(device, w, weights.size() * 2) && upload_vec(w, weights) &&
               alloc(device, casted, input.size() * 2) &&
-              alloc(device, output, out.size() * 4) &&
+              alloc(device, output, out.size() * 4 + output_offset) &&
               alloc(device, temp, scratch.size() * 2) && upload_vec(temp, scratch) &&
               check(yuuka_plan_create(device, &plan), "create BF16 GEMM plan");
     if (ok) {
@@ -1293,9 +1298,16 @@ bool test_gemm_blas_bf16(yuuka_device * device, yuuka_stream * stream, yuuka_eve
         gemm.buf[1] = casted.buf;
         gemm.buf[2] = output.buf;
         gemm.buf[3] = temp.buf;
+        gemm.off[2] = output_offset;
         gemm.n[0] = k;
         gemm.n[1] = n;
         gemm.n[2] = rows;
+        if (reserved_splits != 0) {
+            gemm.flags = YUUKA_OP_FLAG_BF16_SCRATCH;
+            gemm.n[3] = scratch_values * sizeof(uint16_t);
+        } else {
+            gemm.n[3] = 1; // Legacy callers do not use this field.
+        }
         gemm.u[0] = YUUKA_DTYPE_BF16;
         gemm.u[1] = YUUKA_GEMM_PATH_BLAS;
         if (check_streams) {
@@ -1303,10 +1315,31 @@ bool test_gemm_blas_bf16(yuuka_device * device, yuuka_stream * stream, yuuka_eve
             overlapping.buf[3] = output.buf;
             ok = yuuka_plan_add(plan, &overlapping) == YUUKA_ERR_INVALID_ARGUMENT;
         }
+        if (ok && reserved_splits != 0) {
+            auto invalid = gemm;
+            invalid.n[3] = scratch.size() * sizeof(uint16_t) + 2;
+            ok = yuuka_plan_add(plan, &invalid) == YUUKA_ERR_INVALID_ARGUMENT;
+            invalid = gemm;
+            invalid.buf[2] = temp.buf;
+            invalid.off[2] = out.size() * sizeof(uint16_t);
+            ok = ok && yuuka_plan_add(plan, &invalid) == YUUKA_ERR_INVALID_ARGUMENT;
+        }
         ok = ok && check(yuuka_plan_add(plan, &cast), "add BF16 cast") &&
-             check(yuuka_plan_add(plan, &gemm), "add rocBLAS BF16") &&
-             execute(plan, stream, event, 0) && download_vec(output, out) &&
+             check(yuuka_plan_add(plan, &gemm), "add BF16 GEMM") &&
+             execute(plan, stream, event, 0) &&
+             check(yuuka_memcpy_d2h_at(out.data(), output.buf, output_offset, out.size() * sizeof(float)),
+                   "download BF16 GEMM") &&
              download_vec(temp, scratch);
+#if defined(YUUKA_DIRECT_BF16_WMMA)
+        if (ok && reserved_splits != 0) {
+            std::vector<float> repeat(out.size());
+            ok = execute(plan, stream, event, 0) &&
+                 check(yuuka_memcpy_d2h_at(repeat.data(), output.buf, output_offset,
+                                           repeat.size() * sizeof(float)), "download repeated BF16 GEMM") &&
+                 std::memcmp(repeat.data(), out.data(), out.size() * sizeof(float)) == 0;
+            if (!ok) std::fprintf(stderr, "Native BF16 GEMM is not deterministic\n");
+        }
+#endif
         if (ok && check_streams) {
             Buffer peer_input, peer_out, peer_temp;
             yuuka_stream * peer = nullptr;
@@ -1360,10 +1393,18 @@ bool test_gemm_blas_bf16(yuuka_device * device, yuuka_stream * stream, yuuka_eve
             max_abs = std::max(diff, max_abs);
         }
     }
-    const bool direct = std::all_of(scratch.begin(), scratch.end(), [](uint16_t v) { return v == 0x7fc1; });
-    std::printf("rocBLAS BF16 %lld->%lld M=%lld, %s, max abs %.9g: %s\n",
+    const auto unchanged = [](uint16_t v) { return v == sentinel; };
+    const bool used_scratch = !std::all_of(scratch.begin(), scratch.begin() + scratch_values, unchanged);
+    ok = ok && std::all_of(scratch.begin() + scratch_values, scratch.end(), unchanged);
+#if defined(YUUKA_DIRECT_BF16_WMMA)
+    if (n % 64 == 0) {
+        const bool expect_split = reserved_splits != 0 && rows >= 128;
+        ok = ok && (used_scratch == expect_split);
+    }
+#endif
+    std::printf("BF16 GEMM %lld->%lld M=%lld, %s, max abs %.9g: %s\n",
                 static_cast<long long>(k), static_cast<long long>(n),
-                static_cast<long long>(rows), direct ? "direct F32" : "BF16 scratch",
+                static_cast<long long>(rows), used_scratch ? "scratch used" : "direct F32",
                 max_abs, ok ? "ok" : "FAILED");
     yuuka_plan_destroy(plan);
     release(temp);
@@ -2925,7 +2966,16 @@ int main() {
     ok = test_gemm_mmq(device, stream, event, YUUKA_DTYPE_IQ4_XS, "MMQ IQ4_XS qwen4exp tail",
                        2560, 640, 347, iq4_rng) && ok;
     ok = test_gemm_blas_bf16(device, stream, event, 10240, 320, 512, true) && ok;
+    ok = test_gemm_blas_bf16(device, stream, event, 10240, 320, 347) && ok;
+    ok = test_gemm_blas_bf16(device, stream, event, 10240, 320, 512, false, 8) && ok;
+    ok = test_gemm_blas_bf16(device, stream, event, 10240, 320, 347, false, 8) && ok;
+    ok = test_gemm_blas_bf16(device, stream, event, 10240, 320, 128, false, 8) && ok;
+    ok = test_gemm_blas_bf16(device, stream, event, 10240, 320, 73, false, 8) && ok;
     ok = test_gemm_blas_bf16(device, stream, event, 320, 10240, 512) && ok;
+    ok = test_gemm_blas_bf16(device, stream, event, 320, 10240, 73) && ok;
+    ok = test_gemm_blas_bf16(device, stream, event, 2560, 10240, 128) && ok;
+    ok = test_gemm_blas_bf16(device, stream, event, 2560, 128, 347, false, 8) && ok;
+    ok = test_gemm_blas_bf16(device, stream, event, 320, 130, 79, true) && ok;
     ok = test_gemm_blas_bf16(device, stream, event, 2560, 512, 128) && ok;
     ok = test_gemm_blas_bf16(device, stream, event, 320, 192, 79) && ok;
     const struct {

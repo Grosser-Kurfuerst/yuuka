@@ -30,6 +30,8 @@ if(YUUKA_ENABLE_HIP)
     if(CMAKE_HIP_ARCHITECTURES STREQUAL "gfx1151")
         set_source_files_properties(kernels/hip/gemm/wmma_gemm.hip PROPERTIES
                                     COMPILE_DEFINITIONS YUUKA_DIRECT_FP16_WMMA)
+        set_source_files_properties(kernels/hip/gemm/gemm_bf16_wmma.hip PROPERTIES
+                                    COMPILE_DEFINITIONS YUUKA_DIRECT_BF16_WMMA)
     endif()
     add_library(yuuka_hip SHARED
         backend/hip/bridge/bridge.cpp
@@ -44,6 +46,7 @@ if(YUUKA_ENABLE_HIP)
         kernels/hip/gemm/lm_head.hip
         kernels/hip/gemv/gemv_row.hip
         kernels/hip/gemm/gemm_blas.hip
+        kernels/hip/gemm/gemm_bf16_wmma.hip
         kernels/hip/gemm/dequant.hip
         kernels/hip/moe/moe.hip
         kernels/hip/moe/moe_mmq.hip
@@ -126,6 +129,9 @@ if(YUUKA_ENABLE_HIP)
 
         add_executable(yuuka_hip_prefill_test tests/hip/prefill_test.cpp)
         target_link_libraries(yuuka_hip_prefill_test PRIVATE yuuka_hip)
+        if(CMAKE_HIP_ARCHITECTURES STREQUAL "gfx1151")
+            target_compile_definitions(yuuka_hip_prefill_test PRIVATE YUUKA_DIRECT_BF16_WMMA)
+        endif()
         add_test(NAME hip_prefill_correctness COMMAND yuuka_hip_prefill_test)
         set_tests_properties(hip_prefill_correctness PROPERTIES SKIP_RETURN_CODE 77)
 

@@ -92,7 +92,7 @@ include the format so blocks are never reused across formats.
 | Quantized matvec | Decode | `out[n] = W[n,k] · x[k]` over packed weights; per-row and streaming forms, with an opt-in int8 arithmetic |
 | Batched matvec | Prefill, small row blocks | Reuses each decoded weight element across the row block |
 | rocWMMA GEMM | Prefill | FP16 operands, FP32 accumulate, every matvec weight dtype |
-| rocBLAS GEMM | Prefill, `F16` or `BF16` weights | Matching 16-bit activations and FP32 compute. F16 uses output scratch and a cast. BF16 prefers direct FP32 output |
+| BLAS GEMM route | Prefill, `F16` or `BF16` weights | Matching 16-bit activations and FP32 compute. F16 uses rocBLAS and a cast. BF16 can use gfx1151 native WMMA, or rocBLAS where the native shape and alignment guards fail |
 | Int8 MMQ GEMM | Prefill | Q8_1 activations, exact int32 products, FP32 weight scales. Supports K-quants, IQ4_NL, and IQ4_XS |
 | Embedding | Both | Row gather of packed weights into FP32 |
 | Norm, RoPE, elementwise | Both | RMSNorm, head RMSNorm, L2 norm, gated RMSNorm, RoPE, SiLU·mul, add, copy, scale |
@@ -160,12 +160,16 @@ at 128–1024 rows. The 10240- and 12288-output Q6_K cells use channel
 swizzling. Partial row tiles are masked.
 
 The qwen4exp planner uses narrow FP32-activation BF16 GEMM for `N < 64`
-above 16 rows, and BF16 rocBLAS for `N >= 64` from 32 rows. The
-`320 → 10240` HC up projection uses WMMA from 128 through 512 rows based
-on the measured shape sweep. Projections of the same input and dtype share
-one activation cast. The MoE router keeps FP32 activations. Dense IQ4_NL and
-IQ4_XS use MMQ from 128 rows when `N >= 64` and K is a multiple of 128 and
-256, respectively. Small batches retain decode activation precision.
+above 16 rows, and the BF16 BLAS route for `N >= 64` from 32 rows.
+On gfx1151 it uses native BF16 WMMA when K and N are multiples of 64
+and both operands are 16-byte aligned. Narrow outputs can split a deep
+K from 128 rows and reduce the FP32 partials in fixed order. This
+uses only the writable scratch span declared by the plan. Qwen4 reserves
+its existing BLAS scratch buffer for this purpose. Projections of the
+same input and dtype share one activation cast. The MoE router keeps FP32
+activations. Dense IQ4_NL and IQ4_XS use MMQ from 128 rows when `N >= 64`
+and K is a multiple of 128 and 256, respectively. Small batches retain
+decode activation precision.
 
 The prefill output tail is an `N >> M` shape with a small row block. It uses the
 streaming matvec whenever the row count, dtype, K alignment, and the output

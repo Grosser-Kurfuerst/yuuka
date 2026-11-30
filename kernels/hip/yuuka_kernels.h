@@ -92,6 +92,9 @@ int destroy_gemm_blas_handle(void * handle);
 int launch_gemm_blas_bf16(void * handle, float * out, void * scratch, const void * x,
                           const void * w, uint64_t n_in, uint64_t n_out, uint64_t batch,
                           hipStream_t stream);
+bool launch_gemm_bf16_wmma_direct(float * out, void * scratch, uint64_t scratch_bytes,
+                                 const void * x, const void * w, uint64_t n_in,
+                                 uint64_t n_out, uint64_t batch, hipStream_t stream);
 void launch_cast_f32_to_bf16(void * dst, const float * src, uint64_t n, hipStream_t stream);
 void launch_cast_bf16_to_f32(float * dst, const void * src, uint64_t n, hipStream_t stream);
 
