@@ -4,6 +4,13 @@
 namespace {
 
 constexpr unsigned kThreads = 256;
+constexpr unsigned kNormThreads = kThreads / 4;
+constexpr unsigned kHCMixWidth = 2560 / 4;
+constexpr unsigned kHCMixStreams = 4;
+constexpr unsigned kWave = 32;
+constexpr unsigned kHCMixTiles = kHCMixWidth / kWave;
+constexpr unsigned kHCMixThreads = kHCMixStreams * kWave;
+constexpr unsigned kMaxVectorBlocks = UINT32_MAX / kThreads;
 
 __global__ void replicate(float * dst, const float * src, uint64_t hidden,
                           uint64_t streams, uint64_t elements) {
@@ -64,6 +71,141 @@ __global__ void write_combine(float * residual, const float * sub_out, const flo
     }
 }
 
+__global__ void replicate_vec4(float4 * dst, const float4 * src,
+                                 uint64_t width, uint64_t streams) {
+    const uint64_t row = blockIdx.x;
+    for (uint64_t c = threadIdx.x; c < width; c += blockDim.x) {
+        const float4 v = src[row * width + c];
+        for (uint64_t s = 0; s < streams; ++s) dst[(row * streams + s) * width + c] = v;
+    }
+}
+
+__global__ void norm_vec4(float4 * dst, const float4 * src, const float4 * weight,
+                            uint64_t width, uint64_t streams, float eps) {
+    __shared__ float4 scratch[kNormThreads];
+    __shared__ float scale;
+    const uint64_t group = blockIdx.x;
+    src += group * width;
+    dst += group * width;
+    weight += group % streams * width;
+    // Each vector lane preserves four adjacent lanes of the scalar kernel.
+    // Its tree adds equal components until the final two scalar levels.
+    float4 sq{};
+    for (uint64_t c = threadIdx.x; c < width; c += kNormThreads) {
+        const float4 v = src[c];
+        sq.x += v.x * v.x;
+        sq.y += v.y * v.y;
+        sq.z += v.z * v.z;
+        sq.w += v.w * v.w;
+    }
+    scratch[threadIdx.x] = sq;
+    __syncthreads();
+    if (threadIdx.x < kWave) {
+        const float4 hi = scratch[threadIdx.x + kWave];
+        sq.x += hi.x;
+        sq.y += hi.y;
+        sq.z += hi.z;
+        sq.w += hi.w;
+        #pragma unroll
+        for (int stride = kWave / 2; stride > 0; stride >>= 1) {
+            sq.x += __shfl_down(sq.x, stride);
+            sq.y += __shfl_down(sq.y, stride);
+            sq.z += __shfl_down(sq.z, stride);
+            sq.w += __shfl_down(sq.w, stride);
+        }
+        if (threadIdx.x == 0) {
+            const float sum = (sq.x + sq.z) + (sq.y + sq.w);
+            scale = rsqrtf(sum / float(4 * width) + eps);
+        }
+    }
+    __syncthreads();
+    for (uint64_t c = threadIdx.x; c < width; c += blockDim.x) {
+        const float4 v = src[c], w = weight[c];
+        dst[c] = make_float4(v.x * scale * w.x, v.y * scale * w.y,
+                             v.z * scale * w.z, v.w * scale * w.w);
+    }
+}
+
+__global__ void scale_silu_vec4(float4 * x, uint64_t elements, float scale) {
+    for (uint64_t i = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+         i < elements; i += uint64_t(gridDim.x) * blockDim.x) {
+        const float4 v = x[i];
+        x[i] = make_float4(gate_activation(v.x * scale, YUUKA_GATE_SILU),
+                           gate_activation(v.y * scale, YUUKA_GATE_SILU),
+                           gate_activation(v.z * scale, YUUKA_GATE_SILU),
+                           gate_activation(v.w * scale, YUUKA_GATE_SILU));
+    }
+}
+
+__global__ void read_mix_vec4(float4 * out, const float4 * normed, const float4 * gate,
+                              uint64_t width, uint64_t streams) {
+    const uint64_t row = blockIdx.x;
+    const float inv = 1.0f / float(streams);
+    for (uint64_t c = threadIdx.x; c < width; c += blockDim.x) {
+        const uint64_t base = row * streams * width + c;
+        float4 sum{};
+        for (uint64_t s = 0; s < streams; ++s) {
+            const uint64_t j = base + s * width;
+            const float4 v = normed[j], g = gate[j];
+            sum.x += v.x * gate_activation(g.x, YUUKA_GATE_SIGMOID);
+            sum.y += v.y * gate_activation(g.y, YUUKA_GATE_SIGMOID);
+            sum.z += v.z * gate_activation(g.z, YUUKA_GATE_SIGMOID);
+            sum.w += v.w * gate_activation(g.w, YUUKA_GATE_SIGMOID);
+        }
+        out[row * width + c] = make_float4(inv * sum.x, inv * sum.y, inv * sum.z, inv * sum.w);
+    }
+}
+
+__global__ void read_mix_vec4_wave(float4 * out, const float4 * normed, const float4 * gate) {
+    // Each wave evaluates one stream. The first wave blends those values
+    // in the same order as the scalar read-mix kernel.
+    __shared__ float4 values[kHCMixStreams][kWave], gates[kHCMixStreams][kWave];
+    const unsigned s = threadIdx.x / kWave, lane = threadIdx.x % kWave;
+    const uint64_t row = blockIdx.x / kHCMixTiles;
+    const unsigned c = blockIdx.x % kHCMixTiles * kWave + lane;
+    const uint64_t j = (row * kHCMixStreams + s) * kHCMixWidth + c;
+    const float4 g = gate[j];
+    const float4 v = normed[j];
+    values[s][lane] = v;
+    gates[s][lane] = make_float4(gate_activation(g.x, YUUKA_GATE_SIGMOID),
+                                gate_activation(g.y, YUUKA_GATE_SIGMOID),
+                                gate_activation(g.z, YUUKA_GATE_SIGMOID),
+                                gate_activation(g.w, YUUKA_GATE_SIGMOID));
+    __syncthreads();
+    if (s == 0) {
+        float4 sum{};
+        #pragma unroll
+        for (unsigned i = 0; i < kHCMixStreams; ++i) {
+            const float4 x = values[i][lane], a = gates[i][lane];
+            sum.x += x.x * a.x;
+            sum.y += x.y * a.y;
+            sum.z += x.z * a.z;
+            sum.w += x.w * a.w;
+        }
+        out[row * kHCMixWidth + c] = make_float4(0.25f * sum.x, 0.25f * sum.y,
+                                           0.25f * sum.z, 0.25f * sum.w);
+    }
+}
+
+template <bool kFourStreams>
+__global__ void write_combine_vec4(float4 * residual, const float4 * sub_out,
+                                   const float * inject, uint64_t width, uint64_t streams) {
+    if constexpr (kFourStreams) streams = 4;
+    const uint64_t group = blockIdx.x;
+    const float gate = 2.0f * gate_activation(inject[group] * (1.0f / float(streams)), YUUKA_GATE_SIGMOID);
+    residual += group * width;
+    sub_out += group / streams * width;
+    for (uint64_t c = threadIdx.x; c < width; c += blockDim.x) {
+        const float4 r = residual[c], v = sub_out[c];
+        residual[c] = make_float4(r.x + gate * v.x, r.y + gate * v.y,
+                                  r.z + gate * v.z, r.w + gate * v.w);
+    }
+}
+
+bool aligned16(const void * ptr) {
+    return reinterpret_cast<uintptr_t>(ptr) % alignof(float4) == 0;
+}
+
 unsigned blocks(uint64_t elements) {
     const uint64_t grid = (elements + kThreads - 1) / kThreads;
     return static_cast<unsigned>(grid < 65535 ? grid : 65535);
@@ -75,6 +217,11 @@ namespace yuuka {
 
 void launch_hc_replicate(float * dst, const float * src, uint64_t hidden,
                           uint64_t streams, uint64_t rows, hipStream_t stream) {
+    if (rows <= kMaxVectorBlocks && hidden % 4 == 0 && aligned16(dst) && aligned16(src)) {
+        replicate_vec4<<<static_cast<unsigned>(rows), kThreads, 0, stream>>>(
+            reinterpret_cast<float4 *>(dst), reinterpret_cast<const float4 *>(src), hidden / 4, streams);
+        return;
+    }
     const uint64_t elements = rows * streams * hidden;
     replicate<<<blocks(elements), kThreads, 0, stream>>>(dst, src, hidden, streams, elements);
 }
@@ -82,22 +229,60 @@ void launch_hc_replicate(float * dst, const float * src, uint64_t hidden,
 void launch_hc_norm(float * dst, const float * src, const float * weight,
                      uint64_t hidden, uint64_t streams, uint64_t rows, float eps,
                      hipStream_t stream) {
+    if (hidden % 4 == 0 && aligned16(dst) && aligned16(src) && aligned16(weight)) {
+        norm_vec4<<<static_cast<unsigned>(rows * streams), kNormThreads, 0, stream>>>(
+            reinterpret_cast<float4 *>(dst), reinterpret_cast<const float4 *>(src),
+            reinterpret_cast<const float4 *>(weight), hidden / 4, streams, eps);
+        return;
+    }
     norm<<<static_cast<unsigned>(rows * streams), kThreads, 0, stream>>>(
         dst, src, weight, hidden, streams, eps);
 }
 
 void launch_hc_scale_silu(float * x, uint64_t elements, float scale, hipStream_t stream) {
+    if (elements % 4 == 0 && aligned16(x)) {
+        scale_silu_vec4<<<blocks(elements / 4), kThreads, 0, stream>>>(
+            reinterpret_cast<float4 *>(x), elements / 4, scale);
+        return;
+    }
     scale_silu<<<blocks(elements), kThreads, 0, stream>>>(x, elements, scale);
 }
 
 void launch_hc_read_mix(float * out, const float * normed, const float * gate,
                          uint64_t hidden, uint64_t streams, uint64_t rows, hipStream_t stream) {
+    if (rows <= kMaxVectorBlocks && hidden % 4 == 0 && aligned16(out) &&
+        aligned16(normed) && aligned16(gate)) {
+        auto * dst = reinterpret_cast<float4 *>(out);
+        const auto * src = reinterpret_cast<const float4 *>(normed);
+        const auto * gates = reinterpret_cast<const float4 *>(gate);
+        if (streams == kHCMixStreams && hidden == 4 * kHCMixWidth && rows >= 128 &&
+            rows <= UINT32_MAX / kHCMixTiles / kHCMixThreads) {
+            read_mix_vec4_wave<<<static_cast<unsigned>(rows * kHCMixTiles),
+                                 kHCMixThreads, 0, stream>>>(dst, src, gates);
+        } else {
+            read_mix_vec4<<<static_cast<unsigned>(rows), kThreads, 0, stream>>>(
+                dst, src, gates, hidden / 4, streams);
+        }
+        return;
+    }
     const uint64_t elements = rows * hidden;
     read_mix<<<blocks(elements), kThreads, 0, stream>>>(out, normed, gate, hidden, streams, elements);
 }
 
 void launch_hc_write_combine(float * residual, const float * sub_out, const float * inject,
                               uint64_t hidden, uint64_t streams, uint64_t rows, hipStream_t stream) {
+    if (rows * streams <= kMaxVectorBlocks && hidden % 4 == 0 &&
+        aligned16(residual) && aligned16(sub_out)) {
+        const auto groups = static_cast<unsigned>(rows * streams);
+        auto * dst = reinterpret_cast<float4 *>(residual);
+        const auto * src = reinterpret_cast<const float4 *>(sub_out);
+        if (streams == 4) {
+            write_combine_vec4<true><<<groups, kThreads, 0, stream>>>(dst, src, inject, hidden / 4, streams);
+        } else {
+            write_combine_vec4<false><<<groups, kThreads, 0, stream>>>(dst, src, inject, hidden / 4, streams);
+        }
+        return;
+    }
     const uint64_t elements = rows * streams * hidden;
     write_combine<<<blocks(elements), kThreads, 0, stream>>>(
         residual, sub_out, inject, hidden, streams, elements);

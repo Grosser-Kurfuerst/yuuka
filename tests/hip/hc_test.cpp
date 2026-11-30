@@ -1,5 +1,6 @@
 #include "operator_fixture.h"
 
+#include <cstring>
 #include <limits>
 
 namespace {
@@ -8,56 +9,57 @@ float sigmoid(float x) {
     return 1.0f / (1.0f + std::exp(-x));
 }
 
-void run_case(yuuka_test::Fixture & fixture, int rows, bool graph) {
+void run_case(yuuka_test::Fixture & fixture, int rows, bool graph, int hidden = 2560,
+              int offset = 1, int inject_offset = -1) {
     using yuuka_test::check;
     using yuuka_test::compare;
-    constexpr int hidden = 2560, streams = 4;
+    constexpr int streams = 4;
+    if (inject_offset < 0) inject_offset = offset;
     constexpr float eps = 1e-6f, sentinel = 99.0f;
-    // Every operand starts at a nonzero, four-byte-aligned offset.
-    std::vector<float> src(1 + rows * hidden, sentinel);
-    std::vector<float> weight(1 + streams * hidden, sentinel);
-    std::vector<float> gate(1 + rows * streams * hidden, sentinel);
-    std::vector<float> inject(1 + rows * streams, sentinel);
+    std::vector<float> src(offset + rows * hidden, sentinel);
+    std::vector<float> weight(offset + streams * hidden, sentinel);
+    std::vector<float> gate(offset + rows * streams * hidden, sentinel);
+    std::vector<float> inject(inject_offset + rows * streams, sentinel);
     std::vector<float> rep(gate.size(), sentinel), normed(gate.size(), sentinel);
     std::vector<float> mixed(src.size(), sentinel);
-    for (size_t i = 1; i < src.size(); ++i) src[i] = float(int(i % 47) - 23) * 0.021f;
-    for (size_t i = 1; i < weight.size(); ++i) weight[i] = 0.7f + (i % 53) * 0.013f;
-    for (size_t i = 1; i < gate.size(); ++i) gate[i] = float(int(i % 61) - 30) * 0.17f;
-    for (size_t i = 1; i < inject.size(); ++i) inject[i] = float(int(i % 17) - 8);
+    for (size_t i = offset; i < src.size(); ++i) src[i] = float(int(i % 47) - 23) * 0.021f;
+    for (size_t i = offset; i < weight.size(); ++i) weight[i] = 0.7f + (i % 53) * 0.013f;
+    for (size_t i = offset; i < gate.size(); ++i) gate[i] = float(int(i % 61) - 30) * 0.17f;
+    for (size_t i = inject_offset; i < inject.size(); ++i) inject[i] = float(int(i % 17) - 8);
 
     for (int r = 0; r < rows; ++r) {
         double sq = 0.0;
         for (int c = 0; c < hidden; ++c) {
-            const double value = src[1 + r * hidden + c];
+            const double value = src[offset + r * hidden + c];
             sq += value * value;
         }
         const float scale = float(1.0 / std::sqrt(sq / hidden + eps));
         for (int c = 0; c < hidden; ++c) {
-            mixed[1 + r * hidden + c] = 0.0f;
+            mixed[offset + r * hidden + c] = 0.0f;
             for (int s = 0; s < streams; ++s) {
-                const int idx = 1 + (r * streams + s) * hidden + c;
-                rep[idx] = src[1 + r * hidden + c];
-                normed[idx] = rep[idx] * scale * weight[1 + s * hidden + c];
+                const int idx = offset + (r * streams + s) * hidden + c;
+                rep[idx] = src[offset + r * hidden + c];
+                normed[idx] = rep[idx] * scale * weight[offset + s * hidden + c];
                 gate[idx] = gate[idx] * 0.25f;
                 gate[idx] *= sigmoid(gate[idx]);
-                mixed[1 + r * hidden + c] += normed[idx] * sigmoid(gate[idx]) / streams;
+                mixed[offset + r * hidden + c] += normed[idx] * sigmoid(gate[idx]) / streams;
             }
         }
     }
     auto residual = rep;
     for (int r = 0; r < rows; ++r) {
         for (int s = 0; s < streams; ++s) {
-            const float blend = 2.0f * sigmoid(inject[1 + r * streams + s] / streams);
+            const float blend = 2.0f * sigmoid(inject[inject_offset + r * streams + s] / streams);
             for (int c = 0; c < hidden; ++c) {
-                residual[1 + (r * streams + s) * hidden + c] += blend * mixed[1 + r * hidden + c];
+                residual[offset + (r * streams + s) * hidden + c] += blend * mixed[offset + r * hidden + c];
             }
         }
     }
     // Upload the pre-SiLU gate and poison all independent outputs.
     auto input_gate = gate;
-    for (size_t i = 1; i < gate.size(); ++i) input_gate[i] = float(int(i % 61) - 30) * 0.17f;
+    for (size_t i = offset; i < gate.size(); ++i) input_gate[i] = float(int(i % 61) - 30) * 0.17f;
     std::vector<float> blank(gate.size(), std::numeric_limits<float>::quiet_NaN());
-    blank[0] = sentinel;
+    std::fill_n(blank.begin(), offset, sentinel);
     auto * src_buf = fixture.upload(src);
     auto * weight_buf = fixture.upload(weight);
     auto * gate_buf = fixture.upload(input_gate);
@@ -75,8 +77,9 @@ void run_case(yuuka_test::Fixture & fixture, int rows, bool graph) {
         op.buf[0] = a;
         op.buf[1] = b;
         op.buf[2] = c;
-        op.off[0] = op.off[1] = op.off[2] = sizeof(float);
-        op.n[0] = code == YUUKA_OP_HC_SCALE_SILU ? gate.size() - 1 : hidden;
+        op.off[0] = op.off[1] = offset * sizeof(float);
+        op.off[2] = (code == YUUKA_OP_HC_WRITE_COMBINE ? inject_offset : offset) * sizeof(float);
+        op.n[0] = code == YUUKA_OP_HC_SCALE_SILU ? gate.size() - offset : hidden;
         op.n[1] = streams;
         op.n[2] = rows;
         op.f[0] = parameter;
@@ -97,7 +100,37 @@ void run_case(yuuka_test::Fixture & fixture, int rows, bool graph) {
     compare("HC scale SiLU", fixture.download<float>(gate_buf, gate.size()), gate, 1e-5f);
     compare("HC read mix", fixture.download<float>(mix_buf, mixed.size()), mixed, 1e-5f);
     compare("HC write combine", fixture.download<float>(res_buf, residual.size()), residual, 1e-5f);
-    std::printf("HC rows=%d graph=%d: pass\n", rows, int(graph));
+    std::printf("HC rows=%d hidden=%d offset=%d graph=%d: pass\n", rows, hidden, offset, int(graph));
+}
+
+void check_norm_order(yuuka_test::Fixture & fixture, int hidden) {
+    constexpr int streams = 4, rows = 3;
+    std::vector<float> input(rows * streams * hidden), weight(streams * hidden);
+    for (size_t i = 0; i < input.size(); ++i) input[i] = float(int(i % 51) - 25) * 0.021f;
+    for (size_t i = 0; i < weight.size(); ++i) weight[i] = 0.7f + (i % 53) * 0.013f;
+    const auto evaluate = [&](int offset) {
+        auto src = input, w = weight;
+        src.insert(src.begin(), offset, 99.0f);
+        w.insert(w.begin(), offset, 99.0f);
+        auto * plan = fixture.plan();
+        yuuka_op op{};
+        op.code = YUUKA_OP_HC_NORM;
+        op.buf[0] = fixture.upload(src);
+        op.buf[1] = fixture.upload(w);
+        op.buf[2] = fixture.alloc(src.size() * sizeof(float));
+        op.off[0] = op.off[1] = op.off[2] = offset * sizeof(float);
+        op.n[0] = hidden;
+        op.n[1] = streams;
+        op.n[2] = rows;
+        op.f[0] = 1e-6f;
+        yuuka_test::check(yuuka_plan_add(plan, &op), "add norm order test");
+        fixture.execute(plan);
+        return fixture.download<float>(op.buf[2], src.size());
+    };
+    const auto vector = evaluate(0), scalar = evaluate(1);
+    if (std::memcmp(vector.data(), scalar.data() + 1, input.size() * sizeof(float)) != 0) {
+        throw std::runtime_error("HC norm changed the scalar reduction order");
+    }
 }
 
 } // namespace
@@ -114,6 +147,17 @@ int main() {
         run_case(fixture, 1, false);
         run_case(fixture, 19, false);
         run_case(fixture, 1, true);
+        run_case(fixture, 19, true);
+        for (int rows : {1, 19, 64}) {
+            for (int offset : {0, 4}) {
+                run_case(fixture, rows, false, 2560, offset);
+                run_case(fixture, rows, true, 2560, offset, 1);
+            }
+        }
+        run_case(fixture, 128, false, 2560, 0);
+        run_case(fixture, 7, false, 2562, 0);
+        check_norm_order(fixture, 2560);
+        check_norm_order(fixture, 2564);
     } catch (const std::exception & error) {
         std::fprintf(stderr, "%s\n", error.what());
         return 1;
