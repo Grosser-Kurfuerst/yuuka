@@ -11,6 +11,7 @@
 // sweep, so the same binary covers the prompt-chunk attributions.
 // --fused measures the inline SwiGLU and quantization for MMQ. gate_up_ms
 // includes standalone SwiGLU quantization when the route uses it.
+// --diverse-skew synthesizes the active-expert histogram of the diverse corpus.
 
 #include "yuuka_hip.h"
 
@@ -21,6 +22,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <queue>
 #include <string>
 #include <string_view>
 #include <random>
@@ -150,6 +152,48 @@ int fill_device(yuuka_stream * stream, yuuka_buffer * dst, uint64_t bytes,
     return 0;
 }
 
+void skew_logits(std::vector<float> & logits, int rows, int experts, int used) {
+    const int active = std::max(used, (55 * experts + 99) / 100);
+    const int small = std::min(37 * experts / 100, active - 1);
+    std::vector<int> counts(active, 0);
+    int remaining = rows * used;
+    counts[0] = std::max(1, rows * 413 / 512);
+    remaining -= counts[0];
+    for (int e = 1; e <= small && remaining > 0; ++e) {
+        counts[e] = std::min({rows, remaining, 1 + (e - 1) % 16});
+        remaining -= counts[e];
+    }
+    // Put the balance in the large buckets first, extending to the other
+    // active experts only when a shape needs more per-expert capacity.
+    for (int e = small + 1; e < active && remaining > 0; ++e) {
+        const int share = (remaining + active - e - 1) / (active - e);
+        counts[e] = std::min(rows, share);
+        remaining -= counts[e];
+    }
+    for (int e = 0; e < active && remaining > 0; ++e) {
+        const int add = std::min(rows - counts[e], remaining);
+        counts[e] += add;
+        remaining -= add;
+    }
+    std::priority_queue<std::pair<int, int>> queue;
+    for (int e = 0; e < active; ++e) {
+        if (counts[e] > 0) queue.emplace(counts[e], e);
+    }
+    // Greedily place the largest outstanding buckets in distinct slots of
+    // each row. No expert can have more assignments left than rows left.
+    std::vector<std::pair<int, int>> selected(used);
+    for (int row = 0; row < rows; ++row) {
+        for (int slot = 0; slot < used; ++slot) {
+            selected[slot] = queue.top();
+            queue.pop();
+            logits[size_t(row) * experts + selected[slot].second] += 2.0f;
+        }
+        for (const auto & [left, expert] : selected) {
+            if (left > 1) queue.emplace(left - 1, expert);
+        }
+    }
+}
+
 } // namespace
 
 int main(int argc, char ** argv) {
@@ -170,6 +214,7 @@ int main(int argc, char ** argv) {
     const char * down_dtype = nullptr;
     bool compact = false;
     bool fused = false;
+    bool diverse_skew = false;
     int tile_j = 16;
     int experts = 128, used = 8, hidden = 2048, ffn = 768;
     std::vector<int> row_sweep{1, 2, 4, 8, 16, 32};
@@ -195,6 +240,8 @@ int main(int argc, char ** argv) {
             compact = true;
         } else if (flag == "--fused") {
             fused = true;
+        } else if (flag == "--diverse-skew") {
+            diverse_skew = true;
         } else if (flag == "--rows" && arg + 1 < argc) {
             row_sweep.clear();
             std::string text(argv[++arg]);
@@ -216,7 +263,7 @@ int main(int argc, char ** argv) {
             std::fprintf(stderr,
                          "usage: %s [--route fp32|q8|mmq] [--dtype q4_k|q5_k|q6_k|"
                          "iq2xxs|iq2s|iq3s|iq3xxs|iq4xs|iq4nl|q2_0] [--down-dtype DTYPE] "
-                         "[--compact] [--fused] [--tile-j 16|32|64|128] "
+                         "[--compact] [--fused] [--diverse-skew] [--tile-j 16|32|64|128] "
                          "[--rows 16,32,64] [--experts 256] [--used 8] "
                          "[--hidden 2048] [--ffn 512]\n",
                          argv[0]);
@@ -280,7 +327,7 @@ int main(int argc, char ** argv) {
     if (mmq) {
         std::printf(" tile_j=%d fused=%d", tile_j, fused);
     }
-    std::printf("\n");
+    std::printf(" routing=%s\n", diverse_skew ? "diverse-skew" : "uniform");
     std::printf("rows,route_ms,gate_up_ms,down_ms,reduce_ms,total_ms,tokens_per_s\n");
 
     for (int rows : row_sweep) {
@@ -322,6 +369,7 @@ int main(int argc, char ** argv) {
         std::vector<float> host_x(uint64_t(rows) * hidden, 0.0f);
         std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
         for (float & v : host_logits) v = dist(rng);
+        if (diverse_skew) skew_logits(host_logits, rows, experts, used);
         for (float & v : host_norm) v = dist(rng);
         CHECK_STATUS(yuuka_memcpy_h2d(logits, host_logits.data(), host_logits.size() * 4));
         CHECK_STATUS(yuuka_memcpy_h2d(norm, host_norm.data(), host_norm.size() * 4));

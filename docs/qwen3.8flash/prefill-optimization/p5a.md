@@ -299,3 +299,89 @@ Look at `plan_qwen4exp_prefill.go:431-436`:
      tokens (vs `strix` `613 tok/s`).
 5. Local hygiene: `gofmt`, `git diff --check`, zero references to
    `qwen3.8flash` outside `docs/qwen3.8flash/`.
+
+## 5. AI implementation results
+
+The December 1, 2026 runs used the model shards, gfx1151 device and ROCm
+10.1 environment in the
+[model benchmark report](../../benchmarks/qwen3.8_flash_next_iq3_s.md#environment-and-protocol).
+The real-model screens use raw token IDs, F16 KV, a 512-row chunk cap,
+one warmup, three measured repetitions and 64 greedy decode submissions.
+
+| Layout screen | Fixed 512 | Diverse 347 | Diverse 512 | Diverse 1337 |
+| --- | ---: | ---: | ---: | ---: |
+| Uniform J=16 | 575.19 | 540.87 | 576.43 | 547.73 |
+| Uniform J=32 | 608.23 | 518.98 | 547.53 | 554.98 |
+| Dual bucket, initial wave layout | 652.30 | 546.97 | 574.59 | 582.44 |
+| Dual bucket, rotating accumulators | 648.73 | 523.20 | 570.94 | 559.16 |
+| Dual bucket, separate J=32 token groups | 647.37 | 553.37 | 614.79 | 586.62 |
+
+The table reports prefill tok/s. Dual bucketing improves the fixed
+512-token result and the multi-chunk diverse result over both uniform
+policies. The retained wave layout is close to the original dual bucket
+on the fixed input and faster across the three diverse inputs. It maps
+its two 16-token groups to separate sets of waves, with 64 output channels
+per workgroup. Each wave carries one accumulator fragment for each
+projection through its 64-value K step. The uniform alternatives are
+available through the file-local `YUUKA_MOE_FLAT_POLICY` compile definition
+for screening. The compiler unroll threshold of 700 left the reported
+fused VGPR allocations unchanged in the initial wave layout and was dropped.
+
+| Fused codebook | J=16 VGPR | J=32 VGPR | VGPR spills |
+| --- | ---: | ---: | ---: |
+| IQ2_S | 101 | 100 | 0 |
+| IQ3_S | 112 | 115 | 0 |
+| IQ3_XXS | 111 | 106 | 0 |
+| IQ4_XS | 118 | 118 | 0 |
+
+The IQ4 packed register lookup removed `global_load_u8` from the IQ4_NL
+down and IQ4_XS fused kernels. The skew sweep with IQ2_S gate/up and
+IQ4_NL down measured 6.75 ms fused versus 5.77 ms split for gate/up
+including quantization at 512 rows in the first dual-bucket layout.
+IQ2_S stays on split gate/up.
+
+The native tests cover all six compact formats with 512 experts, empty
+buckets, a 300-assignment expert, and irregular 73- and 347-row inputs.
+They reconstruct the Q8_1 inputs and dot dequantized weights on the host
+at fragment boundaries, then check fused digits, scales, and down
+outputs. A 256-expert compact case and an aligned-versus-shifted
+`float4` epilogue comparison cover the dispatch guards. Three read-only
+reviews checked the independent oracles, prefix bounds, and fused
+J=32 stores. The final verdict found no blocking code issues.
+
+| Attribution at 512 rows | P4b, ms | P5a, ms |
+| --- | ---: | ---: |
+| MoE gate/up MMQ | 271.98 | 217.82 |
+| MoE down MMQ | 146.63 | 156.53 |
+| MoE reduce/add | 15.87 | 14.52 |
+| Combined | 434.47 | 388.88 |
+
+The combined result remains above the 305 ms limit. Gate/up savings
+outweighed a slower down stage in this profile. Fixed-prompt prefill
+measured 643.85 tok/s at 512 and 617.29 tok/s at 8192. The diverse
+implementation scores of 553.37 and 614.79 tok/s at 347 and 512 rows
+remain below their throughput targets as well.
+
+All ten fixed lengths matched P4b and the recorded strix output at 64/64
+greedy tokens and the same final argmax. All eight diverse lengths matched
+the FP32-inject P4b runtime with the same criteria. They retained a
+reference gap against strix on this corpus.
+
+| Diverse tokens | P5a prefill, tok/s | Greedy matches with strix out of 64 |
+| ---: | ---: | ---: |
+| 73 | 240.61 | 19 |
+| 347 | 553.37 | 62 |
+| 512 | 614.79 | 30 |
+| 1337 | 586.62 | 17 |
+| 2048 | 623.06 | 4 |
+| 2113 | 571.15 | 1 |
+| 4127 | 584.44 | 15 |
+| 8192 | 563.39 | 41 |
+
+The clean Release build reported no warnings and all 16 CTests passed.
+Go build, vet, and race passed with and without the HIP tag. The real
+Qwen4 GPU tests passed once the decode oracle was run from its package
+directory, with 16/16 greedy tokens, bitwise graph logits, 2060-token
+eviction coverage, and zero final-layer crop delta. The fixture-enabled
+Qwen3.5 and Qwen3.6 control, continuity, and golden tests passed without
+skips.

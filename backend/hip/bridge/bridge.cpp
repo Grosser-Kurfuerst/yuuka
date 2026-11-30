@@ -3672,9 +3672,12 @@ yuuka_status execute_op(yuuka_op const & op, int32_t token, uint32_t position,
                 op_ptr<const int32_t>(op, 6), op_ptr<float>(op, 7),
                 op_ptr<float>(op, 8), rows, experts, used, hidden, ffn,
                 hidden_row_bytes, op.u[0], tile_j, op_ptr<const int32_t>(op, 9), stream);
+            const hipError_t err = hipGetLastError();
+            if (err != hipSuccess) {
+                return fail(YUUKA_ERR_DEVICE, "MMQ MoE gate/up launch: %s", hip_error(err));
+            }
             if (status != YUUKA_OK) {
-                return fail(YUUKA_ERR_UNSUPPORTED,
-                            "MMQ MoE gate/up route is not instantiated");
+                return fail(static_cast<yuuka_status>(status), "MMQ MoE gate/up launch");
             }
             break;
         }
@@ -3697,9 +3700,12 @@ yuuka_status execute_op(yuuka_op const & op, int32_t token, uint32_t position,
                 op_ptr<const int32_t>(op, 4), op_ptr<const int32_t>(op, 5),
                 op_ptr<float>(op, 6), rows, experts, used, hidden, ffn,
                 ffn_row_bytes, op.u[0], tile_j, op_ptr<const int32_t>(op, 7), stream);
+            const hipError_t err = hipGetLastError();
+            if (err != hipSuccess) {
+                return fail(YUUKA_ERR_DEVICE, "MMQ MoE down launch: %s", hip_error(err));
+            }
             if (status != YUUKA_OK) {
-                return fail(YUUKA_ERR_UNSUPPORTED,
-                            "MMQ MoE down route is not instantiated");
+                return fail(static_cast<yuuka_status>(status), "MMQ MoE down launch");
             }
             break;
         }

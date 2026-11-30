@@ -595,10 +595,15 @@ int test_legacy_moe() {
 
 namespace {
 
-void test_moe_epilogues(yuuka_test::Fixture & f, int rows) {
+std::vector<float> test_moe_epilogues(yuuka_test::Fixture & f, int rows, int hidden, bool unaligned = false) {
     using yuuka_test::check;
     using yuuka_test::compare;
-    constexpr int hidden = 2560, used = 10;
+    constexpr int used = 10;
+    const int offset = unaligned ? 1 : 0;
+    const auto with_offset = [offset](std::vector<float> values) {
+        if (offset != 0) values.insert(values.begin(), 0.0f);
+        return values;
+    };
     std::vector<float> expert(rows * used * hidden), weights(rows * used);
     std::vector<float> norm(rows * hidden), shared(rows * hidden);
     std::vector<float> gate(hidden), expected(rows * hidden);
@@ -624,27 +629,35 @@ void test_moe_epilogues(yuuka_test::Fixture & f, int rows) {
         }
     }
 
-    auto * dest = f.upload(std::vector<float>(expected.size(), std::numeric_limits<float>::quiet_NaN()));
+    auto * dest = f.upload(std::vector<float>(expected.size() + offset,
+                                             std::numeric_limits<float>::quiet_NaN()));
+    const auto download = [&] {
+        auto values = f.download<float>(dest, expected.size() + offset);
+        if (offset != 0) values.erase(values.begin());
+        return values;
+    };
     auto * reduce = f.plan();
     yuuka_op op{};
     op.code = YUUKA_OP_MOE_REDUCE_ADD;
     op.buf[0] = dest;
-    op.buf[1] = f.upload(expert);
+    op.buf[1] = f.upload(with_offset(expert));
     op.buf[2] = f.upload(weights);
+    op.off[0] = op.off[1] = offset * sizeof(float);
     op.n[0] = hidden;
     op.n[1] = rows;
     op.n[2] = used;
     op.u[0] = 1;
     check(yuuka_plan_add(reduce, &op), "add MoE overwrite");
     f.execute(reduce);
-    compare("MoE overwrite", f.download<float>(dest, expected.size()), expected, 1e-6f);
+    compare("MoE overwrite", download(), expected, 1e-6f);
 
     op = yuuka_op{};
     op.code = YUUKA_OP_MOE_SHARED_ADD;
     op.buf[0] = dest;
-    op.buf[1] = f.upload(shared);
+    op.buf[1] = f.upload(with_offset(shared));
     op.buf[2] = f.upload(gate_bf16);
     op.buf[3] = f.upload(norm);
+    op.off[0] = op.off[1] = offset * sizeof(float);
     op.n[0] = hidden;
     op.n[1] = rows;
     op.u[0] = YUUKA_DTYPE_BF16;
@@ -659,7 +672,9 @@ void test_moe_epilogues(yuuka_test::Fixture & f, int rows) {
             expected[r * hidden + c] += scale * shared[r * hidden + c];
         }
     }
-    compare("MoE shared gate BF16", f.download<float>(dest, expected.size()), expected, 1e-5f);
+    const auto actual = download();
+    compare("MoE shared gate BF16", actual, expected, 1e-5f);
+    return actual;
 }
 
 void test_moe_compact(yuuka_test::Fixture & f) {
@@ -876,8 +891,11 @@ int main() {
     try {
         yuuka_test::Fixture fixture(device);
         fixture.init();
-        test_moe_epilogues(fixture, 1);
-        test_moe_epilogues(fixture, 16);
+        test_moe_epilogues(fixture, 1, 2560);
+        test_moe_epilogues(fixture, 16, 2560);
+        const auto aligned = test_moe_epilogues(fixture, 16, 2564);
+        const auto unaligned = test_moe_epilogues(fixture, 16, 2564, true);
+        yuuka_test::compare("vector and scalar MoE epilogues", aligned, unaligned, 0.0f);
         test_moe_compact(fixture);
     } catch (const std::exception & error) {
         std::fprintf(stderr, "%s\n", error.what());

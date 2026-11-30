@@ -294,15 +294,23 @@ dot product in FP32. The weighted expert reduction can overwrite its destination
 or accumulate into an existing residual.
 
 The `qwen4exp` prefill plan uses compact binning and keeps 512-expert
-assignment storage proportional to the row count times top-k. The 512-expert,
-top-10 dispatch uses assignment tiles of 16 below 1024 rows, 32 from 1024,
-and 64 from 2048. The mixed-dtype sweep is recorded in the
+assignment storage proportional to the row count times top-k. Compact IQ2_S,
+IQ3_S, IQ3_XXS, IQ4_XS, IQ4_NL, and Q2_0 buckets with up to 512 experts can
+map each assignment tile to its own workgroup. The workgroup scans expert
+counts in its existing LDS before staging operands. Below 128 rows it uses
+16-token tiles. Larger batches use 16-token tiles for buckets of up to
+16 assignments and 32- or 64-token tiles for the larger buckets. Sparse
+assignments and other formats retain their existing schedules. The sweep
+is recorded in the
 [Qwen3.8-Flash-Next benchmark](benchmarks/qwen3.8_flash_next_iq3_s.md#assignment-tile).
 On 16- and 32-assignment tiles, the `qwen4exp` int8 WMMA gate/up operation
-stages the input once and quantizes the SwiGLU product directly to Q8_1 for
-the down projection. Packed IQ and Q2_0 operands can use native gfx1151
-int8 WMMA for down projections on gfx1151. IQ2_S and wider assignment tiles
-use the split gate/up projections and a standalone quantization pass. The gate/up opcode uses
+uses a 64-value K step, stages the input once, and quantizes the SwiGLU
+product directly to Q8_1 for the down projection. Packed IQ and Q2_0
+operands can use native gfx1151 int8 WMMA for down projections. IQ4
+32-value staging unpacks the nibble groups through a register lookup.
+IQ2_S and wider assignment tiles use split gate/up projections and a
+standalone quantization pass. Aligned multi-row expert reduction and
+shared-expert output use `float4` accesses. The gate/up opcode uses
 mode 0 for two FP32 outputs and mode 1 for the Q8_1 digits and scale pairs.
 The multi-row BF16 router uses a single AUTO GEMM with FP32 activations and
 ascending-K FP32 accumulation. Its aligned 64-by-64 tile vector-loads packed

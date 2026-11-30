@@ -497,20 +497,38 @@ std::vector<uint8_t> fused_weights(fused_format format, int rows, int width, std
     return packed;
 }
 
-int check_fused_case(context & ctx, fused_format format, int tile_j) {
+int check_fused_case(context & ctx, fused_format format, int tile_j,
+                     int flat_rows = 0, int flat_experts = 512) {
     constexpr int hidden = 256, ffn = 256, used = 2;
-    const std::vector<int32_t> counts{1, tile_j - 1, tile_j, 0, tile_j + 1, 2 * tile_j + 3};
+    std::vector<int32_t> counts{1, tile_j - 1, tile_j, 0, tile_j + 1, 2 * tile_j + 3};
+    const int rows = flat_rows != 0 ? flat_rows : (5 * tile_j + 4) / used;
+    const int slots = rows * used;
+    if (flat_rows != 0) {
+        counts.assign(flat_experts, 0);
+        int remaining = slots;
+        int e = 5;
+        for (int count : {1, 16, 17, 32, 33, 64, 65, 300}) {
+            if (count <= remaining && count <= rows) {
+                counts[e] = count;
+                remaining -= count;
+            }
+            e += 5;
+        }
+        for (e = 88; remaining > 0; e += 2) {
+            counts[e] = std::min(8, remaining);
+            remaining -= counts[e];
+        }
+    }
     const int experts = int(counts.size());
-    const int slots = 5 * tile_j + 4, rows = slots / used;
     std::vector<int32_t> offsets(experts), rr(slots), ss(slots), order(slots);
     for (int e = 1; e < experts; ++e) offsets[e] = offsets[e - 1] + counts[e - 1];
     CHECK(offsets.back() + counts.back() == slots);
     std::mt19937 rng(407u + format.dtype);
     for (int j = 0; j < slots; ++j) order[j] = j;
-    std::shuffle(order.begin(), order.end(), rng);
+    if (flat_rows == 0) std::shuffle(order.begin(), order.end(), rng);
     for (int j = 0; j < slots; ++j) {
-        rr[j] = order[j] / used;
-        ss[j] = order[j] % used;
+        rr[j] = flat_rows != 0 ? order[j] % rows : order[j] / used;
+        ss[j] = flat_rows != 0 ? order[j] / rows : order[j] % used;
     }
     std::vector<float> norm(rows * hidden), weights(slots, 0.5f);
     std::uniform_real_distribution<float> values(-0.25f, 0.25f);
@@ -558,29 +576,59 @@ int check_fused_case(context & ctx, fused_format format, int tile_j) {
     for (size_t i = 0; i < split.size(); ++i) {
         CHECK(std::fabs(fused[i] - split[i]) <= 2e-3f);
     }
-    // Check down independently: the split and fused gate tests above both
-    // consume the same down implementation. Reconstruct Q8_1 inputs on the
-    // host and dot them against dequantized weights at fragment boundaries.
-    const auto down = dequant(ctx, down_w, ffn, experts * hidden, format.dtype);
-    CHECK(!down.empty());
-    for (int expert = 0; expert < experts; ++expert) {
-        for (int j = offsets[expert]; j < offsets[expert] + counts[expert]; ++j) {
-            const int slot = rr[j] * used + ss[j];
-            for (int col : {0, 15, 16, 63, 64, 127, 128, hidden - 1}) {
-                const float * weight = &down[(size_t(expert) * hidden + col) * ffn];
-                double expected = 0.0, magnitude = 0.0;
-                for (int k = 0; k < ffn; ++k) {
-                    const float scale = split_ds[2 * (slot * (ffn / 32) + k / 32)];
-                    const double product = double(weight[k]) * scale * split_q[slot * ffn + k];
-                    expected += product;
-                    magnitude += std::fabs(product);
-                }
-                // The dequantizer rounds weights to binary16 for this oracle.
-                CHECK(std::fabs(split[slot * hidden + col] - expected) <= 1e-3 * (1.0 + magnitude));
+    // Reconstruct the exact Q8_1 inputs and independently dot them against
+    // dequantized weights. Sample both sides of each WMMA fragment boundary.
+    const auto check_projection = [&](const auto & packed, const auto & qs, const auto & ds,
+                                      const auto & got, int width, int channels, bool by_slot) {
+        const int columns[] = {0, 15, 16, 63, 64, 127, 128, channels - 1};
+        constexpr int samples = std::size(columns);
+        const int stride = width / format.elements * format.bytes;
+        std::vector<uint8_t> sample_weights;
+        for (int e = 0; e < experts; ++e) {
+            if (counts[e] == 0) continue;
+            for (int col : columns) {
+                const auto first = packed.begin() + (size_t(e) * channels + col) * stride;
+                sample_weights.insert(sample_weights.end(), first, first + stride);
             }
         }
+        const auto weights = dequant(ctx, sample_weights, width,
+                                     int(sample_weights.size() / stride), format.dtype);
+        CHECK(!weights.empty());
+        size_t row_offset = 0;
+        for (int e = 0; e < experts; ++e) {
+            if (counts[e] == 0) continue;
+            for (int j = offsets[e]; j < offsets[e] + counts[e]; ++j) {
+                const int slot = rr[j] * used + ss[j];
+                const int act = by_slot ? slot : rr[j];
+                for (int c = 0; c < samples; ++c) {
+                    const float * weight = &weights[(row_offset + c) * width];
+                    double expected = 0.0, magnitude = 0.0;
+                    for (int k = 0; k < width; ++k) {
+                        const float scale = ds[2 * (act * (width / 32) + k / 32)];
+                        const double product = double(weight[k]) * scale * qs[act * width + k];
+                        expected += product;
+                        magnitude += std::fabs(product);
+                    }
+                    // The dequantizer rounds the reference weights to binary16.
+                    CHECK(std::fabs(got[slot * channels + columns[c]] - expected) <=
+                          1e-3 * (1.0 + magnitude));
+                }
+            }
+            row_offset += samples;
+        }
+        return 0;
+    };
+    CHECK(check_projection(down_w, split_q, split_ds, split, ffn, hidden, true) == 0);
+    if (flat_rows != 0) {
+        std::vector<int8_t> norm_q(rows * hidden);
+        std::vector<float> norm_ds(rows * (hidden / 32) * 2);
+        CHECK_STATUS(yuuka_memcpy_d2h(norm_q.data(), b.norm_q8, norm_q.size()));
+        CHECK_STATUS(yuuka_memcpy_d2h(norm_ds.data(), b.norm_ds, norm_ds.size() * sizeof(float)));
+        CHECK(check_projection(gate_w, norm_q, norm_ds, gate, hidden, ffn, false) == 0);
+        CHECK(check_projection(up_w, norm_q, norm_ds, up, hidden, ffn, false) == 0);
     }
-    std::printf("  fused gate/up dtype=%u J=%d: %d assignments\n", format.dtype, tile_j, slots);
+    std::printf("  fused gate/up dtype=%u J=%d: %d assignments from %d experts\n",
+                format.dtype, tile_j, slots, experts);
     return 0;
 }
 
@@ -954,6 +1002,18 @@ int main() {
                 teardown(ctx);
                 return 1;
             }
+        }
+        if (format.dtype != YUUKA_DTYPE_Q4_K) {
+            for (int rows : {73, 347, 512}) {
+                if (check_fused_case(ctx, format, 16, rows) != 0) {
+                    teardown(ctx);
+                    return 1;
+                }
+            }
+        }
+        if (format.dtype == YUUKA_DTYPE_IQ3_S && check_fused_case(ctx, format, 16, 73, 256) != 0) {
+            teardown(ctx);
+            return 1;
         }
     }
     teardown(ctx);

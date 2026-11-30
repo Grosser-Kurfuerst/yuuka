@@ -718,20 +718,29 @@ __device__ __forceinline__ void iq2xxs_dot32(const uint8_t * blk, int j, int32_t
     }
 }
 
+__device__ __forceinline__ uint32_t iq_header_byte(const uint8_t * bytes, int index) {
+    uint16_t pair;
+    __builtin_memcpy(&pair, bytes + (index & ~1), sizeof(pair));
+    return (pair >> (8 * (index & 1))) & 255u;
+}
+
 __device__ __forceinline__ void iq2s_dot32(const uint8_t * blk, int j, int32_t (&w)[8],
                                            float & scale_lo, float & scale_hi) {
     const float d = load_f16_device(blk);
     const int ib32 = j / 32;
     const uint8_t * qs = blk + 2, * qh = blk + 66, * sc = blk + 74;
     const uint8_t * signs = qs + 32;
-    const uint8_t s = sc[ib32];
+    const uint32_t indices = load_u32_pair(qs + 4 * ib32);
+    const uint32_t sign_bytes = load_u32_pair(signs + 4 * ib32);
+    const uint32_t high = iq_header_byte(qh, ib32);
+    const uint32_t s = iq_header_byte(sc, ib32);
     scale_lo = d * (0.5f + static_cast<float>(s & 0xF)) * 0.25f;
     scale_hi = d * (0.5f + static_cast<float>(s >> 4)) * 0.25f;
     #pragma unroll
     for (int l = 0; l < 4; ++l) {
-        const uint16_t idx = static_cast<uint16_t>(qs[4 * ib32 + l]) |
-            static_cast<uint16_t>((static_cast<uint16_t>(qh[ib32]) << (8 - 2 * l)) & 0x300);
-        const uint32_t sign = signs[4 * ib32 + l];
+        const uint16_t idx = ((indices >> (8 * l)) & 255u) |
+            static_cast<uint16_t>((high << (8 - 2 * l)) & 0x300);
+        const uint32_t sign = (sign_bytes >> (8 * l)) & 255u;
         const uint64_t grid = k_iq2s_grid[idx];
         w[2 * l] = iq_sign_bytes(static_cast<uint32_t>(grid),
                                  k_sign_masks.byte[sign][0]);
@@ -748,17 +757,20 @@ __device__ __forceinline__ void iq3s_dot32(const uint8_t * blk, int j, int32_t (
     const int ib32 = j / 32;
     const uint8_t * qs = blk + 2, * qh = blk + 66, * signs = blk + 74;
     const uint8_t * scales = blk + 106;
-    const uint8_t s = scales[ib32 / 2];
+    const uint32_t indices[2] = {load_u32_pair(qs + 8 * ib32), load_u32_pair(qs + 8 * ib32 + 4)};
+    const uint32_t sign_bytes = load_u32_pair(signs + 4 * ib32);
+    const uint32_t high = iq_header_byte(qh, ib32);
+    const uint32_t s = iq_header_byte(scales, ib32 / 2);
     scale_lo = d * (1.0f + 2.0f *
                     static_cast<float>((ib32 & 1) ? (s >> 4) : (s & 0xF)));
     scale_hi = scale_lo;
     #pragma unroll
     for (int l = 0; l < 4; ++l) {
-        const uint16_t idx_lo = static_cast<uint16_t>(qs[ib32 * 8 + 2 * l]) |
-            static_cast<uint16_t>((static_cast<uint16_t>(qh[ib32]) << (8 - 2 * l)) & 0x100);
-        const uint16_t idx_hi = static_cast<uint16_t>(qs[ib32 * 8 + 2 * l + 1]) |
-            static_cast<uint16_t>((static_cast<uint16_t>(qh[ib32]) << (7 - 2 * l)) & 0x100);
-        const uint32_t sign_byte = signs[ib32 * 4 + l];
+        const uint16_t idx_lo = ((indices[l / 2] >> (16 * (l & 1))) & 255u) |
+            static_cast<uint16_t>((high << (8 - 2 * l)) & 0x100);
+        const uint16_t idx_hi = ((indices[l / 2] >> (16 * (l & 1) + 8)) & 255u) |
+            static_cast<uint16_t>((high << (7 - 2 * l)) & 0x100);
+        const uint32_t sign_byte = (sign_bytes >> (8 * l)) & 255u;
         w[2 * l] = iq_sign_bytes(k_iq3s_grid[idx_lo],
                                  k_sign_masks.byte[sign_byte & 0xF][0]);
         w[2 * l + 1] = iq_sign_bytes(k_iq3s_grid[idx_hi],
@@ -928,15 +940,63 @@ __device__ __forceinline__ void flash_dot8(
     }
 }
 
+__device__ __forceinline__ int32_t unpack_q2_byte(uint32_t byte) {
+    const uint32_t digits = (byte & 3u) | ((byte & 12u) << 6) |
+                            ((byte & 48u) << 12) | ((byte & 192u) << 18);
+    // Bias each byte before subtracting so a zero digit cannot borrow from
+    // its neighbor. Flip the bias bit to recover signed digits in [-1, 2].
+    return static_cast<int32_t>(((digits | 0x80808080u) - 0x01010101u) ^ 0x80808080u);
+}
+
 template <uint32_t DType>
 __device__ __forceinline__ void flash_dot32(
     const uint8_t * blk, int j, int32_t (&w)[8], float & scale0, float & scale1) {
-    #pragma unroll
-    for (int n = 0; n < 4; ++n) {
-        int32_t span[2];
-        flash_dot8<DType>(blk, j + 8 * n, span, scale0);
-        w[2 * n] = span[0];
-        w[2 * n + 1] = span[1];
+    if constexpr (DType == YUUKA_DTYPE_IQ3_XXS) {
+        const uint32_t aux = iq3xxs_aux(blk, j / 32);
+        const auto * qs = blk + 2 + j / 4;
+        const uint32_t indices[2] = {load_u32_pair(qs), load_u32_pair(qs + 4)};
+        #pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const uint32_t pair = indices[l / 2] >> (16 * (l & 1));
+            const auto * masks = k_sign_masks.iq2xxs[(aux >> (7 * l)) & 127];
+            w[2 * l] = iq_sign_bytes(k_iq3xxs_grid[pair & 255u], masks[0]);
+            w[2 * l + 1] = iq_sign_bytes(k_iq3xxs_grid[(pair >> 8) & 255u], masks[1]);
+        }
+        scale0 = iq3xxs_scale(blk, aux);
+    } else if constexpr (DType == YUUKA_DTYPE_Q2_0) {
+        const auto * qs = blk + 2 + j / 4;
+        const uint32_t digits[2] = {load_u32_pair(qs), load_u32_pair(qs + 4)};
+        #pragma unroll
+        for (int l = 0; l < 8; ++l) {
+            w[l] = unpack_q2_byte((digits[l / 4] >> (8 * (l & 3))) & 255u);
+        }
+        scale0 = load_f16_device(blk);
+    } else {
+        const uint8_t * qs = blk + 2;
+        if constexpr (DType == YUUKA_DTYPE_IQ4_XS) {
+            const int sub = j / 32;
+            qs = blk + 8 + 16 * sub;
+            const uint32_t lo = load_u32_pair(blk + 4);
+            uint16_t hi;
+            __builtin_memcpy(&hi, blk + 2, sizeof(hi));
+            const int scale = ((lo >> (4 * sub)) & 15) | (((hi >> (2 * sub)) & 3) << 4);
+            scale0 = load_f16_device(blk) * static_cast<float>(scale - 32);
+        } else {
+            static_assert(DType == YUUKA_DTYPE_IQ4_NL);
+            scale0 = load_f16_device(blk);
+        }
+        #pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const uint32_t packed = load_u32_pair(qs + 4 * l);
+            uint32_t lo = 0, hi = 0;
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                lo |= iq4_lut_byte((packed >> (8 * i)) & 15u) << (8 * i);
+                hi |= iq4_lut_byte((packed >> (8 * i + 4)) & 15u) << (8 * i);
+            }
+            w[l] = static_cast<int32_t>(lo);
+            w[l + 4] = static_cast<int32_t>(hi);
+        }
     }
     scale1 = scale0;
 }

@@ -725,6 +725,34 @@ __global__ void moe_reduce_add_kernel(float * x, const float * expert_out,
     }
 }
 
+__global__ void moe_reduce_add_vec4_kernel(float4 * x, const float4 * expert_out,
+                                           const float * weights, int used, int width,
+                                           bool overwrite) {
+    const int64_t row = blockIdx.x;
+    float4 * dst = x + row * width;
+    const float4 * src = expert_out + row * used * width;
+    weights += row * used;
+    for (int col = threadIdx.x; col < width; col += blockDim.x) {
+        float4 sum{};
+        for (int slot = 0; slot < used; ++slot) {
+            const float4 value = src[int64_t(slot) * width + col];
+            const float weight = weights[slot];
+            sum.x += weight * value.x;
+            sum.y += weight * value.y;
+            sum.z += weight * value.z;
+            sum.w += weight * value.w;
+        }
+        if (!overwrite) {
+            const float4 residual = dst[col];
+            sum.x = residual.x + sum.x;
+            sum.y = residual.y + sum.y;
+            sum.z = residual.z + sum.z;
+            sum.w = residual.w + sum.w;
+        }
+        dst[col] = sum;
+    }
+}
+
 // One lane per column spreads the single row over more compute units.
 template <int kFixedSlots>
 __global__ void moe_reduce_add_one_kernel(float * x, const float * expert_out,
@@ -960,6 +988,7 @@ __global__ void moe_down_selected_kernel(
 // moe_shared_add_kernel adds the sigmoid-gated shared expert output to the
 // residual stream. The gate is one dot product of the per-layer gate vector
 // with the normalized row.
+template <bool kVector>
 __global__ void moe_shared_add_kernel(float * x, const float * src,
                                       const void * gate, const float * norm,
                                       int rows, int hidden, uint32_t dtype) {
@@ -978,9 +1007,24 @@ __global__ void moe_shared_add_kernel(float * x, const float * src,
     __shared__ float scratch[kThreads];
     sum = block_reduce_sum<kThreads>(sum, scratch);
     const float weight = 1.0f / (1.0f + expf(-sum));
-    for (int i = threadIdx.x; i < hidden; i += blockDim.x) {
-        const int64_t index = static_cast<int64_t>(row) * hidden + i;
-        x[index] += weight * src[index];
+    if constexpr (kVector) {
+        const int64_t offset = int64_t(row) * hidden;
+        auto * dst = reinterpret_cast<float4 *>(x + offset);
+        const auto * values = reinterpret_cast<const float4 *>(src + offset);
+        for (int i = threadIdx.x; i < hidden / 4; i += blockDim.x) {
+            float4 result = dst[i];
+            const float4 value = values[i];
+            result.x += weight * value.x;
+            result.y += weight * value.y;
+            result.z += weight * value.z;
+            result.w += weight * value.w;
+            dst[i] = result;
+        }
+    } else {
+        for (int i = threadIdx.x; i < hidden; i += blockDim.x) {
+            const int64_t index = int64_t(row) * hidden + i;
+            x[index] += weight * src[index];
+        }
     }
 }
 
@@ -1320,6 +1364,12 @@ void launch_moe_reduce_add(float * x, const float * expert_out,
             moe_reduce_add_one_kernel<0><<<hidden / 32, 32, 0, stream>>>(
                 x, expert_out, weights, used, hidden, overwrite);
         }
+    } else if (rows > 1 && hidden % 4 == 0 &&
+               (reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(expert_out)) %
+                   alignof(float4) == 0) {
+        moe_reduce_add_vec4_kernel<<<static_cast<unsigned>(rows), kThreads, 0, stream>>>(
+            reinterpret_cast<float4 *>(x), reinterpret_cast<const float4 *>(expert_out),
+            weights, used, hidden / 4, overwrite);
     } else {
         moe_reduce_add_kernel<<<static_cast<unsigned>(rows), kThreads, 0, stream>>>(
             x, expert_out, weights, used, hidden, overwrite);
@@ -1465,8 +1515,14 @@ void launch_moe_shared_add(float * x, const float * src, const void * gate,
     if (rows <= 0 || hidden <= 0) {
         return;
     }
-    moe_shared_add_kernel<<<static_cast<unsigned>(rows), kThreads, 0, stream>>>(
-        x, src, gate, norm, rows, hidden, dtype);
+    if (rows > 1 && hidden % 4 == 0 &&
+        (reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(src)) % alignof(float4) == 0) {
+        moe_shared_add_kernel<true><<<static_cast<unsigned>(rows), kThreads, 0, stream>>>(
+            x, src, gate, norm, rows, hidden, dtype);
+    } else {
+        moe_shared_add_kernel<false><<<static_cast<unsigned>(rows), kThreads, 0, stream>>>(
+            x, src, gate, norm, rows, hidden, dtype);
+    }
 }
 
 } // namespace yuuka
