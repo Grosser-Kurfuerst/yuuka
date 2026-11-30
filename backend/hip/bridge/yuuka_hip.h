@@ -190,7 +190,7 @@ typedef enum yuuka_op_code {
  * activations and scratch, with FP32 accumulation. F16 uses the scratch before
  * casting to FP32. BF16 writes FP32 directly when available. WMMA is the custom rocWMMA
  * kernel, which accepts FP32 x and every supported weight dtype. MMQ is the
- * int8 route: Q4_K/Q5_K/Q6_K or IQ4_NL weights, Q8_1 activations in buf[1], their
+ * int8 route: Q4_K/Q5_K/Q6_K, IQ4_NL, or IQ4_XS weights, Q8_1 activations in buf[1], their
  * float2 block scales in buf[3], and FP32 output. */
 #define YUUKA_GEMM_PATH_AUTO 0u
 #define YUUKA_GEMM_PATH_BLAS 1u
@@ -293,9 +293,9 @@ YUUKA_API yuuka_status yuuka_gemm_wmma(yuuka_stream * stream, yuuka_buffer * out
  * FP32 activations into Q8_1: qs holds batch*n int8 values and ds holds
  * batch*(n/32) float2 entries {scale, scale * integer block sum}; n must be a
  * multiple of 128. yuuka_gemm_mmq multiplies those activations by packed
- * Q4_K/Q5_K/Q6_K or IQ4_NL weights. The kernel decodes the weights to int8
+ * Q4_K/Q5_K/Q6_K, IQ4_NL, or IQ4_XS weights. The kernel decodes the weights to int8
  * and accumulates exact int32 products before applying the FP32 scale.
- * n_in must be a multiple of 256 for K-quants or 128 for IQ4_NL. Both
+ * n_in must be a multiple of 256 for K-quants and IQ4_XS or 128 for IQ4_NL. Both
  * calls submit asynchronously on stream and can record completion. */
 YUUKA_API yuuka_status yuuka_quantize_q8_1(yuuka_stream * stream, yuuka_buffer * qs,
                         yuuka_buffer * ds, const yuuka_buffer * x,

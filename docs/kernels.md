@@ -61,7 +61,7 @@ matvec family of section 4.
 | `Q4_K`, `Q5_K`, `Q6_K` | per-row, streaming, int8 (opt-in) | rocWMMA, int8 MMQ, batched matvec | grouped, Q8_1 `dp4a`, int8 WMMA | no | yes |
 | `BF16` | per-row, streaming | rocWMMA, rocBLAS, FP32-activation AUTO, batched matvec | grouped | no | yes |
 | `IQ4_NL` | per-row, streaming | rocWMMA, int8 MMQ, batched matvec | grouped, int8 WMMA | no | yes |
-| `IQ4_XS` | per-row, streaming | rocWMMA, batched matvec | grouped, int8 WMMA | no | yes |
+| `IQ4_XS` | per-row, streaming | rocWMMA, int8 MMQ, batched matvec | grouped, int8 WMMA | no | yes |
 | `IQ3_XXS`, `Q2_0` | no | no | grouped, int8 WMMA | no | no |
 | `IQ2_XXS`, `IQ2_S`, `IQ3_S` | no | no | grouped, Q8_1 `dp4a`, int8 WMMA | no | no |
 
@@ -93,7 +93,7 @@ include the format so blocks are never reused across formats.
 | Batched matvec | Prefill, small row blocks | Reuses each decoded weight element across the row block |
 | rocWMMA GEMM | Prefill | FP16 operands, FP32 accumulate, every matvec weight dtype |
 | rocBLAS GEMM | Prefill, `F16` or `BF16` weights | Matching 16-bit activations and FP32 compute. F16 uses output scratch and a cast. BF16 prefers direct FP32 output |
-| Int8 MMQ GEMM | Prefill | Q8_1 activations, exact int32 products, FP32 weight scales. Supports K-quants and IQ4_NL |
+| Int8 MMQ GEMM | Prefill | Q8_1 activations, exact int32 products, FP32 weight scales. Supports K-quants, IQ4_NL, and IQ4_XS |
 | Embedding | Both | Row gather of packed weights into FP32 |
 | Norm, RoPE, elementwise | Both | RMSNorm, head RMSNorm, L2 norm, gated RMSNorm, RoPE, SiLU·mul, add, copy, scale |
 | Prefill attention | Prefill | Causal GQA with online softmax; tiled, FP16 MMA, and long-prefix split-key forms |
@@ -158,9 +158,9 @@ The qwen4exp planner uses narrow FP32-activation BF16 GEMM for `N < 64`
 above 16 rows, and BF16 rocBLAS for `N >= 64` from 32 rows. The
 `320 → 10240` HC up projection uses WMMA from 128 through 512 rows based
 on the measured shape sweep. Projections of the same input and dtype share
-one activation cast. The MoE router keeps FP32 activations. Dense IQ4_NL uses
-MMQ from 128 rows when `K % 128 == 0` and `N >= 64`. Small batches retain
-decode activation precision.
+one activation cast. The MoE router keeps FP32 activations. Dense IQ4_NL and
+IQ4_XS use MMQ from 128 rows when `N >= 64` and K is a multiple of 128 and
+256, respectively. Small batches retain decode activation precision.
 
 The prefill output tail is an `N >> M` shape with a small row block. It uses the
 streaming matvec whenever the row count, dtype, K alignment, and the output

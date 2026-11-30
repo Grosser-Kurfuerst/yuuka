@@ -562,6 +562,11 @@ func TestSelectQwen4PrefillPath(t *testing.T) {
 		{"iq4nl mmq 128", tensor.IQ4NL, 128, 640, 2560, hip.PrefillMMQ},
 		{"iq4nl mmq 512", tensor.IQ4NL, 512, 640, 2560, hip.PrefillMMQ},
 		{"iq4nl unaligned K", tensor.IQ4NL, 512, 672, 2560, hip.PrefillWMMA},
+		{"iq4xs short", tensor.IQ4XS, 16, 2560, 6144, hip.PrefillStreaming},
+		{"iq4xs medium", tensor.IQ4XS, 64, 2560, 6144, hip.PrefillWMMA},
+		{"iq4xs mmq boundary", tensor.IQ4XS, 128, 2560, 6144, hip.PrefillMMQ},
+		{"iq4xs mmq irregular", tensor.IQ4XS, 347, 2560, 640, hip.PrefillMMQ},
+		{"iq4xs mmq aligned", tensor.IQ4XS, 512, 2560, 6144, hip.PrefillMMQ},
 	}
 	for _, test := range cases {
 		t.Run(test.name, func(t *testing.T) {

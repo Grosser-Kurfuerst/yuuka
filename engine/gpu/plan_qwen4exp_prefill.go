@@ -41,6 +41,10 @@ func selectQwen4PrefillPath(dtype tensor.DType, rows, nIn, nOut int64) hip.Prefi
 		if nIn%128 == 0 && nOut >= 64 && rows >= 128 {
 			return hip.PrefillMMQ
 		}
+	case tensor.IQ4XS:
+		if nIn%256 == 0 && nOut >= 64 && rows >= 128 {
+			return hip.PrefillMMQ
+		}
 	}
 	return hip.SelectPrefillPath(dtype, rows, nIn, nOut)
 }

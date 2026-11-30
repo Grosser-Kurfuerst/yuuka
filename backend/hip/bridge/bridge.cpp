@@ -702,9 +702,10 @@ yuuka_status validate_gemm_plan_op(const yuuka_op & op) {
     }
     if (path == YUUKA_GEMM_PATH_MMQ) {
         if (dtype != YUUKA_DTYPE_Q4_K && dtype != YUUKA_DTYPE_Q5_K &&
-            dtype != YUUKA_DTYPE_Q6_K && dtype != YUUKA_DTYPE_IQ4_NL) {
+            dtype != YUUKA_DTYPE_Q6_K && dtype != YUUKA_DTYPE_IQ4_NL &&
+            dtype != YUUKA_DTYPE_IQ4_XS) {
             return fail(YUUKA_ERR_UNSUPPORTED,
-                        "mmq route requires Q4_K, Q5_K, Q6_K, or IQ4_NL weights, got %u",
+                        "mmq route requires Q4_K, Q5_K, Q6_K, IQ4_NL, or IQ4_XS weights, got %u",
                         dtype);
         }
         if (op.buf[3] == nullptr) {
@@ -775,7 +776,7 @@ yuuka_status validate_gemm_plan_op(const yuuka_op & op) {
         if (status != YUUKA_OK) {
             return status;
         }
-        if (dtype == YUUKA_DTYPE_IQ4_NL) {
+        if (dtype == YUUKA_DTYPE_IQ4_NL || dtype == YUUKA_DTYPE_IQ4_XS) {
             const uint64_t scale_bytes = (n_in / 32) * batch * sizeof(float2);
             return validate_plan_spans(op, {{weight_bytes, 2}, {input_bytes, 8},
                 {output_bytes, 4, true}, {scale_bytes, 8}});
@@ -4348,9 +4349,10 @@ YUUKA_API yuuka_status yuuka_gemm_mmq(yuuka_stream * stream, yuuka_buffer * out,
             return fail(YUUKA_ERR_INVALID_ARGUMENT, "null stream or buffer");
         }
         if (dtype != YUUKA_DTYPE_Q4_K && dtype != YUUKA_DTYPE_Q5_K &&
-            dtype != YUUKA_DTYPE_Q6_K && dtype != YUUKA_DTYPE_IQ4_NL) {
+            dtype != YUUKA_DTYPE_Q6_K && dtype != YUUKA_DTYPE_IQ4_NL &&
+            dtype != YUUKA_DTYPE_IQ4_XS) {
             return fail(YUUKA_ERR_UNSUPPORTED,
-                        "mmq gemm requires Q4_K, Q5_K, Q6_K, or IQ4_NL weights, got %u",
+                        "mmq gemm requires Q4_K, Q5_K, Q6_K, IQ4_NL, or IQ4_XS weights, got %u",
                         dtype);
         }
         if (!check_gemv_shapes(n_in, dtype)) {
@@ -4361,8 +4363,9 @@ YUUKA_API yuuka_status yuuka_gemm_mmq(yuuka_stream * stream, yuuka_buffer * out,
         if (n_out == 0) {
             return fail(YUUKA_ERR_INVALID_ARGUMENT, "mmq gemm output width is zero");
         }
-        if (dtype == YUUKA_DTYPE_IQ4_NL && (out == w || out == qs || out == ds)) {
-            return fail(YUUKA_ERR_INVALID_ARGUMENT, "IQ4_NL GEMM output overlaps an input");
+        if ((dtype == YUUKA_DTYPE_IQ4_NL || dtype == YUUKA_DTYPE_IQ4_XS) &&
+            (out == w || out == qs || out == ds)) {
+            return fail(YUUKA_ERR_INVALID_ARGUMENT, "IQ4 GEMM output overlaps an input");
         }
         yuuka_status status = check_q8_1_layout(n_in, batch, qs, 0, ds, 0);
         if (status != YUUKA_OK) {

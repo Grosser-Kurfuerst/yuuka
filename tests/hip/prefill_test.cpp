@@ -283,16 +283,26 @@ float dequant_ref_value(yuuka_dtype dtype, const uint8_t * row, int64_t index) {
 
 using DotFn = float (*)(const uint8_t *, const float *, int64_t);
 
-float dot_iq4nl(const uint8_t * row, const float * x, int64_t n) {
+template <yuuka_dtype DType>
+float dot_iq4(const uint8_t * row, const float * x, int64_t n) {
     constexpr int codebook[16] = {-127, -104, -83, -65, -49, -35, -22, -10,
                                   1, 13, 25, 38, 53, 69, 89, 113};
     double sum = 0.0;
     for (int64_t base = 0; base < n; base += 32) {
-        const uint8_t * block = row + (base / 32) * 18;
-        const float scale = half_to_float(uint16_t(block[0] | (block[1] << 8)));
+        constexpr bool xs = DType == YUUKA_DTYPE_IQ4_XS;
+        const uint8_t * block = row + (xs ? (base / 256) * 136 : (base / 32) * 18);
+        const uint8_t * digits = block + 2;
+        float scale = half_to_float(uint16_t(block[0] | (block[1] << 8)));
+        if constexpr (xs) {
+            const int sub = (base / 32) % 8;
+            const uint16_t hi = uint16_t(block[2] | (block[3] << 8));
+            const int lo = (block[4 + sub / 2] >> (4 * (sub % 2))) & 15;
+            scale *= float((((hi >> (2 * sub)) & 3) * 16 + lo) - 32);
+            digits = block + 8 + sub * 16;
+        }
         for (int i = 0; i < 16; ++i) {
-            sum += double(x[base + i]) * scale * codebook[block[2 + i] & 15];
-            sum += double(x[base + 16 + i]) * scale * codebook[block[2 + i] >> 4];
+            sum += double(x[base + i]) * scale * codebook[digits[i] & 15];
+            sum += double(x[base + 16 + i]) * scale * codebook[digits[i] >> 4];
         }
     }
     return static_cast<float>(sum);
@@ -304,6 +314,7 @@ uint64_t row_bytes(yuuka_dtype dtype, int64_t n) {
         case YUUKA_DTYPE_F16: return uint64_t(n) * 2;
         case YUUKA_DTYPE_Q4_0: return uint64_t(n / 32) * 18;
         case YUUKA_DTYPE_IQ4_NL: return uint64_t(n / 32) * 18;
+        case YUUKA_DTYPE_IQ4_XS: return uint64_t(n / 256) * 136;
         case YUUKA_DTYPE_Q5_0: return uint64_t(n / 32) * 22;
         case YUUKA_DTYPE_Q8_0: return uint64_t(n / 32) * 34;
         case YUUKA_DTYPE_Q4_K: return uint64_t(n / 256) * 144;
@@ -318,7 +329,8 @@ DotFn dot_for(yuuka_dtype dtype) {
         case YUUKA_DTYPE_F32: return dot_f32;
         case YUUKA_DTYPE_F16: return dot_f16;
         case YUUKA_DTYPE_Q4_0: return dot_q4_0;
-        case YUUKA_DTYPE_IQ4_NL: return dot_iq4nl;
+        case YUUKA_DTYPE_IQ4_NL: return dot_iq4<YUUKA_DTYPE_IQ4_NL>;
+        case YUUKA_DTYPE_IQ4_XS: return dot_iq4<YUUKA_DTYPE_IQ4_XS>;
         case YUUKA_DTYPE_Q5_0: return dot_q5_0;
         case YUUKA_DTYPE_Q8_0: return dot_q8_0;
         case YUUKA_DTYPE_Q4_K: return dot_q4_k;
@@ -402,6 +414,12 @@ std::vector<uint8_t> pack_weights(yuuka_dtype dtype, std::mt19937 & rng, int64_t
                 put_half(dst + b * 18, 0.0005f + 0.0002f * (rng() % 7));
                 for (int i = 0; i < 16; ++i) dst[b * 18 + 2 + i] = uint8_t(rng() & 0xff);
             }
+        } else if (dtype == YUUKA_DTYPE_IQ4_XS) {
+            for (int64_t b = 0; b < n_in / 256; ++b) {
+                uint8_t * block = dst + b * 136;
+                put_half(block, 0.00005f + 0.00002f * (rng() % 7));
+                for (int i = 2; i < 136; ++i) block[i] = uint8_t(rng() & 0xff);
+            }
         } else if (dtype == YUUKA_DTYPE_Q5_0) {
             for (int64_t b = 0; b < n_in / 32; ++b) {
                 put_half(dst + b * 22, 0.01f);
@@ -479,7 +497,9 @@ bool compare_gemm(const char * name, const std::vector<uint8_t> & packed,
             const float value = got[size_t(row * n_out + col)];
             const double diff = std::fabs(double(value) - double(expected));
             max_abs = std::max(max_abs, diff);
-            if (!std::isfinite(diff) || diff > tolerance * (1.0 + std::fabs(double(expected)))) {
+            const double limit = dtype == YUUKA_DTYPE_IQ4_XS
+                ? 2e-3 : tolerance * (1.0 + std::fabs(double(expected)));
+            if (!std::isfinite(diff) || diff > limit) {
                 std::fprintf(stderr, "%s [%lld,%lld]: got %.6f expected %.6f\n",
                              name, static_cast<long long>(row),
                              static_cast<long long>(col), value, expected);
@@ -617,7 +637,7 @@ bool test_gemm_mmq(yuuka_device * device, yuuka_stream * stream, yuuka_event * e
     std::vector<float> ds(static_cast<size_t>(scale_bytes / 4));
     ok = ok && download_vec(ob, got) && download_vec(qsb, qs) &&
          download_vec(dsb, ds);
-    if (ok && dtype == YUUKA_DTYPE_IQ4_NL) {
+    if (ok && (dtype == YUUKA_DTYPE_IQ4_NL || dtype == YUUKA_DTYPE_IQ4_XS)) {
         yuuka_plan * plan = nullptr;
         yuuka_op op{};
         op.code = YUUKA_OP_GEMM;
@@ -631,11 +651,11 @@ bool test_gemm_mmq(yuuka_device * device, yuuka_stream * stream, yuuka_event * e
         op.u[0] = dtype;
         op.u[1] = YUUKA_GEMM_PATH_MMQ;
         std::vector<float> planned(got.size(), -12345.0f);
-        ok = check(yuuka_plan_create(device, &plan), "create IQ4_NL MMQ plan") &&
-             check(yuuka_plan_add(plan, &op), "add IQ4_NL MMQ") &&
+        ok = check(yuuka_plan_create(device, &plan), "create IQ4 MMQ plan") &&
+             check(yuuka_plan_add(plan, &op), "add IQ4 MMQ") &&
              upload_vec(ob, planned) && execute(plan, stream, event, 0) &&
              download_vec(ob, planned) && planned == got;
-        if (!ok) std::fprintf(stderr, "IQ4_NL plan and direct results differ\n");
+        if (!ok) std::fprintf(stderr, "%s plan and direct results differ\n", name);
         yuuka_plan_destroy(plan);
     }
     if (ok) {
@@ -2879,6 +2899,10 @@ int main() {
                        640, 2560, 512, iq4_rng) && ok;
     ok = test_gemm_mmq(device, stream, event, YUUKA_DTYPE_IQ4_NL, "MMQ IQ4_NL tail",
                        640, 192, 129, iq4_rng) && ok;
+    ok = test_gemm_mmq(device, stream, event, YUUKA_DTYPE_IQ4_XS, "MMQ IQ4_XS qwen4exp gate",
+                       2560, 6144, 512, iq4_rng) && ok;
+    ok = test_gemm_mmq(device, stream, event, YUUKA_DTYPE_IQ4_XS, "MMQ IQ4_XS qwen4exp tail",
+                       2560, 640, 347, iq4_rng) && ok;
     ok = test_gemm_blas_bf16(device, stream, event, 10240, 320, 512, true) && ok;
     ok = test_gemm_blas_bf16(device, stream, event, 320, 10240, 512) && ok;
     ok = test_gemm_blas_bf16(device, stream, event, 2560, 512, 128) && ok;
