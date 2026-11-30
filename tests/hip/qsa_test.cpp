@@ -170,7 +170,8 @@ struct AttentionFixture {
     const int kv_heads;
     const int dim;
     const uint32_t dtype;
-    const std::vector<int32_t> table = reversed_table(capacity);
+    const int cap;
+    const std::vector<int32_t> table;
     std::vector<float> keys;
     std::vector<float> values;
     std::vector<float> index_keys;
@@ -179,17 +180,18 @@ struct AttentionFixture {
     yuuka_buffer * index_pool = nullptr;
     yuuka_buffer * pages = nullptr;
 
-    AttentionFixture(Fixture & f, int heads, int kv_heads, int dim, uint32_t dtype)
-        : heads(heads), kv_heads(kv_heads), dim(dim), dtype(dtype),
-          keys(capacity * kv_heads * dim), values(keys.size()), index_keys(capacity / ratio * idx_dim) {
+    AttentionFixture(Fixture & f, int heads, int kv_heads, int dim, uint32_t dtype, int cap = capacity)
+        : heads(heads), kv_heads(kv_heads), dim(dim), dtype(dtype), cap(cap),
+          table(reversed_table(cap)), keys(cap * kv_heads * dim), values(keys.size()),
+          index_keys(cap / ratio * idx_dim) {
         const int width = kv_heads * dim;
-        for (int p = 0; p < capacity; ++p) {
+        for (int p = 0; p < cap; ++p) {
             for (int d = 0; d < width; ++d) {
                 keys[p * width + d] = float((p * 53 + 17 * d + p * (d % 13)) % 127 - 63) / 64;
                 values[p * width + d] = float((p * 31 + 47 * d + p * (d % 7)) % 199 - 99) / 128;
             }
         }
-        for (int b = 0; b < capacity / ratio; ++b) {
+        for (int b = 0; b < cap / ratio; ++b) {
             index_keys[b * idx_dim] = float(b + 1) / 1024;
             index_keys[b * idx_dim + 1] = 0.25f;
             index_keys[b * idx_dim + 11] = float(b + 3) / 1024;
@@ -337,7 +339,7 @@ struct AttentionFixture {
         op.n[4] = rows;
         op.n[5] = displacement;
         op.u[0] = block_size;
-        op.u[1] = capacity;
+        op.u[1] = cap;
         op.u[2] = index_dtype();
         op.u[3] = strip;
         return op;
@@ -361,7 +363,7 @@ struct AttentionFixture {
         op.n[4] = budget;
         op.n[5] = rows;
         op.u[0] = block_size;
-        op.u[1] = capacity;
+        op.u[1] = cap;
         op.u[2] = dtype;
         op.u[3] = displacement;
         op.f[0] = 1.0f / std::sqrt(float(dim));
@@ -383,7 +385,7 @@ void decode(Fixture & f, const AttentionFixture & a, const std::vector<int> & bo
     auto * idx_q = f.alloc(idx_dim * idx_heads * sizeof(float));
     auto * query = f.alloc(2 * a.heads * a.dim * sizeof(float));
     auto * selected = f.alloc(budget * sizeof(int32_t));
-    auto * scores = f.alloc(capacity / ratio * sizeof(float));
+    auto * scores = f.alloc(a.cap / ratio * sizeof(float));
     auto * out = f.alloc(a.heads * a.dim * sizeof(float));
     auto * scratch = f.alloc(YUUKA_QSA_DECODE_SPLITS * a.heads * (a.dim + 2) * sizeof(float));
     auto * dynamic = f.alloc(8);
@@ -450,7 +452,7 @@ void prefill(Fixture & f, const AttentionFixture & a) {
     auto * idx_q = f.upload(index_queries);
     auto * query = f.upload(queries);
     auto * selected = f.alloc(rows * budget * sizeof(int32_t));
-    auto * scores = f.alloc(strip * capacity / ratio * sizeof(float));
+    auto * scores = f.alloc(strip * a.cap / ratio * sizeof(float));
     auto * out = f.upload(std::vector<float>(expected.size(), std::numeric_limits<float>::quiet_NaN()));
     auto * plan = f.plan();
     const auto select = a.select_op(idx_q, selected, scores, rows, strip, displacement);
@@ -475,7 +477,7 @@ void prefill(Fixture & f, const AttentionFixture & a) {
             yuuka_graph_destroy(rejected);
             throw std::runtime_error("multi-row QSA graph accepted");
         }
-        if (yuuka_plan_execute(single, f.stream, 0, capacity, 1, f.event) != YUUKA_ERR_INVALID_ARGUMENT) {
+        if (yuuka_plan_execute(single, f.stream, 0, a.cap, 1, f.event) != YUUKA_ERR_INVALID_ARGUMENT) {
             throw std::runtime_error("QSA accepted position outside the capacity");
         }
     }
@@ -523,7 +525,7 @@ void prefill_dense_wmma(Fixture & f, const AttentionFixture & a, int position,
     auto * out = f.upload(std::vector<float>(expected.size(), std::numeric_limits<float>::quiet_NaN()));
     auto * plan = f.plan();
     const auto select = a.select_op(f.upload(index_queries), selected,
-                                    f.alloc(strip * capacity / ratio * sizeof(float)),
+                                    f.alloc(strip * a.cap / ratio * sizeof(float)),
                                     rows, strip, displacement);
     auto attend = a.attention_op(query, out, selected, nullptr, rows, displacement);
     if (shift_pool) {
@@ -563,8 +565,8 @@ void prefill_dense_wmma(Fixture & f, const AttentionFixture & a, int position,
         const int groups = control_kv_heads / a.kv_heads;
         const int width = control_kv_heads * a.dim;
         const auto repeated_pool = [&](const std::vector<float> & source, float scale) {
-            std::vector<float> repeated(size_t(capacity) * width);
-            for (int row = 0; row < capacity; ++row) {
+            std::vector<float> repeated(size_t(a.cap) * width);
+            for (int row = 0; row < a.cap; ++row) {
                 for (int h = 0; h < control_kv_heads; ++h) {
                     std::copy_n(source.data() + (row * a.kv_heads + h / groups) * a.dim,
                                 a.dim, repeated.data() + (row * control_kv_heads + h) * a.dim);
@@ -602,6 +604,58 @@ void prefill_dense_wmma(Fixture & f, const AttentionFixture & a, int position,
                 max_abs);
 }
 
+void prefill_sparse_wmma(Fixture & f, const AttentionFixture & a, int rows) {
+    constexpr int position = 2048, displacement = 3, strip = 8;
+    std::vector<float> queries, index_queries, expected;
+    std::vector<std::vector<int32_t>> ids;
+    for (int r = 0; r < rows; ++r) {
+        const int visible = position + displacement + r + 1;
+        const auto q = a.query(visible);
+        const auto iq = a.index_query(r % 4);
+        queries.insert(queries.end(), q.begin(), q.end());
+        index_queries.insert(index_queries.end(), iq.begin(), iq.end());
+        ids.push_back(a.select_ref(visible, iq));
+        const auto ref = a.attention_ref(visible, q, ids.back());
+        expected.insert(expected.end(), ref.begin(), ref.end());
+    }
+    auto * selected = f.alloc(rows * budget * sizeof(int32_t));
+    const auto select = a.select_op(f.upload(index_queries), selected,
+                                    f.alloc(strip * a.cap / ratio * sizeof(float)),
+                                    rows, strip, displacement);
+    auto * plan = f.plan();
+    auto * out = f.upload(std::vector<float>(expected.size(), std::numeric_limits<float>::quiet_NaN()));
+    auto attend = a.attention_op(f.upload(queries), out, selected, nullptr, rows, displacement);
+    check(yuuka_plan_add(plan, &select), "add long-context selection");
+    check(yuuka_plan_add(plan, &attend), "add long-context attention");
+    f.execute(plan, position);
+    const auto actual_ids = f.download<int32_t>(selected, rows * budget);
+    for (int r = 0; r < rows; ++r) {
+        const auto first = actual_ids.begin() + r * budget;
+        check_ids(std::vector<int32_t>(first, first + budget), ids[r], position + displacement + r + 1);
+    }
+    const float scalar_tol = a.dtype == YUUKA_DTYPE_F32 ? 1e-4f : 1e-3f;
+    const float wmma_tol = a.dtype == YUUKA_DTYPE_Q8_0 ? 5e-3f : 2e-3f;
+    const auto actual = f.download<float>(out, expected.size());
+    compare("long-context QSA", actual, expected, rows < 64 ? scalar_tol : wmma_tol);
+
+    if (rows == 64) {
+        // The shift keeps scalar loads aligned and disqualifies sparse WMMA.
+        const int slot = a.dtype == YUUKA_DTYPE_F32 ? 1 : a.dtype == YUUKA_DTYPE_F16 ? 2 : 0;
+        const size_t offset = slot == 2 ? sizeof(uint16_t) : sizeof(float);
+        const size_t bytes = yuuka_buffer_size(attend.buf[slot]);
+        std::vector<uint8_t> shifted(bytes + offset);
+        check(yuuka_memcpy_d2h(shifted.data() + offset, attend.buf[slot], bytes), "download QSA operand");
+        attend.buf[slot] = f.upload(shifted);
+        attend.off[slot] = offset;
+        auto * fallback = f.plan();
+        check(yuuka_plan_add(fallback, &attend), "add shifted long-context attention");
+        f.execute(fallback, position);
+        const auto scalar = f.download<float>(out, expected.size());
+        compare("shifted long-context QSA", scalar, expected, scalar_tol);
+        if (scalar == actual) throw std::runtime_error("sparse WMMA case took the scalar route");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -622,11 +676,17 @@ int main() {
             prefill_dense_wmma(f, a, 1920, 128, true);
             prefill_dense_wmma(f, a, 1985, 64, false);
             if (dtype != YUUKA_DTYPE_Q8_0) prefill_dense_wmma(f, a, 0, 79, false, true);
+            const AttentionFixture sparse(f, 24, 2, 256, dtype, 2688);
+            decode(f, sparse, {2052, 2053, 2054, 2055});
+            for (int rows : {17, 64, 128, 512}) prefill_sparse_wmma(f, sparse, rows);
         }
         // A different head count and width exercise the residual head tile and
         // the second K/output tile without relying on the default model shape.
         const AttentionFixture wide(f, 13, 1, 320, YUUKA_DTYPE_F32);
         decode(f, wide, {11});
+        // Aligned pool bases do not align the physical rows of an odd stride.
+        const AttentionFixture odd_stride(f, 13, 1, 257, YUUKA_DTYPE_F16);
+        decode(f, odd_stride, {11});
     } catch (const std::exception & error) {
         std::fprintf(stderr, "%s\n", error.what());
         return 1;

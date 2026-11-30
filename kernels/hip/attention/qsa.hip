@@ -2,6 +2,7 @@
 #include "../yuuka_kernels.h"
 
 #include <algorithm>
+#include <rocwmma/rocwmma.hpp>
 
 namespace {
 
@@ -215,6 +216,209 @@ struct SparseAttention {
     float scale;
 };
 
+__device__ __forceinline__ int64_t selected_row(const int32_t * selected,
+                                                const int32_t * table, int index,
+                                                int selected_tokens, int full,
+                                                QSAWindow window) {
+    const int logical = index < selected_tokens
+        ? selected[index / window.ratio] * window.ratio + index % window.ratio
+        : full * window.ratio + (index - selected_tokens);
+    return paged_row(table, logical, window.block_size);
+}
+
+constexpr int kSparseKeys = 16;
+constexpr int kSparseThreads = 128;
+constexpr int kHalfStride = kHeadTile + 16;
+using FragA = rocwmma::fragment<rocwmma::matrix_a, 16, 16, 16, __half, rocwmma::row_major>;
+using FragBCol = rocwmma::fragment<rocwmma::matrix_b, 16, 16, 16, __half, rocwmma::col_major>;
+using FragBRow = rocwmma::fragment<rocwmma::matrix_b, 16, 16, 16, __half, rocwmma::row_major>;
+using FragAcc = rocwmma::fragment<rocwmma::accumulator, 16, 16, 16, float>;
+
+__device__ __forceinline__ void pack_half4(__half * dst, float4 v) {
+    auto * pairs = reinterpret_cast<__half2 *>(dst);
+    pairs[0] = __floats2half2_rn(v.x, v.y);
+    pairs[1] = __floats2half2_rn(v.z, v.w);
+}
+
+template <uint32_t DType>
+__device__ __forceinline__ void stage_sparse_kv(__half (&tile)[kSparseKeys][kHalfStride],
+                                                const void * pool, const int64_t * physical,
+                                                int count, int64_t column, int64_t kv_dim) {
+    constexpr int kVec = DType == YUUKA_DTYPE_F16 ? 8 : 4;
+    constexpr int kVectors = kHeadTile / kVec;
+    for (int i = threadIdx.x; i < kSparseKeys * kVectors; i += kSparseThreads) {
+        const int key = i / kVectors;
+        const int d = (i % kVectors) * kVec;
+        __half * dst = tile[key] + d;
+        if constexpr (DType == YUUKA_DTYPE_F16) {
+            uint4 packed{};
+            if (key < count) {
+                packed = static_cast<const uint4 *>(pool)[(physical[key] * kv_dim + column + d) / 8];
+            }
+            *reinterpret_cast<uint4 *>(dst) = packed;
+        } else {
+            float4 value{};
+            if (key < count) {
+                if constexpr (DType == YUUKA_DTYPE_F32) {
+                    value = static_cast<const float4 *>(pool)[(physical[key] * kv_dim + column + d) / 4];
+                } else {
+                    const int64_t col = column + d;
+                    const auto * block = static_cast<const uint8_t *>(pool) +
+                        (physical[key] * (kv_dim / 32) + col / 32) * 34;
+                    const float scale = load_f16_device(block);
+                    const auto * qs = reinterpret_cast<const uint16_t *>(block + 2 + col % 32);
+                    const uint16_t lo = qs[0], hi = qs[1];
+                    value = make_float4(scale * int8_t(lo), scale * int8_t(lo >> 8),
+                                        scale * int8_t(hi), scale * int8_t(hi >> 8));
+                }
+            }
+            pack_half4(dst, value);
+        }
+    }
+}
+
+// A block covers all 12 query heads for a single row and KV head. Its waves
+// split QK over K columns, then split PV over output columns. The key and
+// value tiles share one LDS allocation, with the probabilities staged apart.
+template <uint32_t DType>
+__global__ void attention_sparse_wmma(const float * q, const void * keys, const void * values,
+                                       float * out, const int32_t * table, const int32_t * selected,
+                                       int heads, int kv_heads, int budget, float scale,
+                                       QSAWindow window) {
+    const int row = blockIdx.y, kv_head = blockIdx.x;
+    const int visible = int(start_position(window) + row + 1);
+    const int full = visible / 4;
+    const int selected_tokens = min(full, budget) * 4;
+    const int total = selected_tokens + visible % 4;
+    const int lane = threadIdx.x % kWave, warp = threadIdx.x / kWave;
+    const int low_lane = lane & 15, half_wave = lane >> 4;
+    const int64_t head_row = int64_t(row) * heads + kv_head * kHeadsPerBlock;
+    q += head_row * 2 * kHeadTile;
+    out += head_row * kHeadTile;
+    selected += int64_t(row) * budget;
+    const int64_t kv_dim = int64_t(kv_heads) * kHeadTile;
+    const int64_t kv_column = int64_t(kv_head) * kHeadTile;
+
+    __shared__ __align__(16) __half qh[16][kHalfStride];
+    __shared__ __align__(16) __half tile[kSparseKeys][kHalfStride];
+    __shared__ int64_t physical[kSparseKeys];
+    __shared__ float partial[4][kHeadsPerBlock][kSparseKeys];
+    __shared__ __align__(16) __half prob[16][kSparseKeys];
+    __shared__ float rescale[kHeadsPerBlock];
+
+    for (int i = threadIdx.x; i < 16 * kHeadTile / 4; i += kSparseThreads) {
+        const int h = i / (kHeadTile / 4);
+        const int d = i % (kHeadTile / 4) * 4;
+        float4 value{};
+        if (h < kHeadsPerBlock) {
+            value = reinterpret_cast<const float4 *>(q)[(2 * h * kHeadTile + d) / 4];
+        }
+        pack_half4(qh[h] + d, value);
+    }
+    if (threadIdx.x < (16 - kHeadsPerBlock) * kSparseKeys) {
+        prob[kHeadsPerBlock + threadIdx.x / kSparseKeys][threadIdx.x % kSparseKeys] = __float2half(0.0f);
+    }
+    float maximum[3] = {-INFINITY, -INFINITY, -INFINITY};
+    float sums[3] = {};
+    float acc[4][6] = {};
+
+    for (int64_t first = 0; first < total; first += kSparseKeys) {
+        const int count = min(kSparseKeys, int(total - first));
+        if (int(threadIdx.x) < count) {
+            physical[threadIdx.x] = selected_row(selected, table, int(first + threadIdx.x),
+                                                  selected_tokens, full, window);
+        }
+        __syncthreads();
+        stage_sparse_kv<DType>(tile, keys, physical, count, kv_column, kv_dim);
+        __syncthreads();
+
+        FragAcc score;
+        rocwmma::fill_fragment(score, 0.0f);
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const int d = warp * 64 + k * 16;
+            FragA a;
+            FragBCol b;
+            rocwmma::load_matrix_sync(a, &tile[0][d], kHalfStride);
+            rocwmma::load_matrix_sync(b, &qh[0][d], kHalfStride);
+            rocwmma::mma_sync(score, a, b, score);
+        }
+        if (low_lane < kHeadsPerBlock) {
+            #pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                partial[warp][low_lane][2 * e + half_wave] = score.x[e];
+            }
+        }
+        __syncthreads();
+
+        #pragma unroll
+        for (int i = 0; i < 3; ++i) {
+            const int h = warp * 3 + i;
+            const float value = low_lane < count ?
+                (partial[0][h][low_lane] + partial[1][h][low_lane] +
+                 partial[2][h][low_lane] + partial[3][h][low_lane]) * scale : -INFINITY;
+            float peak = value;
+            #pragma unroll
+            for (int offset = 8; offset > 0; offset /= 2) {
+                peak = fmaxf(peak, __shfl_xor(peak, offset));
+            }
+            const float next = fmaxf(maximum[i], peak);
+            const float keep = expf(maximum[i] - next);
+            const float weight = low_lane < count ? expf(value - next) : 0.0f;
+            float sum = weight;
+            #pragma unroll
+            for (int offset = 8; offset > 0; offset /= 2) sum += __shfl_xor(sum, offset);
+            maximum[i] = next;
+            sums[i] = keep * sums[i] + sum;
+            if (half_wave == 0) prob[h][low_lane] = __float2half(weight);
+            if (lane == 0) rescale[h] = keep;
+        }
+        stage_sparse_kv<DType>(tile, values, physical, count, kv_column, kv_dim);
+        __syncthreads();
+
+        FragA p;
+        rocwmma::load_matrix_sync(p, &prob[0][0], kSparseKeys);
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            FragBRow v;
+            FragAcc product;
+            rocwmma::load_matrix_sync(v, &tile[0][warp * 64 + i * 16], kHalfStride);
+            rocwmma::fill_fragment(product, 0.0f);
+            rocwmma::mma_sync(product, p, v, product);
+            #pragma unroll
+            for (int e = 0; e < 6; ++e) {
+                acc[i][e] = acc[i][e] * rescale[2 * e + half_wave] + product.x[e];
+            }
+        }
+        __syncthreads();
+    }
+
+    if (lane == 0) {
+        for (int i = 0; i < 3; ++i) rescale[warp * 3 + i] = 1.0f / sums[i];
+    }
+    __syncthreads();
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int d = warp * 64 + i * 16 + low_lane;
+        #pragma unroll
+        for (int e = 0; e < 6; ++e) {
+            const int h = 2 * e + half_wave;
+            const float gate = q[(2 * h + 1) * kHeadTile + d];
+            out[h * kHeadTile + d] = acc[i][e] * rescale[h] * gate_activation(gate, YUUKA_GATE_SIGMOID);
+        }
+    }
+}
+
+__device__ __forceinline__ void load_f16x4(float * dst, const void * pool, int64_t offset) {
+    const uint2 packed = static_cast<const uint2 *>(pool)[offset / 4];
+    const float2 lo = __half22float2(__builtin_bit_cast(__half2, packed.x));
+    const float2 hi = __half22float2(__builtin_bit_cast(__half2, packed.y));
+    dst[0] = lo.x;
+    dst[1] = lo.y;
+    dst[2] = hi.x;
+    dst[3] = hi.y;
+}
+
 __global__ void attention(const float * q_gated, const void * keys, const void * values,
                            float * out, const int32_t * table, const int32_t * selected,
                            float * partial, SparseAttention shape, QSAWindow window) {
@@ -245,8 +449,11 @@ __global__ void attention(const float * q_gated, const void * keys, const void *
     selected += int64_t(row) * shape.budget;
     const int64_t kv_dim = int64_t(shape.kv_heads) * dim;
     const int64_t kv_column = int64_t(kv_head) * dim;
-    __shared__ float tile_k[kKeyTile][kHeadTile];
-    __shared__ float tile_v[kKeyTile][kHeadTile];
+    __shared__ float tile_k[kKeyTile][kHeadTile + 1];
+    __shared__ float tile_v[kKeyTile][kHeadTile + 1];
+    const uintptr_t pools = reinterpret_cast<uintptr_t>(keys) | reinterpret_cast<uintptr_t>(values);
+    const bool vector_kv = window.dtype == YUUKA_DTYPE_F16 && kv_dim % 4 == 0 &&
+        kv_column % 4 == 0 && pools % alignof(uint2) == 0;
     constexpr int kLaneValues = kHeadTile / kWave;
     float acc[kLaneValues] = {};
     float max_score = -INFINITY, sum_exp = 0.0f;
@@ -258,17 +465,27 @@ __global__ void attention(const float * q_gated, const void * keys, const void *
         // Additional K tiles keep the same layout when the head exceeds 256.
         for (int64_t k0 = 0; k0 < dim; k0 += kHeadTile) {
             const int width = min(kHeadTile, int(dim - k0));
-            for (int i = threadIdx.x; i < count * width; i += blockDim.x) {
-                const int t = i / width;
-                const int d = i % width;
-                const int index = int(first + t);
-                const int logical = index < selected_tokens
-                    ? selected[index / window.ratio] * window.ratio + index % window.ratio
-                    : full * window.ratio + (index - selected_tokens);
-                const int64_t physical = paged_row(table, logical, window.block_size);
-                tile_k[t][d] = kv_load(keys, window.dtype, physical, kv_column + k0 + d, kv_dim);
-                if (k0 == d_out) {
-                    tile_v[t][d] = kv_load(values, window.dtype, physical, kv_column + k0 + d, kv_dim);
+            if (vector_kv && width == kHeadTile) {
+                // Broadcast one address per key within each wave. The loop
+                // bound is a multiple of the wave size, including tail tiles.
+                const int64_t physical = lane < count
+                    ? selected_row(selected, table, int(first + lane), selected_tokens, full, window) : 0;
+                constexpr int kVectors = kHeadTile / 4;
+                for (int i = threadIdx.x; i < count * kVectors; i += blockDim.x) {
+                    const int t = i / kVectors, d = (i % kVectors) * 4;
+                    const int64_t offset = __shfl(physical, t) * kv_dim + kv_column + k0 + d;
+                    load_f16x4(tile_k[t] + d, keys, offset);
+                    if (k0 == d_out) load_f16x4(tile_v[t] + d, values, offset);
+                }
+            } else {
+                for (int i = threadIdx.x; i < count * width; i += blockDim.x) {
+                    const int t = i / width, d = i % width;
+                    const int64_t physical = selected_row(
+                        selected, table, int(first + t), selected_tokens, full, window);
+                    tile_k[t][d] = kv_load(keys, window.dtype, physical, kv_column + k0 + d, kv_dim);
+                    if (k0 == d_out) {
+                        tile_v[t][d] = kv_load(values, window.dtype, physical, kv_column + k0 + d, kv_dim);
+                    }
                 }
             }
             __syncthreads();
@@ -402,6 +619,30 @@ hipError_t launch_qsa_attention(const float * q, const void * keys, const void *
                 out, q, keys, values, table, window.block_size, kv_heads, heads,
                 dim, kv_heads * dim, window.rows, int(start), scale, window.dtype,
                 /*dense=*/0, stream, /*allow_ratio12=*/true);
+        }
+        // Keep the first-eviction boundary on the scalar route when only
+        // the last row evicts. Larger crossing chunks use sparse WMMA.
+        if (end_visible <= window.capacity && end_visible > (int64_t(budget) + 1) * 4 &&
+            window.rows >= 64 && window.rows <= 65535 && window.ratio == 4 &&
+            dim == kHeadTile && heads / kv_heads == kHeadsPerBlock &&
+            int64_t(heads) * dim * 2 <= INT32_MAX &&
+            reinterpret_cast<uintptr_t>(q) % alignof(float4) == 0) {
+            const dim3 grid(kv_heads, window.rows);
+            if (window.dtype == YUUKA_DTYPE_F16 && pools % alignof(uint4) == 0) {
+                attention_sparse_wmma<YUUKA_DTYPE_F16><<<grid, kSparseThreads, 0, stream>>>(
+                    q, keys, values, out, table, selected, heads, kv_heads, budget, scale, window);
+                return hipGetLastError();
+            }
+            if (window.dtype == YUUKA_DTYPE_F32 && pools % alignof(float4) == 0) {
+                attention_sparse_wmma<YUUKA_DTYPE_F32><<<grid, kSparseThreads, 0, stream>>>(
+                    q, keys, values, out, table, selected, heads, kv_heads, budget, scale, window);
+                return hipGetLastError();
+            }
+            if (window.dtype == YUUKA_DTYPE_Q8_0 && pools % alignof(uint16_t) == 0) {
+                attention_sparse_wmma<YUUKA_DTYPE_Q8_0><<<grid, kSparseThreads, 0, stream>>>(
+                    q, keys, values, out, table, selected, heads, kv_heads, budget, scale, window);
+                return hipGetLastError();
+            }
         }
     }
     const int group = heads / kv_heads;
