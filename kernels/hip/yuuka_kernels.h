@@ -60,6 +60,9 @@ void launch_gemm_f32(float * out, const float * x, const float * w,
 void launch_gemm_f16(float * out, const float * x, const void * w,
                      uint64_t n_in, uint64_t n_out, uint64_t batch,
                      hipStream_t stream);
+void launch_gemm_bf16(float * out, const float * x, const void * w,
+                      uint64_t n_in, uint64_t n_out, uint64_t batch,
+                      hipStream_t stream);
 
 /* Prefill GEMM family. launch_gemm_wmma_f32out accepts every supported weight
  * dtype and FP32 activations. launch_gemm_blas_f16 is the rocBLAS route: FP16

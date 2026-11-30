@@ -260,8 +260,11 @@ assignment storage proportional to the row count times top-k. The 512-expert,
 top-10 dispatch uses assignment tiles of 16 below 1024 rows, 32 from 1024,
 and 64 from 2048. The mixed-dtype sweep is recorded in the
 [Qwen3.8-Flash-Next benchmark](benchmarks/qwen3.8_flash_next_iq3_s.md#assignment-tile).
-The router preserves FP32 activations, and chunks up to 16 rows keep
-full-precision dense and grouped-expert activations for all-row verification.
+The multi-row BF16 router uses a single AUTO GEMM with FP32 activations and
+ascending-K FP32 accumulation. Its aligned 64-by-64 tile vector-loads packed
+weights and activations. Other shapes and offsets use bounds-checked loads.
+Chunks up to 16 rows keep full-precision dense and grouped-expert activations
+for all-row verification.
 
 ### 5.9 Per-layer embedding and sparse attention
 

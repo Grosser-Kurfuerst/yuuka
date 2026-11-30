@@ -2778,9 +2778,15 @@ yuuka_status launch_gemm_dispatch(yuuka_op const & op, hipStream_t stream) {
         return YUUKA_OK;
     }
     if (path == YUUKA_GEMM_PATH_WMMA ||
-        (path == YUUKA_GEMM_PATH_AUTO && dtype != YUUKA_DTYPE_F32)) {
+        (path == YUUKA_GEMM_PATH_AUTO && dtype != YUUKA_DTYPE_F32 &&
+         dtype != YUUKA_DTYPE_BF16)) {
         yuuka::launch_gemm_wmma_f32out(out, op_ptr<const float>(op, 1), w,
                                        n_in, n_out, batch, dtype, stream);
+        return YUUKA_OK;
+    }
+    if (dtype == YUUKA_DTYPE_BF16) {
+        yuuka::launch_gemm_bf16(out, op_ptr<const float>(op, 1), w,
+                                n_in, n_out, batch, stream);
         return YUUKA_OK;
     }
     if (dtype != YUUKA_DTYPE_F32) {
@@ -4073,7 +4079,8 @@ YUUKA_API yuuka_status yuuka_gemm(yuuka_stream * stream, yuuka_buffer * out,
         if (stream == nullptr || out == nullptr || x == nullptr || w == nullptr) {
             return fail(YUUKA_ERR_INVALID_ARGUMENT, "null stream or buffer");
         }
-        if (!check_gemv_shapes(n_in, dtype) || (dtype != YUUKA_DTYPE_F32 && dtype != YUUKA_DTYPE_F16)) {
+        if (!check_gemv_shapes(n_in, dtype) ||
+            (dtype != YUUKA_DTYPE_F32 && dtype != YUUKA_DTYPE_F16 && dtype != YUUKA_DTYPE_BF16)) {
             return fail(YUUKA_ERR_UNSUPPORTED,
                         "unsupported gemm dtype %u or input width %llu",
                         dtype, static_cast<unsigned long long>(n_in));
@@ -4109,6 +4116,9 @@ YUUKA_API yuuka_status yuuka_gemm(yuuka_stream * stream, yuuka_buffer * out,
         if (dtype == YUUKA_DTYPE_F32) {
             yuuka::launch_gemm_f32(out_ptr, x_ptr, static_cast<const float *>(w->ptr),
                                    n_in, n_out, batch, stream->stream);
+        } else if (dtype == YUUKA_DTYPE_BF16) {
+            yuuka::launch_gemm_bf16(out_ptr, x_ptr, w->ptr, n_in, n_out, batch,
+                                    stream->stream);
         } else {
             yuuka::launch_gemm_f16(out_ptr, x_ptr, w->ptr, n_in, n_out, batch,
                                    stream->stream);

@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <numeric>
 #include <random>
 #include <vector>
 
@@ -252,6 +253,134 @@ bool run_router_case(yuuka_device * device, yuuka_stream * stream,
     return ok;
 }
 
+enum class Bf16Route { Direct, Auto, AutoShifted };
+
+uint16_t pack_bf16(float value) {
+    uint32_t bits;
+    std::memcpy(&bits, &value, sizeof(bits));
+    return uint16_t(bits >> 16);
+}
+
+float unpack_bf16(uint16_t packed) {
+    const uint32_t bits = uint32_t(packed) << 16;
+    float value;
+    std::memcpy(&value, &bits, sizeof(value));
+    return value;
+}
+
+std::vector<int> top10(const float * scores, int count) {
+    std::vector<int> ids(size_t(count), 0);
+    std::iota(ids.begin(), ids.end(), 0);
+    std::partial_sort(ids.begin(), ids.begin() + 10, ids.end(),
+                      [scores](int a, int b) {
+                          return scores[a] != scores[b] ? scores[a] > scores[b] : a < b;
+                      });
+    ids.resize(10);
+    return ids;
+}
+
+bool run_bf16_case(yuuka_device * device, yuuka_stream * stream, yuuka_event * event,
+                   int64_t n_in, int64_t n_out, int64_t batch, Bf16Route route,
+                   bool ties = false) {
+    const size_t offset = route == Bf16Route::AutoShifted ? 1 : 0;
+    std::mt19937 rng(9142);
+    std::uniform_real_distribution<float> random(-0.5f, 0.5f);
+    std::vector<float> x(size_t(n_in * batch) + offset);
+    std::vector<uint16_t> w(size_t(n_in * n_out));
+    for (size_t i = offset; i < x.size(); ++i) x[i] = random(rng);
+    for (auto & weight : w) weight = pack_bf16(random(rng) * (ties ? 0.0002f : 0.25f));
+    if (ties) {
+        for (int64_t row = 0; row < batch; ++row) x[offset + size_t(row * n_in)] = 0.43761f;
+        // Eleven dominant columns put exact ties across the top-10 cutoff.
+        // Two of the eleven lead the tie by one BF16 ulp in the first weight.
+        for (int col = 0; col < 11; ++col) {
+            auto * weights = w.data() + col * n_in;
+            std::fill_n(weights, n_in, pack_bf16(0.000003f));
+            weights[0] = col == 2 || col == 4 ? 0x3f41 : 0x3f40;
+        }
+    }
+
+    yuuka_buffer * wbuf = nullptr;
+    yuuka_buffer * xbuf = nullptr;
+    yuuka_buffer * obuf = nullptr;
+    yuuka_plan * plan = nullptr;
+    std::vector<float> got(size_t(n_out * batch));
+    // AUTO also accepts BF16 weights at an odd byte offset.
+    std::vector<uint8_t> packed(w.size() * sizeof(uint16_t) + offset);
+    std::memcpy(packed.data() + offset, w.data(), w.size() * sizeof(uint16_t));
+    bool ok = check(yuuka_buffer_alloc(device, packed.size(), &wbuf), "alloc BF16 w") &&
+              check(yuuka_buffer_alloc(device, x.size() * 4, &xbuf), "alloc BF16 x") &&
+              check(yuuka_buffer_alloc(device, got.size() * 4, &obuf), "alloc BF16 out") &&
+              check(yuuka_memcpy_h2d(wbuf, packed.data(), packed.size()), "upload BF16 w") &&
+              check(yuuka_memcpy_h2d(xbuf, x.data(), x.size() * 4), "upload BF16 x");
+    if (ok && route == Bf16Route::Direct) {
+        ok = check(yuuka_gemm(stream, obuf, xbuf, wbuf, n_in, n_out, batch,
+                              YUUKA_DTYPE_BF16, event), "direct BF16 GEMM");
+    } else if (ok) {
+        yuuka_op op{};
+        op.code = YUUKA_OP_GEMM;
+        op.buf[0] = wbuf;
+        op.buf[1] = xbuf;
+        op.buf[2] = obuf;
+        op.off[0] = offset;
+        op.off[1] = offset * 4;
+        op.n[0] = n_in;
+        op.n[1] = n_out;
+        op.n[2] = batch;
+        op.u[0] = YUUKA_DTYPE_BF16;
+        op.u[1] = YUUKA_GEMM_PATH_AUTO;
+        ok = check(yuuka_plan_create(device, &plan), "create BF16 plan") &&
+             check(yuuka_plan_add(plan, &op), "add BF16 GEMM") &&
+             check(yuuka_plan_execute(plan, stream, 0, 0, 1, event), "execute BF16 plan");
+    }
+    ok = ok && check(yuuka_event_wait(event), "BF16 wait") &&
+         check(yuuka_memcpy_d2h(got.data(), obuf, got.size() * 4), "download BF16 out");
+
+    std::vector<float> expected(size_t(n_out), 0.0f);
+    float max_abs = 0.0f;
+    for (int64_t row = 0; ok && row < batch; ++row) {
+        const float * input = x.data() + offset + row * n_in;
+        const float * actual = got.data() + row * n_out;
+        for (int64_t col = 0; col < n_out; ++col) {
+            const uint16_t * weights = w.data() + col * n_in;
+            float sum = 0.0f;
+            for (int64_t k = 0; k < n_in; ++k) {
+                sum = std::fma(input[k], unpack_bf16(weights[k]), sum);
+            }
+            expected[size_t(col)] = sum;
+            const float error = std::fabs(actual[col] - sum);
+            if (!(error <= 1e-5f)) {
+                std::fprintf(stderr, "BF16 row %lld col %lld: got %.9g expected %.9g\n",
+                             static_cast<long long>(row), static_cast<long long>(col),
+                             actual[col], sum);
+                ok = false;
+                break;
+            }
+            max_abs = std::max(max_abs, error);
+        }
+        if (ok && ties) {
+            const std::vector<int> tie_order{2, 4, 0, 1, 3, 5, 6, 7, 8, 9};
+            if (top10(expected.data(), int(n_out)) != tie_order ||
+                top10(actual, int(n_out)) != tie_order) {
+                std::fprintf(stderr, "BF16 top-10 mismatch at row %lld\n",
+                             static_cast<long long>(row));
+                ok = false;
+            }
+        }
+    }
+    const char * name = route == Bf16Route::Direct ? "direct" :
+                        route == Bf16Route::Auto ? "AUTO" : "AUTO shifted";
+    std::printf("BF16 %s %lldx%lld M=%lld%s max abs %.9g: %s\n", name,
+                static_cast<long long>(n_in), static_cast<long long>(n_out),
+                static_cast<long long>(batch), ties ? " ties" : "", max_abs,
+                ok ? "ok" : "FAILED");
+    yuuka_plan_destroy(plan);
+    yuuka_buffer_free(obuf);
+    yuuka_buffer_free(xbuf);
+    yuuka_buffer_free(wbuf);
+    return ok;
+}
+
 } // namespace
 
 int main() {
@@ -270,7 +399,14 @@ int main() {
     bool ok = run_case(device, stream, event, YUUKA_DTYPE_F32, "F32", 37, 19, 7, rng) &&
               run_case(device, stream, event, YUUKA_DTYPE_F16, "F16", 37, 19, 7, rng) &&
               run_case(device, stream, event, YUUKA_DTYPE_F32, "F32 batch1", 512, 17, 1, rng) &&
-              run_router_case(device, stream, event);
+              run_router_case(device, stream, event) &&
+              run_bf16_case(device, stream, event, 2560, 512, 512, Bf16Route::Direct) &&
+              run_bf16_case(device, stream, event, 2560, 512, 128, Bf16Route::Direct, true) &&
+              run_bf16_case(device, stream, event, 2560, 512, 79, Bf16Route::Direct) &&
+              run_bf16_case(device, stream, event, 2560, 512, 17, Bf16Route::Direct) &&
+              run_bf16_case(device, stream, event, 70, 70, 65, Bf16Route::Direct) &&
+              run_bf16_case(device, stream, event, 2560, 512, 64, Bf16Route::Auto) &&
+              run_bf16_case(device, stream, event, 2560, 512, 64, Bf16Route::AutoShifted);
 
     yuuka_buffer * dummy = nullptr;
     if (ok && check(yuuka_buffer_alloc(device, 4, &dummy), "alloc dummy")) {

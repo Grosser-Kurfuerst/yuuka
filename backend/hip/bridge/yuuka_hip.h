@@ -261,8 +261,8 @@ YUUKA_API yuuka_status yuuka_gemv(yuuka_stream * stream, yuuka_buffer * out,
  *
  * out[batch, n_out] = W[n_out, n_in] * x[batch, n_in]
  *
- * x and out are contiguous row-major [batch, n_in] and [batch, n_out]. Only
- * F32 and F16 weights are supported by the Phase 1 baseline.
+ * x and out are contiguous FP32 row-major [batch, n_in] and [batch, n_out].
+ * Weights can be F32, F16, or BF16. BF16 uses ascending-K FP32 accumulation.
  */
 YUUKA_API yuuka_status yuuka_gemm(yuuka_stream * stream, yuuka_buffer * out,
                         const yuuka_buffer * x, const yuuka_buffer * w,

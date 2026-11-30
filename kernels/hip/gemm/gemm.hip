@@ -1,6 +1,5 @@
 #include "../yuuka_kernels.h"
-
-#include <hip/hip_fp16.h>
+#include "../common.cuh"
 
 namespace {
 
@@ -95,6 +94,93 @@ __global__ void gemm_f32_router_tile_kernel(float * out, const float * x,
     }
 }
 
+__device__ __forceinline__ float expand_bf16(uint16_t bits) {
+    return __uint_as_float(uint32_t(bits) << 16);
+}
+
+// Each channel accumulates FP32 activations and BF16 weights in ascending K
+// order. Only the aligned path uses vector loads from global memory.
+template <bool Aligned>
+__global__ void gemm_bf16_router_tile_kernel(float * out, const float * x,
+                                            const uint8_t * w, int64_t n_in,
+                                            int64_t n_out, int64_t batch) {
+    __shared__ float xs[kRouterRows * kRouterStride];
+    __shared__ float ws[kRouterCols * kRouterStride];
+    const int tx = threadIdx.x;
+    const int ty = threadIdx.y;
+    const int tid = ty * 16 + tx;
+    const int64_t row0 = int64_t(blockIdx.y) * kRouterRows;
+    const int64_t col0 = int64_t(blockIdx.x) * kRouterCols;
+    float sum[4][4] = {};
+    for (int64_t k0 = 0; k0 < n_in; k0 += kRouterStep) {
+        if constexpr (Aligned) {
+            #pragma unroll
+            for (int part = 0; part < 2; ++part) {
+                const int index = tid * 4 + part * 1024;
+                const int row = index / kRouterStep;
+                const int kk = index % kRouterStep;
+                const float4 xv = *reinterpret_cast<const float4 *>(
+                    x + (row0 + row) * n_in + k0 + kk);
+                const uint2 wv = *reinterpret_cast<const uint2 *>(
+                    w + 2 * ((col0 + row) * n_in + k0 + kk));
+                // Padded LDS rows are not uniformly aligned for vector stores.
+                float * ax = xs + row * kRouterStride + kk;
+                float * bw = ws + row * kRouterStride + kk;
+                ax[0] = xv.x;
+                ax[1] = xv.y;
+                ax[2] = xv.z;
+                ax[3] = xv.w;
+                bw[0] = expand_bf16(uint16_t(wv.x));
+                bw[1] = expand_bf16(uint16_t(wv.x >> 16));
+                bw[2] = expand_bf16(uint16_t(wv.y));
+                bw[3] = expand_bf16(uint16_t(wv.y >> 16));
+            }
+        } else {
+            #pragma unroll
+            for (int part = 0; part < 8; ++part) {
+                const int index = tid + part * kThreads;
+                const int row = index / kRouterStep;
+                const int kk = index % kRouterStep;
+                const int64_t k = k0 + kk;
+                const int lds = row * kRouterStride + kk;
+                xs[lds] = row0 + row < batch && k < n_in
+                    ? x[(row0 + row) * n_in + k] : 0.0f;
+                ws[lds] = col0 + row < n_out && k < n_in
+                    ? load_bf16_device(w + 2 * ((col0 + row) * n_in + k)) : 0.0f;
+            }
+        }
+        __syncthreads();
+        #pragma unroll
+        for (int kk = 0; kk < kRouterStep; ++kk) {
+            float xv[4], wv[4];
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                xv[i] = xs[(ty + 16 * i) * kRouterStride + kk];
+                wv[i] = ws[(tx + 16 * i) * kRouterStride + kk];
+            }
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    sum[i][j] = fmaf(xv[i], wv[j], sum[i][j]);
+                }
+            }
+        }
+        __syncthreads();
+    }
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int64_t row = row0 + ty + 16 * i;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int64_t col = col0 + tx + 16 * j;
+            if (Aligned || (row < batch && col < n_out)) {
+                out[row * n_out + col] = sum[i][j];
+            }
+        }
+    }
+}
+
 __global__ void gemm_f16_kernel(float * out, const float * x, const void * w,
                                 int64_t n_in, int64_t n_out, int64_t batch) {
     const int64_t col = blockIdx.x * blockDim.x + threadIdx.x;
@@ -143,6 +229,24 @@ void launch_gemm_f16(float * out, const float * x, const void * w,
     gemm_f16_kernel<<<grid, kThreads, 0, stream>>>(
         out, x, w, static_cast<int64_t>(n_in), static_cast<int64_t>(n_out),
         static_cast<int64_t>(batch));
+}
+
+void launch_gemm_bf16(float * out, const float * x, const void * w,
+                      uint64_t n_in, uint64_t n_out, uint64_t batch,
+                      hipStream_t stream) {
+    const dim3 grid(static_cast<unsigned>((n_out + kRouterCols - 1) / kRouterCols),
+                    static_cast<unsigned>((batch + kRouterRows - 1) / kRouterRows));
+    const dim3 block(16, 16);
+    const auto * packed = static_cast<const uint8_t *>(w);
+    if (n_in % kRouterStep == 0 && n_out % kRouterCols == 0 && batch % kRouterRows == 0 &&
+        reinterpret_cast<uintptr_t>(x) % alignof(float4) == 0 &&
+        reinterpret_cast<uintptr_t>(w) % alignof(uint2) == 0) {
+        gemm_bf16_router_tile_kernel<true><<<grid, block, 0, stream>>>(
+            out, x, packed, n_in, n_out, batch);
+    } else {
+        gemm_bf16_router_tile_kernel<false><<<grid, block, 0, stream>>>(
+            out, x, packed, n_in, n_out, batch);
+    }
 }
 
 } // namespace yuuka

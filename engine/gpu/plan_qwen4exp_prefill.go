@@ -304,12 +304,10 @@ func (m *Qwen4Model) addQwen4PrefillMoE(p *hip.Plan, a *qwen4Activations, prefix
 	h, f, e, u := c.HiddenSize, c.ExpertFFNSize, c.ExpertCount, c.ExpertUsedCount
 	router := m.weights[prefix+"ffn_gate_inp.weight"]
 	var err error
-	if router.dtype == tensor.F32 {
+	// Retain FP32 activations for expert scores near the top-k threshold.
+	if router.dtype == tensor.F32 || router.dtype == tensor.BF16 {
 		err = p.AddGemmPathAt(router.buf, 0, pf.subIn, 0, pf.moeLogits, 0, h, e, rows, router.dtype, hip.GemmAuto)
 	} else {
-		// The real BF16 router also keeps FP32 activations. Near ties are
-		// sensitive to rounding before the top-k selection. Batched GEMV
-		// takes at most MaxLMHeadRows rows per operation.
 		for i := int64(0); i < rows; i += hip.MaxLMHeadRows {
 			n := min(int64(hip.MaxLMHeadRows), rows-i)
 			if err := p.AddGemvBatchAt(router.buf, 0, pf.subIn, uint64(i*h)*4, pf.moeLogits, uint64(i*e)*4,
