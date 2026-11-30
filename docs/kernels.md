@@ -60,7 +60,8 @@ matvec family of section 4.
 | `Q8_0` | per-row, streaming, int8 (opt-in) | rocWMMA, batched matvec | grouped | yes | yes |
 | `Q4_K`, `Q5_K`, `Q6_K` | per-row, streaming, int8 (opt-in) | rocWMMA, int8 MMQ, batched matvec | grouped, Q8_1 `dp4a`, int8 WMMA | no | yes |
 | `BF16` | per-row, streaming | rocWMMA, rocBLAS, FP32-activation AUTO, batched matvec | grouped | no | yes |
-| `IQ4_NL`, `IQ4_XS` | per-row, streaming | rocWMMA, batched matvec | grouped, int8 WMMA | no | yes |
+| `IQ4_NL` | per-row, streaming | rocWMMA, int8 MMQ, batched matvec | grouped, int8 WMMA | no | yes |
+| `IQ4_XS` | per-row, streaming | rocWMMA, batched matvec | grouped, int8 WMMA | no | yes |
 | `IQ3_XXS`, `Q2_0` | no | no | grouped, int8 WMMA | no | no |
 | `IQ2_XXS`, `IQ2_S`, `IQ3_S` | no | no | grouped, Q8_1 `dp4a`, int8 WMMA | no | no |
 
@@ -92,7 +93,7 @@ include the format so blocks are never reused across formats.
 | Batched matvec | Prefill, small row blocks | Reuses each decoded weight element across the row block |
 | rocWMMA GEMM | Prefill | FP16 operands, FP32 accumulate, every matvec weight dtype |
 | rocBLAS GEMM | Prefill, `F16` or `BF16` weights | Matching 16-bit activations and FP32 compute. F16 uses output scratch and a cast. BF16 prefers direct FP32 output |
-| Int8 MMQ GEMM | Prefill | Q8_1 activations, int8 matrix instructions with exact int32 accumulation, FP32 weight scales; K-quants |
+| Int8 MMQ GEMM | Prefill | Q8_1 activations, exact int32 products, FP32 weight scales. Supports K-quants and IQ4_NL |
 | Embedding | Both | Row gather of packed weights into FP32 |
 | Norm, RoPE, elementwise | Both | RMSNorm, head RMSNorm, L2 norm, gated RMSNorm, RoPE, SiLU·mul, add, copy, scale |
 | Prefill attention | Prefill | Causal GQA with online softmax; tiled, FP16 MMA, and long-prefix split-key forms |
@@ -373,8 +374,8 @@ Rules that apply to every stage:
   kernel.
 - Device-specific tiles exist only on gfx1151 builds; other targets keep the
   generic tiles.
-- `Q8_0`, `Q4_0`, and `Q5_0` weights never take the int8 MMQ prefill route, and
-  the IQ codebooks stay on the MoE and dequantization paths.
+- Dense int8 MMQ accepts Q4_K, Q5_K, Q6_K, and IQ4_NL. IQ4_NL uses 32-value
+  blocks with one scale and requires a K dimension divisible by 128.
 - Attention head widths above 256, and the ungated query layout, are outside the
   supported set.
 

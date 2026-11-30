@@ -1,4 +1,5 @@
 #include "../common.cuh"
+#include "../iq_decode.cuh"
 #include "../quant.cuh"
 #include "../yuuka_kernels.h"
 #include "mmq_tile.cuh"
@@ -67,6 +68,30 @@ using yuuka_mmq::stage_weights;
 constexpr int kRowGroupsI = kTileI / kFragRows;  // 4
 constexpr int kRowGroupsJ = kTileJ / kFragRows;  // 8
 constexpr int kPairsPerStep = kStepK / 32;       // 4
+
+// One thread decodes a complete IQ4_NL block into the two WMMA half slots.
+__device__ __forceinline__ void stage_iq4nl_weights(
+    int8_t * tile, float * scales, const uint8_t * w, uint64_t row_bytes,
+    int64_t n0, int64_t n_out, int64_t k0) {
+    static_assert(kTileI * kPairsPerStep == kThreads);
+    const int row = threadIdx.x % kTileI;
+    const int pair = threadIdx.x / kTileI;
+    const int group = row / kFragRows, lane = row % kFragRows;
+    int32_t words[8] = {};
+    float lo = 0.0f, hi = 0.0f;
+    if (n0 + row < n_out) {
+        const uint8_t * block = w + (n0 + row) * row_bytes + (k0 / 32 + pair) * 18;
+        flash_dot32<YUUKA_DTYPE_IQ4_NL>(block, 0, words, lo, hi);
+    }
+    auto * first = reinterpret_cast<int4 *>(tile + fragment_offset<false, kPairsPerStep>(
+        group, pair, lane, 0));
+    auto * second = reinterpret_cast<int4 *>(tile + fragment_offset<false, kPairsPerStep>(
+        group, pair, lane, kSpan));
+    *first = make_int4(words[0], words[1], words[4], words[5]);
+    *second = make_int4(words[2], words[3], words[6], words[7]);
+    scales[2 * pair * kTileI + row] = lo;
+    scales[(2 * pair + 1) * kTileI + row] = hi;
+}
 
 // One dynamic shared-memory allocation, sliced by offset. A and B hold the
 // staged int8 operands for the current K step and the scale tiles carry the
@@ -362,6 +387,7 @@ __global__ void gemm_mmq_kernel(float * out, const int8_t * xs, const float2 * x
     // Q6_K carries one scale per 16 values and Q4_K/Q5_K one per 32 values, so
     // the slice group that shares a scale differs by dtype.
     constexpr bool kScalePer16 = (DType == YUUKA_DTYPE_Q6_K);
+    constexpr bool kHasMinimum = DType == YUUKA_DTYPE_Q4_K || DType == YUUKA_DTYPE_Q5_K;
     constexpr int kSlicesPerScale = kScalePer16 ? 1 : 2;
 
     // One A row group and four B token groups. For direct WMMA, lanes
@@ -401,8 +427,12 @@ __global__ void gemm_mmq_kernel(float * out, const int8_t * xs, const float2 * x
             }
             stage_direct_activations<MaskRows>(tile_b, scale_b, xs, xds, n_in, m0, k0, rows);
         } else {
-            stage_weights<DType, kTileI, kStepK, kThreads>(tile_a, scale_a, w,
-                                                          row_bytes, n0, n_out, k0);
+            if constexpr (DType == YUUKA_DTYPE_IQ4_NL) {
+                stage_iq4nl_weights(tile_a, scale_a, w, row_bytes, n0, n_out, k0);
+            } else {
+                stage_weights<DType, kTileI, kStepK, kThreads>(tile_a, scale_a, w,
+                                                              row_bytes, n0, n_out, k0);
+            }
             stage_activations(tile_b, scale_b, xs, xds, m0, rows, n_in, k0);
         }
         __syncthreads();
@@ -503,7 +533,7 @@ __global__ void gemm_mmq_kernel(float * out, const int8_t * xs, const float2 * x
                 for (int e = 0; e < 8; ++e) {
                     const int row = row_base + 2 * e + (lane >> 4);
                     wd[e] = scale_a[slot0 * kTileI + row];
-                    wm[e] = kScalePer16 ? 0.0f : scale_a[(slot0 + 1) * kTileI + row];
+                    wm[e] = kHasMinimum ? scale_a[(slot0 + 1) * kTileI + row] : 0.0f;
                 }
                 #pragma unroll
                 for (int t = 0; t < 4; ++t) {
@@ -649,11 +679,13 @@ void launch_gemm_mmq_f32out(float * out, const void * qs, const void * ds,
         dtype == YUUKA_DTYPE_Q4_K    ? 144u
         : dtype == YUUKA_DTYPE_Q5_K  ? 176u
         : dtype == YUUKA_DTYPE_Q6_K  ? 210u
+        : dtype == YUUKA_DTYPE_IQ4_NL ? 18u
                                      : 0u;
-    if (block_bytes == 0) {
+    const uint64_t block_values = dtype == YUUKA_DTYPE_IQ4_NL ? 32 : 256;
+    if (block_bytes == 0 || n_in % block_values != 0) {
         return;
     }
-    const uint64_t row_bytes = (n_in / 256) * block_bytes;
+    const uint64_t row_bytes = (n_in / block_values) * block_bytes;
     const auto * activations = static_cast<const int8_t *>(qs);
     const auto * scales = static_cast<const float2 *>(ds);
     const auto * weights = static_cast<const uint8_t *>(w);
@@ -695,6 +727,10 @@ void launch_gemm_mmq_f32out(float * out, const void * qs, const void * ds,
             }
             launch_mmq_tile<YUUKA_DTYPE_Q6_K>(out, activations, scales, weights, in,
                                              on, m, row_bytes, stream);
+            break;
+        case YUUKA_DTYPE_IQ4_NL:
+            launch_mmq_tile<YUUKA_DTYPE_IQ4_NL>(out, activations, scales, weights, in,
+                                               on, m, row_bytes, stream);
             break;
         default:
             break;

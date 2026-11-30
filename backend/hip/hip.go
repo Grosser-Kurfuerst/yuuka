@@ -998,7 +998,7 @@ const (
 	GemmAuto GemmPath = 0
 	// GemmWMMA is the custom rocWMMA kernel with FP32 activations.
 	GemmWMMA GemmPath = 2
-	// GemmMMQ is the int8 route: Q4_K/Q5_K/Q6_K weights, Q8_1 activations, and
+	// GemmMMQ is the int8 route: K-quant or IQ4_NL weights, Q8_1 activations, and
 	// exact int32 accumulation with FP32 weight scales. It needs the Q8_1
 	// activation and scale buffers, so it is only appended with AddGemmMmqAt.
 	GemmMMQ GemmPath = 3
@@ -1154,19 +1154,23 @@ func (p *Plan) AddSiluMulQuantQ8_1At(gate *Buffer, gateOff uint64, up *Buffer, u
 }
 
 // AddGemmMmqAt appends the int8 prefill GEMM: out = W * x with packed
-// Q4_K/Q5_K/Q6_K weights, Q8_1 activations in qs, their float2 block scales in
-// ds, and an FP32 result. nIn must be a multiple of 256.
+// Q4_K/Q5_K/Q6_K or IQ4_NL weights, Q8_1 activations in qs, their float2 block scales in
+// ds, and an FP32 result. K-quants require nIn divisible by 256 and IQ4_NL
+// requires nIn divisible by 128.
 func (p *Plan) AddGemmMmqAt(w *Buffer, wOff uint64, qs, ds *Buffer, out *Buffer, outOff uint64, nIn, nOut, batch int64, dtype tensor.DType) error {
 	if nIn <= 0 || nOut <= 0 || batch <= 0 {
 		return errors.New("hip: GEMM dimensions must be positive")
 	}
+	widthMultiple := int64(256)
 	switch dtype {
 	case tensor.Q4_K, tensor.Q5_K, tensor.Q6_K:
+	case tensor.IQ4NL:
+		widthMultiple = 128
 	default:
-		return fmt.Errorf("hip: int8 GEMM supports K-quants only, got %s", dtype)
+		return fmt.Errorf("hip: int8 GEMM supports K-quants and IQ4_NL, got %s", dtype)
 	}
-	if nIn%256 != 0 {
-		return fmt.Errorf("hip: int8 GEMM input width %d is not a multiple of 256", nIn)
+	if nIn%widthMultiple != 0 {
+		return fmt.Errorf("hip: int8 GEMM input width %d is not a multiple of %d", nIn, widthMultiple)
 	}
 	if err := p.check(w, qs, ds, out); err != nil {
 		return err
