@@ -27,7 +27,7 @@ Baseline 512-row prefill attribution (`1399.22 ms` profiled across `3,216` ops):
 - **Throughput target:** Reach **`~580–660 tok/s`** across `512–8192` tokens after Phases `P1`–`P3` (eliminating long-context degradation), and **`~680–800 tok/s`** after Phase `P4`.
 - **Verification host:** Every build, CTest, Go `-race -tags hip` test, real-model gate, attribution profile, and `strix-llama.cpp` comparison runs inside the `gfx1151` `AI` container (`/data/models/qwen3.8/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00001-of-00002.gguf`).
 - **One phase, one attribution:** Each phase is specified in its own handoff document (`p1.md`..`p4.md`), implemented as atomic Conventional Commits, and accepted on `AI` with measured before/after attribution before starting the next phase.
-- **Zero regressions & strict correctness:** Keep `qwen35` and `qwen35moe` tests and tolerances untouched; preserve `64/64` token-matched greedy parity and `TestRealQwen4ExpGPU(Decode|Prefill)` across every phase.
+- **Zero regressions & strict correctness:** Keep `qwen35` and `qwen35moe` tests and tolerances untouched; preserve `64/64` token-matched greedy parity across both aligned chunk lengths (`128, 512, 2048, 8192`) and realistic irregular prompt lengths (`73, 347, 513, 1337, 2113, 4127`), plus `TestRealQwen4ExpGPU(Decode|Prefill)` across every phase.
 - **Local-only working docs:** Never link or mention `docs/qwen3.8flash/` outside `docs/qwen3.8flash/`.
 - **Estimated overall change scale (`P1`–`P4`):** ~`1,100–1,550` net new lines across ~`14–18` touched files (excluding optional deferred third-party headers).
 
@@ -165,7 +165,8 @@ Not scheduled in `P2`. Re-evaluate **only after P2 `AI` attribution is measured*
 | --- | --- | --- | ---: | ---: | ---: |
 | Baseline | `f4c0d04` | — | — | `377 tok/s` (`1359 ms`) | `285 tok/s` |
 | **P1** | Single-launch FP32-tile `BF16` router + dense-regime QSA → `attention_wmma` | `196 ms` / `1,504`-op router split + `61 ms` dense QSA | 220–300 | `~455 tok/s` (`~1130 ms`) | `~325 tok/s` |
-| **P2** | `rocBLAS BF16` dense GEMM + narrow-`N` `BF16` + `IQ4_NL` dense `MMQ` | `533 ms` scalar-unpacked `BF16`/`IQ4_NL` Dense GEMM | 350–450 | `~570–620 tok/s` (`~825–900 ms`) | `~415 tok/s` |
+| **P2** | `rocBLAS BF16` dense GEMM + narrow-`N` `BF16` + `IQ4_NL` dense `MMQ` | `hc_inject` / `hc_down` / `ffn_down_shexp` (`dense_gemm` `554 -> 406 ms`) | 350–450 | `514 tok/s` (`996 ms`) | `358 tok/s` |
+| **P2b** | Stage P2.1: dense `IQ4_XS` `MMQ` + `qwen4exp` K-quant `direct_mmq`; Stage P2.2: native `gfx1151` `BF16` Direct-WMMA + Split-K (`hc_down`/`hc_up`/`ple_key`) | Remaining `58 ms` `IQ4_XS` + `156 ms` generic K-quant `MMQ` + `147 ms` rectangular `BF16` (`dense_gemm -> < 280 ms`) | 260–340 | **`~605–635 tok/s`** | `~410 tok/s` |
 | **P3** | Sparse `qsa_attention` vectorized `kv_load` + bank-free LDS + 12-head WMMA | `~400 ms/chunk` long-context sparse QSA cliff | 250–350 | `~580–630 tok/s` | **`~550–605 tok/s`** |
 | **P4** | `hc.hip` `float4` + `moe_mmq` fused SwiGLU/Q8_1 epilogue & ISA tuning + report | `66 ms` scalar HC + `457 ms` MoE MMQ bandwidth/traffic | 300–450 | **`~680–800 tok/s`** | **`~640–740 tok/s`** |
 | **Total** | End-to-end `qwen4exp` prefill optimization on `gfx1151` | — | **~1,120–1,550** | — | — |
