@@ -150,15 +150,21 @@ Only if needed after 2.1–2.3 (or if clean and `< 80` lines):
   2. `go build` / `go vet` / `go test -count=1 -race` (CPU + HIP),
      `TestRealQwen4ExpGPU(Decode|Prefill)`, CLI `--graph --chat` smoke, and
      `qwen35`/`qwen35moe` full regressions pass with zero skips.
-  3. All 10 aligned + irregular lengths
-     (`73, 128, 347, 512, 513, 1337, 2048, 2113, 4127, 8192`) match
-     `strix-llama.cpp` on **`64/64` greedy tokens** and final argmax with zero
-     decode throughput regression.
-  4. **Final matched `chunk = 512` performance gate (surpassing `strix-llama.cpp`):**
-     - `128 tok`: **`> 460 tok/s`** (beats `strix` `414 tok/s`),
-     - `512 tok`: **`>= 820 tok/s`** (beats `strix` `807 tok/s`),
-     - `2048 tok`: **`>= 780 tok/s`** (beats `strix` `774 tok/s`),
-     - `8192 tok`: **`>= 720 tok/s`** (beats `strix` `694 tok/s`),
-     - 8192-vs-512 prefill drop `< 15%`.
-  5. Local hygiene: `gofmt`, `git diff --check`, zero `qwen3.8flash` references
+  3. **Dual-corpus parity & speed (`chunk = 512`, F16 KV, aligned + irregular lengths):**
+     - Fixed historical corpus (`prompt.i32`): all 10 lengths
+       (`73, 128, 347, 512, 513, 1337, 2048, 2113, 4127, 8192`) match
+       `strix-llama.cpp` on **`64/64` greedy tokens** and final argmax with
+       zero decode regression, and **beat `strix-llama.cpp` across all canonical
+       lengths**:
+       - `128 tok`: **`> 460 tok/s`** (beats `strix` `414 tok/s`),
+       - `512 tok`: **`>= 820 tok/s`** (beats `strix` `807 tok/s`),
+       - `2048 tok`: **`>= 780 tok/s`** (beats `strix` `774 tok/s`),
+       - `8192 tok`: **`>= 720 tok/s`** (beats `strix` `694 tok/s`),
+       - 8192-vs-512 prefill drop `< 15%`.
+     - **Diverse repo-docs corpus (`diverse.i32`):** aligned + irregular lengths
+       (`73, 347, 512, 1337, 2048, 2113, 4127, 8192`) match `strix-llama.cpp`
+       on greedy continuation with zero decode regression and **beat
+       `strix-llama.cpp` on real-world text** (`> 615 tok/s` at `347`,
+       `> 735 tok/s` at `512`, `> 685 tok/s` at `1337`).
+  4. Local hygiene: `gofmt`, `git diff --check`, zero `qwen3.8flash` references
      outside `docs/qwen3.8flash/`.

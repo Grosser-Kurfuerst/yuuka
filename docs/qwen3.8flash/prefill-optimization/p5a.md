@@ -24,32 +24,44 @@ following Phase P4b). It attacks the single largest gap separating `yuuka` from
 
 ## 1. Hard Diagnostic Evidence from `AI` (`c95d916`, 2026-12-01)
 
-Three read-only diagnostics on the real 79 GiB `Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S`
-model (same 512-token benchmark prompt `prompt.i32`) uncovered why `moe_mmq`
-was taking **`424.9 ms`** against an active-weight bandwidth floor of **`~95 ms`**:
+Four read-only diagnostics on the real 79 GiB `Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S`
+model — covering **both** the fixed benchmark prompt (`prompt.i32`, repeated
+sentence) **and** a **diverse natural technical corpus** built from this
+repository's own documentation (`docs/{architecture,kernels,gguf,serving,testing}.md`
++ `AGENTS.md`, `28,755` encoded tokens, `196/347` and `274/512` unique token
+IDs) at irregular (`347`, `1337`) and aligned (`512`) lengths — uncovered why
+`moe_mmq` takes **`424.9 ms`** and how real-world routing behaves:
 
-### 1.1 Real 512-Row MoE Routing Histogram (47 layers × 512 experts = 24,064 buckets)
+### 1.1 Real Routing Histogram: Repeated vs Diverse Natural Corpus (47 layers × 512 experts)
 
-| Bucket range | Count | Share | Implication |
-| --- | ---: | ---: | --- |
-| `count == 0` (unused) | 14,081 | **58.5%** | Active weights are only `~41.5%` (`~20 GB` -> `~95 ms` DRAM floor!) |
-| `1 .. 16` | 6,211 | 25.8% | Fits in 1 pass of `J=16` or `J=32` |
-| `17 .. 32` | 1,394 | 5.8% | Causes 2 serial weight passes under `J=16` |
-| `33 .. 64` | 1,401 | 5.8% | Causes 3–4 serial weight passes under `J=16` |
-| `65+` | 977 | **4.1%** | **Super-experts!** `p95=55`, `p99=132`, global **`max=506` / 512** |
+| Corpus & rows | Unique toks | `count==0` | `1..16` | `17..32` | `33..64` | `65+` | Per-layer `max` (min/med/p90/max) | Weight-read mult (`J=16` / `J=32` / `J=64`) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- |
+| Repeated `prompt.i32`, `512` | ~11 | 58.5% | 25.8% | 5.8% | 5.8% | 4.1% | 124 / 194 / 419 / 506 | `2.135x` / `1.449x` / — |
+| **Diverse docs, `347` (irregular)** | **196 / 347** | **49.2%** | **38.9%** | 7.3% | 3.2% | 1.4% | 42 / **144** / 211 / 263 | **`1.454x`** / `1.141x` / `1.035x` |
+| **Diverse docs, `512` (aligned)** | **274 / 512** | **44.7%** | **36.9%** | 10.4% | 5.4% | **2.7%** | 53 / **216** / 324 / **413** | **`1.739x`** / **`1.251x`** / `1.070x` |
 
-- **Per-layer `max(count)` across 47 layers:** `min = 124`, **`median = 194`**,
-  **`p90 = 419`**, **`max = 506`**!
-- **Weight-read multiplier vs 1-pass:**
-  - `J = 16`: **`2.135x`** (`21,310` tile passes across `9,983` active experts)
-    — AND the super-expert (`194–506` tokens) executes **`13–32` sequential
-    weight passes inside just 5 workgroups (out of 40 CUs!)** while **35 CUs
-    sit completely idle** waiting for that straggler!
-  - `J = 32`: **`1.449x`** (cuts weight re-reads by **32%** before even
-    splitting super-experts across CUs!).
-- **Why `yuuka_moe_sweep` misled tile selection:** `yuuka_moe_sweep` used
-  uniform synthetic routing (`~10` tokens/expert, `0%` empty, `max ~ 20`),
-  missing the real super-expert straggler crisis completely.
+**Matched baseline speed on the diverse repo corpus (`c95d916` vs `strix-llama.cpp`, `chunk = 512`, F16 KV):**
+- `347` tokens (irregular): `yuuka` **`540.36 tok/s` (`642.2 ms`)** vs `strix` **`612.64 tok/s` (`566.4 ms`)** (`-75.8 ms`, `16/16` greedy match)
+- `512` tokens (aligned): `yuuka` **`583.88 tok/s` (`876.9 ms`)** vs `strix` **`729.74 tok/s` (`701.6 ms`)** (`-175.3 ms`, `16/16` greedy match)
+- `1337` tokens (irregular): `yuuka` **`558.06 tok/s` (`2395.8 ms`)** vs `strix` **`679.75 tok/s` (`1966.9 ms`)** (`-428.9 ms`, `16/16` greedy match)
+
+**Critical architectural insight from comparing both corpora:**
+1. **Super-experts are real, not just a repeated-prompt artifact:** Even on
+   diverse natural prose + code (`274/512` unique tokens), every layer has a
+   super-expert with **`median max = 216`** (higher than repeated fox's `194`!),
+   `p90 = 324`, `max = 413`, and at irregular `347` rows `median max = 144`,
+   `max = 263`. Under the current 1-block-per-expert `J=16` grid, 35/40 CUs
+   still sit idle waiting on `10–26` serial `J=16` weight passes on 5 CUs, and
+   `yuuka` trails `strix` by the exact same **`175 ms`** at 512 rows (`175.3 ms`
+   diverse vs `174.2 ms` repeated)!
+2. **Small active experts dominate the active count on diverse text:** `36.9%`
+   of all buckets (`66.7%` of active experts at `512` rows; `76.6%` of active
+   experts at `347` rows) have **`1..16` tokens**. Therefore, forcing every
+   expert onto a uniform wide `J=32` or `J=64` tile would waste half to
+   three-quarters of WMMA compute on small active experts.
+3. **Why `yuuka_moe_sweep` misled tile selection:** `yuuka_moe_sweep` used
+   uniform synthetic routing (`~10` tokens/expert, `0%` empty, `max ~ 20`),
+   matching neither the `45%–49%` empty buckets nor the `144–413` super-experts.
 
 ### 1.2 Real Routed Expert DType Distribution (48 layers)
 
@@ -91,26 +103,42 @@ was taking **`424.9 ms`** against an active-weight bandwidth floor of **`~95 ms`
 
 ## 2. Exact Design & Code Change Points
 
-### 2.1 Zero-Scratch Flattened Work-Tile Scheduling (`kernels/hip/moe/moe_mmq.hip`)
+### 2.1 Zero-Scratch Dual-Tile Flattened Work-Tile Scheduling (`kernels/hip/moe/moe_mmq.hip`)
 
 Replace the `(expert, channel_tile)` 1-block-per-expert mapping (where a
-506-token super-expert runs 32 serial `a0` iterations on 5 CUs) with a
-**1-workgroup-per-work-tile** flattened schedule requiring **zero extra device
-memory** and **zero ABI changes**:
+216–506 token super-expert runs 14–32 serial `a0` iterations on 5 CUs) with a
+**1-workgroup-per-work-tile** flattened schedule — and support **dual-tile
+bucket filtering** (`0 < count <= 16` on `J=16`; `count > 16` on `J=32` or
+`J=64`) — requiring **zero extra device memory** and **zero ABI changes**:
 
-1. **Grid launch bound (`experts <= 512` guard):**
+1. **Bucket filter template parameter (`enum class TileBucket { All, Small, Large }`):**
+   - `All`: every active expert `counts[e] > 0` produces `(counts[e] + kTileJ - 1) / kTileJ` tiles (used for single-tile baseline A/B and small batches `rows < 128`).
+   - `Small` (launched with `kTileJ = 16`): only experts with `0 < counts[e] <= 16` produce `1` tile (`0` tiles otherwise). All `67%–77%` small active experts on diverse text run at `1.000x` weight reads with zero wasted `J=32` empty-token padding!
+   - `Large` (launched with `kTileJ = 32` for `gate_up` fused and `kTileJ = 32` or `64` for `down`): only experts with `counts[e] > 16` produce `(counts[e] + kTileJ - 1) / kTileJ` tiles (`0` tiles otherwise). Every hot/super-expert (`17..506` tokens) runs wide flattened tiles in parallel across all 40 CUs!
+   - Because `Small` and `Large` partition `counts[0..E-1]` disjointly, launching
+     `Small` then `Large` on the same stream writes disjoint assignment slots
+     with zero race conditions and adds only `~3 us` launch overhead.
+2. **Grid launch bound (`experts <= 512` guard):**
    When `experts <= 512` (covers both `qwen35moe` `256` and `qwen4exp` `512`;
    keep the existing 1-block-per-expert loop for `experts > 512` so `moe.hip`'s
    up-to-1024-expert coverage stays intact), the worst-case total number of
-   `kTileJ`-sized work tiles across all experts is:
+   work tiles is:
+   - `Small` (`kTileJ = 16`, max 1 tile/expert): `max_tiles = min(experts, rows * used)` (`<= 512`).
+   - `Large` (`count > 16` -> at most `(rows * used) / 17` experts, each contributing `ceil(c / kTileJ)` tiles):
+     `max_tiles = min(experts, (rows * used) / 17) + (rows * used) / kTileJ`
+     (at `rows=512, used=10`: `<= 461` for `J=32`, `<= 381` for `J=64`!).
+     Guard `if (max_tiles > 0)` before launching `Large` (so small synthetic calls
+     where `rows * used < 17` never submit a zero-grid launch), and check
+     `hipPeekAtLastError() == hipSuccess` between the `Small` and `Large` launches.
+   - Template instantiation hygiene: instantiate `TileBucket::Small` only at
+     `kTileJ = 16` and `TileBucket::Large` only at `kTileJ = 32` (plus `64` for
+     `kFused == false`) so binary size and build time stay tight.
+   - `All`: `max_tiles = min(experts, rows * used) + (rows * used) / kTileJ`.
    ```cpp
-   const int max_tiles = min(experts, rows * used) + (rows * used) / kTileJ;
    const dim3 grid(static_cast<unsigned>(max_tiles),
                    static_cast<unsigned>((n_out + kTileI - 1) / kTileI));
    ```
-   (At `rows=512, used=10, experts=512`: `max_tiles = 672` for `J=32`, `592`
-   for `J=64`, `832` for `J=16`.)
-2. **In-kernel O(log E) tile lookup (once at block entry, `< 0.5 us`, `0` extra LDS):**
+3. **In-kernel O(log E) tile lookup (once at block entry, `< 0.5 us`, `0` extra LDS):**
    - Alias `int32_t * tile_prefix = reinterpret_cast<int32_t *>(smem)`
      (`513 * 4 = 2,052 B`, well inside `Shared<16, 64>::kBytes = 11,520 B` and
      `Shared<32, 64>::kBytes = 12,800 B`; synchronize with `__syncthreads()`
@@ -119,12 +147,12 @@ memory** and **zero ABI changes**:
      also fits comfortably inside `Shared<16, 64>::kBytes = 11,520 B` and
      `Shared<32, 64>::kBytes = 12,800 B` (`static_assert` passes with >3.6x headroom).
    - Threads `0..255` load `counts[0..experts-1]` (2 elements/thread for `E=512`,
-     100% L2 cache hit), compute `t_e = (counts[e] + kTileJ - 1) / kTileJ`, and
-     run a 2-step warp+block exclusive scan into `tile_prefix[0..experts]`.
+     100% L2 cache hit), compute filtered `t_e` (`0` if excluded by `TileBucket`,
+     else `(counts[e] + kTileJ - 1) / kTileJ`), and run a 2-step warp+block
+     exclusive scan into `tile_prefix[0..experts]`.
    - If `int(blockIdx.x) >= tile_prefix[experts]`, return immediately!
-   - Otherwise, lane 0 (or all threads in lockstep) binary-searches
-     `tile_prefix[0..experts]` in 9 iterations to find unique `expert` such that
-     `tile_prefix[expert] <= blockIdx.x < tile_prefix[expert + 1]`.
+   - Otherwise, binary-search `tile_prefix[0..experts]` in 9 iterations to find
+     unique `expert` such that `tile_prefix[expert] <= blockIdx.x < tile_prefix[expert + 1]`.
    - Set:
      ```cpp
      const int a0 = (int(blockIdx.x) - tile_prefix[expert]) * kTileJ;
@@ -132,20 +160,17 @@ memory** and **zero ABI changes**:
      ```
    - **Remove the outer `for (int a0 = 0; a0 < count; a0 += kTileJ)` loop
      completely!** Every workgroup executes **exactly one** tile `(expert, a0, take)`!
-3. **Why this is transformative on real `Qwen3.8` routing:**
-   - All `58.5%` empty experts generate `0` tiles (instant exit for excess blocks).
-   - A `419`-token super-expert spawns `14` (`J=32`) or `7` (`J=64`) **parallel
-     workgroups across all 40 CUs**, completely eliminating the 35-CU idle tail!
-   - Combined with `J = 32` (and `J = 64` for `down` where `vgpr <= 128`), weight
-     re-reads drop from **`2.135x` -> `1.45x` (or `~1.18x`)**!
-4. **Update `yuuka_moe_sweep` (`bench/hip/moe_sweep.cpp`):**
-   - Add a `--skewed` mode matching the real `Qwen3.8` bucket distribution
-     (`58%` zeros, heavy tail up to `200–450` tokens at `512` rows) so tile-size
-     sweeps (`J = 16 / 32 / 64`) reflect real model routing instead of uniform
-     routing!
-   - Re-sweep `J = 16 / 32 / 64` under `--skewed` on `AI` and update
-     `SelectMoEPrefillPath` (`backend/hip/dispatch.go`) strictly according to
-     the measured winners for `512`-expert skewed routing.
+4. **Update `yuuka_moe_sweep` (`bench/hip/moe_sweep.cpp`) & A/B screen:**
+   - Add a `--diverse-skew` mode reproducing the measured diverse-docs
+     distribution (`45%` empty, `37%` in `1..16`, `18%` in `17..413`) alongside
+     uniform mode.
+   - Screen **three candidates** on `AI` using BOTH diverse (`347`, `512`, `1337`)
+     and repeated (`512`) real-model runs:
+     (a) Single-tile flattened `J=16`,
+     (b) Single-tile flattened `J=32`,
+     (c) **Dual-tile flattened (`Small J=16` + `Large J=32` or `J=64`)**.
+   - Select the winner strictly on measured dual-corpus end-to-end speed
+     (avoiding overfitting to either uniform or repeated prompts!).
 
 ---
 
@@ -253,15 +278,24 @@ Look at `plan_qwen4exp_prefill.go:431-436`:
    - `IQ2_S / IQ3_S / IQ3_XXS / IQ4_XS` `J=16` (and `J=32` where selected)
      fused kernels have **`vgpr_spill_count == 0`** and **`vgpr_count <= 128`**;
    - `IQ4_NL down` and `IQ4_XS fused` have **`gload_b8 == 0`**.
-3. All 10 aligned + irregular prompt lengths
-   (`73, 128, 347, 512, 513, 1337, 2048, 2113, 4127, 8192`) match
-   `strix-llama.cpp` on **`64/64` greedy tokens** and final argmax with zero
-   decode regression.
+3. **Dual-corpus parity (aligned + irregular lengths):**
+   - **Fixed historical corpus (`prompt.i32`):** All 10 aligned + irregular
+     lengths (`73, 128, 347, 512, 513, 1337, 2048, 2113, 4127, 8192`) match
+     `strix-llama.cpp` on **`64/64` greedy tokens** and final argmax with zero
+     decode regression.
+   - **Diverse repo-docs corpus (`diverse.i32`, built from `docs/{architecture,kernels,gguf,serving,testing}.md` + `AGENTS.md`):**
+     Verify aligned + irregular lengths (`73, 347, 512, 1337, 2048, 2113, 4127,
+     8192`) match `strix-llama.cpp` on greedy continuation with zero decode
+     regression and confirm P5a beats the P4 diverse baseline (`540 / 584 / 558
+     tok/s` at `347 / 512 / 1337`) decisively!
 4. Attribution & throughput gates (warm `chunk = 512`, F16 KV):
    - `moe_gate_up_mmq + moe_down_mmq + moe_reduce_add` drops from `440.6 ms`
      (P4) to **`<= 305 ms`** (target `250–290 ms`, saving `>= 135 ms`);
-   - End-to-end prefill reaches **`>= 790–840 tok/s`** at 512 tokens and
-     **`>= 700–740 tok/s`** at 8192 tokens (**matching or surpassing
-     `strix-llama.cpp` at `807 / 694 tok/s`**!).
+   - Fixed corpus (`prompt.i32`): **`>= 790–840 tok/s`** at 512 tokens and
+     **`>= 700–740 tok/s`** at 8192 tokens (matching or surpassing `strix`
+     `807 / 694 tok/s`);
+   - Diverse corpus (`diverse.i32`): **`>= 700–740 tok/s`** at 512 tokens
+     (vs `strix` `730 tok/s`) and **`>= 610–645 tok/s`** at irregular `347`
+     tokens (vs `strix` `613 tok/s`).
 5. Local hygiene: `gofmt`, `git diff --check`, zero references to
    `qwen3.8flash` outside `docs/qwen3.8flash/`.

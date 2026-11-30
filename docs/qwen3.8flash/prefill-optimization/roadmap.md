@@ -161,13 +161,13 @@ Baseline 512-row prefill attribution (`1399.22 ms` profiled across `3,216` ops):
 
 ---
 
-### Phase P5a: Flattened MoE tile scheduling, zero-spill `kStepK=64` fused `gate_up`, vectorized `IQ4` LUT, and FFN tail vectorization
+### Phase P5a: Dual-tile flattened MoE scheduling, zero-spill `kStepK=64` fused `gate_up`, vectorized `IQ4` LUT, and FFN tail vectorization
 
 **Goal & requirements:**
-- Eliminate the real-model MoE super-expert straggler bottleneck measured on `AI` (`58.5%` empty experts, `median max(count) = 194`, `p90 = 419`, `max = 506` out of 512 tokens, causing `2.135x` weight re-reads and 13–32 serial `J=16` passes on 5 CUs while 35 CUs idle): replace 1-block-per-expert mapping with zero-scratch in-kernel flattened work-tile scheduling over `counts[0..E-1]` (`J = 32/64`, 100% HIP-Graph capturable).
+- Eliminate the real-model MoE super-expert straggler bottleneck verified on `AI` on **both** repeated (`58.5%` empty, `median max = 194`, `max = 506`) **and** diverse repo-docs text (`44.7%` empty at `512` / `49.2%` at `347`, `median max = 216` / `144`, `max = 413` / `263`, while `67%–77%` of active experts still fall in `1..16` tokens): replace 1-block-per-expert mapping with zero-scratch **dual-tile flattened work-tile scheduling** (`0 < count <= 16 -> J=16` flattened; `count > 16 -> J=32/64` flattened across all 40 CUs, 100% HIP-Graph capturable).
 - Cut `fused=1` VGPRs from `190–192` (`23` spills on `IQ2_S J=16`) to `<= 128` (`0` spills, 2× CU occupancy) using single-LDS `kStepK = 64` and a shared 2-phase gate/up loop; replace `IQ4_NL`/`IQ4_XS` byte-wise `k_values_iq4nl` global loads (`64`/`132` `gload_b8`/step) with a register/LDS 16-byte LUT and single-header `flash_dot32`; vectorize `moe_reduce_add` and `moe_shared_add` with `float4`.
 
-**Acceptance criteria (`AI` container):** See [p5a.md](p5a.md) (`moe_gate_up + moe_down + moe_reduce <= 305 ms`, `0` VGPR spills and `<= 128` VGPRs on fused `IQ2_S`/`IQ3_S`/`IQ3_XXS`/`IQ4_XS`, `gload_b8 == 0` on `IQ4_NL down`, 512 tok `>= 790–840 tok/s`, 8192 tok `>= 700–740 tok/s`, 10-length `64/64` greedy parity).
+**Acceptance criteria (`AI` container):** See [p5a.md](p5a.md) (`moe_gate_up + moe_down + moe_reduce <= 305 ms`, `0` VGPR spills and `<= 128` VGPRs on fused `IQ2_S`/`IQ3_S`/`IQ3_XXS`/`IQ4_XS`, `gload_b8 == 0` on `IQ4_NL down`, dual-corpus aligned + irregular parity and speed beating P4 on both fixed `prompt.i32` and diverse `diverse.i32`).
 **Estimated scale:** ~`320–450` lines across `6` files (zero ABI bump).
 
 ---

@@ -333,10 +333,13 @@ Run the full verification suite on `AI` (`gfx1151`, ROCm 10.1):
 2. `go build` / `go vet` / `go test -count=1 -race` (with and without `-tags hip`) pass; `qwen35` and `qwen35moe` regressions pass with zero skips.
 3. `TestRealQwen4ExpGPU(Decode|Prefill)` passes (`16/16` decode, bitwise graph
    logits, `2060`-token eviction, `blk.47` crop delta `0`).
-4. All 10 aligned + irregular prompt lengths
-   (`73, 128, 347, 512, 513, 1337, 2048, 2113, 4127, 8192`) match
-   `strix-llama.cpp` on **`64/64` greedy tokens** and final argmax with zero
-   decode regression.
+4. **Dual-corpus parity (aligned + irregular lengths):**
+   - Fixed corpus (`prompt.i32`): all 10 lengths (`73, 128, 347, 512, 513,
+     1337, 2048, 2113, 4127, 8192`) match `strix-llama.cpp` on **`64/64` greedy
+     tokens** and final argmax with zero decode regression.
+   - Diverse repo-docs corpus (`diverse.i32`, `docs/{architecture,kernels,gguf,serving,testing}.md` + `AGENTS.md`):
+     spot-check irregular + aligned lengths (`347, 512, 1337`) for greedy
+     parity and measurable speedup over the P4 diverse baseline (`540 / 584 / 558 tok/s`).
 5. Attribution & throughput gates (warm `chunk = 512`, F16 KV):
    - `hc` (excluding GEMM `hc_up_read_mix`) **`< 28 ms`** (passes original `< 35 ms` gate with margin);
      combined `hc + hc_up_read_mix + cast_bf16` **`<= 48 ms`** (down from `80.0 ms`);
