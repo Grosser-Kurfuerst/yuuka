@@ -20,6 +20,19 @@ __device__ __forceinline__ float load_bf16_device(const void * ptr) {
     return __uint_as_float(static_cast<uint32_t>(bits) << 16);
 }
 
+__device__ __forceinline__ uint16_t bf16_rne(float value) {
+    uint32_t bits = __float_as_uint(value);
+    if ((bits & 0x7fffffffu) > 0x7f800000u) {
+        return uint16_t((bits >> 16) | 0x0040u);
+    }
+    return uint16_t((bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16);
+}
+
+__device__ __forceinline__ uint2 pack_bf16x4(float4 v) {
+    return make_uint2(uint32_t(bf16_rne(v.x)) | (uint32_t(bf16_rne(v.y)) << 16),
+                      uint32_t(bf16_rne(v.z)) | (uint32_t(bf16_rne(v.w)) << 16));
+}
+
 // warp_reduce_sum reduces a value across a full 32-lane wave. Every lane
 // receives the total, so callers can use the result without a block barrier.
 __device__ __forceinline__ float warp_reduce_sum(float value) {

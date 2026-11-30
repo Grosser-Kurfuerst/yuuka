@@ -275,6 +275,15 @@ keeps the scalar accumulation and reduction order. For the four-stream,
 2560-wide prefill shape from 128 rows, read-mix assigns one wave per stream
 and blends the streams in order.
 
+ABI 17 adds optional BF16 output to HC norm and two fused prefill operators.
+The write/norm operation updates the FP32 residual and emits its FP32 norm
+and optional BF16 copy. The up/mix operation stages each BF16 input tile
+once, computes the four stream projections, then blends the FP32 norm in
+stream order. The native kernel leaves the gate scratch untouched.
+Unsupported shapes or offsets use the existing split operations or the
+portable packed-BF16 projection and read-mix. The four-channel inject
+projection reads the FP32 norm to preserve the injection gate precision.
+
 ### 5.8 Routed and shared experts
 
 The grouped MoE router can write compact assignment arrays. Three stream-ordered
@@ -292,8 +301,8 @@ and 64 from 2048. The mixed-dtype sweep is recorded in the
 On 16- and 32-assignment tiles, the `qwen4exp` int8 WMMA gate/up operation
 stages the input once and quantizes the SwiGLU product directly to Q8_1 for
 the down projection. Packed IQ and Q2_0 operands can use native gfx1151
-int8 WMMA. IQ2_S at J=32 and all wider tiles use the split projections
-and a standalone quantization pass. Under ABI 16 the gate/up opcode uses
+int8 WMMA for down projections on gfx1151. IQ2_S and wider assignment tiles
+use the split gate/up projections and a standalone quantization pass. The gate/up opcode uses
 mode 0 for two FP32 outputs and mode 1 for the Q8_1 digits and scale pairs.
 The multi-row BF16 router uses a single AUTO GEMM with FP32 activations and
 ascending-K FP32 accumulation. Its aligned 64-by-64 tile vector-loads packed
@@ -316,6 +325,9 @@ visible blocks in scratch strips and emits ascending block IDs, breaking equal
 scores by lowest block ID. Attention consumes those selected blocks and the
 open tail, uses online softmax, and applies the sigmoid output gate. The indexer
 pool accepts FP32 or FP16 values, while the main KV pool also accepts Q8_0.
+Aligned multi-row F16 selection at four 128-wide indexer heads stages
+compressed keys in LDS and keeps each head's FP32 dot order. Parallel
+radix histograms select the same score cutoff and ascending block IDs.
 
 Multi-row QSA can use the gated paged WMMA prefill kernel when the last
 query sees at most the selection budget of complete blocks. The dispatch
@@ -356,7 +368,8 @@ dispatch benefits.
 | Decode pair | Two matvecs over one activation row, either two outputs or the SwiGLU product; the narrow recurrent pair uses the same form |
 | Prefill FFN | gate + up + SwiGLU in one kernel, including the short-chunk form |
 | Prefill FFN, MMQ | SwiGLU plus Q8_1 quantization of the product |
-| Qwen4 routed experts, MMQ | Grouped gate/up, SwiGLU, and Q8_1 output for 16- and selected 32-assignment tiles |
+| Qwen4 routed experts, MMQ | Grouped gate/up, SwiGLU, and Q8_1 output for eligible 16- and 32-assignment tiles |
+| Qwen4 hyper-connections | Residual update plus norm and BF16 conversion, and BF16 up projection plus read-mix |
 | Prefill Q8_1 reuse | One activation quantization per projection group; the shared-expert pair reuses the routed experts' tile |
 | Prefill norms and RoPE | Row/head batching of RMSNorm, head RMSNorm, and RoPE over a chunk |
 | Prefill KV | Batched KV writes for a chunk |

@@ -172,6 +172,9 @@ if(YUUKA_ENABLE_HIP)
 
         add_executable(yuuka_hip_hc_test tests/hip/hc_test.cpp)
         target_link_libraries(yuuka_hip_hc_test PRIVATE yuuka_hip)
+        if(CMAKE_HIP_ARCHITECTURES STREQUAL "gfx1151")
+            target_compile_definitions(yuuka_hip_hc_test PRIVATE YUUKA_DIRECT_BF16_WMMA)
+        endif()
         add_test(NAME hip_hc_correctness COMMAND yuuka_hip_hc_test)
         set_tests_properties(hip_hc_correctness PROPERTIES SKIP_RETURN_CODE 77)
 

@@ -207,10 +207,10 @@ __device__ __forceinline__ void stage_iq_direct_weights(
 // same direct layout. Both Q8_1 halves and the block scale are read once per
 // (assignment, pair); assignments beyond take are zeroed without dereferencing
 // their bucket entry.
-template <int kTileJ, int kStepK>
+template <int kTileJ, int kStepK, bool kActivationBySlot>
 __device__ __forceinline__ void stage_iq_direct_activations(
     int8_t * tile_b, float2 * scale_b, const int8_t * xs, const float2 * xds,
-    const int32_t * assign_rows, int64_t bucket, int a0, int take,
+    const int32_t * assign_rows, const int32_t * assign_slots, int used, int64_t bucket, int a0, int take,
     int64_t n_in, int64_t k0) {
     constexpr int kPairsPerStep = kStepK / 32;
     for (int index = threadIdx.x; index < kTileJ * kPairsPerStep;
@@ -225,7 +225,8 @@ __device__ __forceinline__ void stage_iq_direct_activations(
         int4 high = make_int4(0, 0, 0, 0);
         if (token < take) {
             const int64_t j = bucket + a0 + token;
-            const int64_t row = static_cast<int64_t>(assign_rows[j]);
+            const int64_t assigned = assign_rows[j];
+            const int64_t row = kActivationBySlot ? assigned * used + assign_slots[j] : assigned;
             const int8_t * src = xs + row * n_in + k0 + pair * 32;
             low = *reinterpret_cast<const int4 *>(src);
             high = *reinterpret_cast<const int4 *>(src + 16);
@@ -368,13 +369,15 @@ __device__ __forceinline__ void accumulate_pair(
     using Frag = rocwmma::fragment<rocwmma::accumulator, 16, 16, 16, int32_t>;
     using Accum = int32_t __attribute__((ext_vector_type(8)));
     std::conditional_t<kDirect, Accum, Frag> c[T::kTokenTiles];
-    const int4 av = *reinterpret_cast<const int4 *>(
-        tile_a + a_base + pair * kPairBytes);
+    int4 av;
     int4 bv[T::kTokenTiles];
-    #pragma unroll
-    for (int t = 0; t < T::kTokenTiles; ++t) {
-        bv[t] = *reinterpret_cast<const int4 *>(
-            tile_b + b_base[t] + pair * kPairBytes);
+    if constexpr (!kDirect) {
+        av = *reinterpret_cast<const int4 *>(tile_a + a_base + pair * kPairBytes);
+        #pragma unroll
+        for (int t = 0; t < T::kTokenTiles; ++t) {
+            bv[t] = *reinterpret_cast<const int4 *>(
+                tile_b + b_base[t] + pair * kPairBytes);
+        }
     }
     #pragma unroll
     for (int s = 0; s < 2; ++s) {
@@ -542,11 +545,11 @@ __global__ void moe_gemm_mmq_kernel(
     using S = Shared<kTileJ, kStepK>;
     constexpr int kPairsPerStep = kStepK / 32;
 #if defined(__gfx1151__)
-    constexpr bool kFusedDirect = kFused && (DType == YUUKA_DTYPE_IQ2_S ||
+    constexpr bool kDirectIQ = (kFused || kActivationBySlot) && (DType == YUUKA_DTYPE_IQ2_S ||
         DType == YUUKA_DTYPE_IQ3_S || DType == YUUKA_DTYPE_IQ3_XXS ||
         DType == YUUKA_DTYPE_IQ4_XS || DType == YUUKA_DTYPE_IQ4_NL || DType == YUUKA_DTYPE_Q2_0);
 #else
-    constexpr bool kFusedDirect = false;
+    constexpr bool kDirectIQ = false;
 #endif
     extern __shared__ __align__(16) unsigned char smem[];
     int8_t * tile_a = reinterpret_cast<int8_t *>(smem);
@@ -569,7 +572,7 @@ __global__ void moe_gemm_mmq_kernel(
 
     const int row_base = (warp % T::kRowGroups) * kFragRows;
     const int col_base = (warp / T::kRowGroups) * T::kTokensPerWarp;
-    const int operand_lane = kFusedDirect ? lane % kFragRows : lane;
+    const int operand_lane = kDirectIQ ? lane % kFragRows : lane;
     const int a_base = (warp % T::kRowGroups) * kPairsPerStep * kPairBytes
                        + operand_lane * kLaneBytes;
     int b_base[T::kTokenTiles];
@@ -593,11 +596,11 @@ __global__ void moe_gemm_mmq_kernel(
             }
         }
         for (int64_t k0 = 0; k0 < n_in; k0 += kStepK) {
-            if constexpr (kDirectIQ2 || kFusedDirect) {
+            if constexpr (kDirectIQ2 || kDirectIQ) {
                 stage_iq_direct_weights<DType, T::kTileI, kStepK>(
                     tile_a, scale_a, weights, row_bytes, n0, n_out, k0);
-                stage_iq_direct_activations<kTileJ, kStepK>(
-                    tile_b, scale_b, xs, xds, assign_rows, bucket, a0, take,
+                stage_iq_direct_activations<kTileJ, kStepK, kActivationBySlot>(
+                    tile_b, scale_b, xs, xds, assign_rows, assign_slots, used, bucket, a0, take,
                     n_in, k0);
             } else {
                 stage_weight_tile<DType, T::kTileI, kStepK>(
@@ -654,13 +657,13 @@ __global__ void moe_gemm_mmq_kernel(
                     continue;
                 }
 #endif
-                accumulate_pair<DType, kTileJ, kFusedDirect>(sum, tile_a, tile_b, scale_a, scale_b,
+                accumulate_pair<DType, kTileJ, kDirectIQ>(sum, tile_a, tile_b, scale_a, scale_b,
                                                 a_base, b_base, row_base, col_base, lane, pair);
             }
             __syncthreads();
             if constexpr (kFused) {
                 const auto * up_weights = up_w + int64_t(expert) * n_out * row_bytes;
-                if constexpr (kFusedDirect) {
+                if constexpr (kDirectIQ) {
                     stage_iq_direct_weights<DType, T::kTileI, kStepK>(
                         tile_a, scale_a, up_weights, row_bytes, n0, n_out, k0);
                 } else {
@@ -670,7 +673,7 @@ __global__ void moe_gemm_mmq_kernel(
                 __syncthreads();
                 #pragma unroll
                 for (int pair = 0; pair < kPairsPerStep; ++pair) {
-                    accumulate_pair<DType, kTileJ, kFusedDirect>(up_sum, tile_a, tile_b, scale_a, scale_b,
+                    accumulate_pair<DType, kTileJ, kDirectIQ>(up_sum, tile_a, tile_b, scale_a, scale_b,
                                                     a_base, b_base, row_base, col_base, lane, pair);
                 }
                 __syncthreads();

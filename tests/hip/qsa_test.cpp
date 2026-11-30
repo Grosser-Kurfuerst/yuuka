@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <numeric>
 
@@ -656,6 +657,61 @@ void prefill_sparse_wmma(Fixture & f, const AttentionFixture & a, int rows) {
     }
 }
 
+void select_tiled_f16(Fixture & f, int rows) {
+    constexpr int cap = 8192, displacement = 3;
+    auto * pages = f.upload(reversed_table(cap));
+    std::vector<uint16_t> keys(cap / ratio * idx_dim);
+    for (size_t i = 0; i < keys.size(); ++i) {
+        keys[i] = pack_half(float(int((i * 31 + i / 17) % 113) - 56) / 32.0f);
+    }
+    auto * pool = f.upload(keys);
+    std::vector<float> query(size_t(rows) * idx_heads * idx_dim);
+    for (size_t i = 0; i < query.size(); ++i) {
+        query[i] = float(int((i * 13 + i / 11) % 251) - 125) * 0.0083f;
+    }
+    std::fill_n(query.begin(), idx_heads * idx_dim, 0.0f);
+    auto * aligned = f.upload(query);
+    query.insert(query.begin(), 999.0f);
+    auto * shifted = f.upload(query);
+    const size_t score_count = size_t(rows) * (cap / ratio);
+    auto * selected = f.alloc(size_t(rows) * budget * sizeof(int32_t));
+    auto * scores = f.alloc(score_count * sizeof(float));
+    const std::vector<float> poison(score_count, -999.0f);
+    const std::vector<int32_t> poison_ids(size_t(rows) * budget, -1);
+    const auto make_plan = [&](yuuka_buffer * q, uint64_t offset) {
+        auto * plan = f.plan();
+        yuuka_op op{};
+        op.code = YUUKA_OP_QSA_SELECT;
+        op.buf[0] = q; op.buf[1] = pool; op.buf[2] = pages; op.buf[3] = selected; op.buf[4] = scores;
+        op.off[0] = offset;
+        op.n[0] = idx_heads; op.n[1] = idx_dim; op.n[2] = ratio;
+        op.n[3] = budget; op.n[4] = rows; op.n[5] = displacement;
+        op.u[0] = block_size; op.u[1] = cap; op.u[2] = YUUKA_DTYPE_F16; op.u[3] = rows;
+        check(yuuka_plan_add(plan, &op), "add tiled selector");
+        return plan;
+    };
+    auto * scalar = make_plan(shifted, sizeof(float));
+    auto * tiled = make_plan(aligned, 0);
+    for (int visible : {4096, 8192}) {
+        const int position = visible - rows - displacement;
+        auto run = [&](yuuka_plan * plan) {
+            check(yuuka_memcpy_h2d(scores, poison.data(), score_count * sizeof(float)), "reset scores");
+            check(yuuka_memcpy_h2d(selected, poison_ids.data(), poison_ids.size() * sizeof(int32_t)),
+                  "reset tiled selection IDs");
+            f.execute(plan, position);
+        };
+        run(scalar);
+        const auto expected_scores = f.download<float>(scores, score_count);
+        const auto expected_ids = f.download<int32_t>(selected, size_t(rows) * budget);
+        run(tiled);
+        const auto actual_scores = f.download<float>(scores, score_count);
+        if (std::memcmp(expected_scores.data(), actual_scores.data(), score_count * sizeof(float)) != 0 ||
+            f.download<int32_t>(selected, size_t(rows) * budget) != expected_ids) {
+            throw std::runtime_error("tiled F16 QSA changed scores or selected block IDs");
+        }
+    }
+}
+
 } // namespace
 
 int main() {
@@ -680,6 +736,7 @@ int main() {
             decode(f, sparse, {2052, 2053, 2054, 2055});
             for (int rows : {17, 64, 128, 512}) prefill_sparse_wmma(f, sparse, rows);
         }
+        for (int rows : {16, 73, 512}) select_tiled_f16(f, rows);
         // A different head count and width exercise the residual head tile and
         // the second K/output tile without relying on the default model shape.
         const AttentionFixture wide(f, 13, 1, 320, YUUKA_DTYPE_F32);

@@ -67,6 +67,8 @@ const (
 	OpHCScaleSiLU           uint32 = uint32(C.YUUKA_OP_HC_SCALE_SILU)
 	OpHCReadMix             uint32 = uint32(C.YUUKA_OP_HC_READ_MIX)
 	OpHCWriteCombine        uint32 = uint32(C.YUUKA_OP_HC_WRITE_COMBINE)
+	OpHCWriteNorm           uint32 = uint32(C.YUUKA_OP_HC_WRITE_NORM)
+	OpHCUpReadMix           uint32 = uint32(C.YUUKA_OP_HC_UP_READ_MIX)
 	OpPLEDequant            uint32 = uint32(C.YUUKA_OP_PLE_DEQUANT)
 	OpPLEGateMul            uint32 = uint32(C.YUUKA_OP_PLE_GATE_MUL)
 	OpPLEConvAdd            uint32 = uint32(C.YUUKA_OP_PLE_CONV_ADD)
@@ -82,7 +84,7 @@ const opFlagTail = 0x1
 // MaxOpCode is the highest op code the bound ABI declares. The shadow covers
 // every code in 1..MaxOpCode, and opinfo_test.go fails when one of them has no
 // name or role.
-const MaxOpCode = OpCastBF16
+const MaxOpCode = OpHCUpReadMix
 
 // OpRole names what a plan operation holds in one of its buffer slots. The role
 // is a property of the ABI opcode, so it is recorded once per code in opRoles
@@ -274,6 +276,10 @@ func OpName(code uint32) string {
 		return "hc_read_mix"
 	case OpHCWriteCombine:
 		return "hc_write_combine"
+	case OpHCWriteNorm:
+		return "hc_write_norm"
+	case OpHCUpReadMix:
+		return "hc_up_read_mix"
 	case OpPrefillQ8Pair:
 		return "prefill_q8_0_pair"
 	default:
@@ -370,8 +376,10 @@ func opRoles(code uint32) [3]OpRole {
 		return [3]OpRole{RoleAccumulator, RoleUnused, RoleUnused}
 	case OpHCReadMix:
 		return [3]OpRole{RoleActivation, RoleActivation, RoleOutput}
-	case OpHCWriteCombine:
+	case OpHCWriteCombine, OpHCWriteNorm:
 		return [3]OpRole{RoleAccumulator, RoleActivation, RoleActivation}
+	case OpHCUpReadMix:
+		return [3]OpRole{RoleWeight, RoleActivation, RoleActivation}
 	case OpMoERouteSelected:
 		// logits, then the selected ids and normalized weights.
 		return [3]OpRole{RoleActivation, RoleControl, RoleOutput}

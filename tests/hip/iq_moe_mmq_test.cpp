@@ -558,6 +558,28 @@ int check_fused_case(context & ctx, fused_format format, int tile_j) {
     for (size_t i = 0; i < split.size(); ++i) {
         CHECK(std::fabs(fused[i] - split[i]) <= 2e-3f);
     }
+    // Check down independently: the split and fused gate tests above both
+    // consume the same down implementation. Reconstruct Q8_1 inputs on the
+    // host and dot them against dequantized weights at fragment boundaries.
+    const auto down = dequant(ctx, down_w, ffn, experts * hidden, format.dtype);
+    CHECK(!down.empty());
+    for (int expert = 0; expert < experts; ++expert) {
+        for (int j = offsets[expert]; j < offsets[expert] + counts[expert]; ++j) {
+            const int slot = rr[j] * used + ss[j];
+            for (int col : {0, 15, 16, 63, 64, 127, 128, hidden - 1}) {
+                const float * weight = &down[(size_t(expert) * hidden + col) * ffn];
+                double expected = 0.0, magnitude = 0.0;
+                for (int k = 0; k < ffn; ++k) {
+                    const float scale = split_ds[2 * (slot * (ffn / 32) + k / 32)];
+                    const double product = double(weight[k]) * scale * split_q[slot * ffn + k];
+                    expected += product;
+                    magnitude += std::fabs(product);
+                }
+                // The dequantizer rounds weights to binary16 for this oracle.
+                CHECK(std::fabs(split[slot * hidden + col] - expected) <= 1e-3 * (1.0 + magnitude));
+            }
+        }
+    }
     std::printf("  fused gate/up dtype=%u J=%d: %d assignments\n", format.dtype, tile_j, slots);
     return 0;
 }

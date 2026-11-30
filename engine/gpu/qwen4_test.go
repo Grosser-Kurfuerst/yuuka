@@ -4,6 +4,7 @@ package gpu
 
 import (
 	"bytes"
+	"encoding/binary"
 	"fmt"
 	"math"
 	"path/filepath"
@@ -538,6 +539,77 @@ func TestQwen4GPUChunkedPrefillEvictionBoundary(t *testing.T) {
 	if len(ops) == 0 || r.session.Position() != 128 {
 		t.Fatalf("profile returned %d operations and advanced to %d", len(ops), r.session.Position())
 	}
+}
+
+func TestQwen4PrefillHCMixedInject(t *testing.T) {
+	qwen4RequireHIP(t)
+	device, err := hip.Open(0)
+	qwen4OK(t, err)
+	t.Cleanup(func() { qwen4OK(t, device.Close()) })
+	if device.Info().GCNArch != "gfx1151" {
+		t.Skip("native HC fusion requires gfx1151")
+	}
+	stream, err := device.NewStream()
+	qwen4OK(t, err)
+	t.Cleanup(func() { qwen4OK(t, stream.Close()) })
+	const rows, hidden, streams, rank = 32, 128, 4, 64
+	const width = hidden * streams
+	alloc := func(bytes uint64) *hip.Buffer {
+		b, err := device.Alloc(bytes)
+		qwen4OK(t, err)
+		t.Cleanup(func() { qwen4OK(t, b.Close()) })
+		return b
+	}
+	packed := func(n int, bits uint16, dtype tensor.DType) weight {
+		data := make([]byte, n*2)
+		for i := range n {
+			binary.LittleEndian.PutUint16(data[i*2:], bits+uint16(i%5))
+		}
+		buf := alloc(uint64(len(data)))
+		qwen4OK(t, device.Upload(buf, data))
+		return weight{buf: buf, dtype: dtype}
+	}
+	floats := func(n int, value func(int) float32) *hip.Buffer {
+		data := make([]byte, n*4)
+		for i := range n {
+			binary.LittleEndian.PutUint32(data[i*4:], math.Float32bits(value(i)))
+		}
+		buf := alloc(uint64(len(data)))
+		qwen4OK(t, device.Upload(buf, data))
+		return buf
+	}
+	m := &Qwen4Model{
+		device: device, prefillBLAS: true,
+		config: &qwen4exp.Config{HiddenSize: hidden, HCCount: streams, HCLowRank: rank, RMSNormEps: 1e-6},
+		width:  qwen4Widths{hc: width},
+		weights: map[string]weight{
+			"norm.weight":   {buf: floats(width, func(int) float32 { return 1 }), dtype: tensor.F32},
+			"down.weight":   packed(width*rank, 0x3b80, tensor.BF16),
+			"up.weight":     packed(rank*width, 0x3c80, tensor.BF16),
+			"inject.weight": packed(width*streams, 0x2000, tensor.F16),
+		},
+	}
+	pf := &m.prefill
+	pf.residual = floats(rows*width, func(i int) float32 { return 0.5 + float32(i%17)*0.01 })
+	pf.hcNorm, pf.hcGate = alloc(rows*width*4), alloc(rows*width*4)
+	pf.hcLowRank, pf.hcInject = alloc(rows*rank*4), alloc(rows*streams*4)
+	pf.subIn, pf.xF16, pf.yF16 = alloc(rows*hidden*4), alloc(rows*width*2), alloc(rows*width*4)
+	execute := func(add func(*hip.Plan) error) []float32 {
+		plan, err := device.NewPlan()
+		qwen4OK(t, err)
+		t.Cleanup(func() { qwen4OK(t, plan.Close()) })
+		qwen4OK(t, add(plan))
+		qwen4OK(t, plan.Execute(stream, 0, 0, true, nil))
+		qwen4OK(t, stream.Synchronize())
+		out := make([]float32, rows*hidden)
+		qwen4OK(t, device.DownloadFloats(out, pf.subIn))
+		return out
+	}
+	want := execute(func(p *hip.Plan) error {
+		return m.addQwen4HCMix(p, &pf.qwen4Activations, "", rows, 0, true)
+	})
+	got := execute(func(p *hip.Plan) error { return m.addPrefillHCMix(p, "", rows, false) })
+	qwen4Compare(t, got, want, 1e-5)
 }
 
 func TestSelectQwen4PrefillPath(t *testing.T) {

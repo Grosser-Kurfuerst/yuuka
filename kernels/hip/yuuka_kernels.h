@@ -226,8 +226,14 @@ hipError_t launch_qsa_attention(const float * q, const void * keys, const void *
 void launch_hc_replicate(float * dst, const float * src, uint64_t hidden,
                           uint64_t streams, uint64_t rows, hipStream_t stream);
 void launch_hc_norm(float * dst, const float * src, const float * weight,
-                     uint64_t hidden, uint64_t streams, uint64_t rows, float eps,
-                     hipStream_t stream);
+                    uint64_t hidden, uint64_t streams, uint64_t rows, float eps,
+                    hipStream_t stream, uint16_t * bf16 = nullptr);
+hipError_t launch_hc_write_norm(float * residual, const float * sub_out, const float * inject,
+    const float * weight, float * dst, uint16_t * bf16, uint64_t hidden, uint64_t streams,
+    uint64_t rows, float eps, hipStream_t stream);
+hipError_t launch_hc_up_read_mix(float * out, const uint16_t * x, const uint16_t * w,
+    const float * normed, float * scratch, uint64_t rank, uint64_t hidden,
+    uint64_t streams, uint64_t rows, hipStream_t stream);
 void launch_hc_scale_silu(float * x, uint64_t elements, float scale, hipStream_t stream);
 void launch_hc_read_mix(float * out, const float * normed, const float * gate,
                          uint64_t hidden, uint64_t streams, uint64_t rows, hipStream_t stream);

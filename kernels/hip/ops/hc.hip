@@ -1,4 +1,6 @@
 #include "../common.cuh"
+
+#include <type_traits>
 #include "../yuuka_kernels.h"
 
 namespace {
@@ -20,7 +22,8 @@ __global__ void replicate(float * dst, const float * src, uint64_t hidden,
     }
 }
 
-__global__ void norm(float * dst, const float * src, const float * weight,
+template <bool WriteBF16>
+__global__ void norm(float * dst, uint16_t * bf16, const float * src, const float * weight,
                      uint64_t hidden, uint64_t streams, float eps) {
     __shared__ float scratch[kThreads];
     const uint64_t group = blockIdx.x;
@@ -33,7 +36,9 @@ __global__ void norm(float * dst, const float * src, const float * weight,
     }
     const float scale = rsqrtf(block_reduce_sum<kThreads>(sq, scratch) / float(hidden) + eps);
     for (uint64_t c = threadIdx.x; c < hidden; c += blockDim.x) {
-        dst[c] = src[c] * scale * weight[c];
+        const float value = src[c] * scale * weight[c];
+        dst[c] = value;
+        if constexpr (WriteBF16) bf16[group * hidden + c] = bf16_rne(value);
     }
 }
 
@@ -80,23 +85,38 @@ __global__ void replicate_vec4(float4 * dst, const float4 * src,
     }
 }
 
-__global__ void norm_vec4(float4 * dst, const float4 * src, const float4 * weight,
-                            uint64_t width, uint64_t streams, float eps) {
+template <bool WriteBF16, bool Update>
+__global__ void norm_vec4(float4 * dst, uint2 * bf16, const float4 * src,
+                         const float4 * weight, uint64_t width, uint64_t streams,
+                         float eps, float4 * residual, const float4 * sub_out,
+                         const float * inject) {
     __shared__ float4 scratch[kNormThreads];
     __shared__ float scale;
     const uint64_t group = blockIdx.x;
     src += group * width;
     dst += group * width;
     weight += group % streams * width;
+    float gate = 0.0f;
+    if constexpr (Update) {
+        residual += group * width;
+        sub_out += group / streams * width;
+        gate = 2.0f * gate_activation(inject[group] * (1.0f / float(streams)), YUUKA_GATE_SIGMOID);
+    }
     // Each vector lane preserves four adjacent lanes of the scalar kernel.
     // Its tree adds equal components until the final two scalar levels.
     float4 sq{};
     for (uint64_t c = threadIdx.x; c < width; c += kNormThreads) {
-        const float4 v = src[c];
-        sq.x += v.x * v.x;
-        sq.y += v.y * v.y;
-        sq.z += v.z * v.z;
-        sq.w += v.w * v.w;
+        float4 v = src[c];
+        if constexpr (Update) {
+            const float4 u = sub_out[c];
+            v = make_float4(v.x + gate * u.x, v.y + gate * u.y,
+                            v.z + gate * u.z, v.w + gate * u.w);
+            residual[c] = v;
+        }
+        sq.x = fmaf(v.x, v.x, sq.x);
+        sq.y = fmaf(v.y, v.y, sq.y);
+        sq.z = fmaf(v.z, v.z, sq.z);
+        sq.w = fmaf(v.w, v.w, sq.w);
     }
     scratch[threadIdx.x] = sq;
     __syncthreads();
@@ -115,14 +135,16 @@ __global__ void norm_vec4(float4 * dst, const float4 * src, const float4 * weigh
         }
         if (threadIdx.x == 0) {
             const float sum = (sq.x + sq.z) + (sq.y + sq.w);
-            scale = rsqrtf(sum / float(4 * width) + eps);
+            scale = rsqrtf(__fadd_rn(sum / float(4 * width), eps));
         }
     }
     __syncthreads();
     for (uint64_t c = threadIdx.x; c < width; c += blockDim.x) {
         const float4 v = src[c], w = weight[c];
-        dst[c] = make_float4(v.x * scale * w.x, v.y * scale * w.y,
-                             v.z * scale * w.z, v.w * scale * w.w);
+        const float4 result = make_float4(v.x * scale * w.x, v.y * scale * w.y,
+                                          v.z * scale * w.z, v.w * scale * w.w);
+        dst[c] = result;
+        if constexpr (WriteBF16) bf16[group * width + c] = pack_bf16x4(result);
     }
 }
 
@@ -227,16 +249,49 @@ void launch_hc_replicate(float * dst, const float * src, uint64_t hidden,
 }
 
 void launch_hc_norm(float * dst, const float * src, const float * weight,
-                     uint64_t hidden, uint64_t streams, uint64_t rows, float eps,
-                     hipStream_t stream) {
-    if (hidden % 4 == 0 && aligned16(dst) && aligned16(src) && aligned16(weight)) {
-        norm_vec4<<<static_cast<unsigned>(rows * streams), kNormThreads, 0, stream>>>(
-            reinterpret_cast<float4 *>(dst), reinterpret_cast<const float4 *>(src),
-            reinterpret_cast<const float4 *>(weight), hidden / 4, streams, eps);
-        return;
+                    uint64_t hidden, uint64_t streams, uint64_t rows, float eps,
+                    hipStream_t stream, uint16_t * bf16) {
+    const auto groups = static_cast<unsigned>(rows * streams);
+    if (hidden % 4 == 0 && aligned16(dst) && aligned16(src) && aligned16(weight) &&
+        reinterpret_cast<uintptr_t>(bf16) % alignof(uint2) == 0) {
+        const auto launch = [&](auto write_bf16) {
+            norm_vec4<decltype(write_bf16)::value, false><<<groups, kNormThreads, 0, stream>>>(
+                reinterpret_cast<float4 *>(dst), reinterpret_cast<uint2 *>(bf16),
+                reinterpret_cast<const float4 *>(src), reinterpret_cast<const float4 *>(weight),
+                hidden / 4, streams, eps, nullptr, nullptr, nullptr);
+        };
+        if (bf16 != nullptr) launch(std::true_type{});
+        else launch(std::false_type{});
+    } else if (bf16 != nullptr) {
+        norm<true><<<groups, kThreads, 0, stream>>>(dst, bf16, src, weight, hidden, streams, eps);
+    } else {
+        norm<false><<<groups, kThreads, 0, stream>>>(dst, nullptr, src, weight, hidden, streams, eps);
     }
-    norm<<<static_cast<unsigned>(rows * streams), kThreads, 0, stream>>>(
-        dst, src, weight, hidden, streams, eps);
+}
+
+hipError_t launch_hc_write_norm(float * residual, const float * sub_out, const float * inject,
+    const float * weight, float * dst, uint16_t * bf16, uint64_t hidden, uint64_t streams,
+    uint64_t rows, float eps, hipStream_t stream) {
+    if (hidden % 4 == 0 && aligned16(residual) && aligned16(sub_out) &&
+        aligned16(weight) && aligned16(dst) &&
+        reinterpret_cast<uintptr_t>(bf16) % alignof(uint2) == 0) {
+        const auto groups = static_cast<unsigned>(rows * streams);
+        const auto launch = [&](auto write_bf16) {
+            auto * src = reinterpret_cast<float4 *>(residual);
+            norm_vec4<decltype(write_bf16)::value, true><<<groups, kNormThreads, 0, stream>>>(
+                reinterpret_cast<float4 *>(dst), reinterpret_cast<uint2 *>(bf16), src,
+                reinterpret_cast<const float4 *>(weight), hidden / 4, streams, eps, src,
+                reinterpret_cast<const float4 *>(sub_out), inject);
+        };
+        if (bf16 != nullptr) launch(std::true_type{});
+        else launch(std::false_type{});
+    } else {
+        launch_hc_write_combine(residual, sub_out, inject, hidden, streams, rows, stream);
+        const auto error = hipGetLastError();
+        if (error != hipSuccess) return error;
+        launch_hc_norm(dst, residual, weight, hidden, streams, rows, eps, stream, bf16);
+    }
+    return hipGetLastError();
 }
 
 void launch_hc_scale_silu(float * x, uint64_t elements, float scale, hipStream_t stream) {

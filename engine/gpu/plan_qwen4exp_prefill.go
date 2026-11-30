@@ -130,6 +130,7 @@ func (m *Qwen4Model) buildPrefillPlan(s *Qwen4Session, rows int, mode prefillOut
 		return nil, err
 	}
 	var cropped bool
+	normReady := false
 	lastRes := uint64(n-1) * uint64(m.width.hc) * 4
 	for i, ratio := range c.CompressRatios {
 		prefix := fmt.Sprintf("blk.%d.", i)
@@ -138,7 +139,7 @@ func (m *Qwen4Model) buildPrefillPlan(s *Qwen4Session, rows int, mode prefillOut
 				return nil, fmt.Errorf("gpu: %sPLE: %w", prefix, err)
 			}
 		}
-		if err := m.addQwen4HCMix(p, a, prefix+"hc_attn_", n, 0, true); err != nil {
+		if err := m.addPrefillHCMix(p, prefix+"hc_attn_", n, normReady); err != nil {
 			return nil, err
 		}
 		lastQSA := ratio > 0 && i == len(c.CompressRatios)-1 && s.pleConv[i] == nil
@@ -162,7 +163,7 @@ func (m *Qwen4Model) buildPrefillPlan(s *Qwen4Session, rows int, mode prefillOut
 				if err := m.addQwen4PrefillQSAQueries(p, s, i, prefix, ratio, 1, uint32(row)); err != nil {
 					return nil, fmt.Errorf("gpu: %ssequence mixer query row %d: %w", prefix, row, err)
 				}
-				if err := m.addQwen4PrefillFFN(p, prefix, 1, uint64(row)); err != nil {
+				if err := m.addQwen4PrefillFFN(p, prefix, 1, uint64(row), ""); err != nil {
 					return nil, err
 				}
 			}
@@ -175,9 +176,17 @@ func (m *Qwen4Model) buildPrefillPlan(s *Qwen4Session, rows int, mode prefillOut
 		if err != nil {
 			return nil, fmt.Errorf("gpu: %ssequence mixer: %w", prefix, err)
 		}
-		if err := m.addQwen4PrefillFFN(p, prefix, n, 0); err != nil {
+		var nextNorm string
+		if i+1 < len(c.CompressRatios) && s.pleConv[i+1] == nil {
+			next := fmt.Sprintf("blk.%d.hc_attn_", i+1)
+			if m.usePrefillHCFusion(next, n) {
+				nextNorm = next
+			}
+		}
+		if err := m.addQwen4PrefillFFN(p, prefix, n, 0, nextNorm); err != nil {
 			return nil, err
 		}
+		normReady = nextNorm != ""
 	}
 
 	if !cropped {
@@ -205,22 +214,87 @@ func (m *Qwen4Model) buildPrefillPlan(s *Qwen4Session, rows int, mode prefillOut
 	return p, nil
 }
 
-func (m *Qwen4Model) addQwen4PrefillFFN(p *hip.Plan, prefix string, rows int64, row uint64) error {
+func (m *Qwen4Model) usePrefillHCFusion(prefix string, rows int64) bool {
+	c := m.config
+	return rows >= 32 && m.prefillBLAS && m.DeviceArchitecture() == "gfx1151" &&
+		c.HCCount == 4 && c.HiddenSize%64 == 0 && c.HCLowRank%64 == 0 &&
+		m.weights[prefix+"down.weight"].dtype == tensor.BF16 &&
+		m.weights[prefix+"up.weight"].dtype == tensor.BF16
+}
+
+// With a ready norm, the immediately preceding residual update also wrote
+// this sublayer's FP32 and BF16 norm. The low-rank cast can overwrite BF16
+// scratch once the down projection and inject gate have consumed it.
+func (m *Qwen4Model) addPrefillHCMix(p *hip.Plan, prefix string, rows int64, normReady bool) error {
+	pf, c := &m.prefill, m.config
+	if !m.usePrefillHCFusion(prefix, rows) {
+		return m.addQwen4HCMix(p, &pf.qwen4Activations, prefix, rows, 0, true)
+	}
+	width := m.width.hc
+	if !normReady {
+		norm := m.weights[prefix+"norm.weight"].buf
+		if err := p.AddHCNormBF16At(pf.residual, norm, pf.hcNorm, pf.xF16, [4]uint64{},
+			c.HiddenSize, c.HCCount, rows, float32(c.RMSNormEps)); err != nil {
+			return err
+		}
+	}
+	// A mixed-dtype inject projection may reuse the cast buffer for F16.
+	if err := p.AddGemmBF16At(m.weights[prefix+"down.weight"].buf, 0, pf.xF16, pf.yF16,
+		pf.hcLowRank, 0, width, c.HCLowRank, rows); err != nil {
+		return err
+	}
+	// Injection gates keep FP32 activations to preserve greedy parity.
+	if err := m.addQwen4Projections(p, pf.hcNorm, 0, width, rows, false,
+		qwen4Projection{prefix + "inject.weight", pf.hcInject, c.HCCount}); err != nil {
+		return err
+	}
+	if err := p.AddHCScaleSiLUAt(pf.hcLowRank, 0, rows*c.HCLowRank, 1/float32(c.HCCount)); err != nil {
+		return err
+	}
+	if err := p.AddCastBF16At(pf.hcLowRank, 0, pf.xF16, 0, rows*c.HCLowRank); err != nil {
+		return err
+	}
+	return p.AddHCUpReadMixAt(m.weights[prefix+"up.weight"].buf, pf.xF16, pf.hcNorm,
+		pf.subIn, pf.hcGate, [5]uint64{}, c.HCLowRank, c.HiddenSize, c.HCCount, rows)
+}
+
+func (m *Qwen4Model) addPrefillHCWriteNorm(p *hip.Plan, prefix string, rows int64) error {
+	pf, c := &m.prefill, m.config
+	return p.AddHCWriteNormAt(pf.residual, pf.subOut, pf.hcInject,
+		m.weights[prefix+"norm.weight"].buf, pf.hcNorm, pf.xF16, [6]uint64{},
+		c.HiddenSize, c.HCCount, rows, float32(c.RMSNormEps))
+}
+
+func (m *Qwen4Model) addQwen4PrefillFFN(p *hip.Plan, prefix string, rows int64, row uint64, nextNorm string) error {
 	pf, c := &m.prefill, m.config
 	off, inj := row*uint64(m.width.hc)*4, row*uint64(c.HCCount)*4
-	if err := p.AddHCWriteCombineAt(pf.residual, pf.subOut, pf.hcInject, off, 0, inj, c.HiddenSize, c.HCCount, rows); err != nil {
-		return err
-	}
 	a := pf.qwen4Activations
-	if rows == 1 {
-		a.hcInject = m.act.hcInject
-		a.subIn = m.act.subIn
-	}
-	if err := m.addQwen4HCMix(p, &a, prefix+"hc_ffn_", rows, off, true); err != nil {
-		return err
+	ffnPrefix := prefix + "hc_ffn_"
+	if m.usePrefillHCFusion(ffnPrefix, rows) {
+		if err := m.addPrefillHCWriteNorm(p, ffnPrefix, rows); err != nil {
+			return err
+		}
+		if err := m.addPrefillHCMix(p, ffnPrefix, rows, true); err != nil {
+			return err
+		}
+	} else {
+		if err := p.AddHCWriteCombineAt(pf.residual, pf.subOut, pf.hcInject, off, 0, inj,
+			c.HiddenSize, c.HCCount, rows); err != nil {
+			return err
+		}
+		if rows == 1 {
+			a.hcInject = m.act.hcInject
+			a.subIn = m.act.subIn
+		}
+		if err := m.addQwen4HCMix(p, &a, ffnPrefix, rows, off, true); err != nil {
+			return err
+		}
 	}
 	if err := m.addQwen4PrefillMoE(p, &a, prefix, rows); err != nil {
 		return fmt.Errorf("gpu: %sMoE: %w", prefix, err)
+	}
+	if nextNorm != "" {
+		return m.addPrefillHCWriteNorm(p, nextNorm, rows)
 	}
 	return p.AddHCWriteCombineAt(pf.residual, pf.subOut, a.hcInject, off, 0, 0, c.HiddenSize, c.HCCount, rows)
 }
@@ -370,9 +444,8 @@ func (m *Qwen4Model) addQwen4PrefillMoE(p *hip.Plan, a *qwen4Activations, prefix
 		if err := p.AddQuantizeQ8_1At(pf.subIn, 0, pf.xQ8, pf.xDS, h, rows); err != nil {
 			return err
 		}
-		// The sweep favors split projections for wider tiles and for
-		// IQ2_S at J=32, where the fused kernel spills.
-		fuseGateUp := gateTile == 16 || (gateTile == 32 && gate.dtype != tensor.IQ2S)
+		// The sweep favors split projections for wider tiles and for IQ2_S.
+		fuseGateUp := (gateTile == 16 || gateTile == 32) && gate.dtype != tensor.IQ2S
 		if path == hip.MoEPrefillMMQ && fuseGateUp {
 			if err = p.AddMoEGateUpSwiGLUQ8MMQCompact(pf.xQ8, pf.xDS, gate.buf, up.buf, counts, rr, ss,
 				pf.moeQ8, pf.moeDS, offsets, h, f, rows, e, u, gateTile, gate.dtype); err != nil {

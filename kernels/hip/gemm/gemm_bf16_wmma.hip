@@ -1,4 +1,5 @@
 #include "../yuuka_kernels.h"
+#include "../common.cuh"
 
 #if defined(YUUKA_DIRECT_BF16_WMMA)
 namespace {
@@ -44,15 +45,16 @@ __device__ __forceinline__ void stage_tile(uint4 * tile, const uint4 * src,
 }
 #endif
 
-template <int TileN>
+template <int TileN, bool Mix = false>
 __global__ void gemm_bf16_direct(float * out, const uint4 * x, const uint4 * w,
-                                 int64_t width, int64_t channels, int64_t rows) {
+                                 int64_t width, int64_t channels, int64_t rows,
+                                 const float * normed = nullptr) {
 #if defined(__gfx1151__)
-    constexpr int kNFrags = TileN / 64;
+    constexpr int kNFrags = TileN / 64, kMFrags = kTileM / 32;
     const int warp = threadIdx.x / 32;
     const int lane = threadIdx.x % 32;
     const int half_wave = lane >> 4;
-    const int m_wave = warp / 4 * 32;
+    const int m_wave = warp / 4 * (kTileM / 2);
     const int n_wave = warp % 4 * kNFrags * 16;
     const int64_t m0 = int64_t(blockIdx.y) * kTileM;
     const int64_t n0 = int64_t(blockIdx.x) * TileN;
@@ -62,35 +64,40 @@ __global__ void gemm_bf16_direct(float * out, const uint4 * x, const uint4 * w,
 
     __shared__ uint4 input_tile[kTileM * kSpans];
     __shared__ uint4 weight_tile[TileN * kSpans];
-    Accum sums[2][kNFrags]{};
+    constexpr int streams = Mix ? 4 : 1;
+    Accum output[streams][kMFrags][kNFrags]{};
     for (int64_t k = k_begin; k < k_end; k += kStep) {
         stage_tile<kTileM, true>(input_tile, x, m0, rows, k, width);
-        stage_tile<TileN, false>(weight_tile, w, n0, channels, k, width);
-        __syncthreads();
         #pragma unroll
-        for (int k16 = 0; k16 < kStep / 16; ++k16) {
-            Operand b[kNFrags];
+        for (int s = 0; s < streams; ++s) {
+            stage_tile<TileN, false>(weight_tile, w, n0 + s * channels, channels, k, width);
+            __syncthreads();
             #pragma unroll
-            for (int j = 0; j < kNFrags; ++j) {
-                b[j] = load_operand<TileN>(weight_tile, n_wave + j * 16 + (lane & 15),
-                                            k16, half_wave);
-            }
-            #pragma unroll
-            for (int i = 0; i < 2; ++i) {
-                const Operand a = load_operand<kTileM>(
-                    input_tile, m_wave + i * 16 + (lane & 15), k16, half_wave);
+            for (int k16 = 0; k16 < kStep / 16; ++k16) {
+                Operand b[kNFrags];
                 #pragma unroll
                 for (int j = 0; j < kNFrags; ++j) {
-                    sums[i][j] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b[j], sums[i][j]);
+                    b[j] = load_operand<TileN>(weight_tile, n_wave + j * 16 + (lane & 15),
+                                                k16, half_wave);
+                }
+                #pragma unroll
+                for (int i = 0; i < kMFrags; ++i) {
+                    const Operand a = load_operand<kTileM>(
+                        input_tile, m_wave + i * 16 + (lane & 15), k16, half_wave);
+                    #pragma unroll
+                    for (int j = 0; j < kNFrags; ++j) {
+                        output[s][i][j] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(
+                            a, b[j], output[s][i][j]);
+                    }
                 }
             }
+            __syncthreads();
         }
-        __syncthreads();
     }
 
     float * slice = out + int64_t(blockIdx.z) * rows * channels;
     #pragma unroll
-    for (int i = 0; i < 2; ++i) {
+    for (int i = 0; i < kMFrags; ++i) {
         #pragma unroll
         for (int e = 0; e < 8; ++e) {
             const int64_t row = m0 + m_wave + i * 16 + 2 * e + half_wave;
@@ -98,7 +105,17 @@ __global__ void gemm_bf16_direct(float * out, const uint4 * x, const uint4 * w,
                 #pragma unroll
                 for (int j = 0; j < kNFrags; ++j) {
                     const int64_t col = n0 + n_wave + j * 16 + (lane & 15);
-                    slice[row * channels + col] = sums[i][j][e];
+                    if constexpr (Mix) {
+                        float value = 0.0f;
+                        #pragma unroll
+                        for (int s = 0; s < streams; ++s) {
+                            const float gate = gate_activation(output[s][i][j][e], YUUKA_GATE_SIGMOID);
+                            value += normed[(row * streams + s) * channels + col] * gate;
+                        }
+                        slice[row * channels + col] = value * 0.25f;
+                    } else {
+                        slice[row * channels + col] = output[0][i][j][e];
+                    }
                 }
             }
         }
@@ -110,6 +127,7 @@ __global__ void gemm_bf16_direct(float * out, const uint4 * x, const uint4 * w,
     (void)width;
     (void)channels;
     (void)rows;
+    (void)normed;
 #endif
 }
 
@@ -143,6 +161,24 @@ void launch_reduce(Value * out, const Value * partial, uint64_t items, int split
 
 } // namespace
 #endif
+
+namespace {
+
+__global__ void gemm_bf16_packed(float * out, const uint16_t * x, const uint16_t * w,
+                                  uint64_t width, uint64_t channels, uint64_t items) {
+    for (uint64_t i = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+         i < items; i += uint64_t(gridDim.x) * blockDim.x) {
+        const uint16_t * a = x + (i / channels) * width;
+        const uint16_t * b = w + (i % channels) * width;
+        float sum = 0.0f;
+        for (uint64_t k = 0; k < width; ++k) {
+            sum = fmaf(load_bf16_device(a + k), load_bf16_device(b + k), sum);
+        }
+        out[i] = sum;
+    }
+}
+
+} // namespace
 
 namespace yuuka {
 
@@ -197,6 +233,36 @@ bool launch_gemm_bf16_wmma_direct(float * out, void * scratch, uint64_t scratch_
     (void)stream;
     return false;
 #endif
+}
+
+hipError_t launch_hc_up_read_mix(float * out, const uint16_t * x, const uint16_t * w,
+    const float * normed, float * scratch, uint64_t rank, uint64_t hidden,
+    uint64_t streams, uint64_t rows, hipStream_t stream) {
+#if defined(YUUKA_DIRECT_BF16_WMMA)
+    const auto addresses = reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(w) |
+                           reinterpret_cast<uintptr_t>(normed) | reinterpret_cast<uintptr_t>(out);
+    if (streams == 4 && rank % kStep == 0 && hidden % 64 == 0 && rows >= 32 &&
+        rows <= 65535 * kTileM && hidden / 64 <= UINT32_MAX / kThreads &&
+        addresses % alignof(uint4) == 0) {
+        const dim3 grid(hidden / 64, (rows + kTileM - 1) / kTileM);
+        gemm_bf16_direct<64, true><<<grid, kThreads, 0, stream>>>(
+            out, reinterpret_cast<const uint4 *>(x), reinterpret_cast<const uint4 *>(w),
+            rank, hidden, rows, normed);
+        return hipGetLastError();
+    }
+#endif
+    const uint64_t channels = streams * hidden;
+    if (!launch_gemm_bf16_wmma_direct(scratch, nullptr, 0, x, w, rank, channels, rows, stream)) {
+        const uint64_t items = rows * channels;
+        constexpr unsigned threads = 256;
+        const uint64_t blocks = (items - 1) / threads + 1;
+        gemm_bf16_packed<<<static_cast<unsigned>(blocks < 65535 ? blocks : 65535),
+                           threads, 0, stream>>>(scratch, x, w, rank, channels, items);
+    }
+    const auto error = hipGetLastError();
+    if (error != hipSuccess) return error;
+    launch_hc_read_mix(out, normed, scratch, hidden, streams, rows, stream);
+    return hipGetLastError();
 }
 
 } // namespace yuuka

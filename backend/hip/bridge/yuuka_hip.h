@@ -8,7 +8,7 @@
 extern "C" {
 #endif
 
-#define YUUKA_HIP_ABI_VERSION 16
+#define YUUKA_HIP_ABI_VERSION 17
 
 /* Output activation for gated RMSNorm and recurrent operators. */
 #define YUUKA_GATE_SILU 0u
@@ -171,7 +171,9 @@ typedef enum yuuka_op_code {
     YUUKA_OP_QSA_INDEXER_WRITE = 61,
     YUUKA_OP_QSA_SELECT = 62,
     YUUKA_OP_QSA_ATTENTION = 63,
-    YUUKA_OP_CAST_BF16 = 64
+    YUUKA_OP_CAST_BF16 = 64,
+    YUUKA_OP_HC_WRITE_NORM = 65,
+    YUUKA_OP_HC_UP_READ_MIX = 66
 } yuuka_op_code;
 
 #define YUUKA_OP_FLAG_TAIL 0x1u
@@ -209,11 +211,21 @@ typedef enum yuuka_op_code {
  * HC_REPLICATE: buf0 [rows,hidden] -> buf1 [rows,streams,hidden].
  * HC_NORM: buf0 [rows,streams,hidden], buf1 weights [streams,hidden],
  *          buf2 [rows,streams,hidden], f[0]=eps. buf2 may alias buf0 exactly.
+ *          Optional buf3 stores the same output in BF16 with a two-byte offset.
  * HC_SCALE_SILU: buf0 [elements] in place, n={elements}, f[0]=scale.
  * HC_READ_MIX: buf0 normalized and buf1 gate [rows,streams,hidden],
  *              buf2 [rows,hidden]. Mean over streams after sigmoid gating.
  * HC_WRITE_COMBINE: buf0 residual [rows,streams,hidden] in place,
  *                   buf1 sublayer output [rows,hidden], buf2 inject [rows,streams].
+ * HC_WRITE_NORM: buf0 residual, buf1 sublayer output, and buf2 inject as in
+ *                HC_WRITE_COMBINE. buf3 weights [streams,hidden], buf4 FP32
+ *                norm [rows,streams,hidden], optional buf5 BF16 norm, f[0]=eps.
+ * HC_UP_READ_MIX: n={rank,hidden,streams,rows}. buf0 BF16 weights
+ *                 [streams*hidden,rank], buf1 BF16 input [rows,rank],
+ *                 buf2 FP32 norm [rows,streams,hidden], buf3 FP32 out
+ *                 [rows,hidden], buf4 FP32 fallback gate [rows,streams,hidden].
+ *                 BF16 operands use two-byte-aligned offsets. The native
+ *                 kernel leaves buf4 untouched.
  * Other output/input overlaps are invalid.
  */
 /* Int8 decode matvec: out[n_out] = W[n_out, n_in] * x. buf[0] holds the packed

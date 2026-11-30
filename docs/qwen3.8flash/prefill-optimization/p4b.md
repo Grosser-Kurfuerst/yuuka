@@ -349,3 +349,73 @@ Run the full verification suite on `AI` (`gfx1151`, ROCm 10.1):
      at 8192 tokens.
 6. Local hygiene: `gofmt` clean, `git diff --check` clean, zero references to
    `qwen3.8flash` outside `docs/qwen3.8flash/`.
+
+## 5. AI implementation results
+
+The December 1, 2026 run used the gfx1151 AI container, ROCm 10.1,
+F16 main KV, a 512-row chunk limit, and the model shards recorded in the
+[model benchmark report](../../benchmarks/qwen3.8_flash_next_iq3_s.md#environment-and-protocol).
+The device-event profiles use the standard attribution prompt at positions
+zero and 7680. The raw-ID throughput benchmark uses one warmup and three
+measured repetitions, with 64 greedy output tokens.
+
+| Measurement | P4 control | P4b BF16-inject trial | P4b with FP32 inject | P4b gate |
+| --- | ---: | ---: | ---: | ---: |
+| HC at 512 rows | 55.31 ms | 34.51 ms | 34.83 ms | < 28 ms |
+| HC, fused up/mix and BF16 cast at 512 rows | 80.0 ms | 67.88 ms | 58.24 ms | <= 48 ms |
+| QSA selection at position 7680 | 52.95 ms | 7.46 ms | 7.64 ms | <= 6 ms |
+| MoE down at 512 rows | 156.06 ms | 133.15 ms | 146.63 ms | <= 135 ms |
+| 512-row plan operations | 1968 | 1705 | 1705 | — |
+| Fixed 512 | 633.08 tok/s | 626.03 tok/s | 635.32 tok/s | >= 695 tok/s |
+| Fixed 8192 | 562.44 tok/s | 585.94 tok/s | 579.84 tok/s | >= 640 tok/s |
+
+The HC time clears the original 35 ms limit from P4. The P4b performance
+gates remain open. The FP32-inject run attributed 61.47 ms to the HC down
+projection versus 39.08 ms in the P4 control. The exact
+four-component norm tree and BF16 output match the split reference bit
+for bit. The native up/mix kernel stages one BF16 input tile per K step
+and reuses it across the four projections. A register-cached residual,
+non-temporal residual accesses, and an LDS sublayer tile shared by four
+streams had no clear HC wall-time benefit and were removed.
+
+The first tiled F16 scorer took 18.57 ms including candidate selection.
+The retained scorer converts the compressed keys once per tile and
+reuses 16 KiB of LDS across the four query heads. A parallel radix
+histogram and a shortcut for a fully selected cutoff bin preserve the
+scalar ranking and tie order. CTest compares the full FP32 score buffers
+and selected IDs at 4096 and 8192 visible tokens, including a tied row.
+
+The first read-only review caught a mixed-dtype scratch hazard in the HC
+planner. The BF16 down projection now consumes the norm before a
+possible F16 inject cast reuses that buffer. A 32-row HIP test executes
+both projection plans with F16 inject and BF16 down/up. The HC and QSA
+tests reset output sentinels before each candidate run. The second
+read-only code review found no blocking correctness issues.
+
+The BF16-inject trial matched all ten fixed-prompt continuations and final
+argmaxes. On the diverse corpus it diverged from P4 at 512 and 1337 tokens.
+Reusing the same HIP library and changing only the inject input back to the
+FP32 norm restored all 64 generated tokens and final argmax versus P4 at
+347, 512, and 1337 tokens. The planner retains FP32 inject and the unused
+packed-input specialization was removed. P4 itself differs from strix on the
+same diverse inputs, so preserving P4 behavior leaves reference parity open.
+
+| Diverse input | First differing output token, BF16 trial vs P4 | FP32 inject vs P4 | FP32 inject vs strix |
+| ---: | ---: | ---: | ---: |
+| 347 | — | 64/64 | 62/64 |
+| 512 | 31 | 64/64 | 30/64 |
+| 1337 | 6 | 64/64 | 17/64 |
+
+The BF16-inject trial passed all 16 native CTests, Go build and vet with and
+without HIP, and the CPU and HIP Go race suites. The real-model decode test
+matched 16/16 greedy tokens and graph logits bit for bit. The prefill test
+covered the 2060-token eviction boundary and reported a final-layer crop
+delta of zero. The fixture-enabled Qwen3.5 and Qwen3.6 CPU and HIP cases ran
+without skips.
+
+The final FP32-inject snapshot built from a clean Release directory with no
+warnings. The GEMM, HC, QSA, and IQ MoE CTests and the mixed-dtype HC
+planner test passed again. All ten fixed prompts retained 64/64 greedy
+matches and the same final argmax as the BF16-inject trial and strix.
+The third read-only review found no blocking issues in the FP32-inject
+change. P5a proceeds with the recorded performance gaps.

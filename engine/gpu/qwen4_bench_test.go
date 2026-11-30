@@ -71,7 +71,7 @@ func BenchmarkRealQwen4GPUAttribution(b *testing.B) {
 		for i, op := range ops {
 			name := hip.OpName(op.Code)
 			switch {
-			case strings.HasPrefix(name, "hc_"):
+			case strings.HasPrefix(name, "hc_") && name != "hc_up_read_mix":
 				name = "hc"
 			case strings.HasPrefix(name, "ple_"):
 				name = "ple"

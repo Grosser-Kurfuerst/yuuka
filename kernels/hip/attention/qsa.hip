@@ -120,6 +120,80 @@ __global__ void indexer_scores(const float * queries, const void * pool, const i
     }
 }
 
+constexpr int kScoreTileKeys = 32;
+constexpr int kScoreTileRows = 16;
+constexpr int kScoreWidth = 128;
+
+__global__ void indexer_scores_tiled_f16(const float4 * queries, const uint4 * pool,
+    const int32_t * table, float * scores, int budget, int first_row, int strip,
+    int full, QSAWindow window) {
+    // Consecutive key lanes read consecutive LDS banks. Convert each
+    // packed key once, before the shared dot products.
+    __shared__ float keys[kScoreWidth][kScoreTileKeys];
+    constexpr int kVectorsPerKey = kScoreWidth / 8;
+    const int first_key = blockIdx.x * kScoreTileKeys;
+    #pragma unroll
+    for (int i = threadIdx.x; i < kScoreTileKeys * kVectorsPerKey; i += kThreads) {
+        const int key = i / kVectorsPerKey;
+        const int span = i % kVectorsPerKey;
+        uint4 v{};
+        if (first_key + key < full) {
+            const auto physical = paged_row(table, first_key + key, window.block_size / window.ratio);
+            v = pool[physical * kVectorsPerKey + span];
+        }
+        const uint32_t packed[] = {v.x, v.y, v.z, v.w};
+        #pragma unroll
+        for (int d = 0; d < 4; ++d) {
+            const float2 pair = __half22float2(__builtin_bit_cast(__half2, packed[d]));
+            keys[8 * span + 2 * d][key] = pair.x;
+            keys[8 * span + 2 * d + 1][key] = pair.y;
+        }
+    }
+    __syncthreads();
+    const int r = blockIdx.y * kScoreTileRows + threadIdx.x / (kScoreTileKeys / 2);
+    if (r >= strip) return;
+    const int row = first_row + r;
+    const int visible = int((start_position(window) + row + 1) / window.ratio);
+    const int lane_key = threadIdx.x % (kScoreTileKeys / 2);
+    if (visible <= budget || first_key + lane_key >= visible) return;
+    constexpr int kHeads = 4, kQueryVectors = kScoreWidth / 4;
+    const float4 * q = queries + int64_t(row) * kHeads * kQueryVectors;
+    float sums[kHeads][2]{};
+    #pragma unroll 2
+    for (int d = 0; d < kQueryVectors; ++d) {
+        float4 weight[2];
+        #pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            const int k = lane_key + j * (kScoreTileKeys / 2);
+            weight[j] = make_float4(keys[4 * d][k], keys[4 * d + 1][k],
+                                    keys[4 * d + 2][k], keys[4 * d + 3][k]);
+        }
+        #pragma unroll
+        for (int h = 0; h < kHeads; ++h) {
+            const float4 x = q[h * kQueryVectors + d];
+            #pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                float dot = sums[h][j];
+                const float4 v = weight[j];
+                dot = __fadd_rn(dot, __fmul_rn(x.x, v.x));
+                dot = __fadd_rn(dot, __fmul_rn(x.y, v.y));
+                dot = __fadd_rn(dot, __fmul_rn(x.z, v.z));
+                sums[h][j] = __fadd_rn(dot, __fmul_rn(x.w, v.w));
+            }
+        }
+    }
+    float total[2]{};
+    #pragma unroll
+    for (int h = 0; h < kHeads; ++h) {
+        total[0] += sums[h][0] > 0.0f ? sums[h][0] : 0.0f;
+        total[1] += sums[h][1] > 0.0f ? sums[h][1] : 0.0f;
+    }
+    const bool second = first_key + lane_key + kScoreTileKeys / 2 < visible;
+    auto * out = scores + int64_t(r) * (window.capacity / window.ratio) + first_key + lane_key;
+    out[0] = total[0];
+    if (second) out[kScoreTileKeys / 2] = total[1];
+}
+
 // Inclusive integer scan and total for one 256-thread block.
 __device__ int prefix_count(int value, int * wave_counts, int & total) {
     const int lane = threadIdx.x % kWave;
@@ -141,6 +215,7 @@ __device__ int prefix_count(int value, int * wave_counts, int & total) {
     return earlier + value;
 }
 
+template <bool ParallelHistogram = false>
 __global__ void indexer_select(const float * scores, int32_t * selected, int budget,
                                 int first_row, QSAWindow window) {
     const int64_t position = start_position(window) + first_row + blockIdx.x;
@@ -153,24 +228,47 @@ __global__ void indexer_select(const float * scores, int32_t * selected, int bud
         return;
     }
     scores += int64_t(blockIdx.x) * (window.capacity / window.ratio);
-    __shared__ int hist[256];
+    // Keep hot digits from different waves in different LDS banks.
+    constexpr int kHistStride = 257;
+    __shared__ int hist[ParallelHistogram ? kWavesPerBlock * kHistStride : 256];
     __shared__ int wave_counts[kWavesPerBlock];
     __shared__ uint32_t threshold;
+    __shared__ int next_rank;
+    __shared__ int cutoff_count;
     if (lane == 0) threshold = 0;
     __syncthreads();
     int rank = budget;
     uint32_t mask = 0;
     // IEEE-754 bit order agrees with numeric order for these nonnegative scores.
     for (int shift = 24; shift >= 0; shift -= 8) {
-        hist[lane] = 0;
+        if constexpr (ParallelHistogram) {
+            #pragma unroll
+            for (int wave = 0; wave < kWavesPerBlock; ++wave) hist[wave * kHistStride + lane] = 0;
+        } else {
+            hist[lane] = 0;
+        }
         const uint32_t prefix = threshold;
         __syncthreads();
+        int * local = hist;
+        if constexpr (ParallelHistogram) local += (lane / kWave) * kHistStride;
         for (int64_t b = lane; b < full; b += kThreads) {
             const uint32_t bits = __float_as_uint(scores[b]);
-            if ((bits & mask) == prefix) atomicAdd(hist + ((bits >> shift) & 255u), 1);
+            if ((bits & mask) == prefix) atomicAdd(local + ((bits >> shift) & 255u), 1);
         }
         __syncthreads();
-        if (lane == 0) {
+        if constexpr (ParallelHistogram) {
+            const int digit = 255 - lane;
+            int count = 0;
+            #pragma unroll
+            for (int wave = 0; wave < kWavesPerBlock; ++wave) count += hist[wave * kHistStride + digit];
+            int total;
+            const int above = prefix_count(count, wave_counts, total) - count;
+            if (above < rank && rank <= above + count) {
+                threshold |= uint32_t(digit) << shift;
+                next_rank = rank - above;
+                cutoff_count = count;
+            }
+        } else if (lane == 0) {
             for (int digit = 255; digit >= 0; --digit) {
                 if (rank <= hist[digit]) {
                     threshold |= uint32_t(digit) << shift;
@@ -181,22 +279,32 @@ __global__ void indexer_select(const float * scores, int32_t * selected, int bud
         }
         mask |= 255u << shift;
         __syncthreads();
+        if constexpr (ParallelHistogram) rank = next_rank;
     }
 
     const uint32_t cutoff = threshold;
-    int greater = 0;
-    for (int64_t b = lane; b < full; b += kThreads) greater += __float_as_uint(scores[b]) > cutoff;
-    int total_greater;
-    prefix_count(greater, wave_counts, total_greater);
-    const int need_equal = budget - total_greater;
+    bool all_equal = false;
+    int need_equal;
+    if constexpr (ParallelHistogram) {
+        // Radix narrowing already leaves the requested rank within the
+        // cutoff bin. If the whole bin is selected, ties need no scan.
+        need_equal = rank;
+        all_equal = cutoff_count == rank;
+    } else {
+        int greater = 0;
+        for (int64_t b = lane; b < full; b += kThreads) greater += __float_as_uint(scores[b]) > cutoff;
+        int total_greater;
+        prefix_count(greater, wave_counts, total_greater);
+        need_equal = budget - total_greater;
+    }
     int emitted = 0, seen_equal = 0;
     for (int64_t base = 0; base < full && emitted < budget; base += kThreads) {
         const int64_t block = base + lane;
         const uint32_t bits = block < full ? __float_as_uint(scores[block]) : 0;
         const bool equal = block < full && bits == cutoff;
-        int chunk_equal;
-        const int eq_rank = prefix_count(equal, wave_counts, chunk_equal);
-        const bool take = block < full && (bits > cutoff || (equal && seen_equal + eq_rank <= need_equal));
+        int chunk_equal = 0, eq_rank = 0;
+        if (!all_equal) eq_rank = prefix_count(equal, wave_counts, chunk_equal);
+        const bool take = block < full && (bits > cutoff || (equal && (all_equal || seen_equal + eq_rank <= need_equal)));
         int chunk_emit;
         const int emit_rank = prefix_count(take, wave_counts, chunk_emit);
         if (take) selected[emitted + emit_rank - 1] = int(block);
@@ -583,14 +691,29 @@ hipError_t launch_qsa_select(const float * queries, const void * pool, const int
         const int strip = std::min({strip_rows, window.rows - row, 65535});
         const int full = window.dynamic != nullptr ? window.capacity / window.ratio
             : (int64_t(window.position) + window.displacement + row + strip) / window.ratio;
+        const bool tiled = window.dynamic == nullptr && window.dtype == YUUKA_DTYPE_F16 &&
+                dim == kScoreWidth && heads == 4 && strip >= 4 &&
+                unsigned((full - 1) / kScoreTileKeys + 1) <= UINT32_MAX / kThreads &&
+                (reinterpret_cast<uintptr_t>(pool) | reinterpret_cast<uintptr_t>(queries)) % 16 == 0;
         if (full > budget) {
-            const unsigned chunks = std::min(256, (full - 1) / kThreads + 1);
-            indexer_scores<<<dim3(chunks, strip), kThreads, 0, stream>>>(
-                queries, pool, table, scratch, heads, dim, budget, row, window);
+            if (tiled) {
+                const dim3 grid((full - 1) / kScoreTileKeys + 1, (strip - 1) / kScoreTileRows + 1);
+                indexer_scores_tiled_f16<<<grid, kThreads, 0, stream>>>(
+                    reinterpret_cast<const float4 *>(queries), reinterpret_cast<const uint4 *>(pool),
+                    table, scratch, budget, row, strip, full, window);
+            } else {
+                const unsigned chunks = std::min(256, (full - 1) / kThreads + 1);
+                indexer_scores<<<dim3(chunks, strip), kThreads, 0, stream>>>(
+                    queries, pool, table, scratch, heads, dim, budget, row, window);
+            }
             const hipError_t error = hipGetLastError();
             if (error != hipSuccess) return error;
         }
-        indexer_select<<<strip, kThreads, 0, stream>>>(scratch, selected, budget, row, window);
+        if (tiled && full > budget) {
+            indexer_select<true><<<strip, kThreads, 0, stream>>>(scratch, selected, budget, row, window);
+        } else {
+            indexer_select<><<<strip, kThreads, 0, stream>>>(scratch, selected, budget, row, window);
+        }
         const hipError_t error = hipGetLastError();
         if (error != hipSuccess) return error;
         row += strip;
