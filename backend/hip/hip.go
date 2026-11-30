@@ -1967,7 +1967,7 @@ func MoEMMQTile(tileJ int64) bool {
 // matrices must share dtype. tileJ is the assignment tile width the kernel
 // walks the bucket with; it must be one of the measured widths.
 func (p *Plan) AddMoEGateUpMMQ(normQ8, normDS, gateExps, upExps, counts, assignRows, assignSlots, gateOut, upOut *Buffer, hidden, ffn, rows, experts, used, tileJ int64, dtype tensor.DType) error {
-	return p.addMoEGateUpMMQ(normQ8, normDS, gateExps, upExps, counts, assignRows, assignSlots, gateOut, upOut, nil, hidden, ffn, rows, experts, used, tileJ, dtype)
+	return p.addMoEGateUpMMQ(normQ8, normDS, gateExps, upExps, counts, assignRows, assignSlots, gateOut, upOut, nil, hidden, ffn, rows, experts, used, tileJ, dtype, C.YUUKA_MOE_GATE_UP_MMQ_SPLIT)
 }
 
 // AddMoEGateUpMMQCompact consumes compact assignments with int8 WMMA.
@@ -1975,10 +1975,19 @@ func (p *Plan) AddMoEGateUpMMQCompact(normQ8, normDS, gateExps, upExps, counts, 
 	if err := p.check(offsets); err != nil {
 		return err
 	}
-	return p.addMoEGateUpMMQ(normQ8, normDS, gateExps, upExps, counts, assignRows, assignSlots, gateOut, upOut, offsets, hidden, ffn, rows, experts, used, tileJ, dtype)
+	return p.addMoEGateUpMMQ(normQ8, normDS, gateExps, upExps, counts, assignRows, assignSlots, gateOut, upOut, offsets, hidden, ffn, rows, experts, used, tileJ, dtype, C.YUUKA_MOE_GATE_UP_MMQ_SPLIT)
 }
 
-func (p *Plan) addMoEGateUpMMQ(normQ8, normDS, gateExps, upExps, counts, assignRows, assignSlots, gateOut, upOut *Buffer, offsets *Buffer, hidden, ffn, rows, experts, used, tileJ int64, dtype tensor.DType) error {
+// AddMoEGateUpSwiGLUQ8MMQCompact appends the compact bucket projections and
+// writes SwiGLU directly to the caller's Q8_1 digit and scale buffers.
+func (p *Plan) AddMoEGateUpSwiGLUQ8MMQCompact(normQ8, normDS, gateExps, upExps, counts, assignRows, assignSlots, actQ8, actDS, offsets *Buffer, hidden, ffn, rows, experts, used, tileJ int64, dtype tensor.DType) error {
+	if err := p.check(offsets); err != nil {
+		return err
+	}
+	return p.addMoEGateUpMMQ(normQ8, normDS, gateExps, upExps, counts, assignRows, assignSlots, actQ8, actDS, offsets, hidden, ffn, rows, experts, used, tileJ, dtype, C.YUUKA_MOE_GATE_UP_MMQ_SWIGLU_Q8)
+}
+
+func (p *Plan) addMoEGateUpMMQ(normQ8, normDS, gateExps, upExps, counts, assignRows, assignSlots, out, outAux, offsets *Buffer, hidden, ffn, rows, experts, used, tileJ int64, dtype tensor.DType, mode C.uint32_t) error {
 	if hidden <= 0 || ffn <= 0 || rows <= 0 || experts <= 0 || used <= 0 || used > experts {
 		return errors.New("hip: invalid MMQ MoE gate/up dimensions")
 	}
@@ -1991,7 +2000,7 @@ func (p *Plan) addMoEGateUpMMQ(normQ8, normDS, gateExps, upExps, counts, assignR
 	if err := checkMoEMMQOutput(ffn); err != nil {
 		return err
 	}
-	if err := p.check(normQ8, normDS, gateExps, upExps, counts, assignRows, assignSlots, gateOut, upOut); err != nil {
+	if err := p.check(normQ8, normDS, gateExps, upExps, counts, assignRows, assignSlots, out, outAux); err != nil {
 		return err
 	}
 	if want := rows * hidden; int64(normQ8.bytes) < want {
@@ -1999,6 +2008,11 @@ func (p *Plan) addMoEGateUpMMQ(normQ8, normDS, gateExps, upExps, counts, assignR
 	}
 	if want := rows * (hidden / 32) * 8; int64(normDS.bytes) < want {
 		return fmt.Errorf("hip: MMQ norm scales hold %d bytes, want %d", normDS.bytes, want)
+	}
+	if mode == C.YUUKA_MOE_GATE_UP_MMQ_SWIGLU_Q8 &&
+		(out.bytes/uint64(rows)/uint64(used) < uint64(ffn) ||
+			outAux.bytes/uint64(rows)/uint64(used) < uint64(ffn/4)) {
+		return errors.New("hip: fused MMQ activation digits or scales buffer is too small")
 	}
 	op := C.yuuka_op{code: C.YUUKA_OP_MOE_GATE_UP_MMQ}
 	op.buf[0] = normQ8.ptr
@@ -2008,8 +2022,8 @@ func (p *Plan) addMoEGateUpMMQ(normQ8, normDS, gateExps, upExps, counts, assignR
 	op.buf[4] = counts.ptr
 	op.buf[5] = assignRows.ptr
 	op.buf[6] = assignSlots.ptr
-	op.buf[7] = gateOut.ptr
-	op.buf[8] = upOut.ptr
+	op.buf[7] = out.ptr
+	op.buf[8] = outAux.ptr
 	op.n[0] = C.uint64_t(hidden)
 	op.n[1] = C.uint64_t(ffn)
 	op.n[2] = C.uint64_t(rows)
@@ -2017,6 +2031,7 @@ func (p *Plan) addMoEGateUpMMQ(normQ8, normDS, gateExps, upExps, counts, assignR
 	op.n[4] = C.uint64_t(used)
 	op.n[5] = C.uint64_t(tileJ)
 	op.u[0] = C.uint32_t(dtype)
+	op.u[1] = mode
 	if offsets != nil {
 		op.buf[9] = offsets.ptr
 	}

@@ -659,11 +659,13 @@ struct plan_span {
     uint64_t bytes;
     uint64_t alignment;
     bool writable = false;
+    bool optional = false;
 };
 
 yuuka_status validate_plan_spans(const yuuka_op & op, std::initializer_list<plan_span> spans) {
     const auto * all = spans.begin();
     for (size_t i = 0; i < spans.size(); ++i) {
+        if (all[i].optional && op.buf[i] == nullptr) continue;
         if (!aligned_op_range(op, int(i), all[i].bytes, all[i].alignment)) {
             return fail(YUUKA_ERR_INVALID_ARGUMENT, "op %u has an invalid buffer %zu", op.code, i);
         }
@@ -2358,6 +2360,10 @@ yuuka_status validate_moe_gate_up_mmq_plan_op(const yuuka_op & op) {
     const uint64_t used = op.n[4];
     const uint64_t tile_j = op.n[5];
     const uint32_t dtype = op.u[0];
+    const bool fused = op.u[1] == YUUKA_MOE_GATE_UP_MMQ_SWIGLU_Q8;
+    if (!fused && op.u[1] != YUUKA_MOE_GATE_UP_MMQ_SPLIT) {
+        return fail(YUUKA_ERR_UNSUPPORTED, "unknown MMQ MoE gate/up mode %u", op.u[1]);
+    }
     if (hidden == 0 || ffn == 0 || rows == 0 || experts == 0 || used == 0 ||
         used > experts || hidden % 128 != 0 || ffn % 128 != 0 ||
         !check_moe_mmq_dtype(hidden, dtype) || !check_moe_mmq_tile(tile_j)) {
@@ -2388,7 +2394,7 @@ yuuka_status validate_moe_gate_up_mmq_plan_op(const yuuka_op & op) {
         __builtin_mul_overflow(rows * (hidden / 32), uint64_t(8), &norm_ds_bytes) ||
         __builtin_mul_overflow(rows, used, &row_used) ||
         __builtin_mul_overflow(row_used, ffn, &out_elems) ||
-        !checked_float_bytes(out_elems, &out_bytes) ||
+        (!fused && !checked_float_bytes(out_elems, &out_bytes)) ||
         __builtin_mul_overflow(row_used, bucket_experts, &bucket_rows) ||
         !checked_float_bytes(bucket_rows, &bucket_bytes) ||
         !checked_float_bytes(experts, &count_bytes)) {
@@ -2396,6 +2402,14 @@ yuuka_status validate_moe_gate_up_mmq_plan_op(const yuuka_op & op) {
     }
     const uint64_t weight_alignment =
         dtype == YUUKA_DTYPE_Q4_K || dtype == YUUKA_DTYPE_Q5_K ? 8 : 2;
+    if (fused) {
+        // The kernel consumes one base offset per expert, including the last
+        // expert. The scale pair takes eight bytes per 32 activation digits.
+        return validate_plan_spans(op, {{norm_qs_bytes, 16}, {norm_ds_bytes, 8},
+            {weight_bytes, weight_alignment}, {weight_bytes, weight_alignment},
+            {count_bytes, 4}, {bucket_bytes, 4}, {bucket_bytes, 4},
+            {out_elems, 16, true}, {out_elems / 4, 8, true}, {count_bytes, 4, false, true}});
+    }
     if (!check_moe_offsets(op, 9, count_bytes) ||
         !aligned_op_range(op, 0, norm_qs_bytes, 16) ||
         !aligned_op_range(op, 1, norm_ds_bytes, 8) ||
@@ -3578,6 +3592,23 @@ yuuka_status execute_op(yuuka_op const & op, int32_t token, uint32_t position,
             if (!moe_row_bytes(uint64_t(hidden), op.u[0], &hidden_row_bytes)) {
                 return fail(YUUKA_ERR_INVALID_ARGUMENT,
                             "MMQ MoE gate/up row size overflow");
+            }
+            if (op.u[1] == YUUKA_MOE_GATE_UP_MMQ_SWIGLU_Q8) {
+                const int status = yuuka::launch_moe_gate_up_swiglu_q8_mmq(
+                    op_ptr<const int8_t>(op, 0), op_ptr<const float2>(op, 1),
+                    op_ptr<const void>(op, 2), op_ptr<const void>(op, 3),
+                    op_ptr<const int32_t>(op, 4), op_ptr<const int32_t>(op, 5),
+                    op_ptr<const int32_t>(op, 6), op_ptr<int8_t>(op, 7),
+                    op_ptr<float2>(op, 8), rows, experts, used, hidden, ffn,
+                    hidden_row_bytes, op.u[0], tile_j, op_ptr<const int32_t>(op, 9), stream);
+                if (status != YUUKA_OK) {
+                    return fail(static_cast<yuuka_status>(status), "fused MMQ MoE gate/up launch");
+                }
+                const hipError_t err = hipGetLastError();
+                if (err != hipSuccess) {
+                    return fail(YUUKA_ERR_DEVICE, "fused MMQ MoE gate/up launch: %s", hip_error(err));
+                }
+                break;
             }
             const int status = yuuka::launch_moe_gate_up_mmq(
                 op_ptr<const int8_t>(op, 0),

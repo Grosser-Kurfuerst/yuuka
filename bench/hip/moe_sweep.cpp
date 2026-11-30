@@ -9,6 +9,8 @@
 // buckets in one assignment list.
 // --tile-j selects the MMQ assignment tile width and --rows overrides the row
 // sweep, so the same binary covers the prompt-chunk attributions.
+// --fused measures the inline SwiGLU and quantization for MMQ. gate_up_ms
+// includes standalone SwiGLU quantization when the route uses it.
 
 #include "yuuka_hip.h"
 
@@ -167,6 +169,7 @@ int main(int argc, char ** argv) {
     const char * dtype = "q4_k";
     const char * down_dtype = nullptr;
     bool compact = false;
+    bool fused = false;
     int tile_j = 16;
     int experts = 128, used = 8, hidden = 2048, ffn = 768;
     std::vector<int> row_sweep{1, 2, 4, 8, 16, 32};
@@ -190,6 +193,8 @@ int main(int argc, char ** argv) {
             down_dtype = argv[++arg];
         } else if (flag == "--compact") {
             compact = true;
+        } else if (flag == "--fused") {
+            fused = true;
         } else if (flag == "--rows" && arg + 1 < argc) {
             row_sweep.clear();
             std::string text(argv[++arg]);
@@ -211,7 +216,7 @@ int main(int argc, char ** argv) {
             std::fprintf(stderr,
                          "usage: %s [--route fp32|q8|mmq] [--dtype q4_k|q5_k|q6_k|"
                          "iq2xxs|iq2s|iq3s|iq3xxs|iq4xs|iq4nl|q2_0] [--down-dtype DTYPE] "
-                         "[--compact] [--tile-j 16|32|64|128] "
+                         "[--compact] [--fused] [--tile-j 16|32|64|128] "
                          "[--rows 16,32,64] [--experts 256] [--used 8] "
                          "[--hidden 2048] [--ffn 512]\n",
                          argv[0]);
@@ -222,6 +227,10 @@ int main(int argc, char ** argv) {
     const bool q8 = std::string_view(route) == "q8";
     if (!mmq && !q8 && std::string_view(route) != "fp32") {
         std::fprintf(stderr, "unsupported route %s\n", route);
+        return 2;
+    }
+    if (fused && !mmq) {
+        std::fprintf(stderr, "--fused requires --route mmq\n");
         return 2;
     }
     if (down_dtype == nullptr) down_dtype = dtype;
@@ -269,7 +278,7 @@ int main(int argc, char ** argv) {
     std::printf("shape: experts=%d used=%d hidden=%d ffn=%d dtype=%s down_dtype=%s route=%s compact=%d",
                 experts, used, hidden, ffn, dtype, down_dtype, route, compact);
     if (mmq) {
-        std::printf(" tile_j=%d", tile_j);
+        std::printf(" tile_j=%d fused=%d", tile_j, fused);
     }
     std::printf("\n");
     std::printf("rows,route_ms,gate_up_ms,down_ms,reduce_ms,total_ms,tokens_per_s\n");
@@ -354,8 +363,8 @@ int main(int argc, char ** argv) {
             op.buf[4] = counts;
             op.buf[5] = assign_rows;
             op.buf[6] = assign_slots;
-            op.buf[7] = gate_out;
-            op.buf[8] = up_out;
+            op.buf[7] = fused ? act_q8 : gate_out;
+            op.buf[8] = fused ? act_ds : up_out;
             op.buf[9] = offsets;
             op.n[0] = hidden;
             op.n[1] = ffn;
@@ -364,19 +373,22 @@ int main(int argc, char ** argv) {
             op.n[4] = used;
             if (mmq) {
                 op.n[5] = tile_j;
+                op.u[1] = fused ? YUUKA_MOE_GATE_UP_MMQ_SWIGLU_Q8 : YUUKA_MOE_GATE_UP_MMQ_SPLIT;
             }
             op.u[0] = gate_format->dtype;
             CHECK_STATUS(yuuka_plan_add(plan, &op));
 
-            op = yuuka_op{};
-            op.code = YUUKA_OP_SILU_MUL_QUANT_Q8_1;
-            op.buf[0] = gate_out;
-            op.buf[1] = up_out;
-            op.buf[2] = act_q8;
-            op.buf[3] = act_ds;
-            op.n[0] = ffn;
-            op.n[1] = uint64_t(rows) * used;
-            CHECK_STATUS(yuuka_plan_add(plan, &op));
+            if (!fused) {
+                op = yuuka_op{};
+                op.code = YUUKA_OP_SILU_MUL_QUANT_Q8_1;
+                op.buf[0] = gate_out;
+                op.buf[1] = up_out;
+                op.buf[2] = act_q8;
+                op.buf[3] = act_ds;
+                op.n[0] = ffn;
+                op.n[1] = uint64_t(rows) * used;
+                CHECK_STATUS(yuuka_plan_add(plan, &op));
+            }
 
             op = yuuka_op{};
             op.code = mmq ? YUUKA_OP_MOE_DOWN_MMQ : YUUKA_OP_MOE_DOWN_Q8;
@@ -472,6 +484,7 @@ int main(int argc, char ** argv) {
                 case YUUKA_OP_MOE_ROUTE: route_ns += double(op_times[i]); break;
                 case YUUKA_OP_MOE_GATE_UP:
                 case YUUKA_OP_MOE_GATE_UP_Q8:
+                case YUUKA_OP_SILU_MUL_QUANT_Q8_1:
                 case YUUKA_OP_MOE_GATE_UP_MMQ: gate_ns += double(op_times[i]); break;
                 case YUUKA_OP_MOE_DOWN:
                 case YUUKA_OP_MOE_DOWN_Q8:

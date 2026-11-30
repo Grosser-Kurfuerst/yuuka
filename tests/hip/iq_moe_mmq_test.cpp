@@ -257,6 +257,7 @@ struct buffers {
     yuuka_buffer * counts = nullptr;
     yuuka_buffer * assign_rows = nullptr;
     yuuka_buffer * assign_slots = nullptr;
+    yuuka_buffer * offsets = nullptr;
     yuuka_buffer * gate_w = nullptr;
     yuuka_buffer * up_w = nullptr;
     yuuka_buffer * down_w = nullptr;
@@ -270,7 +271,7 @@ struct buffers {
 
 void free_buffers(buffers & b) {
     yuuka_buffer * all[] = {b.norm, b.norm_q8, b.norm_ds, b.weights, b.counts,
-                            b.assign_rows, b.assign_slots, b.gate_w, b.up_w, b.down_w,
+                            b.assign_rows, b.assign_slots, b.offsets, b.gate_w, b.up_w, b.down_w,
                             b.gate_out, b.up_out, b.act_q8, b.act_ds, b.expert_out,
                             b.x};
     for (yuuka_buffer * buffer : all) {
@@ -315,7 +316,7 @@ bool alloc_buffers(context & ctx, buffers & b, int rows, int experts, int used,
 // route selects the expert projections the plan runs: the int8 WMMA route or the
 // Q8_1 dp4a route the former replaces. Both consume the same Q8_1 activation
 // tile and the same routing arrays.
-enum route { kRouteMMQ, kRouteQ8 };
+enum route { kRouteMMQ, kRouteQ8, kRouteFusedMMQ };
 
 yuuka_status add_op(yuuka_plan * plan, yuuka_op & op) {
     const yuuka_status status = yuuka_plan_add(plan, &op);
@@ -344,6 +345,7 @@ int run_route(context & ctx, route kind, buffers & b, int rows, int experts, int
         }
     };
     yuuka_op op{};
+    const bool fused = kind == kRouteFusedMMQ;
     if (gate_up) {
         op.code = YUUKA_OP_QUANT_Q8_1;
         op.buf[0] = b.norm;
@@ -353,7 +355,7 @@ int run_route(context & ctx, route kind, buffers & b, int rows, int experts, int
         op.n[1] = rows;
         add(op);
 
-        if (kind == kRouteMMQ) {
+        if (kind != kRouteQ8) {
             op.code = YUUKA_OP_MOE_GATE_UP_MMQ;
             op.n[5] = tile_j;
         } else {
@@ -366,27 +368,47 @@ int run_route(context & ctx, route kind, buffers & b, int rows, int experts, int
         op.buf[4] = b.counts;
         op.buf[5] = b.assign_rows;
         op.buf[6] = b.assign_slots;
-        op.buf[7] = b.gate_out;
-        op.buf[8] = b.up_out;
+        op.buf[7] = fused ? b.act_q8 : b.gate_out;
+        op.buf[8] = fused ? b.act_ds : b.up_out;
+        op.buf[9] = b.offsets;
         op.n[0] = hidden;
         op.n[1] = ffn;
         op.n[2] = rows;
         op.n[3] = experts;
         op.n[4] = used;
         op.u[0] = dtype;
+        if (fused) {
+            op.u[1] = 2;
+            CHECK(yuuka_plan_add(plan, &op) == YUUKA_ERR_UNSUPPORTED);
+            op.u[1] = YUUKA_MOE_GATE_UP_MMQ_SWIGLU_Q8;
+            yuuka_op invalid = op;
+            invalid.buf[8] = b.act_q8;
+            CHECK(yuuka_plan_add(plan, &invalid) == YUUKA_ERR_INVALID_ARGUMENT);
+            invalid = op;
+            invalid.buf[8] = b.offsets;
+            CHECK(yuuka_plan_add(plan, &invalid) == YUUKA_ERR_INVALID_ARGUMENT);
+            invalid.buf[8] = invalid.buf[9] = b.up_out;
+            CHECK(yuuka_plan_add(plan, &invalid) == YUUKA_ERR_INVALID_ARGUMENT);
+            invalid = op;
+            invalid.buf[7] = b.gate_out;
+            invalid.off[7] = 4;
+            CHECK(yuuka_plan_add(plan, &invalid) == YUUKA_ERR_INVALID_ARGUMENT);
+        }
         add(op);
 
-        op.code = YUUKA_OP_SILU_MUL_QUANT_Q8_1;
-        op.buf[0] = b.gate_out;
-        op.buf[1] = b.up_out;
-        op.buf[2] = b.act_q8;
-        op.buf[3] = b.act_ds;
-        op.n[0] = ffn;
-        op.n[1] = slots;
-        add(op);
+        if (!fused) {
+            op.code = YUUKA_OP_SILU_MUL_QUANT_Q8_1;
+            op.buf[0] = b.gate_out;
+            op.buf[1] = b.up_out;
+            op.buf[2] = b.act_q8;
+            op.buf[3] = b.act_ds;
+            op.n[0] = ffn;
+            op.n[1] = slots;
+            add(op);
+        }
     }
 
-    if (kind == kRouteMMQ) {
+    if (kind != kRouteQ8) {
         op.code = YUUKA_OP_MOE_DOWN_MMQ;
         op.n[5] = tile_j;
     } else {
@@ -399,6 +421,7 @@ int run_route(context & ctx, route kind, buffers & b, int rows, int experts, int
     op.buf[4] = b.assign_rows;
     op.buf[5] = b.assign_slots;
     op.buf[6] = b.expert_out;
+    op.buf[7] = b.offsets;
     op.n[0] = ffn;
     op.n[1] = hidden;
     op.n[2] = rows;
@@ -430,7 +453,7 @@ int run_route(context & ctx, route kind, buffers & b, int rows, int experts, int
         std::fprintf(stderr, "plan execute failed: %s\n", yuuka_last_error());
         return 1;
     }
-    if (gate_up) {
+    if (gate_up && !fused) {
         gate.resize(size_t(slots) * ffn);
         up.resize(size_t(slots) * ffn);
         CHECK_STATUS(yuuka_memcpy_d2h(gate.data(), b.gate_out, gate.size() * 4));
@@ -451,6 +474,92 @@ void worst_diff(const std::vector<float> & got, const std::vector<float> & want,
         worst = std::fmax(worst, std::fabs(got[i] - want[i]));
         magnitude = std::fmax(magnitude, std::fabs(want[i]));
     }
+}
+
+struct fused_format {
+    uint32_t dtype;
+    int elements;
+    int bytes;
+};
+
+std::vector<uint8_t> fused_weights(fused_format format, int rows, int width, std::mt19937 & rng) {
+    const size_t blocks = size_t(rows) * (width / format.elements);
+    std::vector<uint8_t> packed(blocks * format.bytes);
+    for (size_t off = 0; off < packed.size(); off += format.bytes) {
+        uint8_t * block = packed.data() + off;
+        for (int i = 0; i < format.bytes; ++i) block[i] = uint8_t(rng());
+        // Fix the FP16 exponent and vary the mantissa between blocks.
+        block[1] = 0x1c;
+        if (format.dtype == YUUKA_DTYPE_Q4_K) {
+            block[3] = 0x18;
+        }
+    }
+    return packed;
+}
+
+int check_fused_case(context & ctx, fused_format format, int tile_j) {
+    constexpr int hidden = 256, ffn = 256, used = 2;
+    const std::vector<int32_t> counts{1, tile_j - 1, tile_j, 0, tile_j + 1, 2 * tile_j + 3};
+    const int experts = int(counts.size());
+    const int slots = 5 * tile_j + 4, rows = slots / used;
+    std::vector<int32_t> offsets(experts), rr(slots), ss(slots), order(slots);
+    for (int e = 1; e < experts; ++e) offsets[e] = offsets[e - 1] + counts[e - 1];
+    CHECK(offsets.back() + counts.back() == slots);
+    std::mt19937 rng(407u + format.dtype);
+    for (int j = 0; j < slots; ++j) order[j] = j;
+    std::shuffle(order.begin(), order.end(), rng);
+    for (int j = 0; j < slots; ++j) {
+        rr[j] = order[j] / used;
+        ss[j] = order[j] % used;
+    }
+    std::vector<float> norm(rows * hidden), weights(slots, 0.5f);
+    std::uniform_real_distribution<float> values(-0.25f, 0.25f);
+    for (auto & v : norm) v = values(rng);
+    std::fill_n(norm.begin(), hidden, 0.0f);
+    auto gate_w = fused_weights(format, experts * ffn, hidden, rng);
+    auto up_w = fused_weights(format, experts * ffn, hidden, rng);
+    auto down_w = fused_weights(format, experts * hidden, ffn, rng);
+    buffers b;
+    struct cleanup {
+        buffers & value;
+        ~cleanup() { free_buffers(value); }
+    } guard{b};
+    CHECK(alloc_buffers(ctx, b, rows, experts, used, hidden, ffn, gate_w, up_w,
+                        down_w, norm, weights, counts, rr, ss));
+    b.offsets = upload(ctx, offsets.data(), offsets.size() * sizeof(int32_t));
+    CHECK(b.offsets != nullptr);
+    std::vector<float> gate, up, split, fused;
+    CHECK(run_route(ctx, kRouteMMQ, b, rows, experts, used, hidden, ffn, tile_j,
+                    format.dtype, format.dtype, true, gate, up, split) == 0);
+    std::vector<int8_t> split_q(slots * ffn), fused_q(split_q.size(), -128);
+    std::vector<float> split_ds(slots * (ffn / 32) * 2), fused_ds(split_ds.size(), NAN);
+    const size_t scale_bytes = split_ds.size() * sizeof(float);
+    CHECK_STATUS(yuuka_memcpy_d2h(split_q.data(), b.act_q8, split_q.size()));
+    CHECK_STATUS(yuuka_memcpy_d2h(split_ds.data(), b.act_ds, scale_bytes));
+    CHECK_STATUS(yuuka_memcpy_h2d(b.act_q8, fused_q.data(), fused_q.size()));
+    CHECK_STATUS(yuuka_memcpy_h2d(b.act_ds, fused_ds.data(), scale_bytes));
+    fused.assign(split.size(), NAN);
+    CHECK_STATUS(yuuka_memcpy_h2d(b.expert_out, fused.data(), fused.size() * sizeof(float)));
+    CHECK(run_route(ctx, kRouteFusedMMQ, b, rows, experts, used, hidden, ffn, tile_j,
+                    format.dtype, format.dtype, true, gate, up, fused) == 0);
+    CHECK_STATUS(yuuka_memcpy_d2h(fused_q.data(), b.act_q8, fused_q.size()));
+    CHECK_STATUS(yuuka_memcpy_d2h(fused_ds.data(), b.act_ds, scale_bytes));
+
+    for (size_t i = 0; i < split_q.size(); ++i) {
+        CHECK(fused_q[i] != -128 && std::abs(int(split_q[i]) - int(fused_q[i])) <= 1);
+    }
+    for (size_t i = 0; i < split_ds.size(); i += 2) {
+        CHECK(std::fabs(fused_ds[i] - split_ds[i]) <= 1e-5f * std::fabs(split_ds[i]));
+        const size_t offset = (i / 2) * 32;
+        int sum = 0;
+        for (size_t j = offset; j < offset + 32; ++j) sum += fused_q[j];
+        CHECK(fused_ds[i + 1] == fused_ds[i] * float(sum));
+    }
+    for (size_t i = 0; i < split.size(); ++i) {
+        CHECK(std::fabs(fused[i] - split[i]) <= 2e-3f);
+    }
+    std::printf("  fused gate/up dtype=%u J=%d: %d assignments\n", format.dtype, tile_j, slots);
+    return 0;
 }
 
 // check_case runs one (dtype, tile_j) cell end to end.
@@ -809,6 +918,20 @@ int main() {
         if (check_direct_case(ctx, down_dtype) != 0) {
             teardown(ctx);
             return 1;
+        }
+    }
+    for (const auto & format : {fused_format{YUUKA_DTYPE_IQ2_S, 256, 82},
+                                fused_format{YUUKA_DTYPE_IQ3_S, 256, 110},
+                                fused_format{YUUKA_DTYPE_IQ3_XXS, 256, 98},
+                                fused_format{YUUKA_DTYPE_IQ4_XS, 256, 136},
+                                fused_format{YUUKA_DTYPE_IQ4_NL, 32, 18},
+                                fused_format{YUUKA_DTYPE_Q2_0, 64, 18},
+                                fused_format{YUUKA_DTYPE_Q4_K, 256, 144}}) {
+        for (int tile_j : {16, 32, 64, 128}) {
+            if (check_fused_case(ctx, format, tile_j) != 0) {
+                teardown(ctx);
+                return 1;
+            }
         }
     }
     teardown(ctx);

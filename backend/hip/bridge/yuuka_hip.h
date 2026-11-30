@@ -201,6 +201,9 @@ typedef enum yuuka_op_code {
 #define YUUKA_GEMM_PATH_WMMA 2u
 #define YUUKA_GEMM_PATH_MMQ 3u
 
+#define YUUKA_MOE_GATE_UP_MMQ_SPLIT 0u
+#define YUUKA_MOE_GATE_UP_MMQ_SWIGLU_Q8 1u
+
 /* Hyper-connections consume FP32 buffers at four-byte-aligned offsets and
  * support graph replay. The common dims are n={hidden,streams,rows}.
  * HC_REPLICATE: buf0 [rows,hidden] -> buf1 [rows,streams,hidden].
@@ -576,8 +579,12 @@ YUUKA_API yuuka_status yuuka_gemv_batch(yuuka_stream * stream, yuuka_buffer * ou
  *   MOE_GATE_UP_MMQ: buf0 norm_qs int8[rows,hidden], buf1 norm_ds
  *                    float2[rows,hidden/32], buf2 gate_exps, buf3 up_exps,
  *                    buf4 counts, buf5 assign_rows, buf6 assign_slots,
- *                    buf7 gate_out [rows*used,ffn], buf8 up_out [rows*used,ffn];
- *                    n={hidden,ffn,rows,experts,used,tile_j}; u[0]=dtype
+ *                    n={hidden,ffn,rows,experts,used,tile_j}; u[0]=dtype.
+ *                    u[1]=SPLIT (0): buf7 gate_out, buf8 up_out, both
+ *                    float[rows*used,ffn].
+ *                    u[1]=SWIGLU_Q8 (1): buf7 int8[rows*used,ffn] (aligned
+ *                    to 16 bytes), buf8 float2[rows*used,ffn/32] (aligned to
+ *                    8 bytes). The two outputs must not overlap other spans.
  *   MOE_DOWN_MMQ: buf0 act_qs int8[rows*used,ffn], buf1 act_ds
  *                 float2[rows*used,ffn/32], buf2 down_exps, buf3 counts,
  *                 buf4 assign_rows, buf5 assign_slots, buf6 out [rows*used,hidden];

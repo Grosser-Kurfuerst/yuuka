@@ -370,18 +370,28 @@ func (m *Qwen4Model) addQwen4PrefillMoE(p *hip.Plan, a *qwen4Activations, prefix
 		if err := p.AddQuantizeQ8_1At(pf.subIn, 0, pf.xQ8, pf.xDS, h, rows); err != nil {
 			return err
 		}
-		if path == hip.MoEPrefillMMQ {
-			err = p.AddMoEGateUpMMQCompact(pf.xQ8, pf.xDS, gate.buf, up.buf, counts, rr, ss,
-				pf.moeGate, pf.moeUp, offsets, h, f, rows, e, u, gateTile, gate.dtype)
+		// The sweep favors split projections for wider tiles and for
+		// IQ2_S at J=32, where the fused kernel spills.
+		fuseGateUp := gateTile == 16 || (gateTile == 32 && gate.dtype != tensor.IQ2S)
+		if path == hip.MoEPrefillMMQ && fuseGateUp {
+			if err = p.AddMoEGateUpSwiGLUQ8MMQCompact(pf.xQ8, pf.xDS, gate.buf, up.buf, counts, rr, ss,
+				pf.moeQ8, pf.moeDS, offsets, h, f, rows, e, u, gateTile, gate.dtype); err != nil {
+				return err
+			}
 		} else {
-			err = p.AddMoEGateUpQ8Compact(pf.xQ8, pf.xDS, gate.buf, up.buf, counts, rr, ss,
-				pf.moeGate, pf.moeUp, offsets, h, f, rows, e, u, gate.dtype)
-		}
-		if err != nil {
-			return err
-		}
-		if err := p.AddSiluMulQuantQ8_1At(pf.moeGate, 0, pf.moeUp, 0, pf.moeQ8, 0, pf.moeDS, 0, f, rows*u); err != nil {
-			return err
+			if path == hip.MoEPrefillMMQ {
+				err = p.AddMoEGateUpMMQCompact(pf.xQ8, pf.xDS, gate.buf, up.buf, counts, rr, ss,
+					pf.moeGate, pf.moeUp, offsets, h, f, rows, e, u, gateTile, gate.dtype)
+			} else {
+				err = p.AddMoEGateUpQ8Compact(pf.xQ8, pf.xDS, gate.buf, up.buf, counts, rr, ss,
+					pf.moeGate, pf.moeUp, offsets, h, f, rows, e, u, gate.dtype)
+			}
+			if err != nil {
+				return err
+			}
+			if err := p.AddSiluMulQuantQ8_1At(pf.moeGate, 0, pf.moeUp, 0, pf.moeQ8, 0, pf.moeDS, 0, f, rows*u); err != nil {
+				return err
+			}
 		}
 		if path == hip.MoEPrefillMMQ {
 			err = p.AddMoEDownMMQCompact(pf.moeQ8, pf.moeDS, down.buf, counts, rr, ss, pf.moeOut, offsets,
