@@ -266,6 +266,14 @@ each stream with its own RMSNorm weights, scale and apply SiLU in place, mix
 streams after sigmoid gating, and inject sublayer output into the residual.
 The FP32 layout is `[rows, streams, hidden]`. The plan accepts byte offsets
 aligned to four bytes and captures the same operations for HIP Graph replay.
+Replicate, norm, scale-SiLU, read-mix, and write-combine use 16-byte vector
+loads and stores when their widths and vector operands are aligned. Other
+layouts use the scalar kernels. Write-combine reads a scalar injection gate
+per stream, so its injection buffer only requires four-byte alignment.
+The vector RMSNorm maps four adjacent scalar lanes to one vector lane and
+keeps the scalar accumulation and reduction order. For the four-stream,
+2560-wide prefill shape from 128 rows, read-mix assigns one wave per stream
+and blends the streams in order.
 
 ### 5.8 Routed and shared experts
 
@@ -281,6 +289,12 @@ assignment storage proportional to the row count times top-k. The 512-expert,
 top-10 dispatch uses assignment tiles of 16 below 1024 rows, 32 from 1024,
 and 64 from 2048. The mixed-dtype sweep is recorded in the
 [Qwen3.8-Flash-Next benchmark](benchmarks/qwen3.8_flash_next_iq3_s.md#assignment-tile).
+On 16- and 32-assignment tiles, the `qwen4exp` int8 WMMA gate/up operation
+stages the input once and quantizes the SwiGLU product directly to Q8_1 for
+the down projection. Packed IQ and Q2_0 operands can use native gfx1151
+int8 WMMA. IQ2_S at J=32 and all wider tiles use the split projections
+and a standalone quantization pass. Under ABI 16 the gate/up opcode uses
+mode 0 for two FP32 outputs and mode 1 for the Q8_1 digits and scale pairs.
 The multi-row BF16 router uses a single AUTO GEMM with FP32 activations and
 ascending-K FP32 accumulation. Its aligned 64-by-64 tile vector-loads packed
 weights and activations. Other shapes and offsets use bounds-checked loads.
@@ -309,6 +323,11 @@ uses the WMMA KV alignment and size requirements. The 256-wide 12:1 QSA
 shape maps three four-head workgroups to each KV head. With a
 4-token group and a 512-block budget, 2051 visible tokens are still dense.
 A chunk reaching 2052 visible tokens runs sparse QSA throughout.
+With four-token groups, 12 query heads per KV head, width 256, and at least
+64 rows, the aligned F16, F32, and Q8_0 sparse paths share each 16-key LDS
+tile across the 12 query heads for both WMMA products. A chunk whose last
+row is the first to evict uses scalar sparse QSA. Other small or misaligned
+shapes use the scalar route as well.
 
 The PLE gate and QSA indexer scores preserve ordered FP32 dot products.
 Cancellation can change the sign of the PLE clamp or move a block across the
@@ -316,7 +335,9 @@ QSA selection cutoff.
 
 All PLE operations support graph replay. QSA replay is limited to one row and
 reads the device position from the graph parameters. Single-row QSA attention
-can also merge eight split-key softmax partials.
+can also merge eight split-key softmax partials. The aligned F16 scalar
+path reads packed groups of four values while retaining its scalar dot and
+softmax arithmetic.
 
 For last-logit prefill, the final QSA layer writes main KV and compressed
 indexer keys for the whole chunk. A non-final chunk ends there. A final
@@ -326,8 +347,8 @@ every row.
 
 ## 6. Fusion
 
-Fused operators exist where they remove a launch or an intermediate pass without
-lowering occupancy:
+Fused operators reduce launch count or intermediate traffic where the measured
+dispatch benefits.
 
 | Stage | Fused form |
 | --- | --- |
@@ -335,6 +356,7 @@ lowering occupancy:
 | Decode pair | Two matvecs over one activation row, either two outputs or the SwiGLU product; the narrow recurrent pair uses the same form |
 | Prefill FFN | gate + up + SwiGLU in one kernel, including the short-chunk form |
 | Prefill FFN, MMQ | SwiGLU plus Q8_1 quantization of the product |
+| Qwen4 routed experts, MMQ | Grouped gate/up, SwiGLU, and Q8_1 output for 16- and selected 32-assignment tiles |
 | Prefill Q8_1 reuse | One activation quantization per projection group; the shared-expert pair reuses the routed experts' tile |
 | Prefill norms and RoPE | Row/head batching of RMSNorm, head RMSNorm, and RoPE over a chunk |
 | Prefill KV | Batched KV writes for a chunk |
