@@ -1,7 +1,8 @@
 // prefill_sweep compares prefill matrix implementations on gfx1151:
 // per-row GEMV, batched GEMV, custom rocWMMA GEMM, the rocBLAS route, and the
 // dequant-plus-rocBLAS route for K-quant weights. Use --direct-mmq to
-// isolate MMQ at all model shapes and representative row boundaries.
+// isolate MMQ at the legacy model shapes, or --qwen4-direct-mmq to screen
+// Qwen4 dense K-quant projections with the linked library's dispatch.
 
 #include "yuuka_hip.h"
 
@@ -636,16 +637,18 @@ int run_moe_dense_cells(yuuka_device * device, yuuka_stream * stream,
 } // namespace
 
 int main(int argc, char ** argv) {
-    bool dense = false, direct = false, sub128 = false;
+    bool dense = false, direct = false, qwen4_direct = false, sub128 = false;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--moe-dense") == 0) {
             dense = true;
         } else if (std::strcmp(argv[i], "--direct-mmq") == 0) {
             direct = true;
+        } else if (std::strcmp(argv[i], "--qwen4-direct-mmq") == 0) {
+            qwen4_direct = true;
         } else if (std::strcmp(argv[i], "--sub128") == 0) {
             sub128 = true;
         } else {
-            std::fprintf(stderr, "usage: %s [--moe-dense] [--direct-mmq] [--sub128]\n",
+            std::fprintf(stderr, "usage: %s [--moe-dense] [--direct-mmq] [--qwen4-direct-mmq] [--sub128]\n",
                          argc == 0 ? "prefill_sweep" : argv[0]);
             return 2;
         }
@@ -667,6 +670,25 @@ int main(int argc, char ** argv) {
         yuuka_stream_destroy(stream);
         yuuka_device_close(device);
         return status;
+    }
+    if (qwen4_direct) {
+        constexpr int64_t shapes[][2] = {
+            {2560, 6144}, {2560, 10240}, {2560, 12288}, {6144, 2560},
+            {2560, 640}, {2560, 512},
+        };
+        bool ok = true;
+        for (auto dtype : {YUUKA_DTYPE_Q4_K, YUUKA_DTYPE_Q5_K, YUUKA_DTYPE_Q6_K}) {
+            for (const auto & shape : shapes) {
+                for (int64_t rows : {128, 347, 512, 1024}) {
+                    ok = run_direct_mmq(device, stream, event, dtype, shape[0],
+                                        shape[1], rows) && ok;
+                }
+            }
+        }
+        yuuka_event_destroy(event);
+        yuuka_stream_destroy(stream);
+        yuuka_device_close(device);
+        return ok ? 0 : 1;
     }
     if (direct || sub128) {
         bool ok = true;

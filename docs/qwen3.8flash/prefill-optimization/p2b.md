@@ -422,3 +422,40 @@ git diff --check
    - Total 512-row `dense_gemm` drops from `406.3 ms` to **`< 280 ms`**
      (well below the original `< 315 ms` P2 target!) and 512-row prefill
      reaches **`>= 585 tok/s`**.
+
+## 5. AI measurements
+
+### P2.1 — IQ4_XS and K-quant Direct MMQ
+
+The sweep ran on Radeon 8060S (gfx1151) with ROCm 10.1 and automatic GPU
+power management. `yuuka_prefill_sweep --qwen4-direct-mmq` timed MMQ after
+Q8_1 staging. Each trial used two warmups and nine measured launches. The
+timing includes host submission and event wait. The three trials rotated
+the generic build (`d84acc7`), a build enabling Direct MMQ on all six
+screened geometries for each dtype, and the same build with Q6_K swizzling
+for the two wide outputs. The same sweep executable linked each library
+using `LD_LIBRARY_PATH`. Entries below are the median time in milliseconds
+at 512 rows.
+
+| Projection | Q4_K generic → direct | Q5_K generic → direct | Q6_K generic → selected |
+| --- | ---: | ---: | ---: |
+| `2560 → 6144` | 0.831 → 0.626 | 0.857 → 0.698 | 1.100 → 0.848 |
+| `2560 → 10240` | 1.375 → 1.063 | 1.447 → 1.135 | 1.816 → 1.431 (swizzled) |
+| `2560 → 12288` | 1.705 → 1.302 | 1.773 → 1.385 | 2.241 → 1.701 (swizzled) |
+| `6144 → 2560` | 0.757 → 0.587 | 0.804 → 0.645 | 1.089 → 0.793 |
+
+All selected cells were faster at 128, 347, 512, and 1024 rows. The
+`2560 → 512/640` cells showed inconsistent changes across row counts or
+trials and retain generic MMQ. The new dispatch is bounded to the measured
+128–1024-row range.
+
+The standard real-model attribution at 512 rows reported 42 IQ4_XS GEMMs
+on route 3, totaling 19.09 ms. K-quant MMQ totaled 120.41 ms versus
+155.35 ms in the P2 warm sweep using the same route-3 grouping. The
+standard and two warm-sweep `dense_gemm` totals were 335.50, 331.46,
+and 336.47 ms. All meet the P2.1 performance gate of at most 340 ms.
+
+The Release build and all 16 CTests passed, as did Go build, vet, and race
+tests with and without HIP. Real-model GPU decode matched all 16 greedy
+tokens and graph logits bitwise. Chunked prefill passed the 2060-token
+eviction case and final-layer crop comparison with zero logit delta.

@@ -759,8 +759,8 @@ bool test_gemm_mmq_direct_control(yuuka_device * device, yuuka_stream * stream,
 
 bool test_gemm_mmq_row_tail(yuuka_device * device, yuuka_stream * stream,
                             yuuka_event * event, yuuka_dtype dtype, int64_t channels,
-                            int64_t full_rows, std::mt19937 & rng) {
-    constexpr int64_t width = 2560;
+                            int64_t full_rows, std::mt19937 & rng, int64_t width = 2560,
+                            int64_t irregular_rows = 129) {
     constexpr float sentinel = -12345.0f;
     std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
     std::vector<float> x(width * full_rows);
@@ -788,7 +788,7 @@ bool test_gemm_mmq_row_tail(yuuka_device * device, yuuka_stream * stream,
         std::fprintf(stderr, "MMQ full tile did not write all finite outputs\n");
         ok = false;
     }
-    for (int64_t rows : {int64_t{129}, full_rows - 65, full_rows - 1}) {
+    for (int64_t rows : {irregular_rows, full_rows - 65, full_rows - 1}) {
         if (!ok || !run(rows, got)) {
             ok = false;
             break;
@@ -2892,6 +2892,27 @@ int main() {
     std::mt19937 q6_rng(732);
     ok = test_direct_q6_mmq(device, stream, event, 9216, 2560, q6_rng) && ok;
     ok = test_direct_q6_mmq(device, stream, event, 2560, 1024, q6_rng) && ok;
+
+    // All new Direct MMQ cells must write the exact same values at aligned
+    // and masked row counts and leave the trailing rows untouched.
+    constexpr int64_t qwen4_direct_shapes[][2] = {
+        {2560, 6144}, {2560, 10240}, {2560, 12288}, {6144, 2560},
+    };
+    std::mt19937 qwen4_direct_rng(1501);
+    for (auto dtype : {YUUKA_DTYPE_Q4_K, YUUKA_DTYPE_Q5_K, YUUKA_DTYPE_Q6_K}) {
+        for (const auto & shape : qwen4_direct_shapes) {
+            ok = test_gemm_mmq_row_tail(device, stream, event, dtype, shape[1], 512,
+                                       qwen4_direct_rng, shape[0], 347) && ok;
+        }
+    }
+    for (int64_t rows : {347, 512}) {
+        ok = test_gemm_mmq(device, stream, event, YUUKA_DTYPE_Q4_K, "Qwen4 direct Q4_K gate",
+                           2560, 6144, rows, qwen4_direct_rng) && ok;
+        ok = test_gemm_mmq(device, stream, event, YUUKA_DTYPE_Q5_K, "Qwen4 direct Q5_K output",
+                           6144, 2560, rows, qwen4_direct_rng) && ok;
+        ok = test_gemm_mmq(device, stream, event, YUUKA_DTYPE_Q6_K, "Qwen4 swizzled Q6_K QKV",
+                           2560, 10240, rows, qwen4_direct_rng) && ok;
+    }
     ok = test_blas(device, stream, event, rng) && ok;
     ok = test_bf16_cast(device, stream, event) && ok;
     std::mt19937 iq4_rng(9758);

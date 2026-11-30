@@ -591,6 +591,13 @@ void launch_mmq_tile(float * out, const int8_t * xs, const float2 * xds,
             return;
         }
     }
+    if constexpr (Direct && !Swizzle && DType == YUUKA_DTYPE_Q6_K) {
+        if (n_in == 2560 && (n_out == 10240 || n_out == 12288)) {
+            launch_mmq_tile<DType, Direct, FixedShape, MaskRows, true>(
+                out, xs, xds, w, n_in, n_out, rows, row_bytes, stream);
+            return;
+        }
+    }
     static const hipError_t attribute = hipFuncSetAttribute(
         reinterpret_cast<const void *>(&gemm_mmq_kernel<DType, Direct, FixedShape, MaskRows, Swizzle>),
         hipFuncAttributeMaxDynamicSharedMemorySize, kSharedBytes);
@@ -608,6 +615,14 @@ void launch_mmq_tile(float * out, const int8_t * xs, const float2 * xds,
 bool measured_direct_shape(uint32_t dtype, int64_t n_in, int64_t n_out, int64_t rows) {
     if (rows < 128) {
         return false;
+    }
+    // Qwen4 attention and GDN projections screened at 128, 347, 512, and
+    // 1024 rows on gfx1151. All three K-quant types fill the channel tiles.
+    if (rows <= 1024 &&
+        (dtype == YUUKA_DTYPE_Q4_K || dtype == YUUKA_DTYPE_Q5_K || dtype == YUUKA_DTYPE_Q6_K) &&
+        ((n_in == 2560 && (n_out == 6144 || n_out == 10240 || n_out == 12288)) ||
+         (n_in == 6144 && n_out == 2560))) {
+        return true;
     }
     if (dtype == YUUKA_DTYPE_Q4_K) {
         if (n_in == 2560) {
