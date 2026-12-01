@@ -380,15 +380,15 @@ so sparse attention totals roughly `0.6..0.7 s` of the `11.10 s` five-round
 median. A 4-row union kernel shares KV blocks across four rows; halving
 `qsa_attention` per sparse chunk saves at most `351 ms` (`3.2%`).
 
-The acceptance gap at fixed 8192 is `357 ms` (`3.3%`); the optimistic
-`351 ms` bound is almost all of it, so the decision turns on the unmeasured
-union ratio. The gate requires the measured `|union(row0..row3)|` against
-`4 * budget` at the three prefixes; that ratio was not measured because no
-selection-dump harness exists, and writing one is new instrumentation. A
-`220`-line kernel with new online-softmax grouping, all-masked-tile, and
-causal-tail risk is not justified by a bound that hinges on that ratio. The
-kernel is not written in this phase; the step stays open and re-opens when a
-union measurement exists and the 8192 ratio is the remaining binding gate.
+The acceptance gap at fixed 8192 is `357.5 ms` (`3.3%`), above even this
+optimistic `351 ms` bound, so no 4-row union result can close that gate; the
+union ratio only sizes a partial wall-time win. The step still asks for the
+measured `|union(row0..row3)|` against `4 * budget` at the three prefixes;
+that ratio was not measured because no selection-dump harness exists, and
+writing one is new instrumentation. A `220`-line kernel with new
+online-softmax grouping, all-masked-tile, and causal-tail risk is not
+justified by a win that cannot flip the gate. The kernel is not written in
+this phase; the step stays open as a partial-wall-time candidate.
 
 ## 7. P6c.3 follow-up gate
 

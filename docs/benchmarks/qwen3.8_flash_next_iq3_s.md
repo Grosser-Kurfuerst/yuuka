@@ -599,11 +599,11 @@ tokens, matching the corpus's recorded `strix` disagreement.
 continuation forks at seven of eight lengths. The HC register-cache A/B
 measured no net wall gain and was reverted. The side-stream and 4-row sparse
 QSA steps were not opened: the measured shared-expert share is 16.1..17.5 ms
-(a net overlap bound of about 16 ms), and the sparse-QSA bound of about
-0.35 s depends on a union ratio that was not measured. No runtime changes
-remain from this phase; the only code change is the attribution benchmark
-printing its rows to stdout, because Go trims benchmark logs after ten
-newlines.
+(a net overlap bound of about 16 ms), and the sparse-QSA optimistic bound of
+about 0.35 s is still below the 357.5 ms fixed-8192 deficit, so no union
+result can close that gate. No runtime changes remain from this phase; the
+only code change is the attribution benchmark printing its rows to stdout,
+because Go trims benchmark logs after ten newlines.
 
 ## Reproduction
 
