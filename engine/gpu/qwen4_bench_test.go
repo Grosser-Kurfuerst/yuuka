@@ -294,34 +294,33 @@ func BenchmarkRealQwen4GPUAttribution(b *testing.B) {
 	require(err)
 
 	const defaultChunk = 512
-	prefix := 0
-	if value := os.Getenv("YUUKA_QWEN4_PROFILE_PREFIX"); value != "" {
-		prefix, err = strconv.Atoi(value)
-		require(err)
-	}
-	profileRows := []int{128, defaultChunk}
-	if prefix > 0 {
-		profileRows = []int{defaultChunk}
-	}
+	prefixes, err := parseProfilePrefixes(os.Getenv("YUUKA_QWEN4_PROFILE_PREFIX"))
+	require(err)
+	maxPrefix := slices.Max(prefixes)
 	customRows := os.Getenv("YUUKA_QWEN4_PROFILE_ROWS")
+	customRow := 0
 	if customRows != "" {
 		n, err := strconv.Atoi(customRows)
 		require(err)
 		if n <= 1 {
 			b.Fatalf("YUUKA_QWEN4_PROFILE_ROWS=%d must be > 1", n)
 		}
-		profileRows = []int{n}
+		customRow = n
 	}
-	maxProfileRow := 0
-	for _, rows := range profileRows {
-		if rows > maxProfileRow {
-			maxProfileRow = rows
+	rowsForPrefix := func(prefix int) []int {
+		if customRow > 0 {
+			return []int{customRow}
 		}
+		if prefix > 0 {
+			return []int{defaultChunk}
+		}
+		return []int{128, defaultChunk}
 	}
+	maxProfileRow := max(defaultChunk, customRow)
 	chunk := max(defaultChunk, maxProfileRow)
-	needTokens := prefix + maxProfileRow
-	if prefix < 0 || int64(needTokens) > model.Config.ContextLength-64 {
-		b.Fatalf("profile prefix %d + rows %d exceeds model capacity %d", prefix, maxProfileRow, model.Config.ContextLength)
+	needTokens := maxPrefix + maxProfileRow
+	if int64(needTokens) > model.Config.ContextLength-64 {
+		b.Fatalf("profile max prefix %d + rows %d exceeds model capacity %d", maxPrefix, maxProfileRow, model.Config.ContextLength)
 	}
 
 	tokensPath := os.Getenv("YUUKA_QWEN4_PROFILE_TOKENS")
@@ -540,7 +539,7 @@ func BenchmarkRealQwen4GPUAttribution(b *testing.B) {
 			}
 		}
 	}
-	resetPrefix := func() {
+	resetPrefix := func(prefix int) {
 		require(r.session.Reset())
 		if prefix > 0 {
 			_, err := r.session.Prefill(tokens[:prefix], false)
@@ -549,40 +548,42 @@ func BenchmarkRealQwen4GPUAttribution(b *testing.B) {
 	}
 	b.StartTimer()
 	for range b.N {
-		for _, rows := range profileRows {
-			input := tokens[prefix : prefix+rows]
-			resetPrefix()
-			warm, err := r.Forward(input)
-			require(err)
-			next := qwen4Argmax(warm)
-			resetPrefix()
-			start := time.Now()
-			ops, err := r.ProfileChunk(input, true)
-			require(err)
-			wall := time.Since(start)
-			var perLayerCounts [][]int32
-			if moeDiag {
-				perLayerCounts = capturePerLayerMoECounts(b, r, tokens, prefix, rows)
-				resetPrefix()
-				_, err = r.Forward(input)
+		for _, prefix := range prefixes {
+			for _, rows := range rowsForPrefix(prefix) {
+				input := tokens[prefix : prefix+rows]
+				resetPrefix(prefix)
+				warm, err := r.Forward(input)
 				require(err)
-			}
-			label := fmt.Sprintf("prefill%d", rows)
-			if prefix > 0 {
-				label = fmt.Sprintf("%s_at_%d", label, prefix)
-			}
-			logProfile(label, rows, ops, r.session.prefillPlans[rows], wall, perLayerCounts)
-			if rows == defaultChunk && customRows == "" {
-				start = time.Now()
-				ops, err = r.ProfileStep(next)
+				next := qwen4Argmax(warm)
+				resetPrefix(prefix)
+				start := time.Now()
+				ops, err := r.ProfileChunk(input, true)
 				require(err)
-				logProfile(fmt.Sprintf("decode%d", prefix+rows), 1, ops, r.session.plan, time.Since(start), nil)
-			}
-			for _, layerIdx := range dumpLayers {
-				dumpQwen4MoELayerSnapshot(b, reader, path, tokensPath, dumpDir, r, tokens, prefix, rows, layerIdx)
+				wall := time.Since(start)
+				var perLayerCounts [][]int32
+				if moeDiag {
+					perLayerCounts = capturePerLayerMoECounts(b, r, tokens, prefix, rows)
+					resetPrefix(prefix)
+					_, err = r.Forward(input)
+					require(err)
+				}
+				label := fmt.Sprintf("prefill%d", rows)
+				if prefix > 0 {
+					label = fmt.Sprintf("%s_at_%d", label, prefix)
+				}
+				logProfile(label, rows, ops, r.session.prefillPlans[rows], wall, perLayerCounts)
+				if rows == defaultChunk && customRows == "" {
+					start = time.Now()
+					ops, err = r.ProfileStep(next)
+					require(err)
+					logProfile(fmt.Sprintf("decode%d", prefix+rows), 1, ops, r.session.plan, time.Since(start), nil)
+				}
+				for _, layerIdx := range dumpLayers {
+					dumpQwen4MoELayerSnapshot(b, reader, path, tokensPath, dumpDir, r, tokens, prefix, rows, layerIdx)
+				}
 			}
 		}
-		if prefix > 0 || customRows != "" || len(dumpLayers) > 0 {
+		if len(prefixes) != 1 || prefixes[0] > 0 || customRows != "" || len(dumpLayers) > 0 {
 			continue
 		}
 		for _, disabled := range []bool{false, true} {
@@ -600,6 +601,52 @@ func BenchmarkRealQwen4GPUAttribution(b *testing.B) {
 			}
 			slices.Sort(samples[:])
 			b.Logf("crop=%t rows=512 prefill_p50_ms=%.4f samples=%v", !disabled, float64(samples[1])/1e6, samples)
+		}
+	}
+}
+
+func parseProfilePrefixes(raw string) ([]int, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return []int{0}, nil
+	}
+	var prefixes []int
+	for _, part := range strings.Split(raw, ",") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		value, err := strconv.Atoi(part)
+		if err != nil {
+			return nil, fmt.Errorf("invalid YUUKA_QWEN4_PROFILE_PREFIX entry %q: %w", part, err)
+		}
+		if value < 0 {
+			return nil, fmt.Errorf("YUUKA_QWEN4_PROFILE_PREFIX entry %d must be non-negative", value)
+		}
+		prefixes = append(prefixes, value)
+	}
+	if len(prefixes) == 0 {
+		return nil, fmt.Errorf("YUUKA_QWEN4_PROFILE_PREFIX %q contains no prefixes", raw)
+	}
+	return prefixes, nil
+}
+
+func TestParseProfilePrefixes(t *testing.T) {
+	got, err := parseProfilePrefixes("")
+	if err != nil || !slices.Equal(got, []int{0}) {
+		t.Fatalf("empty: got %v, err=%v", got, err)
+	}
+	got, err = parseProfilePrefixes("7680")
+	if err != nil || !slices.Equal(got, []int{7680}) {
+		t.Fatalf("single: got %v, err=%v", got, err)
+	}
+	got, err = parseProfilePrefixes("0, 2048, 4096, 7680")
+	if err != nil || !slices.Equal(got, []int{0, 2048, 4096, 7680}) {
+		t.Fatalf("multi: got %v, err=%v", got, err)
+	}
+	for _, bad := range []string{"-1", "0,-5", "abc", ","} {
+		if _, err := parseProfilePrefixes(bad); err == nil {
+			t.Errorf("expected error for %q, got nil", bad)
 		}
 	}
 }
