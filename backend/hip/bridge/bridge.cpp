@@ -1683,10 +1683,10 @@ yuuka_status validate_hc_plan_op(const yuuka_op & op) {
         hc_span spans[8];
         int count = 0;
         spans[count++] = {0, elements * 4, 4, write};
-        spans[count++] = {1, stream_elements * 4, 4, false};
         if (write) {
-            spans[count++] = {2, row_elements * 4, 4, false};
-            spans[count++] = {3, groups * 4, 4, false};
+            spans[count++] = {1, row_elements * 4, 4, false};
+            spans[count++] = {2, groups * 4, 4, false};
+            spans[count++] = {3, stream_elements * 4, 4, false};
             spans[count++] = {4, elements * 4, 4, true};
             spans[count++] = {5, elements * 2, 2, true};
             spans[count++] = {6, stream_elements * 8, 2, false};
@@ -1706,6 +1706,7 @@ yuuka_status validate_hc_plan_op(const yuuka_op & op) {
                             "HC write/norm injection needs both weights and output");
             }
         } else {
+            spans[count++] = {1, stream_elements * 4, 4, false};
             spans[count++] = {2, elements * 4, 4, true};
             spans[count++] = {3, elements * 2, 2, true};
             spans[count++] = {4, stream_elements * 8, 2, false};
