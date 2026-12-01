@@ -424,6 +424,63 @@ versus 64.96 ms for 64-row tiles in the same model profile. Four Split-K
 slices with 64-row tiles took 72.79 ms. The retained path keeps the
 64-row tiles and prior split policy.
 
+### P6b HC, dense IQ4 and short-tail trial
+
+The P6b runtime fuses the four-channel HC injection into the norm kernel,
+stores the residual with a non-temporal hint, reads the up/mix norm as BF16
+when the opt-in `HCNormBF16` option is set, stages dense IQ4 weights for the
+direct int8 WMMA path, and lowers the dense direct-MMQ row gate from 128 to 64
+rows. All numbers below use the 512-row prefill, position 0, chunk 512, F16
+KV, and the same prompt IDs.
+
+Uninstrumented prefill (two warmups, five timed repetitions):
+
+| Build | Median, ms | Tokens/s |
+| --- | ---: | ---: |
+| P6a baseline | 671.5 | 762.5 |
+| P6b default | 656.1 | 780.3 |
+| P6b with `HCNormBF16` | 599.9 | 853.5 |
+
+At 73 rows the same harness measured 340.5 tokens/s (214.4 ms).
+
+Device attribution over the 95 HC sublayers:
+
+| Norm source | Norm and combine, ms | `hc_up_read_mix`, ms | `hc_down`, ms |
+| --- | ---: | ---: | ---: |
+| FP32 (default) | 34.74 | 31.94 | 63.79 |
+| BF16 | 25.25 | 22.68 | 50.43 |
+
+The fused injection removes the standalone 21.0 ms projection. A separate
+3-way isolation run measured `hc_write_norm` 31.1 ms, `hc_inject` 21.0 ms,
+`hc_up_read_mix` 20.9 ms, and `hc_down` 61.0 ms; the non-temporal residual
+store changed the chain by less than 1 ms, so the residual store policy alone
+does not explain the in-chain `hc_down` cost.
+
+Dense IQ4 dropped from 24.7 to 20.0 ms at 512 rows. The direct row gate at
+64 / 73 / 96 / 127 rows measured:
+
+| Cell | 64 | 73 | 96 | 127 |
+| --- | ---: | ---: | ---: | ---: |
+| Q6_K 2560 -> 10240, ms | 0.393 -> 0.172 | 0.405 -> 0.337 | 0.416 -> 0.315 | 0.431 -> 0.328 |
+| IQ4_XS 2560 -> 12288, ms | 0.400 -> 0.219 | 0.406 -> 0.369 | 0.428 -> 0.353 | 0.445 -> 0.364 |
+| IQ4_NL 640 -> 2560, ms | 0.0388 -> 0.0197 | 0.0417 -> 0.0250 | 0.0457 -> 0.0268 | 0.0514 -> 0.0338 |
+
+Two changes were rejected by measurement and reverted: a one-stream-at-a-time
+`hc_up_read_mix` loop (165 VGPRs but 20.6 -> 27.6 ms in the isolation chain
+and 22.7 -> 39.1 ms in the model attribution) and aligned four-byte Q6_K span
+loads (1-5% slower at 512 rows). The retained four-stream mix kernel uses 187
+VGPRs with zero spills. Dense direct IQ4 kernels use 96-114 VGPRs with zero
+spills and zero `global_load_u8`. `HCNormBF16` remains off by default: its
+three-prompt prefill output and 512-row top-1 match the FP32 norm, but the
+fixed ten-length and diverse eight-length parity gates have not run.
+
+Reproduction: build the HIP library with `-DCMAKE_HIP_ARCHITECTURES=gfx1151`,
+then run the attribution with
+`go test -tags hip ./engine/gpu -run '^$' -bench '^BenchmarkRealQwen4GPUAttribution$' -benchtime=1x -v`
+and `YUUKA_TEST_QWEN4_MODEL` plus `YUUKA_QWEN4_PROFILE_ROWS=512`, and the
+throughput harness with
+`go run -tags hip ./bench/prefill-compare -model "$MODEL" -tokens "$TOKENS" -prompt 512 -chunk 512 -warmup 2 -reps 5`.
+
 ### Fixed corpus, matched chunk 512
 
 All ten lengths match strix and the P5a control at 64/64 greedy output

@@ -156,7 +156,7 @@ measured cell set is recorded in the model reports.
 
 On gfx1151, Q4_K, Q5_K, and Q6_K use Direct MMQ for the measured attention
 and recurrent projections `2560 → 6144/10240/12288` and `6144 → 2560`
-at 128–1024 rows. The 10240- and 12288-output Q6_K cells use channel
+at 64–1024 rows. The 10240- and 12288-output Q6_K cells use channel
 swizzling. Partial row tiles are masked.
 
 The qwen4exp planner uses narrow FP32-activation BF16 GEMM for `N < 64`

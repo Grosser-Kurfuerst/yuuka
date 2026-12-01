@@ -251,25 +251,9 @@ __device__ __forceinline__ void stage_direct_weights(
     }
 }
 
-// load_span8 reads the eight packed words of one 32-byte Q6_K span. A 256-value
-// block is 210 bytes, so even blocks in a row start four-byte aligned and odd
-// blocks start two bytes past it. The aligned case uses one load per word; the
-// odd case keeps the two-ushort fallback.
-__device__ __forceinline__ void load_span8(uint32_t (&dst)[8], const uint8_t * p) {
-    if ((reinterpret_cast<uintptr_t>(p) & 3u) == 0) {
-        const auto * words = reinterpret_cast<const uint32_t *>(p);
-        #pragma unroll
-        for (int i = 0; i < 8; ++i) dst[i] = words[i];
-    } else {
-        #pragma unroll
-        for (int i = 0; i < 8; ++i) dst[i] = load_u32_pair(p + 4 * i);
-    }
-}
-
 // Decode one 32-value Q6_K region with the same nibble order as q6k_span8.
-// Packed words use four-byte loads when the block is aligned and the
-// two-ushort fallback otherwise. The high bit prevents a borrow between bytes
-// when recentering the unsigned digits to signed int8.
+// Packed words use two-byte-aligned loads. The high bit prevents a borrow
+// between bytes when recentering the unsigned digits to signed int8.
 [[maybe_unused]] __device__ __forceinline__ void stage_direct_q6_weights(
     int8_t * tile_a, float * scale_a, const uint8_t * w, uint64_t row_bytes,
     int64_t n0, int64_t k0) {
@@ -283,15 +267,11 @@ __device__ __forceinline__ void load_span8(uint32_t (&dst)[8], const uint8_t * p
         const int region = segment % 4;
         const uint8_t * ql = block + half * 64 + (region & 1) * 32;
         const uint8_t * qh = block + 128 + half * 32;
-        uint32_t low_words[8];
-        uint32_t high_words[8];
-        load_span8(low_words, ql);
-        load_span8(high_words, qh);
         uint32_t digits[8];
         #pragma unroll
         for (int word = 0; word < 8; ++word) {
-            const uint32_t low = (low_words[word] >> ((region / 2) * 4)) & 0x0f0f0f0fu;
-            const uint32_t high = (high_words[word] >> (region * 2)) & 0x03030303u;
+            const uint32_t low = (load_u32_pair(ql + 4 * word) >> ((region / 2) * 4)) & 0x0f0f0f0fu;
+            const uint32_t high = (load_u32_pair(qh + 4 * word) >> (region * 2)) & 0x03030303u;
             const uint32_t packed = low | (high << 4);
             digits[word] = ((packed | 0x80808080u) - 0x20202020u) ^ 0x80808080u;
         }

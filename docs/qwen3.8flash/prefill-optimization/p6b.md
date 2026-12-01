@@ -119,23 +119,85 @@ Implemented in the working tree:
   reduction (bit-identical FP32/BF16 norm), non-temporal residual store, and
   register-sourced injection accumulation. The legacy `norm_vec4` path remains
   the fallback when neither fusion applies.
-- `hc_up_read_mix` keeps one stream's accumulators at a time and reads the
-  normalized row as FP32 or BF16.
-- Dense `IQ4_NL` / `IQ4_XS` direct int8 WMMA staging, four-byte Q6_K span loads
-  for aligned blocks with the two-ushort fallback, and the `PrefillMMQ` /
-  `measured_direct_shape` row gate lowered from 128 to 64.
+- `hc_up_read_mix` keeps the four-stream accumulation and reads the
+  normalized row as FP32 or BF16. A one-stream-at-a-time variant was
+  implemented, measured, and reverted: it lowered the kernel from 187 to 165
+  VGPRs but stayed at one wave per SIMD and ran 20.6 -> 27.6 ms in the
+  isolation chain and 22.7 -> 39.1 ms in the model attribution.
+- Dense `IQ4_NL` / `IQ4_XS` direct int8 WMMA staging and the `PrefillMMQ` /
+  `measured_direct_shape` row gate lowered from 128 to 64. An aligned
+  four-byte Q6_K span loader was implemented, measured 1-5% slower at 512
+  rows, and reverted to the two-ushort span loads.
 - Tests: fused injection parity, BF16-only norm, in-place norm and shifted
-  alias rejection, BF16 up/mix source, Direct IQ4, aligned Q6_K, and
-  `64 / 73 / 96`-row masked Direct MMQ.
+  alias rejection, BF16 up/mix source, Direct IQ4, Q6_K direct MMQ, and
+  `64 / 73 / 96 / 512`-row masked Direct MMQ.
 - Deviation from the `1e-5` fused-inject tolerance in section 2.1: the tests
   compare against the standalone BF16 projection at `1e-3`. The fused and
   standalone accumulation trees differ over 10240 terms, so `1e-5` is not
   attainable for the same inputs; FP32 norm, BF16 norm, residual, and the
   BF16-only-vs-FP32 fused runs are still asserted bitwise.
 
-Not verified in this environment (no gfx1151 toolchain or `AI` container):
-CMake/CTest, VGPR and spill counts, attribution timings, the router BF16 /
-split-BF16 candidates, and the fixed/diverse corpus parity gates. The router
-candidates are therefore not implemented and the shipped FP32-tile router is
-retained, as the acceptance rule requires for a failed or unrun routing gate.
-`Options.HCNormBF16` stays false by default until the dual-corpus gate runs.
+### Measured on the `AI` container
+
+Host: gfx1151, ROCm 10.1 (Clang 24), 32 cores, model
+`Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S` shard 1, chunk 512, F16 KV, position 0.
+The Release build reported 0 warnings and `ctest` passed 16/16. `go build`,
+`go vet`, `go test`, `go test -race -p 1 -tags hip ./...`,
+`TestRealQwen4ExpGPU(Decode|Prefill)` passed. Decode produced 16/16 exact
+greedy tokens with bitwise graph logits; chunked prefill kept the same greedy
+tokens at every chunk size and a zero final-layer crop delta.
+
+Attribution of the 95 HC sublayers at 512 rows:
+
+| Norm source | Norm and combine, ms | `hc_up_read_mix`, ms | `hc_down`, ms | HC total, ms |
+| --- | ---: | ---: | ---: | ---: |
+| FP32 (default) | 34.74 | 31.94 | 63.79 | 130.5 |
+| BF16 (opt-in) | 25.25 | 22.68 | 50.43 | 98.4 |
+
+The P5b HC baseline was 143.3 ms and the target is 65 ms, so both variants
+miss it. The 3-way isolation harness reports `hc_write_norm` 31.1 ms,
+`hc_inject` 21.0 ms, `hc_up_read_mix` 20.9 ms, and `hc_down` 61.0 ms for the
+same 95 operations; the non-temporal residual store alone changes the chain
+by less than 1 ms. Fusing the injection removes the standalone 21 ms
+projection from the end-to-end plan.
+
+Uninstrumented 512-row prefill (2 warmups, 5 timed repetitions, same prompt):
+
+| Build | Median, ms | Tokens/s |
+| --- | ---: | ---: |
+| P6a baseline | 671.5 | 762.5 |
+| P6b, FP32 norm | 656.1 | 780.3 |
+| P6b, BF16 norm | 599.9 | 853.5 |
+
+At 73 rows the P6b run measured 340.5 tokens/s (median 214.4 ms), above the
+307 tokens/s gate; P5b recorded 268.25 tokens/s. The 512-row gate of 871
+tokens/s is not met, including the BF16-norm diagnostic, and the BF16 norm
+path is not enabled by default.
+
+Direct-MMQ row-gate screening at 64 / 73 / 96 / 127 rows (old gate 128 versus
+new gate 64, same random weights):
+
+| Cell | 64 | 73 | 96 | 127 |
+| --- | ---: | ---: | ---: | ---: |
+| Q6_K 2560 -> 10240, ms | 0.393 -> 0.172 | 0.405 -> 0.337 | 0.416 -> 0.315 | 0.431 -> 0.328 |
+| IQ4_XS 2560 -> 12288, ms | 0.400 -> 0.219 | 0.406 -> 0.369 | 0.428 -> 0.353 | 0.445 -> 0.364 |
+| IQ4_NL 640 -> 2560, ms | 0.0388 -> 0.0197 | 0.0417 -> 0.0250 | 0.0457 -> 0.0268 | 0.0514 -> 0.0338 |
+
+The gate change is retained. Dense IQ4 at 512 rows moved from 24.7 to 20.0 ms
+across the 47+8 projections, Q6_K stayed at parity after the revert, and the
+FP32-tile router stayed at 13.3 ms.
+
+ELF notes: the retained four-stream `gemm_bf16_direct<64, Mix=true>` uses 187
+VGPRs and 0 spills, so the 104-VGPR target is not met. The reverted variant
+used 165 VGPRs and 0 spills. Direct IQ4 kernels use 96-114 VGPRs with 0
+spills, and the `mmq_gemm` object contains no `global_load_u8`.
+
+The router BF16 / split-BF16 candidates were not implemented; the shipped
+FP32-tile router is retained with zero routing changes. `Options.HCNormBF16`
+stays false by default: the three-prompt prefill test and the 512-row top-1
+match, but the fixed 10-length and diverse 8-length parity gates have not run.
+
+Acceptance status: build and CTest pass; Go, race, and real-model tests pass;
+the VGPR target fails (187 versus 104); the HC and dense attribution targets
+fail; the 73-row throughput gate passes and the 512-row gate fails; hygiene
+passes.

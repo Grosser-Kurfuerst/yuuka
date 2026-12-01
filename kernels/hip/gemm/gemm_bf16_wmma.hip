@@ -65,82 +65,12 @@ __global__ void gemm_bf16_direct(float * out, const uint4 * x, const uint4 * w,
     __shared__ uint4 input_tile[kTileM * kSpans];
     __shared__ uint4 weight_tile[TileN * kSpans];
     constexpr int streams = Mix ? 4 : 1;
-    if constexpr (Mix) {
-        // Each stream projects the whole rank slice into its own accumulators,
-        // then folds sigmoid(gate) * normed into one shared mix accumulator.
-        // This holds 32 accumulator registers instead of 4 * kMFrags * kNFrags.
-        Accum mix[kMFrags][kNFrags]{};
-        #pragma unroll 1
-        for (int s = 0; s < streams; ++s) {
-            Accum output[kMFrags][kNFrags]{};
-            for (int64_t k = k_begin; k < k_end; k += kStep) {
-                stage_tile<kTileM, true>(input_tile, x, m0, rows, k, width);
-                stage_tile<TileN, false>(weight_tile, w, n0 + s * channels, channels, k, width);
-                __syncthreads();
-                #pragma unroll
-                for (int k16 = 0; k16 < kStep / 16; ++k16) {
-                    Operand b[kNFrags];
-                    #pragma unroll
-                    for (int j = 0; j < kNFrags; ++j) {
-                        b[j] = load_operand<TileN>(weight_tile, n_wave + j * 16 + (lane & 15),
-                                                   k16, half_wave);
-                    }
-                    #pragma unroll
-                    for (int i = 0; i < kMFrags; ++i) {
-                        const Operand a = load_operand<kTileM>(
-                            input_tile, m_wave + i * 16 + (lane & 15), k16, half_wave);
-                        #pragma unroll
-                        for (int j = 0; j < kNFrags; ++j) {
-                            output[i][j] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(
-                                a, b[j], output[i][j]);
-                        }
-                    }
-                }
-                __syncthreads();
-            }
-            #pragma unroll
-            for (int i = 0; i < kMFrags; ++i) {
-                #pragma unroll
-                for (int j = 0; j < kNFrags; ++j) {
-                    #pragma unroll
-                    for (int e = 0; e < 8; ++e) {
-                        const int64_t row = m0 + m_wave + i * 16 + 2 * e + half_wave;
-                        if (row >= rows) continue;
-                        const int64_t col = n0 + n_wave + j * 16 + (lane & 15);
-                        const int64_t index = (row * streams + s) * channels + col;
-                        float value;
-                        if constexpr (NormBF16) {
-                            value = load_bf16_device(
-                                static_cast<const uint16_t *>(normed) + index);
-                        } else {
-                            value = static_cast<const float *>(normed)[index];
-                        }
-                        const float gate = gate_activation(output[i][j][e], YUUKA_GATE_SIGMOID);
-                        mix[i][j][e] = fmaf(value, gate, mix[i][j][e]);
-                    }
-                }
-            }
-        }
-        float * slice = out + int64_t(blockIdx.z) * rows * channels;
+    Accum output[streams][kMFrags][kNFrags]{};
+    for (int64_t k = k_begin; k < k_end; k += kStep) {
+        stage_tile<kTileM, true>(input_tile, x, m0, rows, k, width);
         #pragma unroll
-        for (int i = 0; i < kMFrags; ++i) {
-            #pragma unroll
-            for (int e = 0; e < 8; ++e) {
-                const int64_t row = m0 + m_wave + i * 16 + 2 * e + half_wave;
-                if (row < rows) {
-                    #pragma unroll
-                    for (int j = 0; j < kNFrags; ++j) {
-                        const int64_t col = n0 + n_wave + j * 16 + (lane & 15);
-                        slice[row * channels + col] = mix[i][j][e] * 0.25f;
-                    }
-                }
-            }
-        }
-    } else {
-        Accum output[kMFrags][kNFrags]{};
-        for (int64_t k = k_begin; k < k_end; k += kStep) {
-            stage_tile<kTileM, true>(input_tile, x, m0, rows, k, width);
-            stage_tile<TileN, false>(weight_tile, w, n0, channels, k, width);
+        for (int s = 0; s < streams; ++s) {
+            stage_tile<TileN, false>(weight_tile, w, n0 + s * channels, channels, k, width);
             __syncthreads();
             #pragma unroll
             for (int k16 = 0; k16 < kStep / 16; ++k16) {
@@ -156,24 +86,44 @@ __global__ void gemm_bf16_direct(float * out, const uint4 * x, const uint4 * w,
                         input_tile, m_wave + i * 16 + (lane & 15), k16, half_wave);
                     #pragma unroll
                     for (int j = 0; j < kNFrags; ++j) {
-                        output[i][j] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(
-                            a, b[j], output[i][j]);
+                        output[s][i][j] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(
+                            a, b[j], output[s][i][j]);
                     }
                 }
             }
             __syncthreads();
         }
-        float * slice = out + int64_t(blockIdx.z) * rows * channels;
+    }
+
+    float * slice = out + int64_t(blockIdx.z) * rows * channels;
+    #pragma unroll
+    for (int i = 0; i < kMFrags; ++i) {
         #pragma unroll
-        for (int i = 0; i < kMFrags; ++i) {
-            #pragma unroll
-            for (int e = 0; e < 8; ++e) {
-                const int64_t row = m0 + m_wave + i * 16 + 2 * e + half_wave;
-                if (row < rows) {
-                    #pragma unroll
-                    for (int j = 0; j < kNFrags; ++j) {
-                        const int64_t col = n0 + n_wave + j * 16 + (lane & 15);
-                        slice[row * channels + col] = output[i][j][e];
+        for (int e = 0; e < 8; ++e) {
+            const int64_t row = m0 + m_wave + i * 16 + 2 * e + half_wave;
+            if (row < rows) {
+                #pragma unroll
+                for (int j = 0; j < kNFrags; ++j) {
+                    const int64_t col = n0 + n_wave + j * 16 + (lane & 15);
+                    if constexpr (Mix) {
+                        float value = 0.0f;
+                        #pragma unroll
+                        for (int s = 0; s < streams; ++s) {
+                            const int64_t index = (row * streams + s) * channels + col;
+                            float norm;
+                            if constexpr (NormBF16) {
+                                norm = load_bf16_device(
+                                    static_cast<const uint16_t *>(normed) + index);
+                            } else {
+                                norm = static_cast<const float *>(normed)[index];
+                            }
+                            const float gate =
+                                gate_activation(output[s][i][j][e], YUUKA_GATE_SIGMOID);
+                            value += norm * gate;
+                        }
+                        slice[row * channels + col] = value * 0.25f;
+                    } else {
+                        slice[row * channels + col] = output[0][i][j][e];
                     }
                 }
             }
