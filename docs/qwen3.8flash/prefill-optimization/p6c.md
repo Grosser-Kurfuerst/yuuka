@@ -319,3 +319,53 @@ for p in 0 2048 4096 7680; do
     -bench '^BenchmarkRealQwen4GPUAttribution$' -benchtime=1x
 done
 ```
+
+## 5. P6c.1 measured results (`AI` container)
+
+### HC `norm_vec4_row` register-cache A/B: reverted
+
+The experiment cached the ten pass-1 `float4` values per thread in registers
+for the HC norm's 640-`float4` width (2560 floats) and added a
+non-temporal-load variant for the pass-1 source (`YUUKA_HC_NORM_CACHE=1|2`;
+`0` or unset kept the baseline kernel). `tests/hip/hc_test.cpp` passed in all
+three modes; it checks the CPU reference at `1e-5` and compares the dual and
+split outputs in-build, but no baseline-vs-variant differential was recorded.
+
+| Mode | `hc`, ms | `hc_up_read_mix`, ms | Attribution wall, ms | 15-sample median, ms | tok/s |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Baseline | 35.08 | 32.81 | 669.22 | 659.64 | 776.2 |
+| Register cache | 33.24 | 32.76 | 671.61 | 656.84 | 779.5 |
+| Cache + NT load | 35.71 | 33.31 | 659.57 | 652.75 | 784.4 |
+
+The 512-row wall used three interleaved rounds of five repetitions
+(`0,1,2` / `2,1,0` / `0,1,2`). Pooled medians differ by `-2.8 / -6.9 ms`,
+but the per-round medians flip sign: `635.1 / 656.8 / 652.8`,
+`661.8 / 672.4 / 638.1`, and `659.6 / 655.8 / 659.4 ms`. The `hc` bin moves
+by `-1.8 ms` for the register cache and `+0.6 ms` for the NT variant, both
+inside the single-shot scatter. The attribution walls are single-shot too;
+the `9.7 ms` apparent win of the NT mode sits in `dense_gemm`/`hc_down`
+(`244.1 / 248.3 / 219.9 ms`), not in the HC bins. No variant shows a clear
+uninstrumented win, so the patch was reverted; the kernel and launchers are
+byte-identical to the P6c.0 tree, and VGPRs were not extracted because the
+wall result decided the revert first.
+
+Reproduction (requires the reverted patch; `YUUKA_HC_NORM_CACHE` does not
+exist in the committed tree): `YUUKA_HC_NORM_CACHE=0|1|2
+./build/yuuka-compare -model "$M" -tokens "$C/prompt.i32" -prompt 512
+-chunk 512 -warmup 2 -reps 5`, with `YUUKA_HC_NORM_CACHE` on the
+attribution benchmark for the `hc` bins.
+
+### MoE and GDN side-stream: gate not opened
+
+The measured shared-expert share at 512 rows is `16.1..17.5 ms` per chunk
+across the single-shot runs (`ffn_gate_shexp` `5.9`, `ffn_up_shexp` `5.9`,
+`ffn_down_shexp` `4.3`); overlapping it with the routed MoE bounds the gain
+by that share, and the added shared-expert quantize is extra work, so the
+net bound is at most `~16 ms`. That is comparable to the `17..27 ms`
+round-to-round scatter of the wall harness and still leaves at least
+`~39.8 ms` of the `55.9 ms` 512-row gap. The plan makes the MoE 3-way
+benchmark mandatory once the `FORK/STREAM/JOIN` ABI exists; this step
+deliberately supersedes it with the pre-measurement work bound, because the
+moved work is smaller than the noise floor. The GDN projection control was
+not opened either: `attn_gate` (`27.0 ms`) would overlap `attn_qkv`
+(`44.4 ms`), and both are compute-bound GEMMs on the same engines.
