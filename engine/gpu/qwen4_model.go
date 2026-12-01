@@ -85,6 +85,19 @@ type Qwen4Model struct {
 	specLogits           *hip.Buffer
 	prefillBLAS          bool
 	disableLastLayerCrop bool
+	moeDiag              *qwen4MoEDiag
+}
+
+// qwen4MoEDiag holds opt-in diagnostic hooks used exclusively by benchmark and
+// snapshot tests. Production and standard benchmark plans leave moeDiag nil.
+type qwen4MoEDiag struct {
+	countsDst  *hip.Buffer
+	dumpLayer  int
+	dumpActive bool
+}
+
+func (d *qwen4MoEDiag) isDumpLayer(layer int) bool {
+	return d != nil && d.dumpActive && d.dumpLayer == layer
 }
 
 // OpenQwen4 validates the loaded model and admits its device footprint before

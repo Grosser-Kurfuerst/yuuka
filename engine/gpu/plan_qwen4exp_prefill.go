@@ -142,7 +142,8 @@ func (m *Qwen4Model) buildPrefillPlan(s *Qwen4Session, rows int, mode prefillOut
 		if err := m.addPrefillHCMix(p, prefix+"hc_attn_", n, normReady); err != nil {
 			return nil, err
 		}
-		lastQSA := ratio > 0 && i == len(c.CompressRatios)-1 && s.pleConv[i] == nil
+		lastQSA := ratio > 0 && i == len(c.CompressRatios)-1 && s.pleConv[i] == nil &&
+			!m.moeDiag.isDumpLayer(i)
 		cropped = lastQSA && mode == prefillLastLogit && !m.disableLastLayerCrop
 		fullRowReference := lastQSA && mode == prefillLastLogit && m.disableLastLayerCrop
 		switch {
@@ -163,7 +164,7 @@ func (m *Qwen4Model) buildPrefillPlan(s *Qwen4Session, rows int, mode prefillOut
 				if err := m.addQwen4PrefillQSAQueries(p, s, i, prefix, ratio, 1, uint32(row)); err != nil {
 					return nil, fmt.Errorf("gpu: %ssequence mixer query row %d: %w", prefix, row, err)
 				}
-				if err := m.addQwen4PrefillFFN(p, prefix, 1, uint64(row), ""); err != nil {
+				if err := m.addQwen4PrefillFFN(p, i, prefix, 1, uint64(row), ""); err != nil {
 					return nil, err
 				}
 			}
@@ -183,8 +184,11 @@ func (m *Qwen4Model) buildPrefillPlan(s *Qwen4Session, rows int, mode prefillOut
 				nextNorm = next
 			}
 		}
-		if err := m.addQwen4PrefillFFN(p, prefix, n, 0, nextNorm); err != nil {
+		if err := m.addQwen4PrefillFFN(p, i, prefix, n, 0, nextNorm); err != nil {
 			return nil, err
+		}
+		if m.moeDiag.isDumpLayer(i) {
+			return p, nil
 		}
 		normReady = nextNorm != ""
 	}
@@ -265,7 +269,7 @@ func (m *Qwen4Model) addPrefillHCWriteNorm(p *hip.Plan, prefix string, rows int6
 		c.HiddenSize, c.HCCount, rows, float32(c.RMSNormEps))
 }
 
-func (m *Qwen4Model) addQwen4PrefillFFN(p *hip.Plan, prefix string, rows int64, row uint64, nextNorm string) error {
+func (m *Qwen4Model) addQwen4PrefillFFN(p *hip.Plan, layer int, prefix string, rows int64, row uint64, nextNorm string) error {
 	pf, c := &m.prefill, m.config
 	off, inj := row*uint64(m.width.hc)*4, row*uint64(c.HCCount)*4
 	a := pf.qwen4Activations
@@ -290,8 +294,11 @@ func (m *Qwen4Model) addQwen4PrefillFFN(p *hip.Plan, prefix string, rows int64, 
 			return err
 		}
 	}
-	if err := m.addQwen4PrefillMoE(p, &a, prefix, rows); err != nil {
+	if err := m.addQwen4PrefillMoE(p, &a, layer, prefix, rows); err != nil {
 		return fmt.Errorf("gpu: %sMoE: %w", prefix, err)
+	}
+	if m.moeDiag.isDumpLayer(layer) {
+		return nil
 	}
 	if nextNorm != "" {
 		return m.addPrefillHCWriteNorm(p, nextNorm, rows)
@@ -402,7 +409,7 @@ func (m *Qwen4Model) addQwen4PrefillQSAQueries(p *hip.Plan, s *Qwen4Session, lay
 	)
 }
 
-func (m *Qwen4Model) addQwen4PrefillMoE(p *hip.Plan, a *qwen4Activations, prefix string, rows int64) error {
+func (m *Qwen4Model) addQwen4PrefillMoE(p *hip.Plan, a *qwen4Activations, layer int, prefix string, rows int64) error {
 	pf, c := &m.prefill, m.config
 	if rows == 1 {
 		return m.addQwen4MoE(p, a, prefix)
@@ -429,6 +436,11 @@ func (m *Qwen4Model) addQwen4PrefillMoE(p *hip.Plan, a *qwen4Activations, prefix
 		pf.moeAssignSlots, pf.moeAssignWeights, pf.moeOffsets, rows, e, u); err != nil {
 		return err
 	}
+	if m.moeDiag != nil && m.moeDiag.countsDst != nil {
+		if err := p.AddCopyAt(m.moeDiag.countsDst, uint64(layer)*uint64(e)*4, pf.moeCounts, 0, e); err != nil {
+			return err
+		}
+	}
 	gate := m.weights[prefix+"ffn_gate_exps.weight"]
 	up := m.weights[prefix+"ffn_up_exps.weight"]
 	down := m.weights[prefix+"ffn_down_exps.weight"]
@@ -440,6 +452,7 @@ func (m *Qwen4Model) addQwen4PrefillMoE(p *hip.Plan, a *qwen4Activations, prefix
 		path = hip.MoEPrefillF32Grouped
 	}
 	q8 := path != hip.MoEPrefillF32Grouped
+	dumpThis := m.moeDiag.isDumpLayer(layer)
 	if q8 {
 		if err := p.AddQuantizeQ8_1At(pf.subIn, 0, pf.xQ8, pf.xDS, h, rows); err != nil {
 			return err
@@ -450,6 +463,17 @@ func (m *Qwen4Model) addQwen4PrefillMoE(p *hip.Plan, a *qwen4Activations, prefix
 			if err = p.AddMoEGateUpSwiGLUQ8MMQCompact(pf.xQ8, pf.xDS, gate.buf, up.buf, counts, rr, ss,
 				pf.moeQ8, pf.moeDS, offsets, h, f, rows, e, u, gateTile, gate.dtype); err != nil {
 				return err
+			}
+			if dumpThis {
+				// Populate pre-quantization FP32 SwiGLU activations in pf.moeGate
+				// without disturbing the production Q8 tensors in pf.moeQ8/pf.moeDS.
+				if err := p.AddMoEGateUpMMQCompact(pf.xQ8, pf.xDS, gate.buf, up.buf, counts, rr, ss,
+					pf.moeGate, pf.moeUp, offsets, h, f, rows, e, u, gateTile, gate.dtype); err != nil {
+					return err
+				}
+				if err := p.AddSiluMul(pf.moeGate, pf.moeUp, pf.moeGate, rows*u*f); err != nil {
+					return err
+				}
 			}
 		} else {
 			if path == hip.MoEPrefillMMQ {
@@ -464,6 +488,11 @@ func (m *Qwen4Model) addQwen4PrefillMoE(p *hip.Plan, a *qwen4Activations, prefix
 			}
 			if err := p.AddSiluMulQuantQ8_1At(pf.moeGate, 0, pf.moeUp, 0, pf.moeQ8, 0, pf.moeDS, 0, f, rows*u); err != nil {
 				return err
+			}
+			if dumpThis {
+				if err := p.AddSiluMul(pf.moeGate, pf.moeUp, pf.moeGate, rows*u*f); err != nil {
+					return err
+				}
 			}
 		}
 		if path == hip.MoEPrefillMMQ {
@@ -481,7 +510,7 @@ func (m *Qwen4Model) addQwen4PrefillMoE(p *hip.Plan, a *qwen4Activations, prefix
 			p.AddMoEDownGroupedCompact(pf.moeGate, down.buf, counts, rr, ss, pf.moeOut, offsets, f, h, rows, e, u, down.dtype),
 		)
 	}
-	if err != nil {
+	if err != nil || dumpThis {
 		return err
 	}
 	shared := c.SharedFFNSize

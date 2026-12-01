@@ -103,6 +103,19 @@ if(YUUKA_ENABLE_HIP)
 
         add_executable(yuuka_deltanet_sweep bench/hip/deltanet_sweep.hip)
         target_link_libraries(yuuka_deltanet_sweep PRIVATE hip::device)
+
+        add_executable(yuuka_hc_down_isolation
+            bench/hip/hc_down_isolation.hip
+            kernels/hip/ops/hc.hip
+            kernels/hip/gemm/gemm_bf16_wmma.hip
+            kernels/hip/gemm/gemm.hip
+        )
+        target_include_directories(yuuka_hc_down_isolation PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/backend/hip/bridge
+            ${CMAKE_CURRENT_SOURCE_DIR}/kernels/hip
+        )
+        target_link_libraries(yuuka_hc_down_isolation PRIVATE hip::device)
+        target_compile_options(yuuka_hc_down_isolation PRIVATE -Wall -Wextra -Werror)
     endif()
 
     if(YUUKA_BUILD_TESTS)
