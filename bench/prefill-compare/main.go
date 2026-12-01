@@ -5,7 +5,7 @@
 package main
 
 import (
-	"bytes"
+	"bufio"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -28,8 +28,10 @@ type config struct {
 	model, tokens, logits, kvType       string
 	prompt, chunk, warmups, repetitions int
 	decode, greedySteps                 int
+	maxPrompt, maxDecode                int
 	writeTokens, forceTiled, hcNormBF16 bool
-	graph, decodeGreedy                 bool
+	graph, decodeGreedy, decodeOnce     bool
+	serve                               bool
 }
 
 func main() {
@@ -47,6 +49,10 @@ func main() {
 	flag.StringVar(&cfg.kvType, "kv-type", "f16", "KV storage format: f32, f16, or q8_0")
 	flag.BoolVar(&cfg.graph, "graph", false, "replay the HIP decode graph")
 	flag.BoolVar(&cfg.decodeGreedy, "decode-greedy", false, "sample decode inputs by argmax instead of reading them from the token file")
+	flag.BoolVar(&cfg.decodeOnce, "decode-once", false, "run the decode continuation only on the final timed repetition")
+	flag.BoolVar(&cfg.serve, "serve", false, "load the model once and serve line-delimited benchmark requests from stdin")
+	flag.IntVar(&cfg.maxPrompt, "max-prompt", 8192, "maximum prompt length in -serve mode")
+	flag.IntVar(&cfg.maxDecode, "max-decode", 64, "maximum decode length in -serve mode")
 	flag.BoolVar(&cfg.forceTiled, "tiled-attention", false, "force the tiled paged attention reference")
 	flag.BoolVar(&cfg.hcNormBF16, "hc-norm-bf16", false, "read the hyper-connection norm from the BF16 buffer")
 	flag.Parse()
@@ -57,11 +63,21 @@ func main() {
 }
 
 func run(cfg config) (runErr error) {
-	if cfg.model == "" || cfg.tokens == "" || cfg.prompt <= 0 || cfg.prompt > math.MaxInt32-64 ||
-		cfg.decode < 0 || cfg.decode > math.MaxInt32-cfg.prompt ||
-		cfg.chunk <= 0 || cfg.chunk > 4096 || cfg.warmups < 0 || cfg.repetitions <= 0 ||
-		cfg.greedySteps < 0 || cfg.greedySteps > 64 || (cfg.decodeGreedy && cfg.decode == 0) {
+	if cfg.model == "" || cfg.chunk <= 0 || cfg.chunk > 4096 || cfg.greedySteps < 0 || cfg.greedySteps > 64 {
 		return errors.New("invalid benchmark arguments")
+	}
+	if cfg.serve {
+		if cfg.writeTokens || cfg.maxPrompt <= 0 || cfg.maxPrompt > math.MaxInt32-64 ||
+			cfg.maxDecode < 0 || cfg.maxDecode > math.MaxInt32-cfg.maxPrompt {
+			return errors.New("invalid -serve benchmark arguments")
+		}
+	} else {
+		if cfg.tokens == "" || cfg.prompt <= 0 || cfg.prompt > math.MaxInt32-64 ||
+			cfg.decode < 0 || cfg.decode > math.MaxInt32-cfg.prompt ||
+			cfg.warmups < 0 || cfg.repetitions <= 0 ||
+			((cfg.decodeGreedy || cfg.decodeOnce) && cfg.decode == 0) {
+			return errors.New("invalid benchmark arguments")
+		}
 	}
 	reader, err := gguf.Open(cfg.model)
 	if err != nil {
@@ -82,35 +98,34 @@ func run(cfg config) (runErr error) {
 		}
 		return writeBinary(cfg.tokens, tokens[:cfg.prompt])
 	}
-	data, err := os.ReadFile(cfg.tokens)
-	if err != nil {
-		return err
-	}
-	needTokens := cfg.prompt
-	if !cfg.decodeGreedy {
-		needTokens += cfg.decode
-	}
-	if len(data)%4 != 0 || len(data)/4 < needTokens {
-		return fmt.Errorf("token file has %d bytes, need at least %d aligned bytes", len(data), 4*needTokens)
-	}
-	tokens := make([]int32, needTokens)
-	if err := binary.Read(bytes.NewReader(data[:4*needTokens]), binary.LittleEndian, tokens); err != nil {
-		return err
+	var singleTokens []int32
+	if !cfg.serve {
+		singleTokens, err = loadTokenPrefix(cfg.tokens, cfg.prompt, cfg.decode, cfg.decodeGreedy)
+		if err != nil {
+			return err
+		}
 	}
 	arch, err := reader.String("general.architecture")
 	if err != nil {
 		return err
 	}
 	const blockSize = 16
-	capacity := cfg.prompt + max(64, cfg.decode, cfg.greedySteps)
-	chunk := min(cfg.chunk, cfg.prompt)
+	maxPrompt := cfg.prompt
+	maxDecode := cfg.decode
+	initChunk := min(cfg.chunk, cfg.prompt)
+	if cfg.serve {
+		maxPrompt = cfg.maxPrompt
+		maxDecode = cfg.maxDecode
+		initChunk = min(cfg.chunk, cfg.maxPrompt)
+	}
+	capacity := maxPrompt + max(64, maxDecode, cfg.greedySteps)
 	format, err := memory.ParseKVFormat(cfg.kvType)
 	if err != nil {
 		return err
 	}
 	opts := gpu.Options{
 		Blocks: (capacity + blockSize - 1) / blockSize, BlockSize: blockSize,
-		PrefillChunk: chunk, KVType: format.DType(), KVTypeSet: true,
+		PrefillChunk: initChunk, KVType: format.DType(), KVTypeSet: true,
 		ForceTiledAttention: cfg.forceTiled, EnableGraph: cfg.graph, GraphMinSteps: 1,
 		HCNormBF16: cfg.hcNormBF16,
 	}
@@ -118,6 +133,7 @@ func run(cfg config) (runErr error) {
 	var alloc *memory.Allocator
 	var vocab int
 	var newSession func(*memory.Table) (comparisonSession, error)
+	var setPrefillChunk func(int) error
 	switch arch {
 	case qwen4exp.Architecture:
 		if cfg.forceTiled {
@@ -128,15 +144,13 @@ func run(cfg config) (runErr error) {
 			return err
 		}
 		vocab = int(model.Config.VocabSize)
-		if err := validateTokens(tokens, vocab); err != nil {
-			return err
-		}
 		device, err := gpu.OpenQwen4(reader, model, opts)
 		if err != nil {
 			return err
 		}
 		defer func() { runErr = errors.Join(runErr, device.Close()) }()
 		alloc = device.Allocator()
+		setPrefillChunk = device.SetPrefillChunk
 		newSession = func(table *memory.Table) (comparisonSession, error) {
 			return device.NewSession(table, 0, nil, sessionOpts)
 		}
@@ -146,15 +160,13 @@ func run(cfg config) (runErr error) {
 			return err
 		}
 		vocab = model.Config.VocabSize
-		if err := validateTokens(tokens, vocab); err != nil {
-			return err
-		}
 		device, err := gpu.Open(reader, model, opts)
 		if err != nil {
 			return err
 		}
 		defer func() { runErr = errors.Join(runErr, device.Close()) }()
 		alloc = device.Allocator()
+		setPrefillChunk = device.SetPrefillChunk
 		newSession = func(table *memory.Table) (comparisonSession, error) {
 			return device.NewSession(table, 0, nil, sessionOpts)
 		}
@@ -170,20 +182,73 @@ func run(cfg config) (runErr error) {
 	}
 	defer func() { runErr = errors.Join(runErr, session.Close()) }()
 
-	var logits []float32
-	samples := make([]int64, 0, cfg.repetitions)
-	decodeSamples := make([]int64, 0, cfg.repetitions)
-	ttftSamples := make([]int64, 0, cfg.repetitions)
-	var decodeIDs []int32
-	if cfg.decodeGreedy {
-		decodeIDs = make([]int32, cfg.decode)
+	enc := json.NewEncoder(os.Stdout)
+	if !cfg.serve {
+		req := serveRequest{
+			tokens:       cfg.tokens,
+			prompt:       cfg.prompt,
+			chunk:        initChunk,
+			warmups:      cfg.warmups,
+			repetitions:  cfg.repetitions,
+			decode:       cfg.decode,
+			decodeGreedy: cfg.decodeGreedy,
+			decodeOnce:   cfg.decodeOnce,
+			logits:       cfg.logits,
+		}
+		return measureRequest(session, setPrefillChunk, vocab, singleTokens, req, cfg.greedySteps, cfg.graph, enc)
 	}
-	for i := -cfg.warmups; i < cfg.repetitions; i++ {
+
+	scanner := bufio.NewScanner(os.Stdin)
+	for lineNo := 1; scanner.Scan(); lineNo++ {
+		req, ok, err := parseServeRequest(scanner.Text(), cfg.maxPrompt, cfg.chunk, cfg.maxDecode)
+		if err != nil {
+			return fmt.Errorf("stdin line %d: %w", lineNo, err)
+		}
+		if !ok {
+			continue
+		}
+		tokens, err := loadTokenPrefix(req.tokens, req.prompt, req.decode, req.decodeGreedy)
+		if err != nil {
+			return fmt.Errorf("stdin line %d: %w", lineNo, err)
+		}
+		if err := measureRequest(session, setPrefillChunk, vocab, tokens, req, cfg.greedySteps, cfg.graph, enc); err != nil {
+			return fmt.Errorf("stdin line %d: %w", lineNo, err)
+		}
+	}
+	return scanner.Err()
+}
+
+func measureRequest(
+	session comparisonSession,
+	setPrefillChunk func(int) error,
+	vocab int,
+	tokens []int32,
+	req serveRequest,
+	greedySteps int,
+	wantGraph bool,
+	enc *json.Encoder,
+) error {
+	if err := validateTokens(tokens, vocab); err != nil {
+		return err
+	}
+	if err := setPrefillChunk(req.chunk); err != nil {
+		return err
+	}
+	var logits []float32
+	samples := make([]int64, 0, req.repetitions)
+	decodeSamples := make([]int64, 0, req.repetitions)
+	ttftSamples := make([]int64, 0, req.repetitions)
+	var decodeIDs []int32
+	if req.decodeGreedy {
+		decodeIDs = make([]int32, req.decode)
+	}
+	for i := -req.warmups; i < req.repetitions; i++ {
 		if err := session.Reset(); err != nil {
 			return err
 		}
 		start := time.Now()
-		logits, err = session.Prefill(tokens[:cfg.prompt], true)
+		var err error
+		logits, err = session.Prefill(tokens[:req.prompt], true)
 		elapsed := time.Since(start)
 		if err != nil {
 			return err
@@ -191,9 +256,10 @@ func run(cfg config) (runErr error) {
 		if i >= 0 {
 			samples = append(samples, elapsed.Nanoseconds())
 		}
-		if cfg.decode > 0 {
+		runDecode := req.decode > 0 && (!req.decodeOnce || i == req.repetitions-1)
+		if runDecode {
 			var next int
-			if cfg.decodeGreedy {
+			if req.decodeGreedy {
 				next, err = logitTop(logits)
 				if err != nil {
 					return err
@@ -203,9 +269,9 @@ func run(cfg config) (runErr error) {
 				}
 			}
 			decodeStart := time.Now()
-			for j := range cfg.decode {
+			for j := range req.decode {
 				var token int32
-				if cfg.decodeGreedy {
+				if req.decodeGreedy {
 					if j > 0 {
 						next, err = logitTop(logits)
 						if err != nil {
@@ -215,7 +281,7 @@ func run(cfg config) (runErr error) {
 					token = int32(next)
 					decodeIDs[j] = token
 				} else {
-					token = tokens[cfg.prompt+j]
+					token = tokens[req.prompt+j]
 				}
 				logits, err = session.Decode(token)
 				if err != nil {
@@ -224,7 +290,7 @@ func run(cfg config) (runErr error) {
 			}
 			decodeElapsed := time.Since(decodeStart)
 			if logits == nil {
-				return fmt.Errorf("decode token %d: missing host logits", cfg.decode-1)
+				return fmt.Errorf("decode token %d: missing host logits", req.decode-1)
 			}
 			if i >= 0 {
 				decodeSamples = append(decodeSamples, decodeElapsed.Nanoseconds())
@@ -238,15 +304,15 @@ func run(cfg config) (runErr error) {
 	if err != nil {
 		return err
 	}
-	if cfg.logits != "" {
-		if err := writeBinary(cfg.logits, logits); err != nil {
+	if req.logits != "" {
+		if err := writeBinary(req.logits, logits); err != nil {
 			return err
 		}
 	}
 	var greedy []int
-	if cfg.greedySteps > 0 {
+	if greedySteps > 0 {
 		greedy = append(greedy, top)
-		for range cfg.greedySteps {
+		for range greedySteps {
 			logits, err = session.Decode(int32(greedy[len(greedy)-1]))
 			if err != nil {
 				return err
@@ -258,10 +324,10 @@ func run(cfg config) (runErr error) {
 			greedy = append(greedy, token)
 		}
 	}
-	if cfg.graph && !session.GraphActive() {
+	if wantGraph && !session.GraphActive() {
 		return errors.New("the requested decode graph did not activate")
 	}
-	return json.NewEncoder(os.Stdout).Encode(struct {
+	return enc.Encode(struct {
 		Prompt          int     `json:"prompt"`
 		Chunk           int     `json:"chunk"`
 		Warmups         int     `json:"warmup"`
@@ -273,7 +339,7 @@ func run(cfg config) (runErr error) {
 		TTFTSamplesNS   []int64 `json:"ttft_samples_ns,omitempty"`
 		DecodeIDs       []int32 `json:"decode_ids,omitempty"`
 		Graph           bool    `json:"graph,omitempty"`
-	}{cfg.prompt, chunk, cfg.warmups, top, samples, cfg.decode, decodeSamples, greedy,
+	}{req.prompt, req.chunk, req.warmups, top, samples, req.decode, decodeSamples, greedy,
 		ttftSamples, decodeIDs, session.GraphActive()})
 }
 
