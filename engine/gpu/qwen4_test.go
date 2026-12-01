@@ -593,6 +593,7 @@ func TestQwen4PrefillHCMixedInject(t *testing.T) {
 	pf.residual = floats(rows*width, func(i int) float32 { return 0.5 + float32(i%17)*0.01 })
 	pf.hcNorm, pf.hcGate = alloc(rows*width*4), alloc(rows*width*4)
 	pf.hcLowRank, pf.hcInject = alloc(rows*rank*4), alloc(rows*streams*4)
+	pf.hcInjectAlt, pf.hcLowRankBF16 = alloc(rows*streams*4), alloc(rows*rank*2)
 	pf.subIn, pf.xF16, pf.yF16 = alloc(rows*hidden*4), alloc(rows*width*2), alloc(rows*width*4)
 	execute := func(add func(*hip.Plan) error) []float32 {
 		plan, err := device.NewPlan()
@@ -608,7 +609,10 @@ func TestQwen4PrefillHCMixedInject(t *testing.T) {
 	want := execute(func(p *hip.Plan) error {
 		return m.addQwen4HCMix(p, &pf.qwen4Activations, "", rows, 0, true)
 	})
-	got := execute(func(p *hip.Plan) error { return m.addPrefillHCMix(p, "", rows, false) })
+	got := execute(func(p *hip.Plan) error {
+		_, err := m.addPrefillHCMix(p, "", rows, false, nil)
+		return err
+	})
 	qwen4Compare(t, got, want, 1e-5)
 }
 
@@ -630,12 +634,12 @@ func TestSelectQwen4PrefillPath(t *testing.T) {
 		{"bf16 up 1024", tensor.BF16, 1024, 320, 10240, hip.PrefillBLAS},
 		{"bf16 indexer BLAS", tensor.BF16, 128, 2560, 512, hip.PrefillBLAS},
 		{"iq4nl short", tensor.IQ4NL, 16, 640, 2560, hip.PrefillStreaming},
-		{"iq4nl medium", tensor.IQ4NL, 64, 640, 2560, hip.PrefillWMMA},
+		{"iq4nl medium", tensor.IQ4NL, 64, 640, 2560, hip.PrefillMMQ},
 		{"iq4nl mmq 128", tensor.IQ4NL, 128, 640, 2560, hip.PrefillMMQ},
 		{"iq4nl mmq 512", tensor.IQ4NL, 512, 640, 2560, hip.PrefillMMQ},
 		{"iq4nl unaligned K", tensor.IQ4NL, 512, 672, 2560, hip.PrefillWMMA},
 		{"iq4xs short", tensor.IQ4XS, 16, 2560, 6144, hip.PrefillStreaming},
-		{"iq4xs medium", tensor.IQ4XS, 64, 2560, 6144, hip.PrefillWMMA},
+		{"iq4xs medium", tensor.IQ4XS, 64, 2560, 6144, hip.PrefillMMQ},
 		{"iq4xs mmq boundary", tensor.IQ4XS, 128, 2560, 6144, hip.PrefillMMQ},
 		{"iq4xs mmq irregular", tensor.IQ4XS, 347, 2560, 640, hip.PrefillMMQ},
 		{"iq4xs mmq aligned", tensor.IQ4XS, 512, 2560, 6144, hip.PrefillMMQ},

@@ -167,6 +167,12 @@ type Options struct {
 	// inputs and so the unfused arithmetic stays reachable when a fused kernel
 	// is suspect; production sessions leave it false.
 	LegacyDeltaNet bool
+	// HCNormBF16 skips the FP32 hyper-connection norm write when the fused
+	// injection consumes the exact registers, and makes the up/mix read the
+	// BF16 norm. It is a measurement-only toggle: the dual-corpus parity gate
+	// in the prefill optimization record has not accepted it, so production
+	// sessions keep the FP32 norm.
+	HCNormBF16 bool
 }
 
 const (

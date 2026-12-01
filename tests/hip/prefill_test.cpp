@@ -2918,6 +2918,22 @@ int main() {
         ok = test_gemm_mmq_direct_control(device, stream, event, YUUKA_DTYPE_Q5_K,
                                           c.name, c.n_in, c.n_out, rng) && ok;
     }
+    // Dense IQ4 projections take the native direct WMMA route from 64 rows.
+    for (int64_t rows : {64, 73, 96, 512}) {
+        ok = test_gemm_mmq(device, stream, event, YUUKA_DTYPE_IQ4_NL,
+                           "mmq IQ4_NL down", 640, 2560, rows, rng) && ok;
+    }
+    for (int64_t rows : {64, 73, 512}) {
+        ok = test_gemm_mmq(device, stream, event, YUUKA_DTYPE_IQ4_XS,
+                           "mmq IQ4_XS FFN", 2560, 6144, rows, rng) && ok;
+    }
+    // Short 64..127-row chunks must fill the masked direct tile exactly.
+    for (int64_t rows : {64, 73, 96}) {
+        ok = test_gemm_mmq(device, stream, event, YUUKA_DTYPE_Q4_K,
+                           "mmq Q4_K short tail", 2560, 9216, rows, rng) && ok;
+        ok = test_gemm_mmq(device, stream, event, YUUKA_DTYPE_Q6_K,
+                           "mmq Q6_K short tail", 9216, 2560, rows, rng) && ok;
+    }
     std::mt19937 tail_rng(137);
     for (int64_t rows : {129, 192, 511}) {
         ok = test_gemm_mmq(device, stream, event, YUUKA_DTYPE_Q4_K, "mmq Q4_K partial K",

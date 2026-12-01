@@ -9,6 +9,19 @@ float sigmoid(float x) {
     return 1.0f / (1.0f + std::exp(-x));
 }
 
+uint16_t to_bf16(float value) {
+    uint32_t bits = 0;
+    std::memcpy(&bits, &value, sizeof(bits));
+    return uint16_t((bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16);
+}
+
+float bf16_to_float(uint16_t bits) {
+    const uint32_t value = uint32_t(bits) << 16;
+    float result = 0.0f;
+    std::memcpy(&result, &value, sizeof(result));
+    return result;
+}
+
 void run_case(yuuka_test::Fixture & fixture, int rows, bool graph, int hidden = 2560,
               int offset = 1, int inject_offset = -1) {
     using yuuka_test::check;
@@ -277,7 +290,217 @@ void check_up_mix(yuuka_test::Fixture & f, int rows, int hidden, int rank, int o
     if ((offset == 0) != (f.download<float>(fallback, size) == poison)) {
         throw std::runtime_error("HC up/mix used the wrong scratch path");
     }
+    // The BF16 norm source must reproduce the same mix as a CPU reference over
+    // the rounded values and the split-plan gates.
+    if (offset == 0) {
+        std::vector<uint16_t> norm_bf16(size);
+        for (size_t i = 0; i < size; ++i) norm_bf16[i] = to_bf16(normalized[i]);
+        auto * norm_bf16_buf = f.upload(norm_bf16);
+        auto * actual_bf16 = f.alloc(size_t(rows) * hidden * sizeof(float));
+        auto * fused_bf16 = f.plan();
+        op.buf[2] = norm_bf16_buf;
+        op.buf[3] = actual_bf16;
+        op.flags = YUUKA_OP_FLAG_HC_NORM_BF16;
+        check(yuuka_plan_add(fused_bf16, &op), "add BF16 fused HC up/mix");
+        f.execute(fused_bf16);
+        const auto gates = f.download<float>(split_gates, size);
+        std::vector<float> expected_bf16(size_t(rows) * hidden);
+        for (int row = 0; row < rows; ++row) {
+            for (int col = 0; col < hidden; ++col) {
+                float sum = 0.0f;
+                for (int s = 0; s < streams; ++s) {
+                    const size_t index = size_t(row * streams + s) * hidden + col;
+                    sum += bf16_to_float(norm_bf16[index]) * sigmoid(gates[index]);
+                }
+                expected_bf16[size_t(row) * hidden + col] = sum * 0.25f;
+            }
+        }
+        yuuka_test::compare("BF16 HC up/mix", f.download<float>(actual_bf16, size_t(rows) * hidden),
+                            expected_bf16, 1e-3f);
+    }
 #endif
+}
+
+void check_fused_norm_inject(yuuka_test::Fixture & f, int rows, int hidden) {
+    using yuuka_test::check;
+    using yuuka_test::compare;
+    constexpr int streams = 4;
+    const int width = streams * hidden;
+    std::vector<float> src(size_t(rows) * width), weights(size_t(streams) * hidden);
+    for (size_t i = 0; i < src.size(); ++i) src[i] = float(int(i % 47) - 23) * 0.021f;
+    for (size_t i = 0; i < weights.size(); ++i) weights[i] = 0.7f + (i % 53) * 0.013f;
+    std::vector<uint16_t> inject_w(size_t(4) * width);
+    for (size_t i = 0; i < inject_w.size(); ++i) {
+        inject_w[i] = uint16_t(0x3d00 + i % 509);
+        if (i % 3 == 0) inject_w[i] |= 0x8000;
+    }
+    const size_t normed_size = size_t(rows) * width;
+    auto * src_buf = f.upload(src);
+    auto * weight_buf = f.upload(weights);
+    auto * inject_w_buf = f.upload(inject_w);
+    auto * norm = f.alloc(size_t(rows) * width * sizeof(float));
+    auto * rounded = f.alloc(size_t(rows) * width * sizeof(uint16_t));
+    auto * expected = f.alloc(size_t(rows) * streams * sizeof(float));
+    auto * actual = f.alloc(size_t(rows) * streams * sizeof(float));
+    auto * bf16_only = f.alloc(size_t(rows) * streams * sizeof(float));
+    auto make = [&] {
+        yuuka_op op{};
+        op.code = YUUKA_OP_HC_NORM;
+        op.buf[0] = src_buf; op.buf[1] = weight_buf; op.buf[2] = norm; op.buf[3] = rounded;
+        op.n[0] = hidden; op.n[1] = streams; op.n[2] = rows; op.f[0] = 1e-6f;
+        return op;
+    };
+    auto * split = f.plan();
+    auto op = make();
+    check(yuuka_plan_add(split, &op), "add split HC norm");
+    f.execute(split);
+    check(yuuka_gemm(f.stream, expected, norm, inject_w_buf, width, streams, rows,
+                     YUUKA_DTYPE_BF16, f.event), "reference HC injection");
+    check(yuuka_event_wait(f.event), "wait for reference HC injection");
+
+    // An exact in-place norm is allowed; a shifted alias is not.
+    auto * inplace_src = f.upload(src);
+    auto * inplace = f.plan();
+    op = make();
+    op.buf[0] = inplace_src; op.buf[2] = inplace_src; op.buf[3] = nullptr;
+    check(yuuka_plan_add(inplace, &op), "add in-place HC norm");
+    auto overlapping = op;
+    auto * big = f.alloc(src.size() * sizeof(float) + 16);
+    check(yuuka_memcpy_h2d(big, src.data(), src.size() * sizeof(float)), "upload shifted HC norm");
+    overlapping.buf[0] = big;
+    overlapping.buf[2] = big;
+    overlapping.off[2] = 4;
+    if (yuuka_plan_add(inplace, &overlapping) != YUUKA_ERR_INVALID_ARGUMENT) {
+        throw std::runtime_error("shifted in-place HC norm accepted");
+    }
+    f.execute(inplace);
+    compare("in-place HC norm", f.download<float>(inplace_src, normed_size),
+            f.download<float>(norm, normed_size), 0.0f);
+
+    auto * fused = f.plan();
+    op = make();
+    op.buf[4] = inject_w_buf;
+    op.buf[5] = actual;
+    check(yuuka_plan_add(fused, &op), "add fused HC norm injection");
+    auto bf16_op = op;
+    bf16_op.buf[2] = nullptr;
+    bf16_op.buf[5] = bf16_only;
+    check(yuuka_plan_add(fused, &bf16_op), "add BF16-only HC norm injection");
+    auto invalid = op;
+    invalid.buf[5] = inject_w_buf;
+    if (yuuka_plan_add(fused, &invalid) != YUUKA_ERR_INVALID_ARGUMENT) {
+        throw std::runtime_error("overlapping HC injection output accepted");
+    }
+    auto unwritten = make();
+    unwritten.buf[2] = nullptr;
+    unwritten.buf[3] = nullptr;
+    if (yuuka_plan_add(fused, &unwritten) != YUUKA_ERR_INVALID_ARGUMENT) {
+        throw std::runtime_error("HC norm without any output accepted");
+    }
+    f.execute(fused);
+    compare("fused HC norm injection", f.download<float>(actual, size_t(rows) * streams),
+            f.download<float>(expected, size_t(rows) * streams), 1e-3f);
+    compare("BF16-only HC norm injection", f.download<float>(bf16_only, size_t(rows) * streams),
+            f.download<float>(expected, size_t(rows) * streams), 1e-3f);
+    compare("BF16-only and FP32 HC norm injection", f.download<float>(bf16_only, size_t(rows) * streams),
+            f.download<float>(actual, size_t(rows) * streams), 0.0f);
+}
+
+void check_fused_write_norm_inject(yuuka_test::Fixture & f, int rows, int hidden) {
+    using yuuka_test::check;
+    using yuuka_test::compare;
+    constexpr int streams = 4;
+    const int width = streams * hidden;
+    const size_t size = size_t(rows) * width;
+    std::vector<float> residual(size), sub(size_t(rows) * hidden), gates(size_t(rows) * streams);
+    std::vector<float> weights(size_t(streams) * hidden);
+    for (size_t i = 0; i < residual.size(); ++i) residual[i] = float(int(i % 211) - 105) * 0.0021f;
+    for (size_t i = 0; i < sub.size(); ++i) sub[i] = float(int(i % 179) - 89) * 0.0067f;
+    for (size_t i = 0; i < gates.size(); ++i) gates[i] = float(int(i % 71) - 35) * 0.03f;
+    for (size_t i = 0; i < weights.size(); ++i) weights[i] = 0.7f + (i % 53) * 0.013f;
+    std::vector<uint16_t> inject_w(size_t(4) * width);
+    for (size_t i = 0; i < inject_w.size(); ++i) {
+        inject_w[i] = uint16_t(0x3d00 + i % 509);
+        if (i % 3 == 0) inject_w[i] |= 0x8000;
+    }
+    auto * expected_res = f.upload(residual);
+    auto * actual_res = f.upload(residual);
+    auto * sub_buf = f.upload(sub);
+    auto * gate_buf = f.upload(gates);
+    auto * weight_buf = f.upload(weights);
+    auto * inject_w_buf = f.upload(inject_w);
+    auto * expected_norm = f.alloc(size * sizeof(float));
+    auto * expected_bf16 = f.alloc(size * sizeof(uint16_t));
+    auto * actual_norm = f.alloc(size * sizeof(float));
+    auto * actual_bf16 = f.alloc(size * sizeof(uint16_t));
+    auto * expected = f.alloc(size_t(rows) * streams * sizeof(float));
+    auto * actual = f.alloc(size_t(rows) * streams * sizeof(float));
+
+    auto * split = f.plan();
+    yuuka_op combine{};
+    combine.code = YUUKA_OP_HC_WRITE_COMBINE;
+    combine.buf[0] = expected_res; combine.buf[1] = sub_buf; combine.buf[2] = gate_buf;
+    combine.n[0] = hidden; combine.n[1] = streams; combine.n[2] = rows;
+    check(yuuka_plan_add(split, &combine), "add split HC write combine");
+    yuuka_op norm{};
+    norm.code = YUUKA_OP_HC_NORM;
+    norm.buf[0] = expected_res; norm.buf[1] = weight_buf;
+    norm.buf[2] = expected_norm; norm.buf[3] = expected_bf16;
+    norm.n[0] = hidden; norm.n[1] = streams; norm.n[2] = rows; norm.f[0] = 1e-6f;
+    check(yuuka_plan_add(split, &norm), "add split HC norm");
+    f.execute(split);
+    check(yuuka_gemm(f.stream, expected, expected_norm, inject_w_buf, width, streams, rows,
+                     YUUKA_DTYPE_BF16, f.event), "reference HC write/norm injection");
+    check(yuuka_event_wait(f.event), "wait for reference HC write/norm injection");
+
+    auto * fused = f.plan();
+    yuuka_op op{};
+    op.code = YUUKA_OP_HC_WRITE_NORM;
+    op.buf[0] = actual_res; op.buf[1] = sub_buf; op.buf[2] = gate_buf;
+    op.buf[3] = weight_buf; op.buf[4] = actual_norm; op.buf[5] = actual_bf16;
+    op.buf[6] = inject_w_buf; op.buf[7] = actual;
+    op.n[0] = hidden; op.n[1] = streams; op.n[2] = rows; op.f[0] = 1e-6f;
+    check(yuuka_plan_add(fused, &op), "add fused HC write/norm injection");
+    auto missing = op;
+    missing.buf[4] = nullptr;
+    missing.buf[5] = nullptr;
+    if (yuuka_plan_add(fused, &missing) != YUUKA_ERR_INVALID_ARGUMENT) {
+        throw std::runtime_error("HC write/norm without any norm output accepted");
+    }
+    auto aliased = op;
+    aliased.buf[7] = op.buf[2];
+    if (yuuka_plan_add(fused, &aliased) != YUUKA_ERR_INVALID_ARGUMENT) {
+        throw std::runtime_error("HC write/norm injection output aliasing the active inject accepted");
+    }
+    aliased = op;
+    aliased.buf[7] = op.buf[4];
+    if (yuuka_plan_add(fused, &aliased) != YUUKA_ERR_INVALID_ARGUMENT) {
+        throw std::runtime_error("HC write/norm injection output aliasing the FP32 norm accepted");
+    }
+    f.execute(fused);
+    compare("fused HC write residual", f.download<float>(actual_res, size),
+            f.download<float>(expected_res, size), 0.0f);
+    compare("fused HC write norm", f.download<float>(actual_norm, size),
+            f.download<float>(expected_norm, size), 0.0f);
+    if (f.download<uint16_t>(actual_bf16, size) != f.download<uint16_t>(expected_bf16, size)) {
+        throw std::runtime_error("fused HC write BF16 norm differs");
+    }
+    compare("fused HC write injection", f.download<float>(actual, size_t(rows) * streams),
+            f.download<float>(expected, size_t(rows) * streams), 1e-3f);
+
+    // The BF16-only experiment skips the FP32 norm write while keeping the same
+    // injection and residual.
+    auto * bf16_only = f.plan();
+    auto * bf16_res = f.upload(residual);
+    op.buf[0] = bf16_res; op.buf[1] = sub_buf; op.buf[2] = gate_buf;
+    op.buf[4] = nullptr;
+    op.buf[7] = expected;
+    check(yuuka_plan_add(bf16_only, &op), "add BF16-only HC write/norm injection");
+    f.execute(bf16_only);
+    compare("BF16-only HC write residual", f.download<float>(bf16_res, size),
+            f.download<float>(expected_res, size), 0.0f);
+    compare("BF16-only HC write injection", f.download<float>(expected, size_t(rows) * streams),
+            f.download<float>(actual, size_t(rows) * streams), 0.0f);
 }
 
 } // namespace
@@ -313,6 +536,12 @@ int main() {
             check_up_mix(fixture, rows, 2560, 320, 0);
         }
         check_up_mix(fixture, 32, 256, 64, 1);
+        for (int rows : {64, 73, 512}) {
+            check_fused_norm_inject(fixture, rows, 2560);
+            check_fused_write_norm_inject(fixture, rows, 2560);
+        }
+        check_fused_norm_inject(fixture, 73, 2564);
+        check_fused_write_norm_inject(fixture, 73, 2564);
     } catch (const std::exception & error) {
         std::fprintf(stderr, "%s\n", error.what());
         return 1;

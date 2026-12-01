@@ -98,6 +98,38 @@ __device__ __forceinline__ void stage_iq4_weights(
     scales[(2 * pair + 1) * kTileI + row] = hi;
 }
 
+// The direct layout keeps both 16-value halves of one row in a 16-byte slot,
+// so one thread writes a 32-value group without lane exchanges. IQ4_NL blocks
+// are 32 values and IQ4_XS blocks are 256 values wide; both carry one scale
+// per 32-value sub-block.
+template <uint32_t DType>
+__device__ __forceinline__ void stage_direct_iq4_weights(
+    int8_t * tile_a, float * scale_a, const uint8_t * w, uint64_t row_bytes,
+    int64_t n0, int64_t k0, const uint8_t * iq4_lut) {
+    static_assert(DType == YUUKA_DTYPE_IQ4_NL || DType == YUUKA_DTYPE_IQ4_XS);
+    constexpr int block_values = DType == YUUKA_DTYPE_IQ4_NL ? 32 : 256;
+    constexpr int block_bytes = DType == YUUKA_DTYPE_IQ4_NL ? 18 : 136;
+    #pragma nounroll
+    for (int index = threadIdx.x; index < kDirectTileI * kPairsPerStep; index += kThreads) {
+        const int channel = index % kDirectTileI;
+        const int pair = index / kDirectTileI;
+        const int64_t k = k0 + int64_t(pair) * 32;
+        const uint8_t * block = w + (n0 + channel) * row_bytes +
+                                (k / block_values) * block_bytes;
+        int32_t words[8];
+        float lo = 0.0f, hi = 0.0f;
+        flash_dot32<DType>(block, int(k % block_values), words, lo, hi, iq4_lut);
+        auto * dst = reinterpret_cast<int4 *>(
+            tile_a + fragment_offset<true, kPairsPerStep>(
+                         channel / kFragRows, pair, channel % kFragRows, 0));
+        dst[0] = make_int4(words[0], words[1], words[2], words[3]);
+        dst[kPairBytes / (2 * sizeof(int4))] =
+            make_int4(words[4], words[5], words[6], words[7]);
+        scale_a[(2 * pair) * kDirectTileI + channel] = lo;
+        scale_a[(2 * pair + 1) * kDirectTileI + channel] = hi;
+    }
+}
+
 // One dynamic shared-memory allocation, sliced by offset. A and B hold the
 // staged int8 operands for the current K step and the scale tiles carry the
 // weight and activation scales for the same step. The total stays at 30 KiB so
@@ -219,9 +251,25 @@ __device__ __forceinline__ void stage_direct_weights(
     }
 }
 
+// load_span8 reads the eight packed words of one 32-byte Q6_K span. A 256-value
+// block is 210 bytes, so even blocks in a row start four-byte aligned and odd
+// blocks start two bytes past it. The aligned case uses one load per word; the
+// odd case keeps the two-ushort fallback.
+__device__ __forceinline__ void load_span8(uint32_t (&dst)[8], const uint8_t * p) {
+    if ((reinterpret_cast<uintptr_t>(p) & 3u) == 0) {
+        const auto * words = reinterpret_cast<const uint32_t *>(p);
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) dst[i] = words[i];
+    } else {
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) dst[i] = load_u32_pair(p + 4 * i);
+    }
+}
+
 // Decode one 32-value Q6_K region with the same nibble order as q6k_span8.
-// Packed words use two-byte-aligned loads. The high bit prevents a borrow
-// between bytes when recentering the unsigned digits to signed int8.
+// Packed words use four-byte loads when the block is aligned and the
+// two-ushort fallback otherwise. The high bit prevents a borrow between bytes
+// when recentering the unsigned digits to signed int8.
 [[maybe_unused]] __device__ __forceinline__ void stage_direct_q6_weights(
     int8_t * tile_a, float * scale_a, const uint8_t * w, uint64_t row_bytes,
     int64_t n0, int64_t k0) {
@@ -235,11 +283,15 @@ __device__ __forceinline__ void stage_direct_weights(
         const int region = segment % 4;
         const uint8_t * ql = block + half * 64 + (region & 1) * 32;
         const uint8_t * qh = block + 128 + half * 32;
+        uint32_t low_words[8];
+        uint32_t high_words[8];
+        load_span8(low_words, ql);
+        load_span8(high_words, qh);
         uint32_t digits[8];
         #pragma unroll
         for (int word = 0; word < 8; ++word) {
-            const uint32_t low = (load_u32_pair(ql + 4 * word) >> ((region / 2) * 4)) & 0x0f0f0f0fu;
-            const uint32_t high = (load_u32_pair(qh + 4 * word) >> (region * 2)) & 0x03030303u;
+            const uint32_t low = (low_words[word] >> ((region / 2) * 4)) & 0x0f0f0f0fu;
+            const uint32_t high = (high_words[word] >> (region * 2)) & 0x03030303u;
             const uint32_t packed = low | (high << 4);
             digits[word] = ((packed | 0x80808080u) - 0x20202020u) ^ 0x80808080u;
         }
@@ -435,6 +487,11 @@ __global__ void gemm_mmq_kernel(float * out, const int8_t * xs, const float2 * x
         if constexpr (kUseDirect) {
             if constexpr (kScalePer16) {
                 stage_direct_q6_weights(tile_a, scale_a, w, row_bytes, n0, k0);
+            } else if constexpr (DType == YUUKA_DTYPE_IQ4_NL ||
+                                 DType == YUUKA_DTYPE_IQ4_XS) {
+                stage_direct_iq4_weights<DType>(
+                    tile_a, scale_a, w, row_bytes, n0, k0,
+                    reinterpret_cast<const uint8_t *>(&iq4_lookup));
             } else {
                 stage_direct_weights<DType>(tile_a, scale_a, w, row_bytes, n0, k0);
             }
@@ -455,7 +512,9 @@ __global__ void gemm_mmq_kernel(float * out, const int8_t * xs, const float2 * x
 #if defined(__gfx1151__)
             if constexpr (kUseDirect) {
                 static_assert(DType == YUUKA_DTYPE_Q4_K || DType == YUUKA_DTYPE_Q5_K ||
-                              DType == YUUKA_DTYPE_Q6_K);
+                              DType == YUUKA_DTYPE_Q6_K ||
+                              DType == YUUKA_DTYPE_IQ4_NL ||
+                              DType == YUUKA_DTYPE_IQ4_XS);
                 using Operand = int32_t __attribute__((ext_vector_type(4)));
                 using Accum = int32_t __attribute__((ext_vector_type(8)));
                 const int slice_offset = pair * kPairBytes;
@@ -469,7 +528,9 @@ __global__ void gemm_mmq_kernel(float * out, const int8_t * xs, const float2 * x
                 for (int e = 0; e < 8; ++e) {
                     const int row = row_base + 2 * e + (lane >> 4);
                     wd[e] = scale_a[(2 * pair) * kDirectTileI + row];
-                    wm[e] = scale_a[(2 * pair + 1) * kDirectTileI + row];
+                    wm[e] = (kHasMinimum || kScalePer16)
+                                ? scale_a[(2 * pair + 1) * kDirectTileI + row]
+                                : 0.0f;
                 }
                 #pragma unroll
                 for (int t = 0; t < 4; ++t) {
@@ -622,7 +683,7 @@ void launch_mmq_tile(float * out, const int8_t * xs, const float2 * xds,
 // The vectorized direct path was measured for these model projections on
 // gfx1151. All cells fill the channel tile; partial token tiles are masked.
 bool measured_direct_shape(uint32_t dtype, int64_t n_in, int64_t n_out, int64_t rows) {
-    if (rows < 128) {
+    if (rows < 64) {
         return false;
     }
     // Qwen4 attention and GDN projections screened at 128, 347, 512, and
@@ -655,6 +716,15 @@ bool measured_direct_shape(uint32_t dtype, int64_t n_in, int64_t n_out, int64_t 
             }
         }
         return (n_in == 2560 && n_out == 8192) || (n_in == 4096 && n_out == 2560);
+    }
+    // Dense Qwen4 FFN projections screened at the release chunk sizes. IQ4_NL
+    // stages one 32-value group per thread and IQ4_XS one 256-value group.
+    if (dtype == YUUKA_DTYPE_IQ4_NL) {
+        return n_in == 640 && n_out == 2560;
+    }
+    if (dtype == YUUKA_DTYPE_IQ4_XS) {
+        return n_in == 2560 &&
+               (n_out == 640 || n_out == 6144 || n_out == 10240 || n_out == 12288);
     }
     return false;
 }
@@ -759,10 +829,20 @@ void launch_gemm_mmq_f32out(float * out, const void * qs, const void * ds,
                                              on, m, row_bytes, stream);
             break;
         case YUUKA_DTYPE_IQ4_NL:
+            if (direct) {
+                launch_direct_mmq<YUUKA_DTYPE_IQ4_NL>(
+                    out, activations, scales, weights, in, on, m, row_bytes, stream);
+                break;
+            }
             launch_mmq_tile<YUUKA_DTYPE_IQ4_NL>(out, activations, scales, weights, in,
                                                on, m, row_bytes, stream);
             break;
         case YUUKA_DTYPE_IQ4_XS:
+            if (direct) {
+                launch_direct_mmq<YUUKA_DTYPE_IQ4_XS>(
+                    out, activations, scales, weights, in, on, m, row_bytes, stream);
+                break;
+            }
             launch_mmq_tile<YUUKA_DTYPE_IQ4_XS>(out, activations, scales, weights, in,
                                                on, m, row_bytes, stream);
             break;

@@ -8,7 +8,7 @@
 extern "C" {
 #endif
 
-#define YUUKA_HIP_ABI_VERSION 18
+#define YUUKA_HIP_ABI_VERSION 19
 
 /* Output activation for gated RMSNorm and recurrent operators. */
 #define YUUKA_GATE_SILU 0u
@@ -192,6 +192,8 @@ typedef enum yuuka_op_code {
 #define YUUKA_OP_FLAG_MOE_COMPACT_ACT 0x40u
 // BF16 MoE down output / reduce input storage.
 #define YUUKA_OP_FLAG_MOE_OUT_BF16 0x80u
+// HC_UP_READ_MIX reads buf2 as BF16 normalized values instead of FP32.
+#define YUUKA_OP_FLAG_HC_NORM_BF16 0x100u
 
 /* Pre-built MoE work-tile descriptor and deterministic 16-byte-aligned table
  * layout produced by MOE_ROUTE (when buf[8] is non-null) and consumed by
@@ -289,6 +291,10 @@ static inline int yuuka_moe_tiles_compute_layout(uint64_t rows, uint64_t experts
  * HC_NORM: buf0 [rows,streams,hidden], buf1 weights [streams,hidden],
  *          buf2 [rows,streams,hidden], f[0]=eps. buf2 may alias buf0 exactly.
  *          Optional buf3 stores the same output in BF16 with a two-byte offset.
+ *          buf2 may be null when buf3 is present. Optional fused injection
+ *          uses buf4 BF16 weights [4,streams*hidden] and
+ *          buf5 FP32 output [rows,streams]; buf4 and buf5 are both present or
+ *          both null.
  * HC_SCALE_SILU: buf0 [elements] in place, n={elements}, f[0]=scale.
  * HC_READ_MIX: buf0 normalized and buf1 gate [rows,streams,hidden],
  *              buf2 [rows,hidden]. Mean over streams after sigmoid gating.
@@ -297,12 +303,21 @@ static inline int yuuka_moe_tiles_compute_layout(uint64_t rows, uint64_t experts
  * HC_WRITE_NORM: buf0 residual, buf1 sublayer output, and buf2 inject as in
  *                HC_WRITE_COMBINE. buf3 weights [streams,hidden], buf4 FP32
  *                norm [rows,streams,hidden], optional buf5 BF16 norm, f[0]=eps.
+ *                buf4 may be null when buf5 is present. Optional fused
+ *                injection uses buf6 BF16 weights as in HC_NORM and buf7 FP32
+ *                output [rows,streams]; buf6 and buf7 are both present or both
+ *                null.
  * HC_UP_READ_MIX: n={rank,hidden,streams,rows}. buf0 BF16 weights
  *                 [streams*hidden,rank], buf1 BF16 input [rows,rank],
- *                 buf2 FP32 norm [rows,streams,hidden], buf3 FP32 out
+ *                 buf2 normalized values [rows,streams,hidden] as FP32, or BF16
+ *                 when YUUKA_OP_FLAG_HC_NORM_BF16 is set, buf3 FP32 out
  *                 [rows,hidden], buf4 FP32 fallback gate [rows,streams,hidden].
  *                 BF16 operands use two-byte-aligned offsets. The native
  *                 kernel leaves buf4 untouched.
+ * The fused injection output of a sublayer norm is the four-channel gate dot
+ * product of the exact FP32 normalized values. Its accumulation order differs
+ * from the standalone injection projection, so plans that consume it are
+ * checked against that projection with an explicit tolerance.
  * Other output/input overlaps are invalid.
  */
 /* Int8 decode matvec: out[n_out] = W[n_out, n_in] * x. buf[0] holds the packed

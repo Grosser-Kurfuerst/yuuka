@@ -17,6 +17,7 @@ type qwen4PrefillBuffers struct {
 	moeAssignRows, moeAssignSlots      *hip.Buffer
 	moeAssignWeights, moeGate, moeUp   *hip.Buffer
 	moeQ8, moeDS, xQ8, xDS, xF16, yF16 *hip.Buffer
+	hcInjectAlt, hcLowRankBF16         *hip.Buffer
 }
 
 func (m *Qwen4Model) prefillSpecs(rows int) []qwen4BufferSpec {
@@ -38,7 +39,10 @@ func (m *Qwen4Model) prefillSpecs(rows int) []qwen4BufferSpec {
 	floats(1, &p.tokens)
 	floats(w.hc, &p.residual, &p.hcNorm, &p.hcGate)
 	floats(c.HCLowRank, &p.hcLowRank)
-	floats(c.HCCount, &p.hcInject)
+	floats(c.HCCount, &p.hcInject, &p.hcInjectAlt)
+	if m.prefillBLAS {
+		add(&p.hcLowRankBF16, uint64(r*c.HCLowRank)*2)
+	}
 	floats(c.HiddenSize, &p.subIn, &p.subOut)
 	if len(c.PLE.Layers) > 0 {
 		add(&p.pleStaged, uint64(r*c.PLE.HeadCount)*m.pleRowBytes)

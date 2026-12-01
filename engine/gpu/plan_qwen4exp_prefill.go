@@ -34,11 +34,11 @@ func selectQwen4PrefillPath(dtype tensor.DType, rows, nIn, nOut int64) hip.Prefi
 			return hip.PrefillBLAS
 		}
 	case tensor.IQ4NL:
-		if nIn%128 == 0 && nOut >= 64 && rows >= 128 {
+		if nIn%128 == 0 && nOut >= 64 && rows >= 64 {
 			return hip.PrefillMMQ
 		}
 	case tensor.IQ4XS:
-		if nIn%256 == 0 && nOut >= 64 && rows >= 128 {
+		if nIn%256 == 0 && nOut >= 64 && rows >= 64 {
 			return hip.PrefillMMQ
 		}
 	}
@@ -131,6 +131,7 @@ func (m *Qwen4Model) buildPrefillPlan(s *Qwen4Session, rows int, mode prefillOut
 	}
 	var cropped bool
 	normReady := false
+	var activeInject *hip.Buffer
 	lastRes := uint64(n-1) * uint64(m.width.hc) * 4
 	for i, ratio := range c.CompressRatios {
 		prefix := fmt.Sprintf("blk.%d.", i)
@@ -139,7 +140,8 @@ func (m *Qwen4Model) buildPrefillPlan(s *Qwen4Session, rows int, mode prefillOut
 				return nil, fmt.Errorf("gpu: %sPLE: %w", prefix, err)
 			}
 		}
-		if err := m.addPrefillHCMix(p, prefix+"hc_attn_", n, normReady); err != nil {
+		activeInject, err = m.addPrefillHCMix(p, prefix+"hc_attn_", n, normReady, activeInject)
+		if err != nil {
 			return nil, err
 		}
 		lastQSA := ratio > 0 && i == len(c.CompressRatios)-1 && s.pleConv[i] == nil &&
@@ -154,7 +156,8 @@ func (m *Qwen4Model) buildPrefillPlan(s *Qwen4Session, rows int, mode prefillOut
 				return nil, fmt.Errorf("gpu: %ssequence mixer keys: %w", prefix, err)
 			}
 			// The reference evaluates all rows with the same single-row
-			// operators, isolating the effect of skipping rows.
+			// operators, isolating the effect of skipping rows. Every row
+			// consumes the same sublayer injection buffer at its own offset.
 			var first int64
 			if cropped {
 				p.MarkTail()
@@ -164,7 +167,7 @@ func (m *Qwen4Model) buildPrefillPlan(s *Qwen4Session, rows int, mode prefillOut
 				if err := m.addQwen4PrefillQSAQueries(p, s, i, prefix, ratio, 1, uint32(row)); err != nil {
 					return nil, fmt.Errorf("gpu: %ssequence mixer query row %d: %w", prefix, row, err)
 				}
-				if err := m.addQwen4PrefillFFN(p, i, prefix, 1, uint64(row), ""); err != nil {
+				if _, err := m.addQwen4PrefillFFN(p, i, prefix, 1, uint64(row), "", activeInject); err != nil {
 					return nil, err
 				}
 			}
@@ -184,7 +187,8 @@ func (m *Qwen4Model) buildPrefillPlan(s *Qwen4Session, rows int, mode prefillOut
 				nextNorm = next
 			}
 		}
-		if err := m.addQwen4PrefillFFN(p, i, prefix, n, 0, nextNorm); err != nil {
+		activeInject, err = m.addQwen4PrefillFFN(p, i, prefix, n, 0, nextNorm, activeInject)
+		if err != nil {
 			return nil, err
 		}
 		if m.moeDiag.isDumpLayer(i) {
@@ -226,84 +230,155 @@ func (m *Qwen4Model) usePrefillHCFusion(prefix string, rows int64) bool {
 		m.weights[prefix+"up.weight"].dtype == tensor.BF16
 }
 
-// With a ready norm, the immediately preceding residual update also wrote
-// this sublayer's FP32 and BF16 norm. The low-rank cast can overwrite BF16
-// scratch once the down projection and inject gate have consumed it.
-func (m *Qwen4Model) addPrefillHCMix(p *hip.Plan, prefix string, rows int64, normReady bool) error {
+// fusePrefillInject reports whether the sublayer injection can be accumulated
+// inside the norm kernel. A mixed-dtype injection projection keeps the
+// standalone FP32-activation path.
+func (m *Qwen4Model) fusePrefillInject(prefix string, rows int64) bool {
+	return m.usePrefillHCFusion(prefix, rows) &&
+		m.weights[prefix+"inject.weight"].dtype == tensor.BF16
+}
+
+// otherInject returns the injection ping-pong buffer that is not active. The
+// norm of a sublayer reads the active buffer and writes the next one, so the
+// two spans can never alias.
+func (m *Qwen4Model) otherInject(active *hip.Buffer) *hip.Buffer {
+	if active == m.prefill.hcInject {
+		return m.prefill.hcInjectAlt
+	}
+	return m.prefill.hcInject
+}
+
+// addPrefillHCMix projects the low-rank sublayer input and mixes the streams.
+// It returns the buffer holding this sublayer's injection gates. normReady
+// means the preceding residual update already wrote the norm; readyInject is
+// the fused injection output of that update.
+func (m *Qwen4Model) addPrefillHCMix(p *hip.Plan, prefix string, rows int64,
+	normReady bool, readyInject *hip.Buffer) (*hip.Buffer, error) {
 	pf, c := &m.prefill, m.config
 	if !m.usePrefillHCFusion(prefix, rows) {
-		return m.addQwen4HCMix(p, &pf.qwen4Activations, prefix, rows, 0, true)
+		if err := m.addQwen4HCMix(p, &pf.qwen4Activations, prefix, rows, 0, true); err != nil {
+			return nil, err
+		}
+		return pf.hcInject, nil
 	}
 	width := m.width.hc
+	fused := m.fusePrefillInject(prefix, rows)
+	inject := pf.hcInject
+	injectReady := false
 	if !normReady {
-		norm := m.weights[prefix+"norm.weight"].buf
-		if err := p.AddHCNormBF16At(pf.residual, norm, pf.hcNorm, pf.xF16, [4]uint64{},
-			c.HiddenSize, c.HCCount, rows, float32(c.RMSNormEps)); err != nil {
-			return err
+		norm := pf.hcNorm
+		if fused && m.opts.HCNormBF16 {
+			norm = nil
 		}
+		var injectW, injectOut *hip.Buffer
+		if fused {
+			injectW, injectOut = m.weights[prefix+"inject.weight"].buf, pf.hcInject
+		}
+		if err := p.AddHCNormBF16At(pf.residual, m.weights[prefix+"norm.weight"].buf, norm, pf.xF16,
+			injectW, injectOut, [6]uint64{}, c.HiddenSize, c.HCCount, rows,
+			float32(c.RMSNormEps)); err != nil {
+			return nil, err
+		}
+		injectReady = fused
+	} else if fused && readyInject != nil {
+		inject, injectReady = readyInject, true
+	} else if fused && m.opts.HCNormBF16 {
+		return nil, fmt.Errorf("gpu: %s missing fused hyper-connection injection", prefix)
 	}
-	// A mixed-dtype inject projection may reuse the cast buffer for F16.
 	if err := p.AddGemmBF16At(m.weights[prefix+"down.weight"].buf, 0, pf.xF16, pf.yF16,
 		pf.hcLowRank, 0, width, c.HCLowRank, rows); err != nil {
-		return err
+		return nil, err
 	}
-	// Injection gates keep FP32 activations to preserve greedy parity.
-	if err := m.addQwen4Projections(p, pf.hcNorm, 0, width, rows, false,
-		qwen4Projection{prefix + "inject.weight", pf.hcInject, c.HCCount}); err != nil {
-		return err
+	// Injection gates keep FP32 activations unless the norm kernel fused them.
+	if !injectReady {
+		if err := m.addQwen4Projections(p, pf.hcNorm, 0, width, rows, false,
+			qwen4Projection{prefix + "inject.weight", pf.hcInject, c.HCCount}); err != nil {
+			return nil, err
+		}
+		inject = pf.hcInject
 	}
 	if err := p.AddHCScaleSiLUAt(pf.hcLowRank, 0, rows*c.HCLowRank, 1/float32(c.HCCount)); err != nil {
-		return err
+		return nil, err
 	}
-	if err := p.AddCastBF16At(pf.hcLowRank, 0, pf.xF16, 0, rows*c.HCLowRank); err != nil {
-		return err
+	if err := p.AddCastBF16At(pf.hcLowRank, 0, pf.hcLowRankBF16, 0, rows*c.HCLowRank); err != nil {
+		return nil, err
 	}
-	return p.AddHCUpReadMixAt(m.weights[prefix+"up.weight"].buf, pf.xF16, pf.hcNorm,
-		pf.subIn, pf.hcGate, [5]uint64{}, c.HCLowRank, c.HiddenSize, c.HCCount, rows)
+	normBF16 := fused && m.opts.HCNormBF16
+	norm := pf.hcNorm
+	if normBF16 {
+		norm = pf.xF16
+	}
+	return inject, p.AddHCUpReadMixAt(m.weights[prefix+"up.weight"].buf, pf.hcLowRankBF16, norm,
+		pf.subIn, pf.hcGate, [5]uint64{}, c.HCLowRank, c.HiddenSize, c.HCCount, rows, normBF16)
 }
 
-func (m *Qwen4Model) addPrefillHCWriteNorm(p *hip.Plan, prefix string, rows int64) error {
+// addPrefillHCWriteNorm updates the residual with the finished sublayer and
+// writes the next sublayer norm. When the next injection is fused, it also
+// accumulates that injection into the inactive ping-pong buffer and returns it.
+func (m *Qwen4Model) addPrefillHCWriteNorm(p *hip.Plan, prefix string, rows int64,
+	activeInject *hip.Buffer) (*hip.Buffer, error) {
 	pf, c := &m.prefill, m.config
-	return p.AddHCWriteNormAt(pf.residual, pf.subOut, pf.hcInject,
-		m.weights[prefix+"norm.weight"].buf, pf.hcNorm, pf.xF16, [6]uint64{},
-		c.HiddenSize, c.HCCount, rows, float32(c.RMSNormEps))
+	fused := m.fusePrefillInject(prefix, rows)
+	norm := pf.hcNorm
+	var injectW, injectOut *hip.Buffer
+	next := activeInject
+	if fused {
+		injectW = m.weights[prefix+"inject.weight"].buf
+		injectOut = m.otherInject(activeInject)
+		next = injectOut
+		if m.opts.HCNormBF16 {
+			norm = nil
+		}
+	}
+	err := p.AddHCWriteNormAt(pf.residual, pf.subOut, activeInject,
+		m.weights[prefix+"norm.weight"].buf, norm, pf.xF16, injectW, injectOut,
+		[8]uint64{}, c.HiddenSize, c.HCCount, rows, float32(c.RMSNormEps))
+	return next, err
 }
 
-func (m *Qwen4Model) addQwen4PrefillFFN(p *hip.Plan, layer int, prefix string, rows int64, row uint64, nextNorm string) error {
+func (m *Qwen4Model) addQwen4PrefillFFN(p *hip.Plan, layer int, prefix string, rows int64,
+	row uint64, nextNorm string, activeInject *hip.Buffer) (*hip.Buffer, error) {
 	pf, c := &m.prefill, m.config
 	off, inj := row*uint64(m.width.hc)*4, row*uint64(c.HCCount)*4
 	a := pf.qwen4Activations
 	ffnPrefix := prefix + "hc_ffn_"
 	if m.usePrefillHCFusion(ffnPrefix, rows) {
-		if err := m.addPrefillHCWriteNorm(p, ffnPrefix, rows); err != nil {
-			return err
+		next, err := m.addPrefillHCWriteNorm(p, ffnPrefix, rows, activeInject)
+		if err != nil {
+			return nil, err
 		}
-		if err := m.addPrefillHCMix(p, ffnPrefix, rows, true); err != nil {
-			return err
+		if activeInject, err = m.addPrefillHCMix(p, ffnPrefix, rows, true, next); err != nil {
+			return nil, err
 		}
 	} else {
-		if err := p.AddHCWriteCombineAt(pf.residual, pf.subOut, pf.hcInject, off, 0, inj,
+		if err := p.AddHCWriteCombineAt(pf.residual, pf.subOut, activeInject, off, 0, inj,
 			c.HiddenSize, c.HCCount, rows); err != nil {
-			return err
+			return nil, err
 		}
 		if rows == 1 {
 			a.hcInject = m.act.hcInject
 			a.subIn = m.act.subIn
 		}
 		if err := m.addQwen4HCMix(p, &a, ffnPrefix, rows, off, true); err != nil {
-			return err
+			return nil, err
+		}
+		if rows == 1 {
+			activeInject = m.act.hcInject
+		} else {
+			activeInject = pf.hcInject
 		}
 	}
 	if err := m.addQwen4PrefillMoE(p, &a, layer, prefix, rows); err != nil {
-		return fmt.Errorf("gpu: %sMoE: %w", prefix, err)
+		return nil, fmt.Errorf("gpu: %sMoE: %w", prefix, err)
 	}
 	if m.moeDiag.isDumpLayer(layer) {
-		return nil
+		return activeInject, nil
 	}
 	if nextNorm != "" {
-		return m.addPrefillHCWriteNorm(p, nextNorm, rows)
+		return m.addPrefillHCWriteNorm(p, nextNorm, rows, activeInject)
 	}
-	return p.AddHCWriteCombineAt(pf.residual, pf.subOut, a.hcInject, off, 0, 0, c.HiddenSize, c.HCCount, rows)
+	return activeInject, p.AddHCWriteCombineAt(pf.residual, pf.subOut, activeInject, off, 0, 0,
+		c.HiddenSize, c.HCCount, rows)
 }
 
 func (m *Qwen4Model) addQwen4PrefillGDN(p *hip.Plan, s *Qwen4Session, layer int, prefix string, rows int64) error {

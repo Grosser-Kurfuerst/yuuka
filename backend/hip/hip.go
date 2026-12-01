@@ -46,7 +46,7 @@ type Device struct {
 }
 
 // RequiredABI is the shared-library ABI this package was compiled against.
-const RequiredABI = 18
+const RequiredABI = 19
 
 // Open opens a HIP device by index after checking the library ABI version.
 func Open(index int) (*Device, error) {
@@ -2780,28 +2780,36 @@ func (p *Plan) AddHCNormAt(src, weight, dst *Buffer, srcOff, weightOff, dstOff u
 		[]uint64{srcOff, weightOff, dstOff}, src, weight, dst)
 }
 
-// AddHCNormBF16At writes the normalized row to both FP32 and BF16.
-func (p *Plan) AddHCNormBF16At(src, weight, dst, bf16 *Buffer, offsets [4]uint64, hidden, streams, rows int64, eps float32) error {
-	return p.addHC(C.YUUKA_OP_HC_NORM, hidden, streams, rows, eps, offsets[:], src, weight, dst, bf16)
+// AddHCNormBF16At writes the normalized row to FP32, BF16, or both. A nil dst
+// requires bf16. When injectW and injectOut are both present, the kernel also
+// accumulates the four-channel injection dot product from the exact FP32
+// normalized registers.
+func (p *Plan) AddHCNormBF16At(src, weight, dst, bf16, injectW, injectOut *Buffer, offsets [6]uint64, hidden, streams, rows int64, eps float32) error {
+	return p.addHCOptional(C.YUUKA_OP_HC_NORM, hidden, streams, rows, eps, offsets[:],
+		src, weight, dst, bf16, injectW, injectOut)
 }
 
-// AddHCWriteNormAt updates the residual and normalizes it. A non-nil bf16
-// receives the same normalized values rounded to BF16.
-func (p *Plan) AddHCWriteNormAt(residual, subOut, inject, weight, norm, bf16 *Buffer, offsets [6]uint64, hidden, streams, rows int64, eps float32) error {
-	buffers := []*Buffer{residual, subOut, inject, weight, norm}
-	if bf16 != nil {
-		buffers = append(buffers, bf16)
-	}
-	return p.addHC(C.YUUKA_OP_HC_WRITE_NORM, hidden, streams, rows, eps, offsets[:], buffers...)
+// AddHCWriteNormAt updates the residual and normalizes it. A nil norm requires
+// bf16. When injectW and injectOut are both present, the kernel also
+// accumulates the four-channel injection dot product for the normalized
+// values that this sublayer produced.
+func (p *Plan) AddHCWriteNormAt(residual, subOut, inject, weight, norm, bf16, injectW, injectOut *Buffer, offsets [8]uint64, hidden, streams, rows int64, eps float32) error {
+	return p.addHCOptional(C.YUUKA_OP_HC_WRITE_NORM, hidden, streams, rows, eps, offsets[:],
+		residual, subOut, inject, weight, norm, bf16, injectW, injectOut)
 }
 
-// AddHCUpReadMixAt projects packed BF16 input and mixes the FP32 normalized
-// streams. The caller supplies gate scratch for the unfused fallback.
-func (p *Plan) AddHCUpReadMixAt(weight, x, norm, dst, scratch *Buffer, offsets [5]uint64, rank, hidden, streams, rows int64) error {
+// AddHCUpReadMixAt projects packed BF16 input and mixes the normalized
+// streams. normBF16 selects the BF16 normalized buffer from the norm output of
+// the preceding fused HC norm. The caller supplies gate scratch for the
+// unfused FP32 fallback.
+func (p *Plan) AddHCUpReadMixAt(weight, x, norm, dst, scratch *Buffer, offsets [5]uint64, rank, hidden, streams, rows int64, normBF16 bool) error {
 	if rank <= 0 || hidden <= 0 || streams <= 0 || rows <= 0 {
 		return errors.New("hip: invalid hyper-connection up/mix dimensions")
 	}
 	op := C.yuuka_op{code: C.YUUKA_OP_HC_UP_READ_MIX}
+	if normBF16 {
+		op.flags = C.YUUKA_OP_FLAG_HC_NORM_BF16
+	}
 	op.n[0], op.n[1] = C.uint64_t(rank), C.uint64_t(hidden)
 	op.n[2], op.n[3] = C.uint64_t(streams), C.uint64_t(rows)
 	return p.addWithBuffers(op, offsets[:], weight, x, norm, dst, scratch)
@@ -2832,6 +2840,28 @@ func (p *Plan) addHC(code C.uint32_t, hidden, streams, rows int64, value float32
 	op.n[0], op.n[1], op.n[2] = C.uint64_t(hidden), C.uint64_t(streams), C.uint64_t(rows)
 	op.f[0] = C.float(value)
 	return p.addWithBuffers(op, offsets, buffers...)
+}
+
+// addHCOptional accepts nil buffers for the optional fused HC slots. Every
+// non-nil buffer is checked and receives its byte offset at the same index.
+func (p *Plan) addHCOptional(code C.uint32_t, hidden, streams, rows int64, value float32, offsets []uint64, buffers ...*Buffer) error {
+	if hidden <= 0 || streams <= 0 || rows <= 0 {
+		return errors.New("hip: invalid hyper-connection dimensions")
+	}
+	op := C.yuuka_op{code: code}
+	op.n[0], op.n[1], op.n[2] = C.uint64_t(hidden), C.uint64_t(streams), C.uint64_t(rows)
+	op.f[0] = C.float(value)
+	for i, buf := range buffers {
+		if buf == nil {
+			continue
+		}
+		if err := p.check(buf); err != nil {
+			return err
+		}
+		op.buf[i] = buf.ptr
+		op.off[i] = C.uint64_t(offsets[i])
+	}
+	return p.add(op)
 }
 
 // AddPLEDequantAt unpacks staged PLE rows in IQ4_NL, BF16, F16, or F32 to FP32.

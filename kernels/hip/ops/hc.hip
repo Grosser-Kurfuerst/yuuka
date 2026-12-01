@@ -10,6 +10,7 @@ constexpr unsigned kNormThreads = kThreads / 4;
 constexpr unsigned kHCMixWidth = 2560 / 4;
 constexpr unsigned kHCMixStreams = 4;
 constexpr unsigned kWave = 32;
+constexpr unsigned kStreamsPerRow = 4;
 constexpr unsigned kHCMixTiles = kHCMixWidth / kWave;
 constexpr unsigned kHCMixThreads = kHCMixStreams * kWave;
 constexpr unsigned kMaxVectorBlocks = UINT32_MAX / kThreads;
@@ -148,6 +149,127 @@ __global__ void norm_vec4(float4 * dst, uint2 * bf16, const float4 * src,
     }
 }
 
+__device__ __forceinline__ float expand_bf16(uint16_t bits) {
+    return __uint_as_float(static_cast<uint32_t>(bits) << 16);
+}
+
+__device__ __forceinline__ void store_residual_nt(float4 * dst, float4 value) {
+    // The residual is written once and read by the next sublayer's norm after
+    // a barrier; the streaming hint keeps it out of the MALL-resident window.
+    using Vec4f = float __attribute__((ext_vector_type(4)));
+    const Vec4f v = {value.x, value.y, value.z, value.w};
+    __builtin_nontemporal_store(v, reinterpret_cast<Vec4f *>(dst));
+}
+
+// One workgroup per token row keeps the four streams in one launch. Each
+// stream still runs on kNormThreads threads, so the FP32 RMS reduction tree is
+// bit-identical to norm_vec4. The final loop reuses the exact normalized
+// registers for the optional four-channel injection dot product.
+template <bool WriteBF16, bool Update, bool FuseInject>
+__global__ void norm_vec4_row(float4 * dst, uint2 * bf16, const float4 * src,
+                              const float4 * weight, uint64_t width, uint64_t streams,
+                              float eps, float4 * residual, const float4 * sub_out,
+                              const float * inject, const uint2 * inject_w,
+                              float * inject_out) {
+    __shared__ float4 scratch[kStreamsPerRow][kNormThreads];
+    __shared__ float scale[kStreamsPerRow];
+    __shared__ float partial[kStreamsPerRow][4][kNormThreads];
+    const unsigned s = threadIdx.x / kNormThreads;
+    const unsigned tid = threadIdx.x % kNormThreads;
+    const uint64_t group = uint64_t(blockIdx.x) * streams + s;
+    src += group * width;
+    weight += s * width;
+    float gate = 0.0f;
+    if constexpr (Update) {
+        residual += group * width;
+        sub_out += uint64_t(blockIdx.x) * width;
+        gate = 2.0f * gate_activation(inject[group] * (1.0f / float(streams)),
+                                      YUUKA_GATE_SIGMOID);
+    }
+    float4 sq{};
+    for (uint64_t c = tid; c < width; c += kNormThreads) {
+        float4 v = src[c];
+        if constexpr (Update) {
+            const float4 u = sub_out[c];
+            v = make_float4(v.x + gate * u.x, v.y + gate * u.y,
+                            v.z + gate * u.z, v.w + gate * u.w);
+            store_residual_nt(residual + c, v);
+        }
+        sq.x = fmaf(v.x, v.x, sq.x);
+        sq.y = fmaf(v.y, v.y, sq.y);
+        sq.z = fmaf(v.z, v.z, sq.z);
+        sq.w = fmaf(v.w, v.w, sq.w);
+    }
+    scratch[s][tid] = sq;
+    __syncthreads();
+    if (tid < kWave) {
+        const float4 hi = scratch[s][tid + kWave];
+        sq.x += hi.x;
+        sq.y += hi.y;
+        sq.z += hi.z;
+        sq.w += hi.w;
+        #pragma unroll
+        for (int stride = kWave / 2; stride > 0; stride >>= 1) {
+            sq.x += __shfl_down(sq.x, stride);
+            sq.y += __shfl_down(sq.y, stride);
+            sq.z += __shfl_down(sq.z, stride);
+            sq.w += __shfl_down(sq.w, stride);
+        }
+        if (tid == 0) {
+            const float sum = (sq.x + sq.z) + (sq.y + sq.w);
+            scale[s] = rsqrtf(__fadd_rn(sum / float(4 * width), eps));
+        }
+    }
+    __syncthreads();
+    const float norm_scale = scale[s];
+    [[maybe_unused]] float4 injection[4];
+    if constexpr (FuseInject) {
+        #pragma unroll
+        for (int out = 0; out < 4; ++out) injection[out] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    }
+    for (uint64_t c = tid; c < width; c += kNormThreads) {
+        const float4 v = src[c], w = weight[c];
+        const float4 result = make_float4(v.x * norm_scale * w.x, v.y * norm_scale * w.y,
+                                          v.z * norm_scale * w.z, v.w * norm_scale * w.w);
+        if (dst != nullptr) {
+            dst[group * width + c] = result;
+        }
+        if constexpr (WriteBF16) {
+            bf16[group * width + c] = pack_bf16x4(result);
+        }
+        if constexpr (FuseInject) {
+            const uint64_t base = uint64_t(s) * width + c;
+            #pragma unroll
+            for (int out = 0; out < 4; ++out) {
+                const uint2 bits = inject_w[uint64_t(out) * streams * width + base];
+                injection[out].x = fmaf(result.x, expand_bf16(uint16_t(bits.x)), injection[out].x);
+                injection[out].y = fmaf(result.y, expand_bf16(uint16_t(bits.x >> 16)), injection[out].y);
+                injection[out].z = fmaf(result.z, expand_bf16(uint16_t(bits.y)), injection[out].z);
+                injection[out].w = fmaf(result.w, expand_bf16(uint16_t(bits.y >> 16)), injection[out].w);
+            }
+        }
+    }
+    if constexpr (FuseInject) {
+        #pragma unroll
+        for (int out = 0; out < 4; ++out) {
+            partial[s][out][tid] = (injection[out].x + injection[out].z) +
+                                   (injection[out].y + injection[out].w);
+        }
+        __syncthreads();
+        if (threadIdx.x < 4) {
+            float total = 0.0f;
+            #pragma unroll
+            for (unsigned source = 0; source < kStreamsPerRow; ++source) {
+                #pragma unroll 4
+                for (unsigned i = 0; i < kNormThreads; ++i) {
+                    total += partial[source][threadIdx.x][i];
+                }
+            }
+            inject_out[uint64_t(blockIdx.x) * streams + threadIdx.x] = total;
+        }
+    }
+}
+
 __global__ void scale_silu_vec4(float4 * x, uint64_t elements, float scale) {
     for (uint64_t i = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
          i < elements; i += uint64_t(gridDim.x) * blockDim.x) {
@@ -248,9 +370,44 @@ void launch_hc_replicate(float * dst, const float * src, uint64_t hidden,
     replicate<<<blocks(elements), kThreads, 0, stream>>>(dst, src, hidden, streams, elements);
 }
 
-void launch_hc_norm(float * dst, const float * src, const float * weight,
-                    uint64_t hidden, uint64_t streams, uint64_t rows, float eps,
-                    hipStream_t stream, uint16_t * bf16) {
+hipError_t launch_hc_norm(float * dst, const float * src, const float * weight,
+                          uint64_t hidden, uint64_t streams, uint64_t rows, float eps,
+                          hipStream_t stream, uint16_t * bf16,
+                          const uint16_t * inject_w, float * inject_out) {
+    const bool fused = inject_w != nullptr || inject_out != nullptr;
+    const bool skip_norm = dst == nullptr;
+    if (fused || skip_norm) {
+        if (inject_w == nullptr && inject_out != nullptr) {
+            return hipErrorInvalidValue;
+        }
+        if (inject_w != nullptr && inject_out == nullptr) {
+            return hipErrorInvalidValue;
+        }
+        if ((skip_norm && bf16 == nullptr) || streams != kStreamsPerRow ||
+            hidden % 4 != 0 || rows > UINT32_MAX || !aligned16(src) || !aligned16(weight) ||
+            (dst != nullptr && !aligned16(dst)) ||
+            reinterpret_cast<uintptr_t>(bf16) % alignof(uint2) != 0 ||
+            reinterpret_cast<uintptr_t>(inject_w) % alignof(uint2) != 0 ||
+            reinterpret_cast<uintptr_t>(inject_out) % alignof(float) != 0) {
+            return hipErrorInvalidValue;
+        }
+        const auto grid = static_cast<unsigned>(rows);
+        const auto launch = [&](auto write_bf16, auto fuse_inject) {
+            norm_vec4_row<decltype(write_bf16)::value, false,
+                          decltype(fuse_inject)::value><<<grid, kThreads, 0, stream>>>(
+                reinterpret_cast<float4 *>(dst), reinterpret_cast<uint2 *>(bf16),
+                reinterpret_cast<const float4 *>(src), reinterpret_cast<const float4 *>(weight),
+                hidden / 4, streams, eps, nullptr, nullptr, nullptr,
+                reinterpret_cast<const uint2 *>(inject_w), inject_out);
+        };
+        if (bf16 != nullptr) {
+            if (fused) launch(std::true_type{}, std::true_type{});
+            else launch(std::true_type{}, std::false_type{});
+        } else {
+            launch(std::false_type{}, std::true_type{});
+        }
+        return hipGetLastError();
+    }
     const auto groups = static_cast<unsigned>(rows * streams);
     if (hidden % 4 == 0 && aligned16(dst) && aligned16(src) && aligned16(weight) &&
         reinterpret_cast<uintptr_t>(bf16) % alignof(uint2) == 0) {
@@ -267,11 +424,49 @@ void launch_hc_norm(float * dst, const float * src, const float * weight,
     } else {
         norm<false><<<groups, kThreads, 0, stream>>>(dst, nullptr, src, weight, hidden, streams, eps);
     }
+    return hipGetLastError();
 }
 
 hipError_t launch_hc_write_norm(float * residual, const float * sub_out, const float * inject,
     const float * weight, float * dst, uint16_t * bf16, uint64_t hidden, uint64_t streams,
-    uint64_t rows, float eps, hipStream_t stream) {
+    uint64_t rows, float eps, hipStream_t stream,
+    const uint16_t * inject_w, float * inject_out) {
+    const bool fused = inject_w != nullptr || inject_out != nullptr;
+    const bool skip_norm = dst == nullptr;
+    if (fused || skip_norm) {
+        if (inject_w == nullptr && inject_out != nullptr) {
+            return hipErrorInvalidValue;
+        }
+        if (inject_w != nullptr && inject_out == nullptr) {
+            return hipErrorInvalidValue;
+        }
+        if ((skip_norm && bf16 == nullptr) || streams != kStreamsPerRow ||
+            hidden % 4 != 0 || rows > UINT32_MAX || !aligned16(residual) ||
+            !aligned16(sub_out) || !aligned16(weight) || !aligned16(inject) ||
+            (dst != nullptr && !aligned16(dst)) ||
+            reinterpret_cast<uintptr_t>(bf16) % alignof(uint2) != 0 ||
+            reinterpret_cast<uintptr_t>(inject_w) % alignof(uint2) != 0 ||
+            reinterpret_cast<uintptr_t>(inject_out) % alignof(float) != 0) {
+            return hipErrorInvalidValue;
+        }
+        auto * src = reinterpret_cast<float4 *>(residual);
+        const auto grid = static_cast<unsigned>(rows);
+        const auto launch = [&](auto write_bf16, auto fuse_inject) {
+            norm_vec4_row<decltype(write_bf16)::value, true,
+                          decltype(fuse_inject)::value><<<grid, kThreads, 0, stream>>>(
+                reinterpret_cast<float4 *>(dst), reinterpret_cast<uint2 *>(bf16), src,
+                reinterpret_cast<const float4 *>(weight), hidden / 4, streams, eps, src,
+                reinterpret_cast<const float4 *>(sub_out), inject,
+                reinterpret_cast<const uint2 *>(inject_w), inject_out);
+        };
+        if (bf16 != nullptr) {
+            if (fused) launch(std::true_type{}, std::true_type{});
+            else launch(std::true_type{}, std::false_type{});
+        } else {
+            launch(std::false_type{}, std::true_type{});
+        }
+        return hipGetLastError();
+    }
     if (hidden % 4 == 0 && aligned16(residual) && aligned16(sub_out) &&
         aligned16(weight) && aligned16(dst) &&
         reinterpret_cast<uintptr_t>(bf16) % alignof(uint2) == 0) {
@@ -289,7 +484,9 @@ hipError_t launch_hc_write_norm(float * residual, const float * sub_out, const f
         launch_hc_write_combine(residual, sub_out, inject, hidden, streams, rows, stream);
         const auto error = hipGetLastError();
         if (error != hipSuccess) return error;
-        launch_hc_norm(dst, residual, weight, hidden, streams, rows, eps, stream, bf16);
+        const auto status = launch_hc_norm(dst, residual, weight, hidden, streams, rows, eps,
+                                           stream, bf16, nullptr, nullptr);
+        if (status != hipSuccess) return status;
     }
     return hipGetLastError();
 }

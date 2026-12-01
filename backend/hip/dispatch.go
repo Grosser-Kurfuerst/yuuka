@@ -47,7 +47,7 @@ func (p PrefillPath) String() string {
 
 // SelectPrefillPath returns the measured route for a dtype, row count and
 // shape. Small K-quant row blocks can use FP32 streaming. Wider blocks
-// retain FP16-operand WMMA until the Q8_1 MMQ threshold at 128 rows.
+// retain FP16-operand WMMA until the Q8_1 MMQ threshold at 64 rows.
 // F16 weights also use rocBLAS for the shape classes measured in
 // docs/benchmarks/qwen3.5_4b.md.
 func SelectPrefillPath(dtype tensor.DType, rows, nIn, nOut int64) PrefillPath {
@@ -79,7 +79,7 @@ func SelectPrefillPath(dtype tensor.DType, rows, nIn, nOut int64) PrefillPath {
 		if SelectLMHeadPath(dtype, rows, nIn, nOut) {
 			return PrefillStreaming
 		}
-		if nIn%256 == 0 && nOut >= 64 && rows >= 128 {
+		if nIn%256 == 0 && nOut >= 64 && rows >= 64 {
 			return PrefillMMQ
 		}
 	}

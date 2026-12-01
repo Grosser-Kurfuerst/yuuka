@@ -91,7 +91,7 @@ func TestSelectPrefillPath(t *testing.T) {
 		{"q4k wide cap", tensor.Q4_K, 16, 2560, 9216, PrefillStreaming},
 		{"q6k tall 256", tensor.Q6_K, 256, 9216, 2560, PrefillMMQ},
 		{"q6k tall 512", tensor.Q6_K, 512, 9216, 2560, PrefillMMQ},
-		{"q4k wide 64", tensor.Q4_K, 64, 2560, 9216, PrefillWMMA},
+		{"q4k wide 64", tensor.Q4_K, 64, 2560, 9216, PrefillMMQ},
 		{"q4k narrow out 256", tensor.Q4_K, 256, 2560, 32, PrefillWMMA},
 		{"f16 small", tensor.F16, 2, 2560, 9216, PrefillBatchedGemv},
 		{"f16 tall rocblas", tensor.F16, 4, 9216, 2560, PrefillBLAS},

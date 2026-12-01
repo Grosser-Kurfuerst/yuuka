@@ -172,9 +172,10 @@ K from 128 rows and reduce the FP32 partials in fixed order. This
 uses only the writable scratch span declared by the plan. Qwen4 reserves
 its existing BLAS scratch buffer for this purpose. Projections of the
 same input and dtype share one activation cast. The MoE router keeps FP32
-activations. Dense IQ4_NL and IQ4_XS use MMQ from 128 rows when `N >= 64`
-and K is a multiple of 128 and 256, respectively. Small batches retain
-decode activation precision.
+activations. Dense IQ4_NL and IQ4_XS use MMQ from 64 rows when `N >= 64`
+and K is a multiple of 128 and 256, respectively. From 64 rows the measured
+shapes take the int8 WMMA direct layout with masked token tiles. Small
+batches retain decode activation precision.
 
 The prefill output tail is an `N >> M` shape with a small row block. It uses the
 streaming matvec whenever the row count, dtype, K alignment, and the output
@@ -281,13 +282,21 @@ keeps the scalar accumulation and reduction order. For the four-stream,
 and blends the streams in order.
 
 ABI 17 adds optional BF16 output to HC norm and two fused prefill operators.
-The write/norm operation updates the FP32 residual and emits its FP32 norm
-and optional BF16 copy. The up/mix operation stages each BF16 input tile
-once, computes the four stream projections, then blends the FP32 norm in
-stream order. The native kernel leaves the gate scratch untouched.
+ABI 19 adds an optional fused four-channel injection to both HC norm forms and
+a BF16 norm source for the up/mix read. The four-stream prefill norm runs one
+workgroup per token row: each stream keeps the 64-thread vector RMS reduction,
+so the FP32 norm and BF16 rounding are unchanged. The write/norm form stores
+the updated residual with a non-temporal hint and accumulates the injection
+from the exact FP32 normalized registers; the norm of a sublayer writes the
+next sublayer's injection into the inactive ping-pong buffer, so the read and
+write spans never alias. When the fusion is active the norm may omit the FP32
+copy and keep only the BF16 view, and the up/mix operation then reads that BF16
+norm. The mixed-dtype case keeps the standalone projection on the FP32 norm.
+The up/mix operation stages each BF16 input tile and rank slice once per
+stream, holds one stream's accumulators at a time, and blends the norm in
+stream order. Its native kernel leaves the gate scratch untouched.
 Unsupported shapes or offsets use the existing split operations or the
-portable packed-BF16 projection and read-mix. The four-channel inject
-projection reads the FP32 norm to preserve the injection gate precision.
+portable packed-BF16 projection and read-mix.
 
 ### 5.8 Routed and shared experts
 
@@ -384,7 +393,7 @@ dispatch benefits.
 | Prefill FFN | gate + up + SwiGLU in one kernel, including the short-chunk form |
 | Prefill FFN, MMQ | SwiGLU plus Q8_1 quantization of the product |
 | Qwen4 routed experts, MMQ | Grouped gate/up, SwiGLU, and Q8_1 output for eligible 16- and 32-assignment tiles |
-| Qwen4 hyper-connections | Residual update plus norm and BF16 conversion, and BF16 up projection plus read-mix |
+| Qwen4 hyper-connections | Residual update plus norm, BF16 conversion, and the next sublayer's four-channel injection; BF16 up projection plus read-mix |
 | Prefill Q8_1 reuse | One activation quantization per projection group; the shared-expert pair reuses the routed experts' tile |
 | Prefill norms and RoPE | Row/head batching of RMSNorm, head RMSNorm, and RoPE over a chunk |
 | Prefill KV | Batched KV writes for a chunk |
@@ -441,8 +450,10 @@ Rules that apply to every stage:
   kernel.
 - Device-specific tiles exist only on gfx1151 builds; other targets keep the
   generic tiles.
-- Dense int8 MMQ accepts Q4_K, Q5_K, Q6_K, and IQ4_NL. IQ4_NL uses 32-value
-  blocks with one scale and requires a K dimension divisible by 128.
+- Dense int8 MMQ accepts Q4_K, Q5_K, Q6_K, IQ4_NL, and IQ4_XS. IQ4_NL uses
+  32-value blocks and IQ4_XS 256-value blocks, both with one scale; K must be
+  divisible by 128 for IQ4_NL and by 256 for IQ4_XS. The direct gfx1151 layout
+  starts at 64 rows for the measured shapes.
 - Attention head widths above 256, and the ungated query layout, are outside the
   supported set.
 

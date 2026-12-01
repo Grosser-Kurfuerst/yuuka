@@ -244,12 +244,15 @@ Event -> Go completion -> sampling/streaming
   handles, sizes, and status values.
 
 ABI 17 lets a prefill HC norm write a packed BF16 copy alongside its FP32
-output. The fused HC write/norm operation supplies both views for the next
-sublayer, where the down projection reads BF16 and the injection gate reads
-FP32. The fused up/mix operation writes the mixed row into the existing plan
-buffer. Compact MoE tiling and native sparse QSA reuse device-local LDS
-within their existing operations. The operator and dispatch details are
-described in the [kernel contracts](kernels.md#57-hyper-connections).
+output. ABI 19 lets both HC norm forms accumulate the four-channel injection
+gate from the exact FP32 normalized registers into a caller-owned ping-pong
+buffer, and lets the norm omit its FP32 copy when that fused injection is
+active. The planner alternates the two injection buffers so a single plan
+operation reads one and writes the other. The fused up/mix operation writes the
+mixed row into the existing plan buffer. Compact MoE tiling and native sparse
+QSA reuse device-local LDS within their existing operations. The operator and
+dispatch details are described in the
+[kernel contracts](kernels.md#57-hyper-connections).
 
 ### 6.2 Memory safety rules
 

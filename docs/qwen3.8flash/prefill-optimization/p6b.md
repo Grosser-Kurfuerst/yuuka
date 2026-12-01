@@ -102,3 +102,40 @@ Phase P6b uses the **3-way `hc_down` isolation evidence from Phase P6a.1** to re
    - **Fixed `73 / 512 / 2048` and Diverse `512`**: **Same-round median ratio `yuuka / strix >= 1.10`** (`~307 / 871 / 856 / 828 tok/s`, plus dedicated `73 / 96 / 127` short-tail verification);
    - All 10 fixed prompt lengths retain `64/64` greedy match and identical final argmax vs `strix`; diverse 8 lengths pass the unified diverse-corpus non-regression check vs P5b & `yuuka` FP32 reference (reporting `strix` agreement separately).
 6. Local hygiene: `gofmt`, `git diff --check`, zero CJK characters, zero `qwen3.8flash` leaks outside `docs/qwen3.8flash/`.
+
+---
+
+## 4. Implementation status on this branch
+
+Implemented in the working tree:
+
+- ABI 19 with the optional fused four-channel injection on `HC_NORM` and
+  `HC_WRITE_NORM`, the optional FP32-norm skip, and the BF16
+  `HC_UP_READ_MIX` source flag. The Go planner ping-pongs `hcInject` /
+  `hcInjectAlt` so the read and write spans of one op never alias, keeps the
+  standalone FP32-activation injection for non-BF16 weights, and allocates
+  `hcLowRankBF16` separately from `xF16`.
+- `norm_vec4_row`: one workgroup per token row, 64-thread-per-stream vector RMS
+  reduction (bit-identical FP32/BF16 norm), non-temporal residual store, and
+  register-sourced injection accumulation. The legacy `norm_vec4` path remains
+  the fallback when neither fusion applies.
+- `hc_up_read_mix` keeps one stream's accumulators at a time and reads the
+  normalized row as FP32 or BF16.
+- Dense `IQ4_NL` / `IQ4_XS` direct int8 WMMA staging, four-byte Q6_K span loads
+  for aligned blocks with the two-ushort fallback, and the `PrefillMMQ` /
+  `measured_direct_shape` row gate lowered from 128 to 64.
+- Tests: fused injection parity, BF16-only norm, in-place norm and shifted
+  alias rejection, BF16 up/mix source, Direct IQ4, aligned Q6_K, and
+  `64 / 73 / 96`-row masked Direct MMQ.
+- Deviation from the `1e-5` fused-inject tolerance in section 2.1: the tests
+  compare against the standalone BF16 projection at `1e-3`. The fused and
+  standalone accumulation trees differ over 10240 terms, so `1e-5` is not
+  attainable for the same inputs; FP32 norm, BF16 norm, residual, and the
+  BF16-only-vs-FP32 fused runs are still asserted bitwise.
+
+Not verified in this environment (no gfx1151 toolchain or `AI` container):
+CMake/CTest, VGPR and spill counts, attribution timings, the router BF16 /
+split-BF16 candidates, and the fixed/diverse corpus parity gates. The router
+candidates are therefore not implemented and the shipped FP32-tile router is
+retained, as the acceptance rule requires for a failed or unrun routing gate.
+`Options.HCNormBF16` stays false by default until the dual-corpus gate runs.

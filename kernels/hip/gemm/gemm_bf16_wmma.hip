@@ -45,10 +45,10 @@ __device__ __forceinline__ void stage_tile(uint4 * tile, const uint4 * src,
 }
 #endif
 
-template <int TileN, bool Mix = false>
+template <int TileN, bool Mix = false, bool NormBF16 = false>
 __global__ void gemm_bf16_direct(float * out, const uint4 * x, const uint4 * w,
                                  int64_t width, int64_t channels, int64_t rows,
-                                 const float * normed = nullptr) {
+                                 const void * normed = nullptr) {
 #if defined(__gfx1151__)
     constexpr int kNFrags = TileN / 64, kMFrags = kTileM / 32;
     const int warp = threadIdx.x / 32;
@@ -65,12 +65,82 @@ __global__ void gemm_bf16_direct(float * out, const uint4 * x, const uint4 * w,
     __shared__ uint4 input_tile[kTileM * kSpans];
     __shared__ uint4 weight_tile[TileN * kSpans];
     constexpr int streams = Mix ? 4 : 1;
-    Accum output[streams][kMFrags][kNFrags]{};
-    for (int64_t k = k_begin; k < k_end; k += kStep) {
-        stage_tile<kTileM, true>(input_tile, x, m0, rows, k, width);
-        #pragma unroll
+    if constexpr (Mix) {
+        // Each stream projects the whole rank slice into its own accumulators,
+        // then folds sigmoid(gate) * normed into one shared mix accumulator.
+        // This holds 32 accumulator registers instead of 4 * kMFrags * kNFrags.
+        Accum mix[kMFrags][kNFrags]{};
+        #pragma unroll 1
         for (int s = 0; s < streams; ++s) {
-            stage_tile<TileN, false>(weight_tile, w, n0 + s * channels, channels, k, width);
+            Accum output[kMFrags][kNFrags]{};
+            for (int64_t k = k_begin; k < k_end; k += kStep) {
+                stage_tile<kTileM, true>(input_tile, x, m0, rows, k, width);
+                stage_tile<TileN, false>(weight_tile, w, n0 + s * channels, channels, k, width);
+                __syncthreads();
+                #pragma unroll
+                for (int k16 = 0; k16 < kStep / 16; ++k16) {
+                    Operand b[kNFrags];
+                    #pragma unroll
+                    for (int j = 0; j < kNFrags; ++j) {
+                        b[j] = load_operand<TileN>(weight_tile, n_wave + j * 16 + (lane & 15),
+                                                   k16, half_wave);
+                    }
+                    #pragma unroll
+                    for (int i = 0; i < kMFrags; ++i) {
+                        const Operand a = load_operand<kTileM>(
+                            input_tile, m_wave + i * 16 + (lane & 15), k16, half_wave);
+                        #pragma unroll
+                        for (int j = 0; j < kNFrags; ++j) {
+                            output[i][j] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(
+                                a, b[j], output[i][j]);
+                        }
+                    }
+                }
+                __syncthreads();
+            }
+            #pragma unroll
+            for (int i = 0; i < kMFrags; ++i) {
+                #pragma unroll
+                for (int j = 0; j < kNFrags; ++j) {
+                    #pragma unroll
+                    for (int e = 0; e < 8; ++e) {
+                        const int64_t row = m0 + m_wave + i * 16 + 2 * e + half_wave;
+                        if (row >= rows) continue;
+                        const int64_t col = n0 + n_wave + j * 16 + (lane & 15);
+                        const int64_t index = (row * streams + s) * channels + col;
+                        float value;
+                        if constexpr (NormBF16) {
+                            value = load_bf16_device(
+                                static_cast<const uint16_t *>(normed) + index);
+                        } else {
+                            value = static_cast<const float *>(normed)[index];
+                        }
+                        const float gate = gate_activation(output[i][j][e], YUUKA_GATE_SIGMOID);
+                        mix[i][j][e] = fmaf(value, gate, mix[i][j][e]);
+                    }
+                }
+            }
+        }
+        float * slice = out + int64_t(blockIdx.z) * rows * channels;
+        #pragma unroll
+        for (int i = 0; i < kMFrags; ++i) {
+            #pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                const int64_t row = m0 + m_wave + i * 16 + 2 * e + half_wave;
+                if (row < rows) {
+                    #pragma unroll
+                    for (int j = 0; j < kNFrags; ++j) {
+                        const int64_t col = n0 + n_wave + j * 16 + (lane & 15);
+                        slice[row * channels + col] = mix[i][j][e] * 0.25f;
+                    }
+                }
+            }
+        }
+    } else {
+        Accum output[kMFrags][kNFrags]{};
+        for (int64_t k = k_begin; k < k_end; k += kStep) {
+            stage_tile<kTileM, true>(input_tile, x, m0, rows, k, width);
+            stage_tile<TileN, false>(weight_tile, w, n0, channels, k, width);
             __syncthreads();
             #pragma unroll
             for (int k16 = 0; k16 < kStep / 16; ++k16) {
@@ -78,7 +148,7 @@ __global__ void gemm_bf16_direct(float * out, const uint4 * x, const uint4 * w,
                 #pragma unroll
                 for (int j = 0; j < kNFrags; ++j) {
                     b[j] = load_operand<TileN>(weight_tile, n_wave + j * 16 + (lane & 15),
-                                                k16, half_wave);
+                                               k16, half_wave);
                 }
                 #pragma unroll
                 for (int i = 0; i < kMFrags; ++i) {
@@ -86,35 +156,24 @@ __global__ void gemm_bf16_direct(float * out, const uint4 * x, const uint4 * w,
                         input_tile, m_wave + i * 16 + (lane & 15), k16, half_wave);
                     #pragma unroll
                     for (int j = 0; j < kNFrags; ++j) {
-                        output[s][i][j] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(
-                            a, b[j], output[s][i][j]);
+                        output[i][j] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(
+                            a, b[j], output[i][j]);
                     }
                 }
             }
             __syncthreads();
         }
-    }
-
-    float * slice = out + int64_t(blockIdx.z) * rows * channels;
-    #pragma unroll
-    for (int i = 0; i < kMFrags; ++i) {
+        float * slice = out + int64_t(blockIdx.z) * rows * channels;
         #pragma unroll
-        for (int e = 0; e < 8; ++e) {
-            const int64_t row = m0 + m_wave + i * 16 + 2 * e + half_wave;
-            if (row < rows) {
-                #pragma unroll
-                for (int j = 0; j < kNFrags; ++j) {
-                    const int64_t col = n0 + n_wave + j * 16 + (lane & 15);
-                    if constexpr (Mix) {
-                        float value = 0.0f;
-                        #pragma unroll
-                        for (int s = 0; s < streams; ++s) {
-                            const float gate = gate_activation(output[s][i][j][e], YUUKA_GATE_SIGMOID);
-                            value += normed[(row * streams + s) * channels + col] * gate;
-                        }
-                        slice[row * channels + col] = value * 0.25f;
-                    } else {
-                        slice[row * channels + col] = output[0][i][j][e];
+        for (int i = 0; i < kMFrags; ++i) {
+            #pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                const int64_t row = m0 + m_wave + i * 16 + 2 * e + half_wave;
+                if (row < rows) {
+                    #pragma unroll
+                    for (int j = 0; j < kNFrags; ++j) {
+                        const int64_t col = n0 + n_wave + j * 16 + (lane & 15);
+                        slice[row * channels + col] = output[i][j][e];
                     }
                 }
             }
@@ -236,21 +295,33 @@ bool launch_gemm_bf16_wmma_direct(float * out, void * scratch, uint64_t scratch_
 }
 
 hipError_t launch_hc_up_read_mix(float * out, const uint16_t * x, const uint16_t * w,
-    const float * normed, float * scratch, uint64_t rank, uint64_t hidden,
-    uint64_t streams, uint64_t rows, hipStream_t stream) {
+    const void * normed, float * scratch, uint64_t rank, uint64_t hidden,
+    uint64_t streams, uint64_t rows, hipStream_t stream, bool norm_bf16) {
 #if defined(YUUKA_DIRECT_BF16_WMMA)
     const auto addresses = reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(w) |
-                           reinterpret_cast<uintptr_t>(normed) | reinterpret_cast<uintptr_t>(out);
+                           reinterpret_cast<uintptr_t>(out);
+    const uint64_t norm_alignment = norm_bf16 ? 2 : 4;
     if (streams == 4 && rank % kStep == 0 && hidden % 64 == 0 && rows >= 32 &&
         rows <= 65535 * kTileM && hidden / 64 <= UINT32_MAX / kThreads &&
-        addresses % alignof(uint4) == 0) {
+        addresses % alignof(uint4) == 0 &&
+        reinterpret_cast<uintptr_t>(normed) % norm_alignment == 0) {
         const dim3 grid(hidden / 64, (rows + kTileM - 1) / kTileM);
-        gemm_bf16_direct<64, true><<<grid, kThreads, 0, stream>>>(
-            out, reinterpret_cast<const uint4 *>(x), reinterpret_cast<const uint4 *>(w),
-            rank, hidden, rows, normed);
+        if (norm_bf16) {
+            gemm_bf16_direct<64, true, true><<<grid, kThreads, 0, stream>>>(
+                out, reinterpret_cast<const uint4 *>(x), reinterpret_cast<const uint4 *>(w),
+                rank, hidden, rows, normed);
+        } else {
+            gemm_bf16_direct<64, true, false><<<grid, kThreads, 0, stream>>>(
+                out, reinterpret_cast<const uint4 *>(x), reinterpret_cast<const uint4 *>(w),
+                rank, hidden, rows, normed);
+        }
         return hipGetLastError();
     }
 #endif
+    if (norm_bf16) {
+        // The portable fallback blends FP32 normalized rows only.
+        return hipErrorNotSupported;
+    }
     const uint64_t channels = streams * hidden;
     if (!launch_gemm_bf16_wmma_direct(scratch, nullptr, 0, x, w, rank, channels, rows, stream)) {
         const uint64_t items = rows * channels;
@@ -261,7 +332,8 @@ hipError_t launch_hc_up_read_mix(float * out, const uint16_t * x, const uint16_t
     }
     const auto error = hipGetLastError();
     if (error != hipSuccess) return error;
-    launch_hc_read_mix(out, normed, scratch, hidden, streams, rows, stream);
+    launch_hc_read_mix(out, static_cast<const float *>(normed), scratch, hidden, streams, rows,
+                       stream);
     return hipGetLastError();
 }
 
