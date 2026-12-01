@@ -284,6 +284,30 @@ run records those fields; a result without them is an anecdote, not a result.
 Do not compare results collected under different power profiles, clock states,
 or background load without labeling the difference.
 
+#### Persistent `-serve` mode and AB/BA round interleaving
+
+For large models (such as 35B MoE weights on a 128 GiB UMA host), reloading
+both engines per `(round, corpus, length)` dominates wall time while exceeding
+UMA capacity if both engines stay resident concurrently. Both
+`bench/prefill-compare` (`yuuka-compare -serve`) and
+`bench/prefill-compare/llama` (`strix-compare --serve`) support a shared
+line-delimited persistent mode driven by `bench/prefill-compare/interleave.py`:
+
+- Keep at most one engine resident at a time: each round runs one engine across
+  all requested `(corpus, length)` cases, exits it to release UMA memory, and
+  then runs the other engine, alternating `yuuka`-first / `strix`-first (AB/BA)
+  across rounds (10 model loads for 5 rounds instead of 90).
+- `-decode-once` (`greedy-once` / `fixed-once`) keeps all warmup and timed
+  prefill repetitions intact while running the 64-token continuation decode and
+  greedy parity check only on the final timed repetition (`rep == reps - 1`),
+  reducing decode steps when prefill throughput is the gate metric.
+- **Cold-vs-serve calibration rule**: before adopting `-serve` numbers as an
+  official baseline or phase record, run a matched 1-round comparison using
+  `interleave.py --mode serve` vs `--mode cold` on the same host and confirm
+  any tok/s delta stays within normal round-to-round spread. If the offset
+  exceeds run-to-run noise, keep `--mode serve` for fast iteration and use
+  `--mode cold` for official baseline records.
+
 ### 6.3 Test inputs must expose the failure
 
 Choose test inputs that make the mistake under test visible, and say so in the
@@ -318,7 +342,10 @@ in isolation can lose end-to-end because of launch overhead or occupancy.
 Per-operation attribution is a diagnostic step, not a benchmark result. Use it
 to rank work, then confirm any accepted change with the protocol above and
 record it in the model's benchmark report. Attribution instrumentation adds a
-submission gap per operation, so its totals exceed a release run.
+submission gap per operation, so its totals exceed a release run. In
+`BenchmarkRealQwen4GPUAttribution`, `YUUKA_QWEN4_PROFILE_PREFIX` accepts a
+comma-separated list (for example `0,2048,4096,7680`) to profile multiple
+context prefixes in a single model load.
 
 ## 7. Metric definitions
 
@@ -384,6 +411,27 @@ Tests that require a real model or a GPU are opt-in. They skip with a clear
 message when the prerequisite is absent and must never silently pass. Large
 model files are not committed to the repository; deterministic tiny GGUF
 fixtures are generated at test time.
+
+### 10.1 Execution tiers and `-short` scope
+
+To keep iterative feedback fast without weakening correctness coverage, run
+checks in three tiers:
+
+1. **Fast development loop** (after each kernel or runtime edit):
+   - Targeted Go package tests (`go test ./<pkg>/...`),
+   - Parallel CTest (`ctest --test-dir build -j4 --output-on-failure`, or `-R hip_prefill` to target the four split prefill suites `hip_prefill_wmma`, `hip_prefill_mmq`, `hip_prefill_blas_bf16`, and `hip_prefill_attention_recurrent`),
+   - Fast race check: `go test -race -short ./...` (and `-tags hip` on ROCm hosts).
+   Under `-short`, only the opt-in full-weight real-model forward tests
+   (`TestRealQwen4ExpCPUAlignment`, `TestRealQwen4ExpGPUDecode`, and
+   `TestRealQwen4ExpGPUPrefill`) are skipped; all unit, synthetic GPU, metadata,
+   and concurrency tests still run under `-race`.
+2. **Phase-end gate** (before closing an optimization slice or PR):
+   - Full parallel CTest (`ctest --test-dir build -j4 --output-on-failure`),
+   - `go test -race -short -tags hip ./...`,
+   - Real-model GPU decode and prefill tests (`go test -tags hip -v ./engine/gpu -run 'TestRealQwen4ExpGPU'`), which share a single lazy-loaded `Qwen4Model` across both tests via `TestMain` cleanup while keeping isolated per-test page tables and sessions.
+3. **Full release / milestone gate** (before phase sign-off or release):
+   - Full `go test -race ./...` (and `-tags hip`) **without** `-short`,
+   - Interleaved acceptance benchmark (`interleave.py --mode serve`, calibrated against `--mode cold` per section 6.2).
 
 ## 11. Milestone acceptance
 
