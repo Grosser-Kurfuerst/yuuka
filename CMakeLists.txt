@@ -157,8 +157,17 @@ if(YUUKA_ENABLE_HIP)
         if(CMAKE_HIP_ARCHITECTURES STREQUAL "gfx1151")
             target_compile_definitions(yuuka_hip_prefill_test PRIVATE YUUKA_DIRECT_BF16_WMMA)
         endif()
-        add_test(NAME hip_prefill_correctness COMMAND yuuka_hip_prefill_test)
-        set_tests_properties(hip_prefill_correctness PROPERTIES SKIP_RETURN_CODE 77)
+        add_test(NAME hip_prefill_wmma COMMAND yuuka_hip_prefill_test --suite wmma)
+        add_test(NAME hip_prefill_mmq COMMAND yuuka_hip_prefill_test --suite mmq)
+        add_test(NAME hip_prefill_blas_bf16 COMMAND yuuka_hip_prefill_test --suite blas_bf16)
+        add_test(NAME hip_prefill_attention_recurrent COMMAND yuuka_hip_prefill_test --suite attention_recurrent)
+        set_tests_properties(
+            hip_prefill_wmma
+            hip_prefill_mmq
+            hip_prefill_blas_bf16
+            hip_prefill_attention_recurrent
+            PROPERTIES SKIP_RETURN_CODE 77
+        )
 
         add_executable(yuuka_hip_paged_test tests/hip/paged_test.cpp)
         target_link_libraries(yuuka_hip_paged_test PRIVATE yuuka_hip)

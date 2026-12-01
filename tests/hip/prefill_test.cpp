@@ -2791,7 +2791,26 @@ bool test_recurrent_chunk(yuuka_device * device, yuuka_stream * stream,
 
 } // namespace
 
-int main() {
+int main(int argc, char ** argv) {
+    const char * suite = "all";
+    if (argc == 3 && std::strcmp(argv[1], "--suite") == 0) {
+        suite = argv[2];
+    } else if (argc != 1) {
+        std::fprintf(stderr,
+                     "usage: %s [--suite all|wmma|mmq|blas_bf16|attention_recurrent]\n",
+                     argv[0]);
+        return 2;
+    }
+    const bool run_all = std::strcmp(suite, "all") == 0;
+    const bool run_wmma = run_all || std::strcmp(suite, "wmma") == 0;
+    const bool run_mmq = run_all || std::strcmp(suite, "mmq") == 0;
+    const bool run_blas_bf16 = run_all || std::strcmp(suite, "blas_bf16") == 0;
+    const bool run_attention_recurrent = run_all || std::strcmp(suite, "attention_recurrent") == 0;
+    if (!run_wmma && !run_mmq && !run_blas_bf16 && !run_attention_recurrent) {
+        std::fprintf(stderr, "unknown --suite '%s' (expected all|wmma|mmq|blas_bf16|attention_recurrent)\n", suite);
+        return 2;
+    }
+
     yuuka_device * device = nullptr;
     if (yuuka_device_open(0, &device) != YUUKA_OK) {
         std::fprintf(stderr, "SKIP: no HIP device: %s\n", yuuka_last_error());
@@ -2807,270 +2826,281 @@ int main() {
         std::fprintf(stderr, "ABI version mismatch\n");
         return 1;
     }
-    std::mt19937 rng(4321);
     bool ok = true;
-    const struct {
-        yuuka_dtype dtype;
-        const char * name;
-    } cases[] = {
-        {YUUKA_DTYPE_F32, "wmma F32"},
-        {YUUKA_DTYPE_F16, "wmma F16"},
-        {YUUKA_DTYPE_Q4_0, "wmma Q4_0"},
-        {YUUKA_DTYPE_Q5_0, "wmma Q5_0"},
-        {YUUKA_DTYPE_Q8_0, "wmma Q8_0"},
-        {YUUKA_DTYPE_Q4_K, "wmma Q4_K"},
-        {YUUKA_DTYPE_Q5_K, "wmma Q5_K"},
-        {YUUKA_DTYPE_Q6_K, "wmma Q6_K"},
-    };
-    const struct {
-        int64_t n_in;
-        int64_t n_out;
-        int64_t rows;
-    } shapes[] = {
-        {256, 64, 1},
-        {256, 96, 7},
-        {512, 128, 16},
-        {768, 160, 33},
-        {256, 64, 64},
-        {512, 128, 70},
-        {768, 160, 70},
-        {768, 64, 70},
-        {512, 128, 128},
-    };
-    for (const auto & c : cases) {
-        for (const auto & s : shapes) {
-            ok = test_gemm(device, stream, event, c.dtype, c.name, s.n_in, s.n_out,
-                           s.rows, rng) && ok;
+    if (run_wmma) {
+        std::mt19937 rng(4321);
+        const struct {
+            yuuka_dtype dtype;
+            const char * name;
+        } cases[] = {
+            {YUUKA_DTYPE_F32, "wmma F32"},
+            {YUUKA_DTYPE_F16, "wmma F16"},
+            {YUUKA_DTYPE_Q4_0, "wmma Q4_0"},
+            {YUUKA_DTYPE_Q5_0, "wmma Q5_0"},
+            {YUUKA_DTYPE_Q8_0, "wmma Q8_0"},
+            {YUUKA_DTYPE_Q4_K, "wmma Q4_K"},
+            {YUUKA_DTYPE_Q5_K, "wmma Q5_K"},
+            {YUUKA_DTYPE_Q6_K, "wmma Q6_K"},
+        };
+        const struct {
+            int64_t n_in;
+            int64_t n_out;
+            int64_t rows;
+        } shapes[] = {
+            {256, 64, 1},
+            {256, 96, 7},
+            {512, 128, 16},
+            {768, 160, 33},
+            {256, 64, 64},
+            {512, 128, 70},
+            {768, 160, 70},
+            {768, 64, 70},
+            {512, 128, 128},
+        };
+        for (const auto & c : cases) {
+            for (const auto & s : shapes) {
+                ok = test_gemm(device, stream, event, c.dtype, c.name, s.n_in, s.n_out,
+                               s.rows, rng) && ok;
+            }
         }
-    }
-    const struct {
-        yuuka_dtype dtype;
-        const char * name;
-    } fused_cases[] = {
-        {YUUKA_DTYPE_F32, "fused swiglu F32"},
-        {YUUKA_DTYPE_F16, "fused swiglu F16"},
-        {YUUKA_DTYPE_Q4_K, "fused swiglu Q4_K"},
-        {YUUKA_DTYPE_Q6_K, "fused swiglu Q6_K"},
-    };
-    for (const auto & c : fused_cases) {
-        for (int64_t rows : {33, 70}) {
-            ok = test_gemm_swiglu(device, stream, event, c.dtype, c.name, 256, 96,
-                                  rows, rng) && ok;
+        const struct {
+            yuuka_dtype dtype;
+            const char * name;
+        } fused_cases[] = {
+            {YUUKA_DTYPE_F32, "fused swiglu F32"},
+            {YUUKA_DTYPE_F16, "fused swiglu F16"},
+            {YUUKA_DTYPE_Q4_K, "fused swiglu Q4_K"},
+            {YUUKA_DTYPE_Q6_K, "fused swiglu Q6_K"},
+        };
+        for (const auto & c : fused_cases) {
+            for (int64_t rows : {33, 70}) {
+                ok = test_gemm_swiglu(device, stream, event, c.dtype, c.name, 256, 96,
+                                      rows, rng) && ok;
+            }
         }
-    }
-    for (yuuka_dtype dtype : {YUUKA_DTYPE_Q4_K, YUUKA_DTYPE_Q5_K, YUUKA_DTYPE_Q6_K}) {
-        for (int64_t rows : {17, 18, 32, 33, 64, 65, 96, 127}) {
-            for (int64_t width : {256, 512}) {
-                const int64_t channels = width / 2;
-                ok = test_gemm(device, stream, event, dtype, "short K-quant WMMA",
-                               width, channels, rows, rng, true) && ok;
-                ok = test_gemm_swiglu(device, stream, event, dtype, "short K-quant SwiGLU",
-                                      width, channels, rows, rng, true) && ok;
+        for (yuuka_dtype dtype : {YUUKA_DTYPE_Q4_K, YUUKA_DTYPE_Q5_K, YUUKA_DTYPE_Q6_K}) {
+            for (int64_t rows : {17, 18, 32, 33, 64, 65, 96, 127}) {
+                for (int64_t width : {256, 512}) {
+                    const int64_t channels = width / 2;
+                    ok = test_gemm(device, stream, event, dtype, "short K-quant WMMA",
+                                   width, channels, rows, rng, true) && ok;
+                    ok = test_gemm_swiglu(device, stream, event, dtype, "short K-quant SwiGLU",
+                                          width, channels, rows, rng, true) && ok;
+                }
             }
         }
     }
-    const struct {
-        yuuka_dtype dtype;
-        const char * name;
-    } mmq_cases[] = {
-        {YUUKA_DTYPE_Q4_K, "mmq Q4_K"},
-        {YUUKA_DTYPE_Q5_K, "mmq Q5_K"},
-        {YUUKA_DTYPE_Q6_K, "mmq Q6_K"},
-    };
-    const struct {
-        int64_t n_in;
-        int64_t n_out;
-        int64_t rows;
-    } mmq_shapes[] = {
-        {512, 64, 128},
-        {512, 128, 130},
-        {768, 70, 129},
-        {2560, 128, 128},
-    };
-    for (const auto & c : mmq_cases) {
-        for (const auto & s : mmq_shapes) {
-            ok = test_gemm_mmq(device, stream, event, c.dtype, c.name, s.n_in,
-                               s.n_out, s.rows, rng) && ok;
+    if (run_mmq) {
+        std::mt19937 rng(4322);
+        const struct {
+            yuuka_dtype dtype;
+            const char * name;
+        } mmq_cases[] = {
+            {YUUKA_DTYPE_Q4_K, "mmq Q4_K"},
+            {YUUKA_DTYPE_Q5_K, "mmq Q5_K"},
+            {YUUKA_DTYPE_Q6_K, "mmq Q6_K"},
+        };
+        const struct {
+            int64_t n_in;
+            int64_t n_out;
+            int64_t rows;
+        } mmq_shapes[] = {
+            {512, 64, 128},
+            {512, 128, 130},
+            {768, 70, 129},
+            {2560, 128, 128},
+        };
+        for (const auto & c : mmq_cases) {
+            for (const auto & s : mmq_shapes) {
+                ok = test_gemm_mmq(device, stream, event, c.dtype, c.name, s.n_in,
+                                   s.n_out, s.rows, rng) && ok;
+            }
         }
-    }
-    ok = test_gemm_mmq(device, stream, event, YUUKA_DTYPE_Q4_K, "mmq Q4_K FFN",
-                       2560, 9216, 512, rng) && ok;
-    ok = test_gemm_mmq(device, stream, event, YUUKA_DTYPE_Q4_K, "mmq Q4_K direct K",
-                       2560, 1024, 128, rng) && ok;
-    ok = test_gemm_mmq(device, stream, event, YUUKA_DTYPE_Q5_K, "mmq Q5_K direct SSM out",
-                       4096, 2560, 128, rng) && ok;
-    // The qwen35moe dense Q5_K cells selected at the release chunk. The first
-    // call is the CPU/Q8_1 oracle for one selected cell; the rest compare the
-    // complete 512-row matrix against the generic tile on 513 rows.
-    ok = test_gemm_mmq(device, stream, event, YUUKA_DTYPE_Q5_K,
-                       "mmq Q5_K MoE QKV", 2048, 8192, 512, rng) && ok;
-    const struct {
-        const char * name;
-        int64_t n_in;
-        int64_t n_out;
-    } moe_dense_q5[] = {
-        {"mmq Q5_K MoE QKV direct/generic", 2048, 8192},
-        {"mmq Q5_K MoE gate direct/generic", 2048, 4096},
-        {"mmq Q5_K MoE KV direct/generic", 2048, 512},
-        {"mmq Q5_K MoE out direct/generic", 4096, 2048},
-    };
-    for (const auto & c : moe_dense_q5) {
-        ok = test_gemm_mmq_direct_control(device, stream, event, YUUKA_DTYPE_Q5_K,
-                                          c.name, c.n_in, c.n_out, rng) && ok;
-    }
-    // Dense IQ4 projections take the native direct WMMA route from 64 rows.
-    for (int64_t rows : {64, 73, 96, 512}) {
-        ok = test_gemm_mmq(device, stream, event, YUUKA_DTYPE_IQ4_NL,
-                           "mmq IQ4_NL down", 640, 2560, rows, rng) && ok;
-    }
-    for (int64_t rows : {64, 73, 512}) {
-        ok = test_gemm_mmq(device, stream, event, YUUKA_DTYPE_IQ4_XS,
-                           "mmq IQ4_XS FFN", 2560, 6144, rows, rng) && ok;
-    }
-    // Short 64..127-row chunks must fill the masked direct tile exactly.
-    for (int64_t rows : {64, 73, 96}) {
-        ok = test_gemm_mmq(device, stream, event, YUUKA_DTYPE_Q4_K,
-                           "mmq Q4_K short tail", 2560, 9216, rows, rng) && ok;
-        ok = test_gemm_mmq(device, stream, event, YUUKA_DTYPE_Q6_K,
-                           "mmq Q6_K short tail", 9216, 2560, rows, rng) && ok;
-    }
-    std::mt19937 tail_rng(137);
-    for (int64_t rows : {129, 192, 511}) {
-        ok = test_gemm_mmq(device, stream, event, YUUKA_DTYPE_Q4_K, "mmq Q4_K partial K",
-                           2560, 1024, rows, tail_rng) && ok;
-    }
-    ok = test_gemm_mmq(device, stream, event, YUUKA_DTYPE_Q4_K, "mmq Q4_K partial gate",
-                       2560, 4096, 129, tail_rng) && ok;
-    ok = test_gemm_mmq(device, stream, event, YUUKA_DTYPE_Q5_K, "mmq Q5_K partial SSM out",
-                       4096, 2560, 140, tail_rng) && ok;
-    ok = test_gemm_mmq_row_tail(device, stream, event, YUUKA_DTYPE_Q4_K, 1024, 256, tail_rng) && ok;
-    ok = test_gemm_mmq_row_tail(device, stream, event, YUUKA_DTYPE_Q4_K, 9216, 512, tail_rng) && ok;
-    ok = test_gemm_mmq_row_tail(device, stream, event, YUUKA_DTYPE_Q5_K, 8192, 512, tail_rng) && ok;
-    std::mt19937 q6_rng(732);
-    ok = test_direct_q6_mmq(device, stream, event, 9216, 2560, q6_rng) && ok;
-    ok = test_direct_q6_mmq(device, stream, event, 2560, 1024, q6_rng) && ok;
+        ok = test_gemm_mmq(device, stream, event, YUUKA_DTYPE_Q4_K, "mmq Q4_K FFN",
+                           2560, 9216, 512, rng) && ok;
+        ok = test_gemm_mmq(device, stream, event, YUUKA_DTYPE_Q4_K, "mmq Q4_K direct K",
+                           2560, 1024, 128, rng) && ok;
+        ok = test_gemm_mmq(device, stream, event, YUUKA_DTYPE_Q5_K, "mmq Q5_K direct SSM out",
+                           4096, 2560, 128, rng) && ok;
+        // The qwen35moe dense Q5_K cells selected at the release chunk. The first
+        // call is the CPU/Q8_1 oracle for one selected cell; the rest compare the
+        // complete 512-row matrix against the generic tile on 513 rows.
+        ok = test_gemm_mmq(device, stream, event, YUUKA_DTYPE_Q5_K,
+                           "mmq Q5_K MoE QKV", 2048, 8192, 512, rng) && ok;
+        const struct {
+            const char * name;
+            int64_t n_in;
+            int64_t n_out;
+        } moe_dense_q5[] = {
+            {"mmq Q5_K MoE QKV direct/generic", 2048, 8192},
+            {"mmq Q5_K MoE gate direct/generic", 2048, 4096},
+            {"mmq Q5_K MoE KV direct/generic", 2048, 512},
+            {"mmq Q5_K MoE out direct/generic", 4096, 2048},
+        };
+        for (const auto & c : moe_dense_q5) {
+            ok = test_gemm_mmq_direct_control(device, stream, event, YUUKA_DTYPE_Q5_K,
+                                              c.name, c.n_in, c.n_out, rng) && ok;
+        }
+        // Dense IQ4 projections take the native direct WMMA route from 64 rows.
+        for (int64_t rows : {64, 73, 96, 512}) {
+            ok = test_gemm_mmq(device, stream, event, YUUKA_DTYPE_IQ4_NL,
+                               "mmq IQ4_NL down", 640, 2560, rows, rng) && ok;
+        }
+        for (int64_t rows : {64, 73, 512}) {
+            ok = test_gemm_mmq(device, stream, event, YUUKA_DTYPE_IQ4_XS,
+                               "mmq IQ4_XS FFN", 2560, 6144, rows, rng) && ok;
+        }
+        // Short 64..127-row chunks must fill the masked direct tile exactly.
+        for (int64_t rows : {64, 73, 96}) {
+            ok = test_gemm_mmq(device, stream, event, YUUKA_DTYPE_Q4_K,
+                               "mmq Q4_K short tail", 2560, 9216, rows, rng) && ok;
+            ok = test_gemm_mmq(device, stream, event, YUUKA_DTYPE_Q6_K,
+                               "mmq Q6_K short tail", 9216, 2560, rows, rng) && ok;
+        }
+        std::mt19937 tail_rng(137);
+        for (int64_t rows : {129, 192, 511}) {
+            ok = test_gemm_mmq(device, stream, event, YUUKA_DTYPE_Q4_K, "mmq Q4_K partial K",
+                               2560, 1024, rows, tail_rng) && ok;
+        }
+        ok = test_gemm_mmq(device, stream, event, YUUKA_DTYPE_Q4_K, "mmq Q4_K partial gate",
+                           2560, 4096, 129, tail_rng) && ok;
+        ok = test_gemm_mmq(device, stream, event, YUUKA_DTYPE_Q5_K, "mmq Q5_K partial SSM out",
+                           4096, 2560, 140, tail_rng) && ok;
+        ok = test_gemm_mmq_row_tail(device, stream, event, YUUKA_DTYPE_Q4_K, 1024, 256, tail_rng) && ok;
+        ok = test_gemm_mmq_row_tail(device, stream, event, YUUKA_DTYPE_Q4_K, 9216, 512, tail_rng) && ok;
+        ok = test_gemm_mmq_row_tail(device, stream, event, YUUKA_DTYPE_Q5_K, 8192, 512, tail_rng) && ok;
+        std::mt19937 q6_rng(732);
+        ok = test_direct_q6_mmq(device, stream, event, 9216, 2560, q6_rng) && ok;
+        ok = test_direct_q6_mmq(device, stream, event, 2560, 1024, q6_rng) && ok;
 
-    // All new Direct MMQ cells must write the exact same values at aligned
-    // and masked row counts and leave the trailing rows untouched.
-    constexpr int64_t qwen4_direct_shapes[][2] = {
-        {2560, 6144}, {2560, 10240}, {2560, 12288}, {6144, 2560},
-    };
-    std::mt19937 qwen4_direct_rng(1501);
-    for (auto dtype : {YUUKA_DTYPE_Q4_K, YUUKA_DTYPE_Q5_K, YUUKA_DTYPE_Q6_K}) {
-        for (const auto & shape : qwen4_direct_shapes) {
-            ok = test_gemm_mmq_row_tail(device, stream, event, dtype, shape[1], 512,
-                                       qwen4_direct_rng, shape[0], 347) && ok;
+        // All new Direct MMQ cells must write the exact same values at aligned
+        // and masked row counts and leave the trailing rows untouched.
+        constexpr int64_t qwen4_direct_shapes[][2] = {
+            {2560, 6144}, {2560, 10240}, {2560, 12288}, {6144, 2560},
+        };
+        std::mt19937 qwen4_direct_rng(1501);
+        for (auto dtype : {YUUKA_DTYPE_Q4_K, YUUKA_DTYPE_Q5_K, YUUKA_DTYPE_Q6_K}) {
+            for (const auto & shape : qwen4_direct_shapes) {
+                ok = test_gemm_mmq_row_tail(device, stream, event, dtype, shape[1], 512,
+                                           qwen4_direct_rng, shape[0], 347) && ok;
+            }
+        }
+        for (int64_t rows : {347, 512}) {
+            ok = test_gemm_mmq(device, stream, event, YUUKA_DTYPE_Q4_K, "Qwen4 direct Q4_K gate",
+                               2560, 6144, rows, qwen4_direct_rng) && ok;
+            ok = test_gemm_mmq(device, stream, event, YUUKA_DTYPE_Q5_K, "Qwen4 direct Q5_K output",
+                               6144, 2560, rows, qwen4_direct_rng) && ok;
+            ok = test_gemm_mmq(device, stream, event, YUUKA_DTYPE_Q6_K, "Qwen4 swizzled Q6_K QKV",
+                               2560, 10240, rows, qwen4_direct_rng) && ok;
         }
     }
-    for (int64_t rows : {347, 512}) {
-        ok = test_gemm_mmq(device, stream, event, YUUKA_DTYPE_Q4_K, "Qwen4 direct Q4_K gate",
-                           2560, 6144, rows, qwen4_direct_rng) && ok;
-        ok = test_gemm_mmq(device, stream, event, YUUKA_DTYPE_Q5_K, "Qwen4 direct Q5_K output",
-                           6144, 2560, rows, qwen4_direct_rng) && ok;
-        ok = test_gemm_mmq(device, stream, event, YUUKA_DTYPE_Q6_K, "Qwen4 swizzled Q6_K QKV",
-                           2560, 10240, rows, qwen4_direct_rng) && ok;
-    }
-    ok = test_blas(device, stream, event, rng) && ok;
-    ok = test_bf16_cast(device, stream, event) && ok;
-    std::mt19937 iq4_rng(9758);
-    ok = test_gemm_mmq(device, stream, event, YUUKA_DTYPE_IQ4_NL, "MMQ IQ4_NL shared down",
-                       640, 2560, 512, iq4_rng) && ok;
-    ok = test_gemm_mmq(device, stream, event, YUUKA_DTYPE_IQ4_NL, "MMQ IQ4_NL tail",
-                       640, 192, 129, iq4_rng) && ok;
-    ok = test_gemm_mmq(device, stream, event, YUUKA_DTYPE_IQ4_XS, "MMQ IQ4_XS qwen4exp gate",
-                       2560, 6144, 512, iq4_rng) && ok;
-    ok = test_gemm_mmq(device, stream, event, YUUKA_DTYPE_IQ4_XS, "MMQ IQ4_XS qwen4exp tail",
-                       2560, 640, 347, iq4_rng) && ok;
-    ok = test_gemm_blas_bf16(device, stream, event, 10240, 320, 512, true) && ok;
-    ok = test_gemm_blas_bf16(device, stream, event, 10240, 320, 347) && ok;
-    ok = test_gemm_blas_bf16(device, stream, event, 10240, 320, 512, false, 8) && ok;
-    ok = test_gemm_blas_bf16(device, stream, event, 10240, 320, 347, false, 8) && ok;
-    ok = test_gemm_blas_bf16(device, stream, event, 10240, 320, 128, false, 8) && ok;
-    ok = test_gemm_blas_bf16(device, stream, event, 10240, 320, 73, false, 8) && ok;
-    ok = test_gemm_blas_bf16(device, stream, event, 320, 10240, 512) && ok;
-    ok = test_gemm_blas_bf16(device, stream, event, 320, 10240, 73) && ok;
-    ok = test_gemm_blas_bf16(device, stream, event, 2560, 10240, 128) && ok;
-    ok = test_gemm_blas_bf16(device, stream, event, 2560, 128, 347, false, 8) && ok;
-    ok = test_gemm_blas_bf16(device, stream, event, 320, 130, 79, true) && ok;
-    ok = test_gemm_blas_bf16(device, stream, event, 2560, 512, 128) && ok;
-    ok = test_gemm_blas_bf16(device, stream, event, 320, 192, 79) && ok;
-    const struct {
-        yuuka_dtype dtype;
-        const char * name;
-    } blasq_cases[] = {
-        {YUUKA_DTYPE_Q4_K, "blas-dequant Q4_K"},
-        {YUUKA_DTYPE_Q5_K, "blas-dequant Q5_K"},
-        {YUUKA_DTYPE_Q6_K, "blas-dequant Q6_K"},
-    };
-    const struct {
-        int64_t n_in;
-        int64_t n_out;
-        int64_t rows;
-    } blasq_shapes[] = {
-        {2560, 9216, 256},
-        {2560, 9216, 512},
-        {9216, 2560, 64},
-        {9216, 2560, 512},
-        {2560, 8192, 256},
-        {768, 160, 70},
-    };
-    for (const auto & c : blasq_cases) {
-        ok = test_dequant_f16(device, stream, event, c.dtype, c.name, 2560, 256,
-                              rng) && ok;
-        for (const auto & s : blasq_shapes) {
-            ok = test_gemm_blas_dequant(device, stream, event, c.dtype, c.name,
-                                        s.n_in, s.n_out, s.rows, rng) && ok;
+    if (run_blas_bf16) {
+        std::mt19937 rng(4323);
+        ok = test_blas(device, stream, event, rng) && ok;
+        ok = test_bf16_cast(device, stream, event) && ok;
+        std::mt19937 iq4_rng(9758);
+        ok = test_gemm_mmq(device, stream, event, YUUKA_DTYPE_IQ4_NL, "MMQ IQ4_NL shared down",
+                           640, 2560, 512, iq4_rng) && ok;
+        ok = test_gemm_mmq(device, stream, event, YUUKA_DTYPE_IQ4_NL, "MMQ IQ4_NL tail",
+                           640, 192, 129, iq4_rng) && ok;
+        ok = test_gemm_mmq(device, stream, event, YUUKA_DTYPE_IQ4_XS, "MMQ IQ4_XS qwen4exp gate",
+                           2560, 6144, 512, iq4_rng) && ok;
+        ok = test_gemm_mmq(device, stream, event, YUUKA_DTYPE_IQ4_XS, "MMQ IQ4_XS qwen4exp tail",
+                           2560, 640, 347, iq4_rng) && ok;
+        ok = test_gemm_blas_bf16(device, stream, event, 10240, 320, 512, true) && ok;
+        ok = test_gemm_blas_bf16(device, stream, event, 10240, 320, 347) && ok;
+        ok = test_gemm_blas_bf16(device, stream, event, 10240, 320, 512, false, 8) && ok;
+        ok = test_gemm_blas_bf16(device, stream, event, 10240, 320, 347, false, 8) && ok;
+        ok = test_gemm_blas_bf16(device, stream, event, 10240, 320, 128, false, 8) && ok;
+        ok = test_gemm_blas_bf16(device, stream, event, 10240, 320, 73, false, 8) && ok;
+        ok = test_gemm_blas_bf16(device, stream, event, 320, 10240, 512) && ok;
+        ok = test_gemm_blas_bf16(device, stream, event, 320, 10240, 73) && ok;
+        ok = test_gemm_blas_bf16(device, stream, event, 2560, 10240, 128) && ok;
+        ok = test_gemm_blas_bf16(device, stream, event, 2560, 128, 347, false, 8) && ok;
+        ok = test_gemm_blas_bf16(device, stream, event, 320, 130, 79, true) && ok;
+        ok = test_gemm_blas_bf16(device, stream, event, 2560, 512, 128) && ok;
+        ok = test_gemm_blas_bf16(device, stream, event, 320, 192, 79) && ok;
+        const struct {
+            yuuka_dtype dtype;
+            const char * name;
+        } blasq_cases[] = {
+            {YUUKA_DTYPE_Q4_K, "blas-dequant Q4_K"},
+            {YUUKA_DTYPE_Q5_K, "blas-dequant Q5_K"},
+            {YUUKA_DTYPE_Q6_K, "blas-dequant Q6_K"},
+        };
+        const struct {
+            int64_t n_in;
+            int64_t n_out;
+            int64_t rows;
+        } blasq_shapes[] = {
+            {2560, 9216, 256},
+            {2560, 9216, 512},
+            {9216, 2560, 64},
+            {9216, 2560, 512},
+            {2560, 8192, 256},
+            {768, 160, 70},
+        };
+        for (const auto & c : blasq_cases) {
+            ok = test_dequant_f16(device, stream, event, c.dtype, c.name, 2560, 256,
+                                  rng) && ok;
+            for (const auto & s : blasq_shapes) {
+                ok = test_gemm_blas_dequant(device, stream, event, c.dtype, c.name,
+                                            s.n_in, s.n_out, s.rows, rng) && ok;
+            }
+        }
+        ok = test_lm_head(device, stream, event, rng) && ok;
+        ok = test_silu_mul_quant_q8_1(device, stream, event, rng) && ok;
+        yuuka_device_info info{};
+        ok = check(yuuka_device_info_get(device, &info), "device info for Q8_0 pair") && ok;
+        if (std::strncmp(info.gcn_arch, "gfx1151", 7) == 0) {
+            auto pair_rng = rng;
+            for (int64_t rows : {128, 131, 512}) {
+                ok = test_prefill_q8_pair(device, stream, event, rows, false, pair_rng) && ok;
+                ok = test_prefill_q8_pair(device, stream, event, rows, true, pair_rng) && ok;
+            }
         }
     }
-    ok = test_lm_head(device, stream, event, rng) && ok;
-    ok = test_silu_mul_quant_q8_1(device, stream, event, rng) && ok;
-    yuuka_device_info info{};
-    ok = check(yuuka_device_info_get(device, &info), "device info for Q8_0 pair") && ok;
-    if (std::strncmp(info.gcn_arch, "gfx1151", 7) == 0) {
-        auto pair_rng = rng;
-        for (int64_t rows : {128, 131, 512}) {
-            ok = test_prefill_q8_pair(device, stream, event, rows, false, pair_rng) && ok;
-            ok = test_prefill_q8_pair(device, stream, event, rows, true, pair_rng) && ok;
+    if (run_attention_recurrent) {
+        std::mt19937 rng(4324);
+        ok = test_norm_and_rope(device, stream, event, rng) && ok;
+        ok = test_embedding_and_kv(device, stream, event, rng) && ok;
+        ok = test_attention_prefill(device, stream, event, rng) && ok;
+        ok = test_attention_prefill_mma(device, stream, event, rng) && ok;
+        ok = test_attention_prefill_mma_gqa(device, stream, event, rng) && ok;
+        for (int width : {64, 128, 256}) {
+            ok = test_attention_prefill_mma(device, stream, event, rng,
+                                           YUUKA_DTYPE_Q8_0, width, false, 512) && ok;
+            ok = test_attention_prefill_mma(device, stream, event, rng,
+                                           YUUKA_DTYPE_Q8_0, width, true, 527, 19) && ok;
         }
+        ok = test_attention_prefill_split(device, stream, event, rng, 0) && ok;
+        ok = test_attention_prefill_split(device, stream, event, rng, 270) && ok;
+        ok = test_attention_prefill_split(device, stream, event, rng, 6143, 512, 0) && ok;
+        ok = test_attention_prefill_split(device, stream, event, rng, 6144, 512, 4) && ok;
+        ok = test_attention_prefill_split(device, stream, event, rng, 14336, 512, 4) && ok;
+        ok = test_attention_prefill_split(device, stream, event, rng, 14337, 512, 0) && ok;
+        ok = test_attention_prefill_split(device, stream, event, rng, 7679, 64, 0) && ok;
+        ok = test_attention_prefill_split(device, stream, event, rng, 7680, 64, 4) && ok;
+        ok = test_attention_prefill_split(device, stream, event, rng, 14336, 511, 0) && ok;
+        ok = test_attention_prefill_split(device, stream, event, rng, 7679, 513, 0) && ok;
+        ok = test_attention_prefill_split(device, stream, event, rng, 7680, 513, 4) && ok;
+        for (yuuka_dtype dtype : {YUUKA_DTYPE_F32, YUUKA_DTYPE_Q8_0}) {
+            ok = test_attention_prefill_split(device, stream, event, rng, 0, 17, -1, dtype) && ok;
+            ok = test_attention_prefill_split(device, stream, event, rng, 527, 17, -1, dtype) && ok;
+            const int start = dtype == YUUKA_DTYPE_Q8_0 ? 8192 : 6144;
+            ok = test_attention_prefill_split(device, stream, event, rng, start - 1, 512, 0, dtype) && ok;
+            ok = test_attention_prefill_split(device, stream, event, rng, start, 512, 4, dtype) && ok;
+        }
+        ok = test_recurrent_chunk(device, stream, event, rng, 128, RecurrentPath::PerToken) && ok;
+        ok = test_recurrent_chunk(device, stream, event, rng, 128, RecurrentPath::Chunkwise) && ok;
+        ok = test_recurrent_chunk(device, stream, event, rng, 64, RecurrentPath::PerToken) && ok;
+        ok = test_recurrent_chunk(device, stream, event, rng, 128, RecurrentPath::Prepared) && ok;
+        for (auto path : {RecurrentPath::PerToken, RecurrentPath::Chunkwise, RecurrentPath::Prepared}) {
+            ok = test_recurrent_chunk(device, stream, event, rng, 128, path, YUUKA_GATE_SIGMOID) && ok;
+        }
+        ok = test_recurrent_chunk(device, stream, event, rng, 64,
+                                  RecurrentPath::PerToken, YUUKA_GATE_SIGMOID) && ok;
     }
-    ok = test_norm_and_rope(device, stream, event, rng) && ok;
-    ok = test_embedding_and_kv(device, stream, event, rng) && ok;
-    ok = test_attention_prefill(device, stream, event, rng) && ok;
-    ok = test_attention_prefill_mma(device, stream, event, rng) && ok;
-    ok = test_attention_prefill_mma_gqa(device, stream, event, rng) && ok;
-    for (int width : {64, 128, 256}) {
-        ok = test_attention_prefill_mma(device, stream, event, rng,
-                                       YUUKA_DTYPE_Q8_0, width, false, 512) && ok;
-        ok = test_attention_prefill_mma(device, stream, event, rng,
-                                       YUUKA_DTYPE_Q8_0, width, true, 527, 19) && ok;
-    }
-    ok = test_attention_prefill_split(device, stream, event, rng, 0) && ok;
-    ok = test_attention_prefill_split(device, stream, event, rng, 270) && ok;
-    ok = test_attention_prefill_split(device, stream, event, rng, 6143, 512, 0) && ok;
-    ok = test_attention_prefill_split(device, stream, event, rng, 6144, 512, 4) && ok;
-    ok = test_attention_prefill_split(device, stream, event, rng, 14336, 512, 4) && ok;
-    ok = test_attention_prefill_split(device, stream, event, rng, 14337, 512, 0) && ok;
-    ok = test_attention_prefill_split(device, stream, event, rng, 7679, 64, 0) && ok;
-    ok = test_attention_prefill_split(device, stream, event, rng, 7680, 64, 4) && ok;
-    ok = test_attention_prefill_split(device, stream, event, rng, 14336, 511, 0) && ok;
-    ok = test_attention_prefill_split(device, stream, event, rng, 7679, 513, 0) && ok;
-    ok = test_attention_prefill_split(device, stream, event, rng, 7680, 513, 4) && ok;
-    for (yuuka_dtype dtype : {YUUKA_DTYPE_F32, YUUKA_DTYPE_Q8_0}) {
-        ok = test_attention_prefill_split(device, stream, event, rng, 0, 17, -1, dtype) && ok;
-        ok = test_attention_prefill_split(device, stream, event, rng, 527, 17, -1, dtype) && ok;
-        const int start = dtype == YUUKA_DTYPE_Q8_0 ? 8192 : 6144;
-        ok = test_attention_prefill_split(device, stream, event, rng, start - 1, 512, 0, dtype) && ok;
-        ok = test_attention_prefill_split(device, stream, event, rng, start, 512, 4, dtype) && ok;
-    }
-    ok = test_recurrent_chunk(device, stream, event, rng, 128, RecurrentPath::PerToken) && ok;
-    ok = test_recurrent_chunk(device, stream, event, rng, 128, RecurrentPath::Chunkwise) && ok;
-    ok = test_recurrent_chunk(device, stream, event, rng, 64, RecurrentPath::PerToken) && ok;
-    ok = test_recurrent_chunk(device, stream, event, rng, 128, RecurrentPath::Prepared) && ok;
-    for (auto path : {RecurrentPath::PerToken, RecurrentPath::Chunkwise, RecurrentPath::Prepared}) {
-        ok = test_recurrent_chunk(device, stream, event, rng, 128, path, YUUKA_GATE_SIGMOID) && ok;
-    }
-    ok = test_recurrent_chunk(device, stream, event, rng, 64,
-                              RecurrentPath::PerToken, YUUKA_GATE_SIGMOID) && ok;
 
     yuuka_event_destroy(event);
     yuuka_stream_destroy(stream);
