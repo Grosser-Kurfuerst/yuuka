@@ -37,18 +37,17 @@ func NewQwen4RuntimeWithKVType(reader *gguf.Reader, model *qwen4exp.Model, capac
 	return NewQwen4RuntimeWithOptions(reader, model, capacity, Options{KVType: kvType, KVTypeSet: true})
 }
 
-// NewQwen4RuntimeWithOptions opens a single request with the specified HIP options.
-func NewQwen4RuntimeWithOptions(reader *gguf.Reader, model *qwen4exp.Model, capacity int, opts Options) (*Qwen4Runtime, error) {
-	if model == nil || model.Config == nil || capacity <= 0 || capacity > math.MaxInt32 || int64(capacity) > model.Config.ContextLength {
-		return nil, fmt.Errorf("gpu: invalid qwen4exp model or capacity %d", capacity)
+func qwen4KVGeometry(cfg *qwen4exp.Config, capacity int) (blockSize, blocks int, err error) {
+	if cfg == nil || capacity <= 0 || capacity > math.MaxInt32 || int64(capacity) > cfg.ContextLength {
+		return 0, 0, fmt.Errorf("gpu: invalid qwen4exp model or capacity %d", capacity)
 	}
 	alignment := int64(1)
-	for _, ratio := range model.Config.CompressRatios {
+	for _, ratio := range cfg.CompressRatios {
 		if ratio == 0 {
 			continue
 		}
 		if ratio < 2 || ratio > math.MaxInt32 {
-			return nil, fmt.Errorf("gpu: invalid qwen4exp compression ratio %d", ratio)
+			return 0, 0, fmt.Errorf("gpu: invalid qwen4exp compression ratio %d", ratio)
 		}
 		a, b := alignment, ratio
 		for b != 0 {
@@ -56,15 +55,29 @@ func NewQwen4RuntimeWithOptions(reader *gguf.Reader, model *qwen4exp.Model, capa
 		}
 		alignment = alignment / a * ratio
 		if alignment > math.MaxInt32 {
-			return nil, fmt.Errorf("gpu: qwen4exp page alignment exceeds the device plan range")
+			return 0, 0, fmt.Errorf("gpu: qwen4exp page alignment exceeds the device plan range")
 		}
+	}
+	blockSize = ((min(16, capacity)-1)/int(alignment) + 1) * int(alignment)
+	blocks = (capacity-1)/blockSize + 1
+	return blockSize, blocks, nil
+}
+
+// NewQwen4RuntimeWithOptions opens a single request with the specified HIP options.
+func NewQwen4RuntimeWithOptions(reader *gguf.Reader, model *qwen4exp.Model, capacity int, opts Options) (*Qwen4Runtime, error) {
+	if model == nil {
+		return nil, fmt.Errorf("gpu: invalid qwen4exp model or capacity %d", capacity)
+	}
+	blockSize, blocks, err := qwen4KVGeometry(model.Config, capacity)
+	if err != nil {
+		return nil, err
 	}
 	if opts.PrefillChunk <= 0 {
 		opts.PrefillChunk = defaultPrefillChunk
 	}
 	opts.PrefillChunk = min(opts.PrefillChunk, capacity)
-	opts.BlockSize = ((min(16, capacity)-1)/int(alignment) + 1) * int(alignment)
-	opts.Blocks = (capacity-1)/opts.BlockSize + 1
+	opts.BlockSize = blockSize
+	opts.Blocks = blocks
 	m, err := OpenQwen4(reader, model, opts)
 	if err != nil {
 		return nil, err

@@ -5,6 +5,7 @@ package gpu
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"math"
 	"os"
@@ -14,15 +15,153 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/yuuka-ai/yuuka/gguf"
 	"github.com/yuuka-ai/yuuka/memory"
 	"github.com/yuuka-ai/yuuka/model/qwen4exp"
 	"github.com/yuuka-ai/yuuka/tokenizer"
 )
 
-const qwen4RealSteps = 16
+const (
+	qwen4RealSteps      = 16
+	qwen4SharedCapacity = 2080
+)
+
+type qwen4SharedRealModel struct {
+	mu         sync.Mutex
+	path       string
+	hcNormBF16 bool
+	capacity   int
+	reader     *gguf.Reader
+	spec       *qwen4exp.Model
+	model      *Qwen4Model
+}
+
+var sharedQwen4Real qwen4SharedRealModel
+
+func TestMain(m *testing.M) {
+	code := m.Run()
+	if err := sharedQwen4Real.close(); err != nil {
+		fmt.Fprintf(os.Stderr, "close shared qwen4exp GPU model: %v\n", err)
+		if code == 0 {
+			code = 1
+		}
+	}
+	os.Exit(code)
+}
+
+func (s *qwen4SharedRealModel) close() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var err error
+	if s.model != nil {
+		err = errors.Join(err, s.model.Close())
+		s.model = nil
+	}
+	if s.reader != nil {
+		err = errors.Join(err, s.reader.Close())
+		s.reader = nil
+	}
+	s.spec = nil
+	s.path = ""
+	s.capacity = 0
+	s.hcNormBF16 = false
+	return err
+}
+
+func (s *qwen4SharedRealModel) acquire(
+	t *testing.T,
+	path string,
+	minCapacity int,
+	initChunk int,
+	hcNormBF16 bool,
+) (*gguf.Reader, *qwen4exp.Model, *Qwen4Model, bool) {
+	t.Helper()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.model != nil && s.path == path && s.hcNormBF16 == hcNormBF16 && s.capacity >= minCapacity {
+		s.model.disableLastLayerCrop = false
+		qwen4OK(t, s.model.SetPrefillChunk(min(initChunk, s.capacity)))
+		return s.reader, s.spec, s.model, true
+	}
+	if s.model != nil {
+		qwen4OK(t, s.model.Close())
+		s.model = nil
+	}
+	if s.reader != nil {
+		qwen4OK(t, s.reader.Close())
+		s.reader = nil
+	}
+	s.spec = nil
+	reader, err := gguf.Open(path)
+	qwen4OK(t, err)
+	spec, err := qwen4exp.Load(reader)
+	if err != nil {
+		_ = reader.Close()
+		t.Fatal(err)
+	}
+	capTokens := max(minCapacity, qwen4SharedCapacity)
+	blockSize, blocks, err := qwen4KVGeometry(spec.Config, capTokens)
+	if err != nil {
+		_ = reader.Close()
+		t.Fatal(err)
+	}
+	model, err := OpenQwen4(reader, spec, Options{
+		Blocks:       blocks,
+		BlockSize:    blockSize,
+		PrefillChunk: min(initChunk, capTokens),
+		HCNormBF16:   hcNormBF16,
+	})
+	if err != nil {
+		_ = reader.Close()
+		t.Fatal(err)
+	}
+	s.path = path
+	s.hcNormBF16 = hcNormBF16
+	s.capacity = capTokens
+	s.reader = reader
+	s.spec = spec
+	s.model = model
+	return reader, spec, model, false
+}
+
+// acquireSharedQwen4Runtime borrows the package-scoped Qwen4Model (avoiding a
+// second 52 GiB weight upload across decode and prefill tests) while giving
+// each test an isolated page table and session.
+func acquireSharedQwen4Runtime(
+	t *testing.T,
+	path string,
+	capacity int,
+	initChunk int,
+	hcNormBF16 bool,
+) (*gguf.Reader, *qwen4exp.Model, *Qwen4Runtime, bool, func()) {
+	t.Helper()
+	reader, spec, m, reused := sharedQwen4Real.acquire(t, path, capacity, initChunk, hcNormBF16)
+	table := memory.NewTable(m.alloc)
+	qwen4OK(t, table.Cover(capacity))
+	session, err := m.NewSession(table, 0, nil, SessionOptions{Capacity: capacity, Trace: true})
+	if err != nil {
+		table.Release()
+		t.Fatal(err)
+	}
+	rt := &Qwen4Runtime{model: m, session: session, table: table}
+	release := func() {
+		if rt.session != nil {
+			qwen4OK(t, rt.session.Close())
+			rt.session = nil
+		}
+		if rt.table != nil {
+			rt.table.Release()
+			rt.table = nil
+		}
+		m.disableLastLayerCrop = false
+		qwen4OK(t, m.SetPrefillChunk(1))
+	}
+	return reader, spec, rt, reused, release
+}
 
 func qwen4ReferenceGreedy(t *testing.T, path string, tokens []int32) []int32 {
 	t.Helper()
@@ -100,22 +239,23 @@ func TestRealQwen4ExpGPUDecode(t *testing.T) {
 	if path == "" {
 		t.Skip("set YUUKA_TEST_QWEN4_MODEL to the first model shard")
 	}
+	if testing.Short() {
+		t.Skip("skipping real-model GPU decode test in -short mode")
+	}
 	prompt := []int32{248044, 9707, 1917}
 	wantTokens := qwen4ReferenceGreedy(t, path, prompt)
 	t.Logf("strix-llama.cpp native CPU greedy tokens: %v", wantTokens)
-	reader, model := qwen4Load(t, path)
 	const capacity = 256
+	openStart := time.Now()
+	_, model, r, reused, release := acquireSharedQwen4Runtime(t, path, capacity, 1, false)
+	defer release()
+	t.Logf("HIP model open (reused=%t) completed in %v", reused, time.Since(openStart).Round(time.Millisecond))
+
 	cpu, err := qwen4exp.NewStateWithFormat(model.Config, capacity, memory.KVF16)
 	qwen4OK(t, err)
 	cpuStart := time.Now()
 	cpuLogits, cpuLayers := qwen4CPUTrace(t, model, cpu, prompt)
 	t.Logf("CPU prompt trace completed in %v", time.Since(cpuStart).Round(time.Millisecond))
-
-	openStart := time.Now()
-	r, err := NewQwen4RuntimeWithOptions(reader, model, capacity, Options{PrefillChunk: 1})
-	qwen4OK(t, err)
-	defer func() { qwen4OK(t, r.Close()) }()
-	t.Logf("HIP model open completed in %v", time.Since(openStart).Round(time.Millisecond))
 	u := r.MemoryUsage()
 	available, err := qwen4MemAvailable()
 	qwen4OK(t, err)
@@ -187,7 +327,14 @@ func TestRealQwen4ExpGPUPrefill(t *testing.T) {
 	if path == "" {
 		t.Skip("set YUUKA_TEST_QWEN4_MODEL to the first model shard")
 	}
-	reader, model := qwen4Load(t, path)
+	if testing.Short() {
+		t.Skip("skipping real-model GPU prefill test in -short mode")
+	}
+	hcNormBF16 := os.Getenv("YUUKA_TEST_QWEN4_HC_NORM_BF16") == "1"
+	openStart := time.Now()
+	reader, _, r, reused, release := acquireSharedQwen4Runtime(t, path, 2080, 512, hcNormBF16)
+	defer release()
+	t.Logf("HIP model open (reused=%t) completed in %v", reused, time.Since(openStart).Round(time.Millisecond))
 	tok, err := tokenizer.NewFromGGUF(reader)
 	qwen4OK(t, err)
 	passage, err := tok.Encode("Paris is the capital of France. France is a country in Europe. The Seine flows through Paris. ")
@@ -203,12 +350,6 @@ func TestRealQwen4ExpGPUPrefill(t *testing.T) {
 		tokens[0], tokens[16], tokens[33] = 248044, 248044, 248044
 		return tokens
 	}
-	r, err := NewQwen4RuntimeWithOptions(reader, model, 2080, Options{
-		PrefillChunk: 512,
-		HCNormBF16:   os.Getenv("YUUKA_TEST_QWEN4_HC_NORM_BF16") == "1",
-	})
-	qwen4OK(t, err)
-	defer func() { qwen4OK(t, r.Close()) }()
 	run := func(input []int32, chunk int, crop bool) ([]float32, []int32) {
 		t.Helper()
 		qwen4OK(t, r.SetPrefillChunk(chunk))

@@ -92,6 +92,9 @@ func TestRealQwen4ExpCPUAlignment(t *testing.T) {
 	if path == "" {
 		t.Skip("set YUUKA_TEST_QWEN4_MODEL to run the strix-llama.cpp CPU comparison")
 	}
+	if testing.Short() {
+		t.Skip("skipping real-model CPU alignment in -short mode")
+	}
 	m, err := Load(openModel(t, path))
 	if err != nil {
 		t.Fatal(err)
