@@ -334,7 +334,11 @@ func BenchmarkRealQwen4GPUAttribution(b *testing.B) {
 		require(err)
 	}
 
-	r, err := NewQwen4RuntimeWithOptions(reader, model, max(needTokens, chunk)+64, Options{PrefillChunk: chunk})
+	opts := Options{PrefillChunk: chunk}
+	if os.Getenv("YUUKA_QWEN4_HC_NORM_BF16") == "1" {
+		opts.HCNormBF16 = true
+	}
+	r, err := NewQwen4RuntimeWithOptions(reader, model, max(needTokens, chunk)+64, opts)
 	require(err)
 	defer func() { require(r.Close()) }()
 

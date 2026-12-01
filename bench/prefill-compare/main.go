@@ -28,7 +28,7 @@ type config struct {
 	model, tokens, logits, kvType       string
 	prompt, chunk, warmups, repetitions int
 	decode, greedySteps                 int
-	writeTokens, forceTiled             bool
+	writeTokens, forceTiled, hcNormBF16 bool
 	graph, decodeGreedy                 bool
 }
 
@@ -48,6 +48,7 @@ func main() {
 	flag.BoolVar(&cfg.graph, "graph", false, "replay the HIP decode graph")
 	flag.BoolVar(&cfg.decodeGreedy, "decode-greedy", false, "sample decode inputs by argmax instead of reading them from the token file")
 	flag.BoolVar(&cfg.forceTiled, "tiled-attention", false, "force the tiled paged attention reference")
+	flag.BoolVar(&cfg.hcNormBF16, "hc-norm-bf16", false, "read the hyper-connection norm from the BF16 buffer")
 	flag.Parse()
 	if err := run(cfg); err != nil {
 		fmt.Fprintln(os.Stderr, err)
@@ -111,6 +112,7 @@ func run(cfg config) (runErr error) {
 		Blocks: (capacity + blockSize - 1) / blockSize, BlockSize: blockSize,
 		PrefillChunk: chunk, KVType: format.DType(), KVTypeSet: true,
 		ForceTiledAttention: cfg.forceTiled, EnableGraph: cfg.graph, GraphMinSteps: 1,
+		HCNormBF16: cfg.hcNormBF16,
 	}
 	sessionOpts := gpu.SessionOptions{Capacity: capacity, EnableGraph: cfg.graph, GraphMinSteps: 1}
 	var alloc *memory.Allocator

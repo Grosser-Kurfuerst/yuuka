@@ -64,6 +64,8 @@ uint64_t row_bytes(yuuka_dtype dtype, uint64_t n) {
         case YUUKA_DTYPE_Q4_K: return (n / 256) * 144;
         case YUUKA_DTYPE_Q5_K: return (n / 256) * 176;
         case YUUKA_DTYPE_Q6_K: return (n / 256) * 210;
+        case YUUKA_DTYPE_IQ4_NL: return (n / 32) * 18;
+        case YUUKA_DTYPE_IQ4_XS: return (n / 256) * 136;
         default: return 0;
     }
 }
@@ -76,6 +78,8 @@ const char * dtype_name(yuuka_dtype dtype) {
         case YUUKA_DTYPE_Q4_K: return "Q4_K";
         case YUUKA_DTYPE_Q5_K: return "Q5_K";
         case YUUKA_DTYPE_Q6_K: return "Q6_K";
+        case YUUKA_DTYPE_IQ4_NL: return "IQ4_NL";
+        case YUUKA_DTYPE_IQ4_XS: return "IQ4_XS";
         default: return "?";
     }
 }
@@ -674,12 +678,14 @@ int main(int argc, char ** argv) {
     if (qwen4_direct) {
         constexpr int64_t shapes[][2] = {
             {2560, 6144}, {2560, 10240}, {2560, 12288}, {6144, 2560},
-            {2560, 640}, {2560, 512},
+            {2560, 640}, {2560, 512}, {640, 2560},
         };
         bool ok = true;
-        for (auto dtype : {YUUKA_DTYPE_Q4_K, YUUKA_DTYPE_Q5_K, YUUKA_DTYPE_Q6_K}) {
+        for (auto dtype : {YUUKA_DTYPE_Q4_K, YUUKA_DTYPE_Q5_K, YUUKA_DTYPE_Q6_K,
+                           YUUKA_DTYPE_IQ4_NL, YUUKA_DTYPE_IQ4_XS}) {
             for (const auto & shape : shapes) {
-                for (int64_t rows : {128, 347, 512, 1024}) {
+                if (dtype != YUUKA_DTYPE_IQ4_NL && shape[0] % 256 != 0) continue;
+                for (int64_t rows : {64, 73, 96, 127, 128, 347, 512, 1024}) {
                     ok = run_direct_mmq(device, stream, event, dtype, shape[0],
                                         shape[1], rows) && ok;
                 }

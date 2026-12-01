@@ -203,7 +203,10 @@ func TestRealQwen4ExpGPUPrefill(t *testing.T) {
 		tokens[0], tokens[16], tokens[33] = 248044, 248044, 248044
 		return tokens
 	}
-	r, err := NewQwen4RuntimeWithOptions(reader, model, 2080, Options{PrefillChunk: 512})
+	r, err := NewQwen4RuntimeWithOptions(reader, model, 2080, Options{
+		PrefillChunk: 512,
+		HCNormBF16:   os.Getenv("YUUKA_TEST_QWEN4_HC_NORM_BF16") == "1",
+	})
 	qwen4OK(t, err)
 	defer func() { qwen4OK(t, r.Close()) }()
 	run := func(input []int32, chunk int, crop bool) ([]float32, []int32) {
