@@ -512,7 +512,9 @@ func BenchmarkRealQwen4GPUAttribution(b *testing.B) {
 						}
 					}
 				}
-				b.Logf("%s moe_layer=%02d gate=%s(%s,J=%d) down=%s(J=%d) active_exp=%d/%d max=%d tiles_s16=%d/%d tiles_l32=%d/%d tiles_l64=%d/%d gate_up_ms=%.3f silu_ms=%.3f down_ms=%.3f",
+				// Go trims a benchmark's log after ten newlines, which hides
+				// per-layer rows; print them to stdout like the attribution rows.
+				fmt.Printf("moe_diag %s moe_layer=%02d gate=%s(%s,J=%d) down=%s(J=%d) active_exp=%d/%d max=%d tiles_s16=%d/%d tiles_l32=%d/%d tiles_l64=%d/%d gate_up_ms=%.3f silu_ms=%.3f down_ms=%.3f\n",
 					label, idx, ld.gateDType, mode, ld.gateTile, ld.downDType, ld.downTile,
 					activeExp, e, maxCnt, smallTiles, launchedSmall, large32Tiles, launchedLarge32,
 					large64Tiles, launchedLarge64,
@@ -529,12 +531,12 @@ func BenchmarkRealQwen4GPUAttribution(b *testing.B) {
 			}
 			for _, gKey := range sortedKeys(gateByDType) {
 				t := gateByDType[gKey]
-				b.Logf("%s moe_gate_up_summary dtype=%s layers=%d ms=%.3f avg_ms=%.3f",
+				fmt.Printf("moe_diag %s moe_gate_up_summary dtype=%s layers=%d ms=%.3f avg_ms=%.3f\n",
 					label, gKey, t.count, float64(t.nanos)/1e6, float64(t.nanos)/1e6/float64(t.count))
 			}
 			for _, dKey := range sortedKeys(downByDType) {
 				t := downByDType[dKey]
-				b.Logf("%s moe_down_summary dtype=%s layers=%d ms=%.3f avg_ms=%.3f",
+				fmt.Printf("moe_diag %s moe_down_summary dtype=%s layers=%d ms=%.3f avg_ms=%.3f\n",
 					label, dKey, t.count, float64(t.nanos)/1e6, float64(t.nanos)/1e6/float64(t.count))
 			}
 		}
