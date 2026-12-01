@@ -460,9 +460,12 @@ func BenchmarkRealQwen4GPUAttribution(b *testing.B) {
 		}
 		slices.Sort(names)
 		b.Logf("%s ops=%d wall_ms=%.4f total_ms=%.4f", label, len(ops), float64(wall)/1e6, float64(total)/1e6)
+		// Go trims a benchmark's log after ten newlines, which hides most of
+		// the attribution rows. Print them to stdout instead; the benchmark
+		// then needs -v.
 		for _, name := range names {
-			b.Logf("%s %s ms=%.4f share=%.4f%%", label, name, float64(bins[name])/1e6,
-				100*float64(bins[name])/float64(total))
+			fmt.Printf("attribution %s %s ms=%.4f share=%.4f%%\n", label, name,
+				float64(bins[name])/1e6, 100*float64(bins[name])/float64(total))
 		}
 		names = names[:0]
 		for name := range shapes {
@@ -471,7 +474,8 @@ func BenchmarkRealQwen4GPUAttribution(b *testing.B) {
 		slices.Sort(names)
 		for _, name := range names {
 			t := shapes[name]
-			b.Logf("%s projection %s ops=%d ms=%.4f", label, name, t.count, float64(t.nanos)/1e6)
+			fmt.Printf("attribution %s projection %s ops=%d ms=%.4f\n", label, name, t.count,
+				float64(t.nanos)/1e6)
 		}
 		if moeDiag {
 			e := int(model.Config.ExpertCount)

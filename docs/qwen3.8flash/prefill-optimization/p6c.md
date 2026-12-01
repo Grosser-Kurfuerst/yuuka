@@ -150,3 +150,172 @@ Run the final acceptance protocol on `AI` (`gfx1151`, ROCm 10.1, F16 KV, `chunk 
 4. **Documentation refresh & hygiene**:
    - Refresh official [docs/benchmarks/qwen3.8_flash_next_iq3_s.md](../../../docs/benchmarks/qwen3.8_flash_next_iq3_s.md) (including 10-length fixed, 8-length diverse, 5–7-round interleaved table, decode Graph replay, service `chunk = 1024`, prefix-cache TTFT, and full environment/reproduction commands) and [docs/kernels.md](../../../docs/kernels.md).
    - `gofmt`, `git diff --check`, zero CJK characters, zero references to `qwen3.8flash` outside `docs/qwen3.8flash/`.
+
+## 4. P6c.0 measured results (`AI` container)
+
+All runs use `gfx1151`, ROCm 10.1.0, and the two-shard IQ3_S model recorded
+in the environment section of
+[qwen3.8_flash_next_iq3_s.md](../../benchmarks/qwen3.8_flash_next_iq3_s.md),
+with F16 KV, `chunk = 512`, and one request. The corpora have the SHA-256
+values recorded in that document: `prompt.i32` `e613216d...` and `diverse.i32`
+`2670a440...`. The FP32 and BF16 runs differ only in `-hc-norm-bf16`. The
+greedy comparison aligns the driver's 64 `decode_ids` with the prefill argmax
+plus 63 following greedy tokens, which is the report's
+`-decode 64 -decode-greedy` protocol; the driver's own `top1` is the argmax
+after the decodes and is not the prefill argmax. The P5b control is the
+`34b6802` tree on the same machine and corpus.
+
+### Fixed corpus: exact parity, including BF16
+
+| Length | argmax (`strix` = FP32 = BF16) | FP32 vs `strix` | BF16 vs `strix` | BF16 vs FP32 | BF16-vs-FP32 logit cosine / top-10 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 73 | 37550 | 64/64 | 64/64 | 64/64 | 0.991992 / 8 |
+| 128 | 5388 | 64/64 | 64/64 | 64/64 | 0.997421 / 10 |
+| 347 | 15217 | 64/64 | 64/64 | 64/64 | 0.983953 / 9 |
+| 512 | 13477 | 64/64 | 64/64 | 64/64 | 0.995656 / 10 |
+| 513 | 37550 | 64/64 | 64/64 | 64/64 | 0.922074 / 6 |
+| 1337 | 15217 | 64/64 | 64/64 | 64/64 | 0.969999 / 8 |
+| 2048 | 5388 | 64/64 | 64/64 | 64/64 | 0.995765 / 10 |
+| 2113 | 37550 | 64/64 | 64/64 | 64/64 | 0.996126 / 10 |
+| 4127 | 15217 | 64/64 | 64/64 | 64/64 | 0.995306 / 9 |
+| 8192 | 13477 | 64/64 | 64/64 | 64/64 | 0.995472 / 8 |
+
+Every fixed length keeps the accepted `64/64` greedy output and final argmax
+with either norm source. The repeated-sentence logits are flat enough that
+the cosine drops to `0.922` at 513 tokens without moving the argmax.
+
+### Diverse corpus: first token stable, continuation forks under BF16
+
+All four engines (`strix`, FP32, BF16, P5b) return the same prefill argmax at
+every length, so no first-token divergence is introduced. The 64-token
+continuation is where the BF16 rounding shows; only length 73 keeps it
+identical, so **7 of 8 lengths fork**:
+
+| Length | FP32 vs `strix` | BF16 vs `strix` | BF16 vs FP32 | FP32 vs P5b | P5b top-10 | BF16-vs-FP32 cosine | FP32-vs-P5b cosine |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 73 | 18/64 | 18/64 | 64/64 | 18/64 | 10/10 | 0.997971 | 0.998929 |
+| 347 | 33/64 | 4/64 | 5/64 | 35/64 | 10/10 | 0.998129 | 0.998835 |
+| 512 | 30/64 | 30/64 | 30/64 | 56/64 | 10/10 | 0.998086 | 0.998107 |
+| 1337 | 29/64 | 19/64 | 19/64 | 15/64 | 10/10 | 0.998303 | 0.998378 |
+| 2048 | 4/64 | 4/64 | 4/64 | 58/64 | 10/10 | 0.997025 | 0.998763 |
+| 2113 | 1/64 | 21/64 | 2/64 | 63/64 | 10/10 | 0.998675 | 0.997193 |
+| 4127 | 9/64 | 9/64 | 8/64 | 8/64 | 10/10 | 0.999220 | 0.998327 |
+| 8192 | 42/64 | 62/64 | 42/64 | 38/64 | 10/10 | 0.998593 | 0.998996 |
+
+Two contract observations:
+
+1. The `>= 0.999` cosine clause against P5b is not met by the FP32 build
+   either (`0.99719..0.99899`, top-10 `10/10`). The clause therefore cannot
+   separate the two norm sources today; the distinguishing signal is the
+   64-token continuation, which forks at 7 of 8 lengths under BF16.
+2. Perplexity drift is not reported: the harness returns only the final logit
+   row, so per-position PPL needs a new tap. The clause stays open until the
+   harness can produce it.
+
+The dual contract also names a single-chunk/CPU FP32 reference; that
+comparison was not run here. The same-binary FP32 build and the P5b tree are
+the references used above.
+
+### Uninstrumented wall time
+
+| Corpus | Length | FP32 ms / tok/s | BF16 ms / tok/s |
+| --- | ---: | ---: | ---: |
+| Fixed | 512 | 643.89 / 795.16 | 615.42 / 831.96 |
+| Fixed | 2048 | 2621.96 / 781.09 | 2463.79 / 831.24 |
+| Fixed | 8192 | 11282.35 / 726.09 | 10629.77 / 770.67 |
+| Diverse | 512 | 680.72 / 752.15 | 642.02 / 797.48 |
+| Diverse | 2048 | 2862.88 / 715.36 | 2713.20 / 754.83 |
+| Diverse | 8192 | 11594.52 / 706.54 | 11554.97 / 708.96 |
+
+Two warmups and five timed repetitions; medians. The BF16 delta is `28.5 ms`
+at fixed 512 in this session versus `56.2 ms` in the P6b session; the
+single-process model reload and GPU state move the absolute numbers by
+`1.9..2.6%` between the two sessions, so the P6b session's `656.1 / 599.9 ms`
+and these values bracket the same runtime. Same-session single-repetition
+`strix` ratios are `1.058` (fixed 512), `1.016` (fixed 2048), `1.041` (fixed
+8192), `1.034` (diverse 512), `1.016` (diverse 2048), and `1.070` (diverse
+8192); the final acceptance replaces them with the interleaved medians.
+
+### Per-chunk attribution at 8192
+
+One profiled run per prefix (single shot), 512-row chunk. The 26-bin sum
+equals `total_ms` to `1e-4`; the table keeps the nine gate-relevant bins
+(projections, HC, MoE, QSA) and folds the other 17 into `Other`, so the
+displayed columns round to within `0.02 ms`:
+
+| Prefix | Wall ms | Total | `dense_gemm` | `moe_gate_up_mmq` | `moe_down_mmq` | `qsa_attention` | `qsa_select` | `recurrent_chunk` | `hc` | `hc_up_read_mix` | `moe_reduce_add` | Other |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 0 | 637.86 | 631.45 | 229.30 | 168.61 | 85.99 | 9.28 | 0.90 | 41.03 | 34.30 | 32.06 | 13.68 | 16.30 |
+| 2048 | 682.76 | 676.09 | 230.36 | 163.76 | 83.03 | 52.66 | 4.31 | 45.46 | 34.70 | 31.90 | 13.68 | 16.21 |
+| 4096 | 679.76 | 673.15 | 229.23 | 163.91 | 81.47 | 55.13 | 5.30 | 42.05 | 34.15 | 32.16 | 13.53 | 16.24 |
+| 7680 | 708.01 | 701.42 | 231.75 | 169.64 | 86.39 | 58.54 | 7.47 | 48.46 | 35.28 | 32.65 | 13.79 | 17.44 |
+
+The benchmark previously logged these rows with `b.Logf`, and Go trims a
+benchmark's log after ten newlines, which cut every row past `moe_down_mmq`.
+The rows now go to stdout and the run needs `-v`.
+
+`dense_gemm` covers 95 `hc_down` (`62.5..64.4 ms`), 36 `attn_qkv`
+(`44.4..45.5 ms`), 36 `ssm_out` (`27.4..28.2 ms`), 36 `attn_gate`
+(`27.0..27.8 ms`), 47 `ffn_gate_inp` (`12.4..12.8 ms`), 11 `attn_output`
+(`8.0..8.6 ms`), and the 47-layer shared expert (`ffn_gate_shexp`
+`5.9..6.1 ms`, `ffn_up_shexp` `5.9..6.0 ms`, `ffn_down_shexp`
+`4.3..4.6 ms`); each figure sums every dtype slice of that projection.
+Context growth from prefix 0 to 7680 is `70.1 ms` per chunk: `qsa_attention`
+adds `49.3 ms` and `qsa_select` `6.6 ms`. The prefix walls are single-shot
+and not monotone (`637.9 -> 682.8 -> 679.8 -> 708.0`); the attention sizing
+uses the bin deltas, not the wall deltas. A 4-row union kernel can only cut
+the `qsa_attention` part; halving the `58.5 ms` at 7680 would save about
+`29 ms` per sparse chunk.
+
+### Decision
+
+`HCNormBF16` stays off by default:
+
+- Fixed text is exact under BF16, but the diverse continuation forks at 7 of
+  8 lengths (`2..42/64` tokens), so enabling it would change accepted output
+  on the diverse corpus.
+- The only numerical difference is the BF16 rounding of the RMS-normalized
+  HC stream feed consumed by `hc_up_read_mix`; the fused injection is already
+  FP32 and skipping the FP32 norm write has no reader. Localizing BF16 to one
+  consumer would keep the FP32 write and recover at most the read half of the
+  `28.5..56.2 ms` delta, and would still perturb the same buffer.
+- The remaining 512-row gap to the `588.0 ms` planning line is `55.9 ms`
+  (FP32, this session). That is above the `30 ms` threshold where Step P6c.3
+  says not to assume GDN plus the router closes the gap; P6c.1 and the
+  measured P6c.2 gate run first, and re-opening a major stage (`moe_gate_up`
+  `168.6 ms` and `dense_gemm` `229.3 ms` in this session, versus the
+  `187 ms` / `224 ms` planning values in Section 2, or localized BF16 HC) is
+  the fallback if those deltas leave the gap open.
+
+Reproduction (from the P6c.0 commit; `-v` is required for the attribution
+rows):
+
+```bash
+C=~/p6c; M=/data/models/qwen3.8/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00001-of-00002.gguf
+go build -tags hip -o build/yuuka-compare ./bench/prefill-compare
+c++ -std=c++17 -O3 -Wall -Wextra -Werror -I"$STRIX_ROOT/include" \
+  -I"$STRIX_ROOT/ggml/include" bench/prefill-compare/llama/driver.cpp \
+  -L"$STRIX_ROOT/build/bin" -Wl,-rpath,"$STRIX_ROOT/build/bin" -lllama -lggml \
+  -o build/strix-compare
+for corpus in fixed diverse; do
+  if [ "$corpus" = fixed ]; then tok="$C/prompt.i32"; lens="73 128 347 512 513 1337 2048 2113 4127 8192";
+  else tok="$C/diverse.i32"; lens="73 347 512 1337 2048 2113 4127 8192"; fi
+  for n in $lens; do
+    ./build/strix-compare "$M" "$tok" "$n" 512 1 1 "$C/$corpus/strix-$n.f32" 64 greedy
+    ./build/yuuka-compare -model "$M" -tokens "$tok" -prompt "$n" -chunk 512 \
+      -warmup 1 -reps 1 -logits "$C/$corpus/fp32-$n.f32" -greedy-steps 64
+    ./build/yuuka-compare -model "$M" -tokens "$tok" -prompt "$n" -chunk 512 \
+      -warmup 1 -reps 1 -hc-norm-bf16 -logits "$C/$corpus/bf16-$n.f32" -greedy-steps 64
+  done
+  for n in 512 2048 8192; do
+    ./build/yuuka-compare -model "$M" -tokens "$tok" -prompt "$n" -chunk 512 -warmup 2 -reps 5
+    ./build/yuuka-compare -model "$M" -tokens "$tok" -prompt "$n" -chunk 512 -warmup 2 -reps 5 -hc-norm-bf16
+  done
+done
+for p in 0 2048 4096 7680; do
+  YUUKA_TEST_QWEN4_MODEL="$M" YUUKA_QWEN4_PROFILE_TOKENS="$C/prompt.i32" \
+    YUUKA_QWEN4_PROFILE_ROWS=512 YUUKA_QWEN4_PROFILE_PREFIX="$p" \
+    go test -v -tags hip ./engine/gpu -run '^$' \
+    -bench '^BenchmarkRealQwen4GPUAttribution$' -benchtime=1x
+done
+```
