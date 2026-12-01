@@ -186,38 +186,38 @@ Baseline 512-row prefill attribution (`1399.22 ms` profiled across `3,216` ops):
 
 **Goal & requirements:**
 - Close the dominant MoE deficit confirmed by clean serial profiling against `strix-llama.cpp` (`yuuka` P5b `412.7–456.4 ms` vs `strix` `249.0 ms` across `gate_up + down + reduce`):
-  1. Add external-token (`prompt.i32` / `diverse.i32`) per-layer MoE attribution, frozen-routing single-layer replay dumps, and the 3-way `hc_down` isolation harness (same weight / 95 rotated weights / full `HCWriteNorm` chain) to inform Phase P6b.
-  2. Pre-build compact `(expert, first, take)` work-tile descriptors (`Small J=16`, `Med J=32`, `Large J=64` for `count > 32`) inside `moe_route_compact` (ABI `17 -> 18`), removing per-block `pick_flat_tile` scans/barriers and fixing the dead `tile_j >= 64` guard.
-  3. Enable native `gfx1151` `kDirectIQ` IU8 WMMA staging for the 20 production `IQ2_S` split gate/up layers (preserving per-16 dual scales), and replace the `159`-VGPR `iq4_lut_byte` register LUT with wave-`__shfl` 1-VGPR (or fixed `mmq_gemm.hip` + `moe_mmq.hip` 16-byte LDS) lookup (`<= 96` VGPRs, `0` spills).
-  4. Keep intermediate Q8 activations in compact expert order between `gate_up` and `down`, transpose `moe_down_mmq` outputs in reused `smem` for 32-lane coalesced stores (eliminating 16-way random-row 4B RFO write amplification into `52.4 MiB pf.moeOut`), gate-test BF16 `pf.moeOut` + fused `reduce+shared`, and run a bounded single-layer `IQ4_NL down` BF16-WMMA vs Int8-MMQ prototype gate.
+  1. Add external-token (`prompt.i32` / `diverse.i32`) per-layer MoE attribution, two-tap frozen-routing single-layer snapshots (including pre-quantization FP32 SwiGLU activations for `down`), and the 3-way `hc_down` isolation harness (same weight / 95 rotated weights / full `HCWriteNorm` chain) to inform Phase P6b.
+  2. Pre-build producer-consumer-matched `(expert, first, take)` work-tile descriptors inside `moe_route_compact` **after `scatter`** (ABI `17 -> 18`, single `pf.moeTiles` buffer: Step 1 `tilesSmall16 + tilesLarge32` to isolate descriptor gain cleanly; Step 2 independent `tilesLarge64` gated by frozen-routing sweep), removing per-block `pick_flat_tile` scans/barriers.
+  3. Enable native `gfx1151` `kDirectIQ` IU8 WMMA staging for the 20 production `IQ2_S` split gate/up layers (preserving per-16 dual scales), and verify the `mmq_gemm.hip:89` `lut` fix on the 16B LDS LUT (`<= 96` VGPRs, `0` spills) vs predicated Wave32 `iq4_lut_shfl`.
+  4. Keep intermediate Q8 activations in compact expert order between `gate_up` and `down`, transpose `moe_down_mmq` outputs in reused `smem` for 32-lane coalesced stores (eliminating 16-way random-row 4B RFO write amplification into `52.4 MiB pf.moeOut`), gate-test BF16 `pf.moeOut` + post-`shared_down` fused `reduce+shared`, and run a bounded single-layer `IQ4_NL down` BF16-WMMA vs Int8-MMQ prototype gate verified by down output tensor error.
 
-**Acceptance criteria (`AI` container):** See [p6a.md](p6a.md) (MoE combined `<= 255 ms`, `IQ4_NL down <= 96` VGPRs / `0` spills, Fixed 512 `<= 635 ms` / `>= 805 tok/s`, Diverse 512 `>= 775 tok/s`, Fixed 10-length `64/64` parity).
+**Acceptance criteria (`AI` container):** See [p6a.md](p6a.md) (MoE combined `<= 255 ms`, `IQ4_NL down <= 96` VGPRs / `0` spills, Fixed 512 `<= 635 ms` / `>= 805 tok/s`, Diverse 512 `>= 775 tok/s`, Fixed 10-length `64/64` parity, Diverse 8-length non-regression vs P5b).
 **Estimated scale:** ~`650–850` lines across `9–10` files (ABI `17 -> 18`).
 
 ---
 
-### Phase P6b: HC pipeline reconstruction, dense `Q6_K`/IQ4/router acceleration, and short-tail (`73..127`) dispatch
+### Phase P6b: HC pipeline reconstruction, dense `Q6_K`/IQ4/router acceleration, and short-tail (`64..127`) dispatch
 
 **Goal & requirements:**
-- Turn HC into a `> 110 ms` lead over `strix-llama.cpp` (`143.3 -> <= 65 ms` vs `strix` `172.6 ms`) guided by P6a's 3-way `hc_down` isolation evidence, retire remaining dense GEMM hotspots, and close the `73`-token short-tail gap:
-  1. Refactor `hc_write_norm` (and `hc_norm`) to 1-block-per-row (4 waves) with non-temporal `pf.residual` stores, **FP32 register-fused `hc_inject`** (eliminating the `20.3 ms` `hc_inject` kernel with zero precision loss), and BF16-only `10.5 MiB pf.xF16` output (removing the `52.4 MiB` MALL thrash that doubled `hc_down` and `hc_inject` in P4b) (ABI `18 -> 19`).
-  2. Restore `hc_down` to `<= 25 ms` (MALL-hot `17.05 MiB` working set) and lower `hc_up_read_mix` from `187` to `<= 104` VGPRs by looping streams outside the K-loop and reading hot BF16 `pf.xF16` (`<= 15 ms`).
-  3. Accelerate `ffn_gate_inp` (`13.3 -> <= 5.5 ms`) with BF16 (or FP32-exact split-BF16) Direct WMMA, upgrade dense `IQ4_NL`/`IQ4_XS` to Direct int8 WMMA (`26.8 -> <= 18 ms`), replace `Q6_K` 2-byte `load_u32_pair` with aligned 32-bit loads (`84.7 -> <= 72 ms`), and lower `PrefillMMQ` row threshold to `64` for `73..127` short tails.
+- Turn HC into a `> 100 ms` lead over `strix-llama.cpp` (`143.3 -> <= 65 ms` vs `strix` `172.6 ms`) guided by P6a's 3-way `hc_down` isolation evidence, retire remaining dense GEMM hotspots, and close the `73`-token short-tail gap:
+  1. Refactor `hc_write_norm` (and `hc_norm`) to 1-block-per-row (`256` threads = 8 Wave32 waves, 2 waves = `64` threads/stream preserving the exact 64-thread FP32 RMS tree and `hc_test.cpp` `memcmp`) with non-temporal `pf.residual` stores, BF16-guarded **FP32 register-fused `hc_inject`** via double-buffered `pf.hcInject`/`pf.hcInjectAlt` (preserving mixed-dtype `F16 inject`), and a separately gated BF16-only `pf.xF16` norm output (ABI `18 -> 19`).
+  2. Restore `hc_down` per P6a.1 isolation findings and lower `hc_up_read_mix` from `187` to `<= 104` VGPRs by looping streams outside the K-loop (with dual-corpus-gated BF16 `pf.xF16` norm read).
+  3. Evaluate BF16 / split-BF16 Direct WMMA candidates for `ffn_gate_inp` (`13.3 -> <= 5.5 ms`, gated on frozen top-10 routing parity), upgrade dense `IQ4_NL`/`IQ4_XS` to Direct int8 WMMA (`26.8 -> <= 18 ms`), replace `Q6_K` 2-byte `load_u32_pair` with aligned 32-bit loads (`84.7 -> <= 72 ms`), and lower `PrefillMMQ` row threshold to `64` for `64..127` short tails (verified with dedicated `73 / 96 / 127` tails).
 
-**Acceptance criteria (`AI` container):** See [p6b.md](p6b.md) (HC full pipeline `<= 65 ms`, Fixed 512 `>= 880 tok/s`, Fixed 73 `>= 307 tok/s`, Fixed 2048 `>= 860 tok/s`, Diverse 512 `>= 828 tok/s` — crossing `1.1× strix` on 73/512/2048 and Diverse 512, Fixed 10-length `64/64` parity).
+**Acceptance criteria (`AI` container):** See [p6b.md](p6b.md) (HC full pipeline `<= 65 ms`, Fixed 512 `>= 880 tok/s`, Fixed 73 `>= 307 tok/s`, Fixed 2048 `>= 860 tok/s`, Diverse 512 `>= 828 tok/s` — crossing `1.1× strix` on 73/512/2048 and Diverse 512, Fixed 10-length `64/64` parity, Diverse 8-length non-regression vs P5b).
 **Estimated scale:** ~`380–520` lines across `8–9` files (ABI `18 -> 19`).
 
 ---
 
-### Phase P6c: GDN BF16-split WMMA, 4-row exact-union sparse QSA, 12-head dense QSA, side-stream overlap, and final `1.1× strix` acceptance
+### Phase P6c: GDN BF16-split WMMA, 4-row exact-union sparse QSA, 12-head dense QSA, side-stream overlap, and unified `1.1× strix` acceptance
 
 **Goal & requirements:**
-- Lock in `1.15×–1.30× strix-llama.cpp` across every length (including `8192` and `diverse.i32`) with reproducible interleaved evidence:
-  1. Replace scalar `gdn_chunk_prepared_f32_kernel` (`48.4 ms` vs `strix` `21.96 ms`) with `gfx1151` BF16-split (`hi + lo`, FP32-accurate) WMMA chunkwise WY + fused `conv1d+prepare` and `norm+sigmoid_gate` (`<= 26 ms`).
-  2. Upgrade sparse `qsa_attention` (`60.3 ms` vs `strix` `60.7 ms` at 8192) to 4-row exact-union shared-KV WMMA exploiting `indexer_select`'s strictly ascending `selected[512]` (`uint4` V loads, 4-token shared page-table lookup, `<= 128` VGPRs -> `<= 30 ms`), and unify `12:1` dense QSA in `attention_wmma.hip` (`9.58 -> <= 5.0 ms`).
-  3. Add lightweight HIP-Graph-capturable side-stream overlap (`shexp` alongside routed MoE; `attn_gate/alpha/beta` alongside `attn_qkv`, `-15 ~ -22 ms`) and run 5–7 interleaved uninstrumented rounds against `strix-llama.cpp` to refresh official benchmark and kernel docs.
+- Lock in `>= 1.10× strix-llama.cpp` (targeting `1.15×–1.25×` margin) across every canonical length and both corpora via three independent, separately gated tracks:
+  1. Replace scalar `gdn_prep`/`gdn_scan` GEMMs in `gdn_chunk.hip` (`48.4 ms` vs `strix` `21.96 ms`) incrementally with `C = 32` `gfx1151` 3-term BF16-split (`hi + lo`) WMMA over the exact two-RHS WY equations (keeping standalone gated RMSNorm initially and preserving `LegacyDeltaNet -> splitreg`, target `<= 26 ms`).
+  2. Measure 4-row overlap on both corpora, then upgrade sparse `qsa_attention` (`60.3 ms` vs `strix` `60.7 ms` at 8192) to depth-independent 4-row streaming-union shared-KV WMMA (`min(full, budget)` cursors, all-masked-tile NaN guard, `uint4` V loads, `<= 128` VGPRs -> `<= 30 ms`), and unify `12:1` dense QSA in `attention_wmma.hip` (`9.58 -> <= 5.0 ms`).
+  3. Add lightweight side-stream overlap (`shexp` with dedicated `pf.shexpQ8/DS` alongside routed MoE; `attn_gate/alpha/beta` alongside `attn_qkv` before `recurrent_chunk`, with failure drain and capturable sub-plan Graph support, `-15 ~ -22 ms`) and run the unified 5–7-round interleaved acceptance suite against `strix-llama.cpp`.
 
-**Acceptance criteria (`AI` container):** See [p6c.md](p6c.md) (`yuuka / strix >= 1.10` on interleaved 5–7 rounds across `73 / 128 / 512 / 2048 / 8192` fixed and `347 / 512 / 1337 / 8192` diverse; Fixed `512 >= 900 tok/s`, `8192 >= 850 tok/s`; 10-length `64/64` parity; Graph replay and full regressions green).
+**Acceptance criteria (`AI` container):** See unified acceptance table in [p6c.md](p6c.md) (5–7 interleaved rounds median `yuuka / strix >= 1.10` hard gate on Fixed `73 / 128 / 512 / 2048 / 8192` and Diverse `347 / 512 / 1337 / 8192`; Fixed 10-length `64/64` parity; Diverse 8-length non-regression vs P5b & FP32 reference; decode Graph and full regressions green).
 **Estimated scale:** ~`450–600` lines across `8–9` files (flag-only ABI extension on ABI `19`).
 
 ---
