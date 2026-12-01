@@ -470,9 +470,10 @@ Two changes were rejected by measurement and reverted: a one-stream-at-a-time
 and 22.7 -> 39.1 ms in the model attribution) and aligned four-byte Q6_K span
 loads (1-5% slower at 512 rows). The retained four-stream mix kernel uses 187
 VGPRs with zero spills. Dense direct IQ4 kernels use 96-114 VGPRs with zero
-spills and zero `global_load_u8`. `HCNormBF16` remains off by default: its
-three-prompt prefill output and 512-row top-1 match the FP32 norm, but the
-fixed ten-length and diverse eight-length parity gates have not run.
+spills and zero `global_load_u8`. `HCNormBF16` remains off by default. Its
+three-prompt prefill output and 512-row top-1 match the FP32 norm, and the
+P6c parity run verified the fixed ten-length and diverse eight-length gates:
+fixed is exact, diverse forks at seven of eight lengths.
 
 Reproduction: build the HIP library with `-DCMAKE_HIP_ARCHITECTURES=gfx1151`,
 then run the attribution with
@@ -568,6 +569,41 @@ CLI graph chat smoke generated eight tokens and reached its stop condition.
 
 The SSM projection sum meets the 6.5 ms limit. HC down and sparse
 attention remain above 26 ms and 42 ms, respectively.
+
+### P6c acceptance trial
+
+The December 2, 2026 acceptance, on runtime commit `8e7cbec`, runs five
+interleaved `yuuka` / `strix` rounds over the fixed and diverse streams with
+`chunk = 512`, F16 KV, one warmup and three measured prefill repetitions per
+engine per round, plus 64 greedy decode steps. Each value is the median
+`tok/s` of the five round medians; the ratio is `yuuka / strix`.
+
+| Corpus & length | Yuuka tok/s | Strix tok/s | Ratio | 1.10x gate |
+| --- | ---: | ---: | ---: | --- |
+| Fixed 73 | 348.0 | 288.7 | 1.205 | pass |
+| Fixed 128 | 539.4 | 403.0 | 1.338 | pass |
+| Fixed 512 | 768.6 | 774.9 | 0.992 | fail |
+| Fixed 2048 | 758.9 | 769.8 | 0.986 | fail |
+| Fixed 8192 | 738.1 | 693.3 | 1.065 | fail |
+| Diverse 347 | 660.5 | 603.6 | 1.094 | fail |
+| Diverse 512 | 727.6 | 719.5 | 1.011 | fail |
+| Diverse 1337 | 696.8 | 677.4 | 1.029 | fail |
+| Diverse 8192 | 705.4 | 681.4 | 1.035 | fail |
+
+Greedy output matches `strix` at `64/64` in every round for the five fixed
+lengths, and at `64/64` for all ten in the P6c.0 parity run. On the diverse
+stream the counts are stable at `33/30/29/42` of 64 for 347/512/1337/8192
+tokens, matching the corpus's recorded `strix` disagreement.
+
+`HCNormBF16` stays off: fixed text is exact under it, but the diverse
+continuation forks at seven of eight lengths. The HC register-cache A/B
+measured no net wall gain and was reverted. The side-stream and 4-row sparse
+QSA steps were not opened: the measured shared-expert share is 16.1..17.5 ms
+(a net overlap bound of about 16 ms), and the sparse-QSA bound of about
+0.35 s depends on a union ratio that was not measured. No runtime changes
+remain from this phase; the only code change is the attribution benchmark
+printing its rows to stdout, because Go trims benchmark logs after ten
+newlines.
 
 ## Reproduction
 

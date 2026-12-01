@@ -369,3 +369,84 @@ deliberately supersedes it with the pre-measurement work bound, because the
 moved work is smaller than the noise floor. The GDN projection control was
 not opened either: `attn_gate` (`27.0 ms`) would overlap `attn_qkv`
 (`44.4 ms`), and both are compute-bound GEMMs on the same engines.
+
+## 6. P6c.2 sparse QSA gate
+
+The sparse-attention share is measured per chunk at four prefixes
+(section 4): `qsa_attention` `9.28 / 52.66 / 55.13 / 58.54 ms` and
+`qsa_select` `0.90 / 4.31 / 5.30 / 7.47 ms` at `0 / 2048 / 4096 / 7680`.
+At 8192 tokens the first four chunks run dense and at most twelve run sparse,
+so sparse attention totals roughly `0.6..0.7 s` of the `11.10 s` five-round
+median. A 4-row union kernel shares KV blocks across four rows; halving
+`qsa_attention` per sparse chunk saves at most `351 ms` (`3.2%`).
+
+The acceptance gap at fixed 8192 is `357 ms` (`3.3%`); the optimistic
+`351 ms` bound is almost all of it, so the decision turns on the unmeasured
+union ratio. The gate requires the measured `|union(row0..row3)|` against
+`4 * budget` at the three prefixes; that ratio was not measured because no
+selection-dump harness exists, and writing one is new instrumentation. A
+`220`-line kernel with new online-softmax grouping, all-masked-tile, and
+causal-tail risk is not justified by a bound that hinges on that ratio. The
+kernel is not written in this phase; the step stays open and re-opens when a
+union measurement exists and the 8192 ratio is the remaining binding gate.
+
+## 7. P6c.3 follow-up gate
+
+The five-round medians put the 512-row deficit at `65.5 ms` (`10.9%`), the
+2048-row deficit at `280.0 ms` (`11.6%`), and the 8192-row deficit at
+`357.5 ms` (`3.3%`, with all percentages defined as `1.10 / ratio - 1`), all
+above the `30 ms` threshold in Step P6c.3. The two
+named candidates would not close them: the GDN projection group is
+`recurrent_chunk 41.0 ms` plus `attn_qkv 44.4` / `attn_gate 27.0`, and a
+BF16-split WMMA has to beat the native prepared kernel rather than add to
+it; the `ffn_gate_inp` router is `12.6 ms` and the candidate targets
+`<= 5.5 ms`. Their combined optimistic ceiling is `~27 ms`
+(`recurrent_chunk 41.0 / 2 + 12.6 - 5.5`).
+
+Per the plan's `> 30 ms` rule the next change must re-open a high-share stage
+backed by fresh attribution: `moe_gate_up_mmq 168.6 ms`, `dense_gemm
+229.3 ms` (of which `hc_down 62.5..64.4` and `attn_qkv 44.4..45.5`), and
+`hc + hc_up_read_mix 66.3..67.9 ms` per 512-row chunk. P6c.3 itself is not opened
+in this phase.
+
+## 8. Five-round interleaved acceptance
+
+The acceptance protocol of section 3 ran on the final tree (runtime
+`8e7cbec`, docs `f1d251a`): five interleaved `yuuka` / `strix` rounds over
+the nine hard-gate rows, `chunk = 512`, F16 KV, one warmup and three timed
+prefill repetitions per engine per round, plus 64 greedy decode steps. GPU
+clocks and temperature were not recorded, and the nine ratio-tracked lengths
+of section 3 were not re-run in this pass. Each value is the median over the
+five round medians; the last column is
+`n / (1.10 * strix tok/s) - yuuka ms` from the unrounded medians, so a
+negative value means the row is short.
+
+| Corpus & length | Yuuka tok/s | Strix tok/s | Ratio | Gate | Margin, ms |
+| --- | ---: | ---: | ---: | --- | ---: |
+| Fixed 73 | 348.0 | 288.7 | 1.205 | pass | +20.1 |
+| Fixed 128 | 539.4 | 403.0 | 1.338 | pass | +51.4 |
+| Fixed 512 | 768.6 | 774.9 | 0.992 | fail | -65.5 |
+| Fixed 2048 | 758.9 | 769.8 | 0.986 | fail | -280.0 |
+| Fixed 8192 | 738.1 | 693.3 | 1.065 | fail | -357.5 |
+| Diverse 347 | 660.5 | 603.6 | 1.094 | fail | -2.8 |
+| Diverse 512 | 727.6 | 719.5 | 1.011 | fail | -56.8 |
+| Diverse 1337 | 696.8 | 677.4 | 1.029 | fail | -124.6 |
+| Diverse 8192 | 705.4 | 681.4 | 1.035 | fail | -683.1 |
+
+Greedy output matches `strix` at `64/64` in every round for the five fixed
+lengths, and at `64/64` for all ten in the P6c.0 parity run. The diverse
+counts are stable across rounds at `33/30/29/42` of 64.
+
+The phase-end suites pass on this tree: Release CMake build with zero
+warnings; `ctest` `16/16`; `go build`, `go vet`, `go vet -tags hip`, and
+`gofmt` clean; `go test ./...` pass; `go test -count=1 -race -p 1 -tags hip
+./...` passes all 14 packages (`engine/gpu` 348 s); and the real GPU tests
+pass (GPU/CPU top-1 `220/220`, `16/16` exact greedy with bitwise graph
+logits, zero `blk.47` crop delta).
+
+Two of nine lengths pass. The 512 and 2048 rows sit slightly below parity,
+the long rows are `3..7%` short, and the largest relative deficit is 2048
+(`11.6%`); the largest absolute margin is diverse 8192 (`-683 ms`). No P6c
+runtime change remains; the phase closes with the sparse-QSA and follow-up
+gates in sections 6 and 7 open and the next change scoped to a high-share
+stage.
