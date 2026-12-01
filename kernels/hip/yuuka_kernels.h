@@ -407,7 +407,7 @@ int launch_moe_route(const float * logits, int rows, int experts, int used,
                      int bucket_capacity, int32_t * ids, float * weights,
                      int32_t * counts, int32_t * assign_rows,
                      int32_t * assign_slots, float * assign_weights,
-                     int32_t * offsets, hipStream_t stream);
+                     int32_t * offsets, hipStream_t stream, void * tiles = nullptr);
 /* One-row decode routing: one wave computes the top-k ids and normalized
  * weights without the count memset or the assignment-bin atomics. */
 int launch_moe_route_selected(const float * logits, int experts, int used,
@@ -464,13 +464,15 @@ int launch_moe_gate_up_mmq(const int8_t * norm_qs, const float2 * norm_ds,
                            const int32_t * assign_slots, float * gate_out,
                            float * up_out, int rows, int experts, int used,
                            int hidden, int ffn, uint64_t hidden_row_bytes,
-                           uint32_t dtype, int tile_j, const int32_t * offsets, hipStream_t stream);
+                           uint32_t dtype, int tile_j, const int32_t * offsets,
+                           hipStream_t stream, const void * tiles = nullptr);
 int launch_moe_gate_up_swiglu_q8_mmq(
     const int8_t * norm_qs, const float2 * norm_ds, const void * gate_exps,
     const void * up_exps, const int32_t * counts, const int32_t * assign_rows,
     const int32_t * assign_slots, int8_t * act_qs, float2 * act_ds, int rows,
     int experts, int used, int hidden, int ffn, uint64_t hidden_row_bytes,
-    uint32_t dtype, int tile_j, const int32_t * offsets, hipStream_t stream);
+    uint32_t dtype, int tile_j, const int32_t * offsets, hipStream_t stream,
+    const void * tiles = nullptr);
 
 int launch_moe_down_mmq(const int8_t * act_qs, const float2 * act_ds,
                         const void * down_exps, const int32_t * counts,
@@ -478,7 +480,8 @@ int launch_moe_down_mmq(const int8_t * act_qs, const float2 * act_ds,
                         const int32_t * assign_slots, float * out, int rows,
                         int experts, int used, int hidden, int ffn,
                         uint64_t ffn_row_bytes, uint32_t dtype, int tile_j,
-                        const int32_t * offsets, hipStream_t stream);
+                        const int32_t * offsets, hipStream_t stream,
+                        const void * tiles = nullptr);
 
 /* Selected-expert MoE kernels. The decode path reads the routing ids and
  * launches one grid over the rows*used selected slots, so an expert row is only

@@ -1,4 +1,6 @@
 #include "yuuka_hip.h"
+
+#include <algorithm>
 #include "operator_fixture.h"
 
 #include <limits>
@@ -878,6 +880,194 @@ void test_moe_compact(yuuka_test::Fixture & f) {
     std::printf("512-expert compact route and grouped projections: pass\n");
 }
 
+void test_moe_work_tile_descriptors(yuuka_test::Fixture & f) {
+    using yuuka_test::check;
+    constexpr int experts = 512;
+    constexpr int used = 10;
+
+    auto verify_case = [&](int rows, const std::vector<float> & logits, const char * label) {
+        const size_t slots = size_t(rows) * used;
+        yuuka_moe_tiles_layout layout{};
+        if (!yuuka_moe_tiles_compute_layout(uint64_t(rows), uint64_t(experts), uint64_t(used), &layout)) {
+            throw std::runtime_error("yuuka_moe_tiles_compute_layout failed");
+        }
+        auto * logits_buf = f.upload(logits);
+        auto * ids = f.alloc(slots * sizeof(int32_t));
+        auto * weights = f.alloc(slots * sizeof(float));
+        auto * counts = f.alloc(experts * sizeof(int32_t));
+        auto * a_rows = f.alloc(slots * sizeof(int32_t));
+        auto * a_slots = f.alloc(slots * sizeof(int32_t));
+        auto * a_weights = f.alloc(slots * sizeof(float));
+        auto * offsets = f.alloc(experts * sizeof(int32_t));
+        auto * tiles = f.alloc(layout.total_bytes);
+
+        auto * plan = f.plan();
+        yuuka_op op{};
+        op.code = YUUKA_OP_MOE_ROUTE;
+        op.buf[0] = logits_buf;
+        op.buf[1] = ids;
+        op.buf[2] = weights;
+        op.buf[3] = counts;
+        op.buf[4] = a_rows;
+        op.buf[5] = a_slots;
+        op.buf[6] = a_weights;
+        op.buf[7] = offsets;
+        op.buf[8] = tiles;
+        op.n[0] = rows;
+        op.n[1] = experts;
+        op.n[2] = used;
+
+        // Negative validation checks on the first case.
+        if (rows == 512) {
+            yuuka_op bad = op;
+            bad.buf[7] = nullptr;
+            if (yuuka_plan_add(plan, &bad) != YUUKA_ERR_INVALID_ARGUMENT) {
+                throw std::runtime_error("work-tile route without compact offsets accepted");
+            }
+            bad = op;
+            bad.off[8] = 16;
+            if (yuuka_plan_add(plan, &bad) != YUUKA_ERR_INVALID_ARGUMENT) {
+                throw std::runtime_error("undersized work-tile buffer accepted");
+            }
+            bad = op;
+            bad.off[8] = 4;
+            if (yuuka_plan_add(plan, &bad) != YUUKA_ERR_INVALID_ARGUMENT) {
+                throw std::runtime_error("unaligned work-tile buffer accepted");
+            }
+            bad = op;
+            bad.buf[8] = a_weights;
+            if (yuuka_plan_add(plan, &bad) != YUUKA_ERR_INVALID_ARGUMENT) {
+                throw std::runtime_error("aliased work-tile buffer accepted");
+            }
+            // Reject unsupported ABI 18 flags on MOE_REDUCE_ADD before P6a.3 wires them.
+            auto * red_x = f.alloc(size_t(rows) * 128 * sizeof(float));
+            auto * red_exp = f.alloc(slots * 128 * sizeof(float));
+            for (uint32_t bad_flag : {uint32_t(YUUKA_OP_FLAG_MOE_COMPACT_ACT),
+                                      uint32_t(YUUKA_OP_FLAG_MOE_OUT_BF16)}) {
+                yuuka_op red{};
+                red.code = YUUKA_OP_MOE_REDUCE_ADD;
+                red.flags = bad_flag;
+                red.buf[0] = red_x;
+                red.buf[1] = red_exp;
+                red.buf[2] = weights;
+                red.n[0] = 128;
+                red.n[1] = rows;
+                red.n[2] = used;
+                if (yuuka_plan_add(plan, &red) != YUUKA_ERR_UNSUPPORTED) {
+                    throw std::runtime_error("unsupported MoE reduce flag accepted");
+                }
+            }
+        }
+        check(yuuka_plan_add(plan, &op), "add descriptor MoE route");
+        f.execute(plan);
+
+        const auto h_counts = f.download<int32_t>(counts, experts);
+        const auto h_offsets = f.download<int32_t>(offsets, experts);
+        const auto h_rows = f.download<int32_t>(a_rows, slots);
+        const auto h_slots = f.download<int32_t>(a_slots, slots);
+        const auto raw = f.download<uint8_t>(tiles, layout.total_bytes);
+        int32_t header[4]{};
+        std::memcpy(header, raw.data(), sizeof(header));
+        if (header[3] != 0 ||
+            uint64_t(header[0]) > layout.cap_small16 ||
+            uint64_t(header[1]) > layout.cap_large32 ||
+            uint64_t(header[2]) > layout.cap_large64) {
+            throw std::runtime_error(std::string(label) + ": descriptor header out of range");
+        }
+
+        auto check_pair = [&](int large_idx, uint64_t large_off, int large_j, const char * mode_name) {
+            std::vector<int> seen_slot(slots, 0);
+            int total_covered = 0;
+            auto consume = [&](int n_tiles, uint64_t off, int min_cnt, int max_cnt, int tile_j) {
+                const auto * arr = reinterpret_cast<const yuuka_moe_work_tile *>(raw.data() + off);
+                int prev_e = -1, prev_first = -1;
+                for (int i = 0; i < n_tiles; ++i) {
+                    const auto & t = arr[i];
+                    if (t.expert < 0 || t.expert >= experts || t.first < 0 ||
+                        t.take <= 0 || t.take > tile_j || t.first + t.take > h_counts[t.expert]) {
+                        throw std::runtime_error(std::string(label) + "/" + mode_name + ": invalid tile");
+                    }
+                    if (h_counts[t.expert] < min_cnt || h_counts[t.expert] > max_cnt) {
+                        throw std::runtime_error(std::string(label) + "/" + mode_name + ": bucket mismatch");
+                    }
+                    if (t.expert < prev_e || (t.expert == prev_e && t.first <= prev_first)) {
+                        throw std::runtime_error(std::string(label) + "/" + mode_name + ": non-ascending order");
+                    }
+                    prev_e = t.expert;
+                    prev_first = t.first;
+                    const int bucket = h_offsets[t.expert];
+                    for (int k = 0; k < t.take; ++k) {
+                        const int j = bucket + t.first + k;
+                        const int r = h_rows[j];
+                        const int s = h_slots[j];
+                        const int flat_idx = r * used + s;
+                        if (flat_idx < 0 || size_t(flat_idx) >= slots || seen_slot[flat_idx] != 0) {
+                            throw std::runtime_error(std::string(label) + "/" + mode_name + ": duplicate or bad slot");
+                        }
+                        seen_slot[flat_idx] = 1;
+                        ++total_covered;
+                    }
+                }
+            };
+            consume(header[0], layout.off_small16, 1, 16, 16);
+            consume(header[large_idx], large_off, 17, int(slots), large_j);
+            if (size_t(total_covered) != slots) {
+                throw std::runtime_error(std::string(label) + "/" + mode_name + ": incomplete slot coverage");
+            }
+        };
+        check_pair(1, layout.off_large32, 32, "s16+l32");
+        check_pair(2, layout.off_large64, 64, "s16+l64");
+    };
+
+    // Case 1: 512 rows with explicit 0, 1, 16, 17, 32, 33, 64, 65, and 420-assignment super-expert.
+    {
+        constexpr int rows = 512;
+        std::vector<float> logits(size_t(rows) * experts, -10.0f);
+        // Deterministic per-row top-10 experts hitting every boundary count.
+        const int targets[][2] = {{0, 420}, {7, 65}, {11, 64}, {19, 33}, {23, 32}, {31, 17}, {37, 16}, {41, 1}};
+        std::vector<std::vector<int>> row_picks(rows);
+        int cursor = 0;
+        for (const auto & tc : targets) {
+            for (int k = 0; k < tc[1]; ++k) {
+                row_picks[(cursor + k) % rows].push_back(tc[0]);
+            }
+            cursor = (cursor + tc[1]) % rows;
+        }
+        int next_e = 64;
+        for (int r = 0; r < rows; ++r) {
+            while (int(row_picks[r].size()) < used) {
+                const int e = 64 + ((next_e++) % (experts - 64));
+                if (std::find(row_picks[r].begin(), row_picks[r].end(), e) == row_picks[r].end()) {
+                    row_picks[r].push_back(e);
+                }
+            }
+            for (int s = 0; s < used; ++s) {
+                logits[size_t(r) * experts + row_picks[r][s]] = 10.0f - 0.1f * float(s);
+            }
+        }
+        verify_case(rows, logits, "skewed_512");
+    }
+
+    // Irregular row counts with mixed empty/small/large buckets.
+    for (int rows : {73, 347, 513}) {
+        std::vector<float> logits(size_t(rows) * experts, -5.0f);
+        for (int r = 0; r < rows; ++r) {
+            // Super-expert 3 gets every row; remaining 9 slots spread across experts.
+            logits[size_t(r) * experts + 3] = 20.0f;
+            for (int s = 1; s < used; ++s) {
+                const int e = (s == 1 && r < 16) ? 10 :
+                              (s == 2 && r < 17) ? 20 :
+                              (s == 3 && r < 33) ? 30 :
+                              (s == 4 && r < 65) ? 40 :
+                              50 + ((r * 7 + s * 13) % (experts - 50));
+                logits[size_t(r) * experts + e] = 10.0f - 0.1f * float(s);
+            }
+        }
+        verify_case(rows, logits, ("irregular_" + std::to_string(rows)).c_str());
+    }
+    std::printf("512-expert work-tile descriptor coverage (s16+l32 and s16+l64): pass\n");
+}
+
 } // namespace
 
 int main() {
@@ -897,6 +1087,7 @@ int main() {
         const auto unaligned = test_moe_epilogues(fixture, 16, 2564, true);
         yuuka_test::compare("vector and scalar MoE epilogues", aligned, unaligned, 0.0f);
         test_moe_compact(fixture);
+        test_moe_work_tile_descriptors(fixture);
     } catch (const std::exception & error) {
         std::fprintf(stderr, "%s\n", error.what());
         return 1;

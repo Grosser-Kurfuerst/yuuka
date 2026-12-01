@@ -2139,6 +2139,26 @@ yuuka_status validate_moe_route_plan_op(const yuuka_op & op) {
             }
         }
     }
+    if (op.buf[8] != nullptr) {
+        if (op.buf[7] == nullptr) {
+            return fail(YUUKA_ERR_INVALID_ARGUMENT, "MoE route work-tile descriptors require compact offsets");
+        }
+        yuuka_moe_tiles_layout layout{};
+        if (!yuuka_moe_tiles_compute_layout(rows, experts, used, &layout)) {
+            return fail(YUUKA_ERR_INVALID_ARGUMENT, "MoE work-tile descriptor layout overflows");
+        }
+        if (!aligned_op_range(op, 8, layout.total_bytes, 16)) {
+            return fail(YUUKA_ERR_INVALID_ARGUMENT, "MoE route work-tile buffer is too small or unaligned");
+        }
+        const uint64_t sizes[] = {logits_bytes, row_used_bytes, row_used_bytes, count_bytes,
+                                  bucket_bytes, bucket_bytes, bucket_bytes, count_bytes};
+        for (int i = 0; i < 8; ++i) {
+            if (op.buf[i] == op.buf[8] && op.off[i] < op.off[8] + layout.total_bytes &&
+                op.off[8] < op.off[i] + sizes[i]) {
+                return fail(YUUKA_ERR_INVALID_ARGUMENT, "MoE route work-tile buffer overlaps buffer %d", i);
+            }
+        }
+    }
     return YUUKA_OK;
 }
 
@@ -2439,13 +2459,28 @@ yuuka_status validate_moe_gate_up_mmq_plan_op(const yuuka_op & op) {
     }
     const uint64_t weight_alignment =
         dtype == YUUKA_DTYPE_Q4_K || dtype == YUUKA_DTYPE_Q5_K ? 8 : 2;
+    if ((op.flags & ~YUUKA_OP_FLAG_TAIL) != 0) {
+        return fail(YUUKA_ERR_UNSUPPORTED, "unsupported MMQ MoE gate/up flags %u", op.flags);
+    }
+    uint64_t tiles_bytes = 0;
+    if (op.buf[10] != nullptr) {
+        if (op.buf[9] == nullptr) {
+            return fail(YUUKA_ERR_INVALID_ARGUMENT, "MMQ MoE gate/up work-tile descriptors require compact offsets");
+        }
+        yuuka_moe_tiles_layout layout{};
+        if (!yuuka_moe_tiles_compute_layout(rows, experts, used, &layout)) {
+            return fail(YUUKA_ERR_INVALID_ARGUMENT, "MMQ MoE gate/up work-tile layout overflows");
+        }
+        tiles_bytes = layout.total_bytes;
+    }
     if (fused) {
         // The kernel consumes one base offset per expert, including the last
         // expert. The scale pair takes eight bytes per 32 activation digits.
         return validate_plan_spans(op, {{norm_qs_bytes, 16}, {norm_ds_bytes, 8},
             {weight_bytes, weight_alignment}, {weight_bytes, weight_alignment},
             {count_bytes, 4}, {bucket_bytes, 4}, {bucket_bytes, 4},
-            {out_elems, 16, true}, {out_elems / 4, 8, true}, {count_bytes, 4, false, true}});
+            {out_elems, 16, true}, {out_elems / 4, 8, true}, {count_bytes, 4, false, true},
+            {tiles_bytes, 16, false, true}});
     }
     if (!check_moe_offsets(op, 9, count_bytes) ||
         !aligned_op_range(op, 0, norm_qs_bytes, 16) ||
@@ -2456,7 +2491,8 @@ yuuka_status validate_moe_gate_up_mmq_plan_op(const yuuka_op & op) {
         !aligned_op_range(op, 5, bucket_bytes, 4) ||
         !aligned_op_range(op, 6, bucket_bytes, 4) ||
         !aligned_op_range(op, 7, out_bytes, 4) ||
-        !aligned_op_range(op, 8, out_bytes, 4)) {
+        !aligned_op_range(op, 8, out_bytes, 4) ||
+        (op.buf[10] != nullptr && !aligned_op_range(op, 10, tiles_bytes, 16))) {
         return fail(YUUKA_ERR_INVALID_ARGUMENT, "MMQ MoE gate/up buffer is too small");
     }
     return YUUKA_OK;
@@ -2510,6 +2546,20 @@ yuuka_status validate_moe_down_mmq_plan_op(const yuuka_op & op) {
     }
     const uint64_t weight_alignment =
         dtype == YUUKA_DTYPE_Q4_K || dtype == YUUKA_DTYPE_Q5_K ? 8 : 2;
+    if ((op.flags & ~YUUKA_OP_FLAG_TAIL) != 0) {
+        return fail(YUUKA_ERR_UNSUPPORTED, "unsupported MMQ MoE down flags %u", op.flags);
+    }
+    uint64_t tiles_bytes = 0;
+    if (op.buf[8] != nullptr) {
+        if (op.buf[7] == nullptr) {
+            return fail(YUUKA_ERR_INVALID_ARGUMENT, "MMQ MoE down work-tile descriptors require compact offsets");
+        }
+        yuuka_moe_tiles_layout layout{};
+        if (!yuuka_moe_tiles_compute_layout(rows, experts, used, &layout)) {
+            return fail(YUUKA_ERR_INVALID_ARGUMENT, "MMQ MoE down work-tile layout overflows");
+        }
+        tiles_bytes = layout.total_bytes;
+    }
     if (!check_moe_offsets(op, 7, count_bytes) ||
         !aligned_op_range(op, 0, act_bytes, 16) ||
         !aligned_op_range(op, 1, act_ds_bytes, 8) ||
@@ -2517,7 +2567,8 @@ yuuka_status validate_moe_down_mmq_plan_op(const yuuka_op & op) {
         !aligned_op_range(op, 3, count_bytes, 4) ||
         !aligned_op_range(op, 4, bucket_bytes, 4) ||
         !aligned_op_range(op, 5, bucket_bytes, 4) ||
-        !aligned_op_range(op, 6, out_bytes, 4)) {
+        !aligned_op_range(op, 6, out_bytes, 4) ||
+        (op.buf[8] != nullptr && !aligned_op_range(op, 8, tiles_bytes, 16))) {
         return fail(YUUKA_ERR_INVALID_ARGUMENT, "MMQ MoE down buffer is too small");
     }
     return YUUKA_OK;
@@ -2584,6 +2635,9 @@ yuuka_status validate_moe_reduce_plan_op(const yuuka_op & op) {
     const uint64_t hidden = op.n[0];
     const uint64_t rows = op.n[1];
     const uint64_t used = op.n[2];
+    if ((op.flags & ~YUUKA_OP_FLAG_TAIL) != 0) {
+        return fail(YUUKA_ERR_UNSUPPORTED, "unsupported MoE reduce flags %u", op.flags);
+    }
     if (hidden == 0 || rows == 0 || used == 0 || op.u[0] > 1 ||
         hidden > INT32_MAX || rows > INT32_MAX || used > INT32_MAX) {
         return fail(YUUKA_ERR_INVALID_ARGUMENT, "invalid MoE reduce dimensions or accumulation mode");
@@ -3494,7 +3548,8 @@ yuuka_status execute_op(yuuka_op const & op, int32_t token, uint32_t position,
                     op_ptr<const float>(op, 0), rows, experts, used, rows * used,
                     op_ptr<int32_t>(op, 1), op_ptr<float>(op, 2),
                     op_ptr<int32_t>(op, 3), op_ptr<int32_t>(op, 4),
-                    op_ptr<int32_t>(op, 5), op_ptr<float>(op, 6), op_ptr<int32_t>(op, 7), stream));
+                    op_ptr<int32_t>(op, 5), op_ptr<float>(op, 6), op_ptr<int32_t>(op, 7),
+                    stream, op_ptr<void>(op, 8)));
             if (route_status != YUUKA_OK) {
                 return fail(route_status, "MoE route launch failed");
             }
@@ -3654,7 +3709,8 @@ yuuka_status execute_op(yuuka_op const & op, int32_t token, uint32_t position,
                     op_ptr<const int32_t>(op, 4), op_ptr<const int32_t>(op, 5),
                     op_ptr<const int32_t>(op, 6), op_ptr<int8_t>(op, 7),
                     op_ptr<float2>(op, 8), rows, experts, used, hidden, ffn,
-                    hidden_row_bytes, op.u[0], tile_j, op_ptr<const int32_t>(op, 9), stream);
+                    hidden_row_bytes, op.u[0], tile_j, op_ptr<const int32_t>(op, 9),
+                    stream, op_ptr<const void>(op, 10));
                 if (status != YUUKA_OK) {
                     return fail(static_cast<yuuka_status>(status), "fused MMQ MoE gate/up launch");
                 }
@@ -3671,7 +3727,8 @@ yuuka_status execute_op(yuuka_op const & op, int32_t token, uint32_t position,
                 op_ptr<const int32_t>(op, 4), op_ptr<const int32_t>(op, 5),
                 op_ptr<const int32_t>(op, 6), op_ptr<float>(op, 7),
                 op_ptr<float>(op, 8), rows, experts, used, hidden, ffn,
-                hidden_row_bytes, op.u[0], tile_j, op_ptr<const int32_t>(op, 9), stream);
+                hidden_row_bytes, op.u[0], tile_j, op_ptr<const int32_t>(op, 9),
+                stream, op_ptr<const void>(op, 10));
             const hipError_t err = hipGetLastError();
             if (err != hipSuccess) {
                 return fail(YUUKA_ERR_DEVICE, "MMQ MoE gate/up launch: %s", hip_error(err));
@@ -3699,7 +3756,8 @@ yuuka_status execute_op(yuuka_op const & op, int32_t token, uint32_t position,
                 op_ptr<const void>(op, 2), op_ptr<const int32_t>(op, 3),
                 op_ptr<const int32_t>(op, 4), op_ptr<const int32_t>(op, 5),
                 op_ptr<float>(op, 6), rows, experts, used, hidden, ffn,
-                ffn_row_bytes, op.u[0], tile_j, op_ptr<const int32_t>(op, 7), stream);
+                ffn_row_bytes, op.u[0], tile_j, op_ptr<const int32_t>(op, 7),
+                stream, op_ptr<const void>(op, 8));
             const hipError_t err = hipGetLastError();
             if (err != hipSuccess) {
                 return fail(YUUKA_ERR_DEVICE, "MMQ MoE down launch: %s", hip_error(err));

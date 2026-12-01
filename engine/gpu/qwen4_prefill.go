@@ -13,7 +13,7 @@ import (
 type qwen4PrefillBuffers struct {
 	qwen4Activations
 	tokens, gdnPrepared                *hip.Buffer
-	moeCounts, moeOffsets              *hip.Buffer
+	moeCounts, moeOffsets, moeTiles    *hip.Buffer
 	moeAssignRows, moeAssignSlots      *hip.Buffer
 	moeAssignWeights, moeGate, moeUp   *hip.Buffer
 	moeQ8, moeDS, xQ8, xDS, xF16, yF16 *hip.Buffer
@@ -76,6 +76,9 @@ func (m *Qwen4Model) prefillSpecs(rows int) []qwen4BufferSpec {
 	floats(c.ExpertCount, &p.moeLogits)
 	add(&p.moeCounts, uint64(c.ExpertCount)*4)
 	add(&p.moeOffsets, uint64(c.ExpertCount)*4)
+	if tilesBytes, err := hip.MoETilesBytes(r, c.ExpertCount, used); err == nil {
+		add(&p.moeTiles, tilesBytes)
+	}
 	floats(used, &p.moeIDs, &p.moeWeights, &p.moeAssignRows, &p.moeAssignSlots, &p.moeAssignWeights)
 	floats(used*ffn, &p.moeGate, &p.moeUp)
 	floats(used*c.HiddenSize, &p.moeOut)

@@ -229,6 +229,96 @@ __global__ void moe_route_scatter_kernel(const int32_t * ids, const float * weig
     }
 }
 
+// Emits deterministic ascending (expert, first, take) work-tile descriptors
+// into the single packed descriptor buffer after scatter restores counts[].
+__global__ void moe_route_build_tiles_kernel(const int32_t * counts, void * tiles,
+                                             int experts, uint64_t off_small16,
+                                             uint64_t off_large32, uint64_t off_large64) {
+    __shared__ int32_t wave_s16[kWarps];
+    __shared__ int32_t wave_l32[kWarps];
+    __shared__ int32_t wave_l64[kWarps];
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int wave = tid >> 5;
+
+    int32_t c[4];
+    int32_t s16 = 0, l32 = 0, l64 = 0;
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const int e = 4 * tid + k;
+        const int32_t cnt = e < experts ? counts[e] : 0;
+        c[k] = cnt;
+        if (cnt > 0 && cnt <= 16) {
+            s16 += 1;
+        } else if (cnt > 16) {
+            l32 += (cnt - 1) / 32 + 1;
+            l64 += (cnt - 1) / 64 + 1;
+        }
+    }
+
+    int32_t inc16 = s16, inc32 = l32, inc64 = l64;
+    #pragma unroll
+    for (int step = 1; step < 32; step *= 2) {
+        const int32_t p16 = __shfl_up(inc16, step, 32);
+        const int32_t p32 = __shfl_up(inc32, step, 32);
+        const int32_t p64 = __shfl_up(inc64, step, 32);
+        if (lane >= step) {
+            inc16 += p16;
+            inc32 += p32;
+            inc64 += p64;
+        }
+    }
+    if (lane == 31) {
+        wave_s16[wave] = inc16;
+        wave_l32[wave] = inc32;
+        wave_l64[wave] = inc64;
+    }
+    __syncthreads();
+
+    int32_t off16 = inc16 - s16;
+    int32_t off32 = inc32 - l32;
+    int32_t off64 = inc64 - l64;
+    #pragma unroll
+    for (int w = 0; w < kWarps; ++w) {
+        if (w < wave) {
+            off16 += wave_s16[w];
+            off32 += wave_l32[w];
+            off64 += wave_l64[w];
+        }
+    }
+
+    auto * base = static_cast<uint8_t *>(tiles);
+    if (tid == kThreads - 1) {
+        auto * header = reinterpret_cast<int32_t *>(base);
+        header[0] = off16 + s16;
+        header[1] = off32 + l32;
+        header[2] = off64 + l64;
+        header[3] = 0;
+    }
+
+    auto * out16 = reinterpret_cast<yuuka_moe_work_tile *>(base + off_small16);
+    auto * out32 = reinterpret_cast<yuuka_moe_work_tile *>(base + off_large32);
+    auto * out64 = reinterpret_cast<yuuka_moe_work_tile *>(base + off_large64);
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const int e = 4 * tid + k;
+        const int32_t cnt = c[k];
+        if (cnt <= 0) continue;
+        if (cnt <= 16) {
+            out16[off16++] = yuuka_moe_work_tile{e, 0, cnt};
+        } else {
+            for (int32_t first = 0; first < cnt; first += 32) {
+                const int32_t take = cnt - first < 32 ? cnt - first : 32;
+                out32[off32++] = yuuka_moe_work_tile{e, first, take};
+            }
+            for (int32_t first = 0; first < cnt; first += 64) {
+                const int32_t take = cnt - first < 64 ? cnt - first : 64;
+                out64[off64++] = yuuka_moe_work_tile{e, first, take};
+            }
+        }
+    }
+}
+
 // moe_gate_up_grouped_kernel computes one expert output row for every token
 // assigned to that expert. One warp owns kRowsPerWarp output rows, decodes the
 // packed gate and up rows once per K step, and reuses that span across a tile of
@@ -1090,9 +1180,9 @@ int launch_moe_route(const float * logits, int rows, int experts, int used,
                      int bucket_capacity, int32_t * ids, float * weights,
                      int32_t * counts, int32_t * assign_rows,
                      int32_t * assign_slots, float * assign_weights,
-                     int32_t * offsets, hipStream_t stream) {
+                     int32_t * offsets, hipStream_t stream, void * tiles) {
     if (rows <= 0 || experts <= 0 || used <= 0 || used > experts ||
-        bucket_capacity < rows * used) {
+        bucket_capacity < rows * used || (tiles != nullptr && offsets == nullptr)) {
         return YUUKA_ERR_INVALID_ARGUMENT;
     }
     const int per_lane = moe_route_per_lane(experts);
@@ -1143,6 +1233,17 @@ int launch_moe_route(const float * logits, int rows, int experts, int used,
         const unsigned blocks = (int64_t(slots) + kThreads - 1) / kThreads;
         moe_route_scatter_kernel<<<blocks, kThreads, 0, stream>>>(
             ids, weights, counts, offsets, assign_rows, assign_slots, assign_weights, slots, used);
+        if (tiles != nullptr) {
+            if (hipGetLastError() != hipSuccess) {
+                return YUUKA_ERR_DEVICE;
+            }
+            yuuka_moe_tiles_layout layout{};
+            if (!yuuka_moe_tiles_compute_layout(uint64_t(rows), uint64_t(experts), uint64_t(used), &layout)) {
+                return YUUKA_ERR_INVALID_ARGUMENT;
+            }
+            moe_route_build_tiles_kernel<<<1, kThreads, 0, stream>>>(
+                counts, tiles, experts, layout.off_small16, layout.off_large32, layout.off_large64);
+        }
     }
     return YUUKA_OK;
 }

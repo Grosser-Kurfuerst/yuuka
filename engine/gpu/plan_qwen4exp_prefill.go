@@ -432,8 +432,14 @@ func (m *Qwen4Model) addQwen4PrefillMoE(p *hip.Plan, a *qwen4Activations, layer 
 	if err != nil {
 		return err
 	}
-	if err := p.AddMoERouteCompact(pf.moeLogits, pf.moeIDs, pf.moeWeights, pf.moeCounts, pf.moeAssignRows,
-		pf.moeAssignSlots, pf.moeAssignWeights, pf.moeOffsets, rows, e, u); err != nil {
+	if pf.moeTiles != nil {
+		err = p.AddMoERouteCompactTiles(pf.moeLogits, pf.moeIDs, pf.moeWeights, pf.moeCounts, pf.moeAssignRows,
+			pf.moeAssignSlots, pf.moeAssignWeights, pf.moeOffsets, pf.moeTiles, rows, e, u)
+	} else {
+		err = p.AddMoERouteCompact(pf.moeLogits, pf.moeIDs, pf.moeWeights, pf.moeCounts, pf.moeAssignRows,
+			pf.moeAssignSlots, pf.moeAssignWeights, pf.moeOffsets, rows, e, u)
+	}
+	if err != nil {
 		return err
 	}
 	if m.moeDiag != nil && m.moeDiag.countsDst != nil {
@@ -446,7 +452,7 @@ func (m *Qwen4Model) addQwen4PrefillMoE(p *hip.Plan, a *qwen4Activations, layer 
 	down := m.weights[prefix+"ffn_down_exps.weight"]
 	gatePath, gateTile := hip.SelectMoEPrefillPath(gate.dtype, rows, u, e, h, f, m.opts.ForceMoEQ8)
 	downPath, downTile := hip.SelectMoEPrefillPath(down.dtype, rows, u, e, f, h, m.opts.ForceMoEQ8)
-	counts, rr, ss, offsets := pf.moeCounts, pf.moeAssignRows, pf.moeAssignSlots, pf.moeOffsets
+	counts, rr, ss, offsets, tiles := pf.moeCounts, pf.moeAssignRows, pf.moeAssignSlots, pf.moeOffsets, pf.moeTiles
 	path := gatePath
 	if gatePath != downPath || rows <= maxSpecDraft {
 		path = hip.MoEPrefillF32Grouped
@@ -460,15 +466,27 @@ func (m *Qwen4Model) addQwen4PrefillMoE(p *hip.Plan, a *qwen4Activations, layer 
 		// The sweep favors split projections for wider tiles and for IQ2_S.
 		fuseGateUp := (gateTile == 16 || gateTile == 32) && gate.dtype != tensor.IQ2S
 		if path == hip.MoEPrefillMMQ && fuseGateUp {
-			if err = p.AddMoEGateUpSwiGLUQ8MMQCompact(pf.xQ8, pf.xDS, gate.buf, up.buf, counts, rr, ss,
-				pf.moeQ8, pf.moeDS, offsets, h, f, rows, e, u, gateTile, gate.dtype); err != nil {
+			if tiles != nil {
+				err = p.AddMoEGateUpSwiGLUQ8MMQCompactTiles(pf.xQ8, pf.xDS, gate.buf, up.buf, counts, rr, ss,
+					pf.moeQ8, pf.moeDS, offsets, tiles, h, f, rows, e, u, gateTile, gate.dtype)
+			} else {
+				err = p.AddMoEGateUpSwiGLUQ8MMQCompact(pf.xQ8, pf.xDS, gate.buf, up.buf, counts, rr, ss,
+					pf.moeQ8, pf.moeDS, offsets, h, f, rows, e, u, gateTile, gate.dtype)
+			}
+			if err != nil {
 				return err
 			}
 			if dumpThis {
 				// Populate pre-quantization FP32 SwiGLU activations in pf.moeGate
 				// without disturbing the production Q8 tensors in pf.moeQ8/pf.moeDS.
-				if err := p.AddMoEGateUpMMQCompact(pf.xQ8, pf.xDS, gate.buf, up.buf, counts, rr, ss,
-					pf.moeGate, pf.moeUp, offsets, h, f, rows, e, u, gateTile, gate.dtype); err != nil {
+				if tiles != nil {
+					err = p.AddMoEGateUpMMQCompactTiles(pf.xQ8, pf.xDS, gate.buf, up.buf, counts, rr, ss,
+						pf.moeGate, pf.moeUp, offsets, tiles, h, f, rows, e, u, gateTile, gate.dtype)
+				} else {
+					err = p.AddMoEGateUpMMQCompact(pf.xQ8, pf.xDS, gate.buf, up.buf, counts, rr, ss,
+						pf.moeGate, pf.moeUp, offsets, h, f, rows, e, u, gateTile, gate.dtype)
+				}
+				if err != nil {
 					return err
 				}
 				if err := p.AddSiluMul(pf.moeGate, pf.moeUp, pf.moeGate, rows*u*f); err != nil {
@@ -477,8 +495,13 @@ func (m *Qwen4Model) addQwen4PrefillMoE(p *hip.Plan, a *qwen4Activations, layer 
 			}
 		} else {
 			if path == hip.MoEPrefillMMQ {
-				err = p.AddMoEGateUpMMQCompact(pf.xQ8, pf.xDS, gate.buf, up.buf, counts, rr, ss,
-					pf.moeGate, pf.moeUp, offsets, h, f, rows, e, u, gateTile, gate.dtype)
+				if tiles != nil {
+					err = p.AddMoEGateUpMMQCompactTiles(pf.xQ8, pf.xDS, gate.buf, up.buf, counts, rr, ss,
+						pf.moeGate, pf.moeUp, offsets, tiles, h, f, rows, e, u, gateTile, gate.dtype)
+				} else {
+					err = p.AddMoEGateUpMMQCompact(pf.xQ8, pf.xDS, gate.buf, up.buf, counts, rr, ss,
+						pf.moeGate, pf.moeUp, offsets, h, f, rows, e, u, gateTile, gate.dtype)
+				}
 			} else {
 				err = p.AddMoEGateUpQ8Compact(pf.xQ8, pf.xDS, gate.buf, up.buf, counts, rr, ss,
 					pf.moeGate, pf.moeUp, offsets, h, f, rows, e, u, gate.dtype)
@@ -496,8 +519,13 @@ func (m *Qwen4Model) addQwen4PrefillMoE(p *hip.Plan, a *qwen4Activations, layer 
 			}
 		}
 		if path == hip.MoEPrefillMMQ {
-			err = p.AddMoEDownMMQCompact(pf.moeQ8, pf.moeDS, down.buf, counts, rr, ss, pf.moeOut, offsets,
-				f, h, rows, e, u, downTile, down.dtype)
+			if tiles != nil {
+				err = p.AddMoEDownMMQCompactTiles(pf.moeQ8, pf.moeDS, down.buf, counts, rr, ss, pf.moeOut, offsets, tiles,
+					f, h, rows, e, u, downTile, down.dtype)
+			} else {
+				err = p.AddMoEDownMMQCompact(pf.moeQ8, pf.moeDS, down.buf, counts, rr, ss, pf.moeOut, offsets,
+					f, h, rows, e, u, downTile, down.dtype)
+			}
 		} else {
 			err = p.AddMoEDownQ8Compact(pf.moeQ8, pf.moeDS, down.buf, counts, rr, ss, pf.moeOut, offsets,
 				f, h, rows, e, u, down.dtype)

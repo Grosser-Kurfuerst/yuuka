@@ -73,7 +73,7 @@ constexpr int kPairsPerStep = kStepK / 32;       // 4
 template <uint32_t DType>
 __device__ __forceinline__ void stage_iq4_weights(
     int8_t * tile, float * scales, const uint8_t * w, uint64_t row_bytes,
-    int64_t n0, int64_t n_out, int64_t k0) {
+    int64_t n0, int64_t n_out, int64_t k0, const uint8_t * iq4_lut) {
     static_assert(DType == YUUKA_DTYPE_IQ4_NL || DType == YUUKA_DTYPE_IQ4_XS);
     static_assert(kTileI * kPairsPerStep == kThreads);
     constexpr int block_values = DType == YUUKA_DTYPE_IQ4_NL ? 32 : 256;
@@ -86,7 +86,7 @@ __device__ __forceinline__ void stage_iq4_weights(
     if (n0 + row < n_out) {
         const int64_t k = k0 + int64_t(pair) * 32;
         const uint8_t * block = w + (n0 + row) * row_bytes + (k / block_values) * block_bytes;
-        flash_dot32<DType>(block, int(k % block_values), words, lo, hi);
+        flash_dot32<DType>(block, int(k % block_values), words, lo, hi, iq4_lut);
     }
     auto * first = reinterpret_cast<int4 *>(tile + fragment_offset<false, kPairsPerStep>(
         group, pair, lane, 0));
@@ -418,6 +418,14 @@ __global__ void gemm_mmq_kernel(float * out, const int8_t * xs, const float2 * x
 
     rocwmma::fragment<rocwmma::accumulator, 16, 16, 16, int32_t> c[4];
 
+    __shared__ uint4 iq4_lookup;
+    if constexpr (DType == YUUKA_DTYPE_IQ4_NL || DType == YUUKA_DTYPE_IQ4_XS) {
+        if (threadIdx.x == 0) {
+            iq4_lookup = make_uint4(0xbfad9881u, 0xf6eaddcfu, 0x26190d01u, 0x71594535u);
+        }
+        __syncthreads();
+    }
+
     // A 128-value K step keeps the staged operands at 30 KiB, so two blocks
     // stay resident per CU: the staging stalls of one block are covered by the
     // MMAs of the other instead of idling the CU at a barrier.
@@ -433,7 +441,8 @@ __global__ void gemm_mmq_kernel(float * out, const int8_t * xs, const float2 * x
             stage_direct_activations<MaskRows>(tile_b, scale_b, xs, xds, n_in, m0, k0, rows);
         } else {
             if constexpr (DType == YUUKA_DTYPE_IQ4_NL || DType == YUUKA_DTYPE_IQ4_XS) {
-                stage_iq4_weights<DType>(tile_a, scale_a, w, row_bytes, n0, n_out, k0);
+                stage_iq4_weights<DType>(tile_a, scale_a, w, row_bytes, n0, n_out, k0,
+                                         reinterpret_cast<const uint8_t *>(&iq4_lookup));
             } else {
                 stage_weights<DType, kTileI, kStepK, kThreads>(tile_a, scale_a, w,
                                                               row_bytes, n0, n_out, k0);

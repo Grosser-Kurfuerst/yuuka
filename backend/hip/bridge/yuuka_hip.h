@@ -8,7 +8,7 @@
 extern "C" {
 #endif
 
-#define YUUKA_HIP_ABI_VERSION 17
+#define YUUKA_HIP_ABI_VERSION 18
 
 /* Output activation for gated RMSNorm and recurrent operators. */
 #define YUUKA_GATE_SILU 0u
@@ -188,6 +188,83 @@ typedef enum yuuka_op_code {
 #define YUUKA_OP_FLAG_PREFILL_SPLIT_4 0x18u
 // BF16 GEMM reserves n[3] writable bytes starting at off[3].
 #define YUUKA_OP_FLAG_BF16_SCRATCH 0x20u
+// Compact Q8 intermediate activations between MoE gate/up and down.
+#define YUUKA_OP_FLAG_MOE_COMPACT_ACT 0x40u
+// BF16 MoE down output / reduce input storage.
+#define YUUKA_OP_FLAG_MOE_OUT_BF16 0x80u
+
+/* Pre-built MoE work-tile descriptor and deterministic 16-byte-aligned table
+ * layout produced by MOE_ROUTE (when buf[8] is non-null) and consumed by
+ * MOE_GATE_UP_MMQ (buf[10]) and MOE_DOWN_MMQ (buf[8]).
+ *
+ * Layout inside the single packed descriptor buffer:
+ *   [0, 16)         int32_t tile_counts[4] = {n_small16, n_large32, n_large64, 0}
+ *   [off_small16)   yuuka_moe_work_tile tiles_small16[cap_small16]   (1 <= count <= 16, J=16)
+ *   [off_large32)   yuuka_moe_work_tile tiles_large32[cap_large32]   (count > 16, J=32)
+ *   [off_large64)   yuuka_moe_work_tile tiles_large64[cap_large64]   (count > 16, J=64)
+ */
+typedef struct yuuka_moe_work_tile {
+    int32_t expert;
+    int32_t first;
+    int32_t take;
+} yuuka_moe_work_tile;
+
+typedef struct yuuka_moe_tiles_layout {
+    uint64_t cap_small16;
+    uint64_t cap_large32;
+    uint64_t cap_large64;
+    uint64_t off_small16;
+    uint64_t off_large32;
+    uint64_t off_large64;
+    uint64_t total_bytes;
+} yuuka_moe_tiles_layout;
+
+static inline uint64_t yuuka_align16_u64(uint64_t n) {
+    return (n + 15u) & ~((uint64_t)15u);
+}
+
+static inline int yuuka_moe_tiles_compute_layout(uint64_t rows, uint64_t experts,
+                                                 uint64_t used,
+                                                 yuuka_moe_tiles_layout * out) {
+    if (rows == 0 || experts == 0 || used == 0 || used > experts || out == NULL) {
+        return 0;
+    }
+    if (rows > UINT64_MAX / used) {
+        return 0;
+    }
+    const uint64_t assignments = rows * used;
+    const uint64_t cap_s16 = experts < assignments ? experts : assignments;
+    const uint64_t add32 = assignments / 32u;
+    const uint64_t add64 = assignments / 64u;
+    if (experts > UINT64_MAX - add32 || experts > UINT64_MAX - add64) {
+        return 0;
+    }
+    const uint64_t cap_l32 = experts + add32;
+    const uint64_t cap_l64 = experts + add64;
+    const uint64_t tile_sz = sizeof(yuuka_moe_work_tile);
+    if (cap_s16 > (UINT64_MAX - 15u) / tile_sz ||
+        cap_l32 > (UINT64_MAX - 15u) / tile_sz ||
+        cap_l64 > (UINT64_MAX - 15u) / tile_sz) {
+        return 0;
+    }
+    const uint64_t bytes_s16 = yuuka_align16_u64(cap_s16 * tile_sz);
+    const uint64_t bytes_l32 = yuuka_align16_u64(cap_l32 * tile_sz);
+    const uint64_t bytes_l64 = yuuka_align16_u64(cap_l64 * tile_sz);
+    const uint64_t off_s16 = 16u;
+    if (off_s16 > UINT64_MAX - bytes_s16) return 0;
+    const uint64_t off_l32 = off_s16 + bytes_s16;
+    if (off_l32 > UINT64_MAX - bytes_l32) return 0;
+    const uint64_t off_l64 = off_l32 + bytes_l32;
+    if (off_l64 > UINT64_MAX - bytes_l64) return 0;
+    out->cap_small16 = cap_s16;
+    out->cap_large32 = cap_l32;
+    out->cap_large64 = cap_l64;
+    out->off_small16 = off_s16;
+    out->off_large32 = off_l32;
+    out->off_large64 = off_l64;
+    out->total_bytes = off_l64 + bytes_l64;
+    return 1;
+}
 
 /* GEMM implementation selection carried in yuuka_op.u[1]. AUTO uses the
  * compiled default for the dtype. BLAS uses matching F16 or BF16 weights,
@@ -534,7 +611,8 @@ YUUKA_API yuuka_status yuuka_gemv_batch(yuuka_stream * stream, yuuka_buffer * ou
  * decode respectively.
  *   MOE_ROUTE:      buf0 logits [rows,experts], buf1 ids, buf2 weights,
  *                   buf3 counts, buf4 assign_rows, buf5 assign_slots,
- *                   buf6 assign_weights, optional buf7 offsets; n={rows,experts,used}
+ *                   buf6 assign_weights, optional buf7 offsets, optional buf8
+ *                   work-tile descriptors (requires buf7); n={rows,experts,used}
  *   MOE_ROUTE_SELECTED: buf0 logits [1,experts], buf1 ids int32[used],
  *                   buf2 weights F32[used]; n={1,experts,used}; offsets are zero.
  *                   One wave computes the same top-k ids and normalized weights
@@ -591,6 +669,7 @@ YUUKA_API yuuka_status yuuka_gemv_batch(yuuka_stream * stream, yuuka_buffer * ou
  *   MOE_GATE_UP_MMQ: buf0 norm_qs int8[rows,hidden], buf1 norm_ds
  *                    float2[rows,hidden/32], buf2 gate_exps, buf3 up_exps,
  *                    buf4 counts, buf5 assign_rows, buf6 assign_slots,
+ *                    optional buf9 offsets, optional buf10 work-tile descriptors;
  *                    n={hidden,ffn,rows,experts,used,tile_j}; u[0]=dtype.
  *                    u[1]=SPLIT (0): buf7 gate_out, buf8 up_out, both
  *                    float[rows*used,ffn].
@@ -599,7 +678,8 @@ YUUKA_API yuuka_status yuuka_gemv_batch(yuuka_stream * stream, yuuka_buffer * ou
  *                    8 bytes). The two outputs must not overlap other spans.
  *   MOE_DOWN_MMQ: buf0 act_qs int8[rows*used,ffn], buf1 act_ds
  *                 float2[rows*used,ffn/32], buf2 down_exps, buf3 counts,
- *                 buf4 assign_rows, buf5 assign_slots, buf6 out [rows*used,hidden];
+ *                 buf4 assign_rows, buf5 assign_slots, buf6 out [rows*used,hidden],
+ *                 optional buf7 offsets, optional buf8 work-tile descriptors;
  *                 n={ffn,hidden,rows,experts,used,tile_j}; u[0]=dtype
  *
  * Per-layer embedding operations support graph replay at any row count:

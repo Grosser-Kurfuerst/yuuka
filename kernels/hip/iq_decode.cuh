@@ -950,8 +950,10 @@ __device__ __forceinline__ int32_t unpack_q2_byte(uint32_t byte) {
 
 template <uint32_t DType>
 __device__ __forceinline__ void flash_dot32(
-    const uint8_t * blk, int j, int32_t (&w)[8], float & scale0, float & scale1) {
+    const uint8_t * blk, int j, int32_t (&w)[8], float & scale0, float & scale1,
+    const uint8_t * iq4_lut) {
     if constexpr (DType == YUUKA_DTYPE_IQ3_XXS) {
+        (void)iq4_lut;
         const uint32_t aux = iq3xxs_aux(blk, j / 32);
         const auto * qs = blk + 2 + j / 4;
         const uint32_t indices[2] = {load_u32_pair(qs), load_u32_pair(qs + 4)};
@@ -964,6 +966,7 @@ __device__ __forceinline__ void flash_dot32(
         }
         scale0 = iq3xxs_scale(blk, aux);
     } else if constexpr (DType == YUUKA_DTYPE_Q2_0) {
+        (void)iq4_lut;
         const auto * qs = blk + 2 + j / 4;
         const uint32_t digits[2] = {load_u32_pair(qs), load_u32_pair(qs + 4)};
         #pragma unroll
@@ -991,8 +994,8 @@ __device__ __forceinline__ void flash_dot32(
             uint32_t lo = 0, hi = 0;
             #pragma unroll
             for (int i = 0; i < 4; ++i) {
-                lo |= iq4_lut_byte((packed >> (8 * i)) & 15u) << (8 * i);
-                hi |= iq4_lut_byte((packed >> (8 * i + 4)) & 15u) << (8 * i);
+                lo |= uint32_t(iq4_lut[(packed >> (8 * i)) & 15u]) << (8 * i);
+                hi |= uint32_t(iq4_lut[(packed >> (8 * i + 4)) & 15u]) << (8 * i);
             }
             w[l] = static_cast<int32_t>(lo);
             w[l + 4] = static_cast<int32_t>(hi);
