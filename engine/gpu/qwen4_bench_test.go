@@ -21,7 +21,6 @@ import (
 	"github.com/yuuka-ai/yuuka/backend/hip"
 	"github.com/yuuka-ai/yuuka/gguf"
 	"github.com/yuuka-ai/yuuka/model/qwen4exp"
-	"github.com/yuuka-ai/yuuka/tensor"
 	"github.com/yuuka-ai/yuuka/tokenizer"
 )
 
@@ -186,6 +185,10 @@ func dumpQwen4MoELayerSnapshot(
 	}
 	modelHash, err := quickModelFingerprint(modelPath)
 	require(err)
+	layoutName := "compact_routing_slot_indexed_act"
+	if path == hip.MoEPrefillMMQ && pf.moeTiles != nil {
+		layoutName = "compact_routing_compact_act"
+	}
 	meta := moeLayerSnapshotMeta{
 		ModelPath:        modelPath,
 		ModelHash:        modelHash,
@@ -212,10 +215,10 @@ func dumpQwen4MoELayerSnapshot(
 		DownShard:        downT.Shard,
 		DownAbsolute:     downT.Absolute,
 		DownBytes:        downT.Bytes,
-		GateFused:        path == hip.MoEPrefillMMQ && (gateTile == 16 || gateTile == 32) && gateW.dtype != tensor.IQ2S,
+		GateFused:        path == hip.MoEPrefillMMQ && (gateTile == 16 || gateTile == 32),
 		GateTileJ:        gateTile,
 		DownTileJ:        downTile,
-		AssignmentLayout: "compact_routing_slot_indexed_act",
+		AssignmentLayout: layoutName,
 	}
 	encoded, err := json.MarshalIndent(meta, "", "  ")
 	require(err)
@@ -471,8 +474,8 @@ func BenchmarkRealQwen4GPUAttribution(b *testing.B) {
 			u := int(model.Config.ExpertUsedCount)
 			assignments := rows * u
 			launchedSmall := min(e, assignments)
-			launchedLarge32 := min(e, assignments/17) + assignments/32
-			launchedLarge64 := min(e, assignments/17) + assignments/64
+			launchedLarge32 := min((2*assignments)/33, e+assignments/32)
+			launchedLarge64 := min(assignments/17, e+assignments/64)
 			gateByDType := make(map[string]shapeTiming)
 			downByDType := make(map[string]shapeTiming)
 			for idx, ld := range layers {

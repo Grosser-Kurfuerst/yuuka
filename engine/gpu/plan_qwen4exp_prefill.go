@@ -459,19 +459,55 @@ func (m *Qwen4Model) addQwen4PrefillMoE(p *hip.Plan, a *qwen4Activations, layer 
 	}
 	q8 := path != hip.MoEPrefillF32Grouped
 	dumpThis := m.moeDiag.isDumpLayer(layer)
+	// Gate-tested on all 10 fixed prompt lengths: BF16 moeOut regresses L=73
+	// greedy parity (27/64 vs 64/64), so production retains coalesced FP32
+	// moeOut while keeping the tested YUUKA_OP_FLAG_MOE_OUT_BF16 ABI path.
+	// Run the shared expert before routed MoE so moe_gate_up -> moe_down ->
+	// fused moe_reduce_add execute back-to-back while pf.moeQ8 and pf.moeOut
+	// stay resident in the 32 MiB MALL.
+	if !dumpThis {
+		shared := c.SharedFFNSize
+		shGate := m.weights[prefix+"ffn_gate_shexp.weight"]
+		shUp := m.weights[prefix+"ffn_up_shexp.weight"]
+		if !m.opts.NoPairFusion && shGate.dtype == shUp.dtype && selectQwen4PrefillPath(shGate.dtype, rows, h, shared) == hip.PrefillWMMA {
+			err = p.AddGemmSwigluAt(shGate.buf, 0, shUp.buf, 0, pf.subIn, 0, pf.sharedGate, 0, h, shared, rows, shGate.dtype)
+		} else {
+			err = errors.Join(
+				m.addQwen4Projections(p, pf.subIn, 0, h, rows, false,
+					qwen4Projection{prefix + "ffn_gate_shexp.weight", pf.sharedGate, shared},
+					qwen4Projection{prefix + "ffn_up_shexp.weight", pf.sharedUp, shared}),
+				p.AddSiluMul(pf.sharedGate, pf.sharedUp, pf.sharedGate, rows*shared),
+			)
+		}
+		if err != nil {
+			return err
+		}
+		if err := m.addQwen4Projections(p, pf.sharedGate, 0, shared, rows, false,
+			qwen4Projection{prefix + "ffn_down_shexp.weight", pf.sharedOut, h}); err != nil {
+			return err
+		}
+	}
 	if q8 {
 		if err := p.AddQuantizeQ8_1At(pf.subIn, 0, pf.xQ8, pf.xDS, h, rows); err != nil {
 			return err
 		}
-		// The sweep favors split projections for wider tiles and for IQ2_S.
-		fuseGateUp := (gateTile == 16 || gateTile == 32) && gate.dtype != tensor.IQ2S
+		// Keep intermediate Q8 and split gate/up outputs in compact expert
+		// assignment order so down reads them sequentially with zero gather.
+		var compactFlag uint32
+		if path == hip.MoEPrefillMMQ && offsets != nil {
+			compactFlag = hip.MoEFlagCompactAct
+		}
+		// Fused K=128 gate/up + SwiGLU + Q8_1 avoids intermediate FP32 writes
+		// and standalone quantization across IQ2_S, IQ3_XXS, IQ3_S, and IQ4_XS.
+		fuseGateUp := gateTile == 16 || gateTile == 32
 		if path == hip.MoEPrefillMMQ && fuseGateUp {
 			if tiles != nil {
-				err = p.AddMoEGateUpSwiGLUQ8MMQCompactTiles(pf.xQ8, pf.xDS, gate.buf, up.buf, counts, rr, ss,
-					pf.moeQ8, pf.moeDS, offsets, tiles, h, f, rows, e, u, gateTile, gate.dtype)
+				err = p.AddMoEGateUpSwiGLUQ8MMQCompactTilesFlags(pf.xQ8, pf.xDS, gate.buf, up.buf, counts, rr, ss,
+					pf.moeQ8, pf.moeDS, offsets, tiles, h, f, rows, e, u, gateTile, gate.dtype, compactFlag)
 			} else {
 				err = p.AddMoEGateUpSwiGLUQ8MMQCompact(pf.xQ8, pf.xDS, gate.buf, up.buf, counts, rr, ss,
 					pf.moeQ8, pf.moeDS, offsets, h, f, rows, e, u, gateTile, gate.dtype)
+				compactFlag = 0
 			}
 			if err != nil {
 				return err
@@ -480,8 +516,8 @@ func (m *Qwen4Model) addQwen4PrefillMoE(p *hip.Plan, a *qwen4Activations, layer 
 				// Populate pre-quantization FP32 SwiGLU activations in pf.moeGate
 				// without disturbing the production Q8 tensors in pf.moeQ8/pf.moeDS.
 				if tiles != nil {
-					err = p.AddMoEGateUpMMQCompactTiles(pf.xQ8, pf.xDS, gate.buf, up.buf, counts, rr, ss,
-						pf.moeGate, pf.moeUp, offsets, tiles, h, f, rows, e, u, gateTile, gate.dtype)
+					err = p.AddMoEGateUpMMQCompactTilesFlags(pf.xQ8, pf.xDS, gate.buf, up.buf, counts, rr, ss,
+						pf.moeGate, pf.moeUp, offsets, tiles, h, f, rows, e, u, gateTile, gate.dtype, compactFlag)
 				} else {
 					err = p.AddMoEGateUpMMQCompact(pf.xQ8, pf.xDS, gate.buf, up.buf, counts, rr, ss,
 						pf.moeGate, pf.moeUp, offsets, h, f, rows, e, u, gateTile, gate.dtype)
@@ -496,11 +532,12 @@ func (m *Qwen4Model) addQwen4PrefillMoE(p *hip.Plan, a *qwen4Activations, layer 
 		} else {
 			if path == hip.MoEPrefillMMQ {
 				if tiles != nil {
-					err = p.AddMoEGateUpMMQCompactTiles(pf.xQ8, pf.xDS, gate.buf, up.buf, counts, rr, ss,
-						pf.moeGate, pf.moeUp, offsets, tiles, h, f, rows, e, u, gateTile, gate.dtype)
+					err = p.AddMoEGateUpMMQCompactTilesFlags(pf.xQ8, pf.xDS, gate.buf, up.buf, counts, rr, ss,
+						pf.moeGate, pf.moeUp, offsets, tiles, h, f, rows, e, u, gateTile, gate.dtype, compactFlag)
 				} else {
 					err = p.AddMoEGateUpMMQCompact(pf.xQ8, pf.xDS, gate.buf, up.buf, counts, rr, ss,
 						pf.moeGate, pf.moeUp, offsets, h, f, rows, e, u, gateTile, gate.dtype)
+					compactFlag = 0
 				}
 			} else {
 				err = p.AddMoEGateUpQ8Compact(pf.xQ8, pf.xDS, gate.buf, up.buf, counts, rr, ss,
@@ -520,8 +557,8 @@ func (m *Qwen4Model) addQwen4PrefillMoE(p *hip.Plan, a *qwen4Activations, layer 
 		}
 		if path == hip.MoEPrefillMMQ {
 			if tiles != nil {
-				err = p.AddMoEDownMMQCompactTiles(pf.moeQ8, pf.moeDS, down.buf, counts, rr, ss, pf.moeOut, offsets, tiles,
-					f, h, rows, e, u, downTile, down.dtype)
+				err = p.AddMoEDownMMQCompactTilesFlags(pf.moeQ8, pf.moeDS, down.buf, counts, rr, ss, pf.moeOut, offsets, tiles,
+					f, h, rows, e, u, downTile, down.dtype, compactFlag)
 			} else {
 				err = p.AddMoEDownMMQCompact(pf.moeQ8, pf.moeDS, down.buf, counts, rr, ss, pf.moeOut, offsets,
 					f, h, rows, e, u, downTile, down.dtype)
@@ -541,27 +578,7 @@ func (m *Qwen4Model) addQwen4PrefillMoE(p *hip.Plan, a *qwen4Activations, layer 
 	if err != nil || dumpThis {
 		return err
 	}
-	shared := c.SharedFFNSize
-	gate = m.weights[prefix+"ffn_gate_shexp.weight"]
-	up = m.weights[prefix+"ffn_up_shexp.weight"]
-	if !m.opts.NoPairFusion && gate.dtype == up.dtype && selectQwen4PrefillPath(gate.dtype, rows, h, shared) == hip.PrefillWMMA {
-		err = p.AddGemmSwigluAt(gate.buf, 0, up.buf, 0, pf.subIn, 0, pf.sharedGate, 0, h, shared, rows, gate.dtype)
-	} else {
-		err = errors.Join(
-			m.addQwen4Projections(p, pf.subIn, 0, h, rows, q8,
-				qwen4Projection{prefix + "ffn_gate_shexp.weight", pf.sharedGate, shared},
-				qwen4Projection{prefix + "ffn_up_shexp.weight", pf.sharedUp, shared}),
-			p.AddSiluMul(pf.sharedGate, pf.sharedUp, pf.sharedGate, rows*shared),
-		)
-	}
-	if err != nil {
-		return err
-	}
 	gateVec := m.weights[prefix+"ffn_gate_inp_shexp.weight"]
-	return errors.Join(
-		p.AddMoEReduceAddMode(pf.subOut, pf.moeOut, pf.moeWeights, h, rows, u, true),
-		m.addQwen4Projections(p, pf.sharedGate, 0, shared, rows, false,
-			qwen4Projection{prefix + "ffn_down_shexp.weight", pf.sharedOut, h}),
-		p.AddMoESharedAddTyped(pf.subOut, pf.sharedOut, gateVec.buf, pf.subIn, h, rows, gateVec.dtype),
-	)
+	return p.AddMoEReduceSharedAddMode(pf.subOut, pf.moeOut, pf.moeWeights, pf.sharedOut,
+		gateVec.buf, pf.subIn, h, rows, u, true, gateVec.dtype, 0)
 }

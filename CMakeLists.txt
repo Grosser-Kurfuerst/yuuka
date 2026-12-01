@@ -116,6 +116,18 @@ if(YUUKA_ENABLE_HIP)
         )
         target_link_libraries(yuuka_hc_down_isolation PRIVATE hip::device)
         target_compile_options(yuuka_hc_down_isolation PRIVATE -Wall -Wextra -Werror)
+
+        add_executable(yuuka_moe_bf16_proto_gate
+            bench/hip/moe_bf16_proto_gate.hip
+            kernels/hip/moe/moe_mmq.hip
+            kernels/hip/gemm/mmq_gemm.hip
+        )
+        target_include_directories(yuuka_moe_bf16_proto_gate PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/backend/hip/bridge
+            ${CMAKE_CURRENT_SOURCE_DIR}/kernels/hip
+        )
+        target_link_libraries(yuuka_moe_bf16_proto_gate PRIVATE hip::device roc::rocwmma)
+        target_compile_options(yuuka_moe_bf16_proto_gate PRIVATE -Wall -Wextra -Werror)
     endif()
 
     if(YUUKA_BUILD_TESTS)

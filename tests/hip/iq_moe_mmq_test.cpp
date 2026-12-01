@@ -1075,8 +1075,7 @@ int check_iq2s_direct_split_and_descriptors(context & ctx) {
         gu.u[0] = YUUKA_DTYPE_IQ2_S; gu.u[1] = YUUKA_MOE_GATE_UP_MMQ_SPLIT;
         // Negative validation checks for ABI 18 flags and consumer descriptor buffers.
         if (rows == 73) {
-            for (uint32_t bad_flag : {uint32_t(YUUKA_OP_FLAG_MOE_COMPACT_ACT),
-                                      uint32_t(YUUKA_OP_FLAG_MOE_OUT_BF16)}) {
+            for (uint32_t bad_flag : {uint32_t(YUUKA_OP_FLAG_MOE_OUT_BF16), 0x100u}) {
                 yuuka_op bad_gu = gu;
                 bad_gu.flags = bad_flag;
                 CHECK(yuuka_plan_add(plan, &bad_gu) == YUUKA_ERR_UNSUPPORTED);
@@ -1084,6 +1083,11 @@ int check_iq2s_direct_split_and_descriptors(context & ctx) {
             {
                 yuuka_op bad_gu = gu;
                 bad_gu.buf[9] = nullptr;
+                CHECK(yuuka_plan_add(plan, &bad_gu) == YUUKA_ERR_INVALID_ARGUMENT);
+                bad_gu = gu;
+                bad_gu.buf[9] = nullptr;
+                bad_gu.buf[10] = nullptr;
+                bad_gu.flags = YUUKA_OP_FLAG_MOE_COMPACT_ACT;
                 CHECK(yuuka_plan_add(plan, &bad_gu) == YUUKA_ERR_INVALID_ARGUMENT);
                 bad_gu = gu;
                 bad_gu.off[10] = 4;
@@ -1109,15 +1113,19 @@ int check_iq2s_direct_split_and_descriptors(context & ctx) {
         dn.n[0] = ffn; dn.n[1] = hidden; dn.n[2] = rows; dn.n[3] = experts; dn.n[4] = used; dn.n[5] = 16;
         dn.u[0] = YUUKA_DTYPE_IQ4_NL;
         if (rows == 73) {
-            for (uint32_t bad_flag : {uint32_t(YUUKA_OP_FLAG_MOE_COMPACT_ACT),
-                                      uint32_t(YUUKA_OP_FLAG_MOE_OUT_BF16)}) {
+            {
                 yuuka_op bad_dn = dn;
-                bad_dn.flags = bad_flag;
+                bad_dn.flags = 0x100u;
                 CHECK(yuuka_plan_add(plan, &bad_dn) == YUUKA_ERR_UNSUPPORTED);
             }
             {
                 yuuka_op bad_dn = dn;
                 bad_dn.buf[7] = nullptr;
+                CHECK(yuuka_plan_add(plan, &bad_dn) == YUUKA_ERR_INVALID_ARGUMENT);
+                bad_dn = dn;
+                bad_dn.buf[7] = nullptr;
+                bad_dn.buf[8] = nullptr;
+                bad_dn.flags = YUUKA_OP_FLAG_MOE_COMPACT_ACT;
                 CHECK(yuuka_plan_add(plan, &bad_dn) == YUUKA_ERR_INVALID_ARGUMENT);
                 bad_dn = dn;
                 bad_dn.off[8] = 4;
@@ -1213,6 +1221,223 @@ int check_iq2s_direct_split_and_descriptors(context & ctx) {
     return 0;
 }
 
+uint16_t bf16_rne_host(float v) {
+    uint32_t bits = 0;
+    std::memcpy(&bits, &v, sizeof(bits));
+    if ((bits & 0x7fffffffu) > 0x7f800000u) {
+        return uint16_t((bits >> 16) | 0x0040u);
+    }
+    return uint16_t((bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16);
+}
+
+// check_compact_act_and_bf16_down verifies descriptor-scheduled fused K=128
+// gate/up (including IQ2_S contrasting per-16 scales and IQ3_S) against an
+// independent non-descriptor split + silu_mul_quant reference, verifies
+// YUUKA_OP_FLAG_MOE_COMPACT_ACT for both split and fused pipelines, and
+// verifies YUUKA_OP_FLAG_MOE_OUT_BF16 bit-exact BF16 rounding against FP32.
+int check_compact_act_and_bf16_down(context & ctx) {
+    constexpr int experts = 24, used = 6, hidden = 256, ffn = 256;
+    for (int rows : {73, 347}) {
+        const int slots = rows * used;
+        yuuka_moe_tiles_layout layout{};
+        CHECK(yuuka_moe_tiles_compute_layout(uint64_t(rows), uint64_t(experts), uint64_t(used), &layout));
+
+        std::mt19937 rng(7171u + uint32_t(rows));
+        std::uniform_real_distribution<float> dist(-0.4f, 0.4f);
+        std::vector<float> norm(size_t(rows) * hidden);
+        for (float & v : norm) v = dist(rng);
+        std::vector<float> logits(size_t(rows) * experts, -5.0f);
+        for (int r = 0; r < rows; ++r) {
+            logits[size_t(r) * experts + 0] = 20.0f;
+            for (int s = 1; s < used; ++s) {
+                const int e = (s == 1 && r < 16) ? 1 :
+                              (s == 2 && r < 33) ? 2 :
+                              (s == 3 && r < 65) ? 3 :
+                              4 + ((r * 5 + s * 7) % (experts - 4));
+                logits[size_t(r) * experts + e] = 10.0f - 0.1f * float(s);
+            }
+        }
+        std::vector<uint8_t> iq2s_gate, iq2s_up, iq3s_gate, iq3s_up;
+        fill_matrix_wide(iq2s_gate, YUUKA_DTYPE_IQ2_S, ref_block(YUUKA_DTYPE_IQ2_S), experts * ffn, hidden, 13);
+        fill_matrix_wide(iq2s_up, YUUKA_DTYPE_IQ2_S, ref_block(YUUKA_DTYPE_IQ2_S), experts * ffn, hidden, 17);
+        // Set maximally contrasting per-16 scale nibbles on IQ2_S so any
+        // kStepK=128 dual-scale indexing defect is immediately exposed.
+        for (std::vector<uint8_t> * mat : {&iq2s_gate, &iq2s_up}) {
+            const size_t blocks = mat->size() / 82;
+            for (size_t b = 0; b < blocks; ++b) {
+                uint8_t * blk = mat->data() + b * 82;
+                for (int s = 0; s < 8; ++s) {
+                    blk[74 + s] = ((b + s) & 1) ? 0xF0u : 0x0Fu;
+                }
+            }
+        }
+        fill_matrix_wide(iq3s_gate, YUUKA_DTYPE_IQ3_S, ref_block(YUUKA_DTYPE_IQ3_S), experts * ffn, hidden, 19);
+        fill_matrix_wide(iq3s_up, YUUKA_DTYPE_IQ3_S, ref_block(YUUKA_DTYPE_IQ3_S), experts * ffn, hidden, 23);
+        std::vector<uint8_t> iq4nl_down(size_t(experts) * hidden * (ffn / 32) * 18);
+        for (size_t blk = 0; blk < size_t(experts) * hidden * (ffn / 32); ++blk) {
+            uint8_t * dst = iq4nl_down.data() + blk * 18;
+            const uint16_t d = uint16_t(0x2c00u + ((blk * 13u) & 0x3ffu));
+            dst[0] = uint8_t(d & 0xffu);
+            dst[1] = uint8_t(d >> 8);
+            for (int b = 0; b < 16; ++b) {
+                dst[2 + b] = uint8_t(((blk * 7u + b * 17u) & 0xffu));
+            }
+        }
+
+        yuuka_buffer *d_logits = nullptr, *d_norm = nullptr, *d_norm_q8 = nullptr, *d_norm_ds = nullptr;
+        yuuka_buffer *d_ids = nullptr, *d_weights = nullptr, *d_counts = nullptr, *d_offsets = nullptr;
+        yuuka_buffer *d_ar = nullptr, *d_as = nullptr, *d_aw = nullptr, *d_tiles = nullptr;
+        yuuka_buffer *d_iq2s_g = nullptr, *d_iq2s_u = nullptr, *d_iq3s_g = nullptr, *d_iq3s_u = nullptr, *d_down_w = nullptr;
+        yuuka_buffer *d_g = nullptr, *d_u = nullptr, *d_q8 = nullptr, *d_ds = nullptr;
+        yuuka_buffer *d_ref = nullptr, *d_cmp0 = nullptr, *d_cmp = nullptr, *d_bf16 = nullptr;
+        auto free_all = [&]() {
+            for (yuuka_buffer * b : {d_logits, d_norm, d_norm_q8, d_norm_ds, d_ids, d_weights, d_counts,
+                                     d_offsets, d_ar, d_as, d_aw, d_tiles, d_iq2s_g, d_iq2s_u, d_iq3s_g,
+                                     d_iq3s_u, d_down_w, d_g, d_u, d_q8, d_ds, d_ref, d_cmp0, d_cmp, d_bf16}) {
+                if (b != nullptr) yuuka_buffer_free(b);
+            }
+        };
+        auto alloc_up = [&](yuuka_buffer *& dst, const void * src, size_t bytes) -> bool {
+            if (yuuka_buffer_alloc(ctx.device, bytes, &dst) != YUUKA_OK) return false;
+            return src == nullptr || yuuka_memcpy_h2d(dst, src, bytes) == YUUKA_OK;
+        };
+        if (!alloc_up(d_logits, logits.data(), logits.size() * 4) ||
+            !alloc_up(d_norm, norm.data(), norm.size() * 4) ||
+            !alloc_up(d_norm_q8, nullptr, size_t(rows) * hidden) ||
+            !alloc_up(d_norm_ds, nullptr, size_t(rows) * (hidden / 32) * 8) ||
+            !alloc_up(d_ids, nullptr, size_t(slots) * 4) ||
+            !alloc_up(d_weights, nullptr, size_t(slots) * 4) ||
+            !alloc_up(d_counts, nullptr, size_t(experts) * 4) ||
+            !alloc_up(d_offsets, nullptr, size_t(experts) * 4) ||
+            !alloc_up(d_ar, nullptr, size_t(slots) * 4) ||
+            !alloc_up(d_as, nullptr, size_t(slots) * 4) ||
+            !alloc_up(d_aw, nullptr, size_t(slots) * 4) ||
+            !alloc_up(d_tiles, nullptr, layout.total_bytes) ||
+            !alloc_up(d_iq2s_g, iq2s_gate.data(), iq2s_gate.size()) ||
+            !alloc_up(d_iq2s_u, iq2s_up.data(), iq2s_up.size()) ||
+            !alloc_up(d_iq3s_g, iq3s_gate.data(), iq3s_gate.size()) ||
+            !alloc_up(d_iq3s_u, iq3s_up.data(), iq3s_up.size()) ||
+            !alloc_up(d_down_w, iq4nl_down.data(), iq4nl_down.size()) ||
+            !alloc_up(d_g, nullptr, size_t(slots) * ffn * 4) ||
+            !alloc_up(d_u, nullptr, size_t(slots) * ffn * 4) ||
+            !alloc_up(d_q8, nullptr, size_t(slots) * ffn) ||
+            !alloc_up(d_ds, nullptr, size_t(slots) * (ffn / 32) * 8) ||
+            !alloc_up(d_ref, nullptr, size_t(slots) * hidden * 4) ||
+            !alloc_up(d_cmp0, nullptr, size_t(slots) * hidden * 4) ||
+            !alloc_up(d_cmp, nullptr, size_t(slots) * hidden * 4) ||
+            !alloc_up(d_bf16, nullptr, size_t(slots) * hidden * 2)) {
+            free_all();
+            return 1;
+        }
+
+        for (uint32_t gate_dtype : {uint32_t(YUUKA_DTYPE_IQ2_S), uint32_t(YUUKA_DTYPE_IQ3_S)}) {
+            yuuka_buffer * w_g = gate_dtype == YUUKA_DTYPE_IQ2_S ? d_iq2s_g : d_iq3s_g;
+            yuuka_buffer * w_u = gate_dtype == YUUKA_DTYPE_IQ2_S ? d_iq2s_u : d_iq3s_u;
+            for (int down_tile : {16, 64}) {
+                for (bool fused : {false, true}) {
+                    yuuka_plan * plan = nullptr;
+                    CHECK_STATUS(yuuka_plan_create(ctx.device, &plan));
+                    yuuka_op rt{};
+                    rt.code = YUUKA_OP_MOE_ROUTE;
+                    rt.buf[0] = d_logits; rt.buf[1] = d_ids; rt.buf[2] = d_weights;
+                    rt.buf[3] = d_counts; rt.buf[4] = d_ar; rt.buf[5] = d_as;
+                    rt.buf[6] = d_aw; rt.buf[7] = d_offsets; rt.buf[8] = d_tiles;
+                    rt.n[0] = rows; rt.n[1] = experts; rt.n[2] = used;
+                    CHECK_STATUS(yuuka_plan_add(plan, &rt));
+
+                    yuuka_op qn{};
+                    qn.code = YUUKA_OP_QUANT_Q8_1;
+                    qn.buf[0] = d_norm; qn.buf[1] = d_norm_q8; qn.buf[2] = d_norm_ds;
+                    qn.n[0] = hidden; qn.n[1] = rows;
+                    CHECK_STATUS(yuuka_plan_add(plan, &qn));
+
+                    auto add_pipeline = [&](bool use_fused, yuuka_buffer * tiles_buf, uint32_t act_flag,
+                                            yuuka_buffer * out_buf, uint32_t out_flag) {
+                        yuuka_op gu{};
+                        gu.code = YUUKA_OP_MOE_GATE_UP_MMQ;
+                        gu.flags = act_flag;
+                        gu.buf[0] = d_norm_q8; gu.buf[1] = d_norm_ds;
+                        gu.buf[2] = w_g; gu.buf[3] = w_u;
+                        gu.buf[4] = d_counts; gu.buf[5] = d_ar; gu.buf[6] = d_as;
+                        gu.buf[7] = use_fused ? d_q8 : d_g;
+                        gu.buf[8] = use_fused ? d_ds : d_u;
+                        gu.buf[9] = d_offsets; gu.buf[10] = tiles_buf;
+                        gu.n[0] = hidden; gu.n[1] = ffn; gu.n[2] = rows;
+                        gu.n[3] = experts; gu.n[4] = used; gu.n[5] = 16;
+                        gu.u[0] = gate_dtype;
+                        gu.u[1] = use_fused ? YUUKA_MOE_GATE_UP_MMQ_SWIGLU_Q8 : YUUKA_MOE_GATE_UP_MMQ_SPLIT;
+                        if (yuuka_plan_add(plan, &gu) != YUUKA_OK) return false;
+                        if (!use_fused) {
+                            yuuka_op smq{};
+                            smq.code = YUUKA_OP_SILU_MUL_QUANT_Q8_1;
+                            smq.buf[0] = d_g; smq.buf[1] = d_u; smq.buf[2] = d_q8; smq.buf[3] = d_ds;
+                            smq.n[0] = ffn; smq.n[1] = slots;
+                            if (yuuka_plan_add(plan, &smq) != YUUKA_OK) return false;
+                        }
+                        yuuka_op dn{};
+                        dn.code = YUUKA_OP_MOE_DOWN_MMQ;
+                        dn.flags = act_flag | out_flag;
+                        dn.buf[0] = d_q8; dn.buf[1] = d_ds; dn.buf[2] = d_down_w;
+                        dn.buf[3] = d_counts; dn.buf[4] = d_ar; dn.buf[5] = d_as;
+                        dn.buf[6] = out_buf; dn.buf[7] = d_offsets; dn.buf[8] = tiles_buf;
+                        dn.n[0] = ffn; dn.n[1] = hidden; dn.n[2] = rows;
+                        dn.n[3] = experts; dn.n[4] = used; dn.n[5] = down_tile;
+                        dn.u[0] = YUUKA_DTYPE_IQ4_NL;
+                        return yuuka_plan_add(plan, &dn) == YUUKA_OK;
+                    };
+                    // Independent non-descriptor split + silu_mul_quant oracle.
+                    CHECK(add_pipeline(false, nullptr, 0u, d_ref, 0u));
+                    // Descriptor path without COMPACT_ACT (exercises descriptor fused K=128 vs split oracle).
+                    CHECK(add_pipeline(fused, d_tiles, 0u, d_cmp0, 0u));
+                    // Descriptor path with COMPACT_ACT (FP32 and BF16 down outputs).
+                    CHECK(add_pipeline(fused, d_tiles, YUUKA_OP_FLAG_MOE_COMPACT_ACT, d_cmp, 0u));
+                    CHECK(add_pipeline(fused, d_tiles, YUUKA_OP_FLAG_MOE_COMPACT_ACT, d_bf16, YUUKA_OP_FLAG_MOE_OUT_BF16));
+
+                    CHECK_STATUS(yuuka_plan_execute(plan, ctx.stream, 0, 0, 1, ctx.event));
+                    CHECK_STATUS(yuuka_event_wait(ctx.event));
+                    yuuka_plan_destroy(plan);
+
+                    std::vector<float> h_ref(size_t(slots) * hidden);
+                    std::vector<float> h_cmp0(size_t(slots) * hidden);
+                    std::vector<float> h_cmp(size_t(slots) * hidden);
+                    std::vector<uint16_t> h_bf16(size_t(slots) * hidden);
+                    CHECK_STATUS(yuuka_memcpy_d2h(h_ref.data(), d_ref, h_ref.size() * 4));
+                    CHECK_STATUS(yuuka_memcpy_d2h(h_cmp0.data(), d_cmp0, h_cmp0.size() * 4));
+                    CHECK_STATUS(yuuka_memcpy_d2h(h_cmp.data(), d_cmp, h_cmp.size() * 4));
+                    CHECK_STATUS(yuuka_memcpy_d2h(h_bf16.data(), d_bf16, h_bf16.size() * 2));
+
+                    float max_diff0 = 0.0f;
+                    float max_diff = 0.0f;
+                    float max_compact = 0.0f;
+                    size_t bf16_mismatches = 0;
+                    for (size_t i = 0; i < h_ref.size(); ++i) {
+                        max_diff0 = std::fmax(max_diff0, std::fabs(h_cmp0[i] - h_ref[i]));
+                        max_diff = std::fmax(max_diff, std::fabs(h_cmp[i] - h_ref[i]));
+                        max_compact = std::fmax(max_compact, std::fabs(h_cmp[i] - h_cmp0[i]));
+                        if (h_bf16[i] != bf16_rne_host(h_cmp[i])) {
+                            ++bf16_mismatches;
+                        }
+                    }
+                    const float ref_tol = fused ? 1e-4f : 1e-5f;
+                    if (!(max_diff0 <= ref_tol) || !(max_diff <= ref_tol) ||
+                        !(max_compact <= 1e-5f) || bf16_mismatches != 0) {
+                        std::fprintf(stderr,
+                            "compact_act/bf16_down mismatch rows=%d dtype=%u fused=%d tile=%d "
+                            "diff0=%.6g diff=%.6g compact=%.6g bf16_bad=%zu\n",
+                            rows, gate_dtype, int(fused), down_tile,
+                            max_diff0, max_diff, max_compact, bf16_mismatches);
+                        free_all();
+                        return 1;
+                    }
+                }
+            }
+        }
+        free_all();
+        std::printf("  compact_act + fused K=128 (IQ2_S/IQ3_S) + coalesced FP32/BF16 down rows=%d: pass\n", rows);
+    }
+    return 0;
+}
+
 } // namespace
 
 int main() {
@@ -1223,7 +1448,8 @@ int main() {
     }
 
     std::printf("iq moe MMQ grouped expert route\n");
-    if (check_iq2s_direct_split_and_descriptors(ctx) != 0) {
+    if (check_iq2s_direct_split_and_descriptors(ctx) != 0 ||
+        check_compact_act_and_bf16_down(ctx) != 0) {
         teardown(ctx);
         return 1;
     }

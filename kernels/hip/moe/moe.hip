@@ -3,6 +3,8 @@
 #include "../quant.cuh"
 #include "../yuuka_kernels.h"
 
+#include <type_traits>
+
 namespace {
 
 constexpr int kThreads = 256;
@@ -805,28 +807,104 @@ __device__ __forceinline__ void moe_reduce_column(float * dst, const float * exp
     }
 }
 
-__global__ void moe_reduce_add_kernel(float * x, const float * expert_out,
-                                      const float * weights, int used, int hidden,
-                                      bool overwrite) {
+__device__ __forceinline__ float4 unpack_bf16x4(uint2 packed) {
+    return make_float4(
+        __uint_as_float((packed.x & 0xffffu) << 16),
+        __uint_as_float(packed.x & 0xffff0000u),
+        __uint_as_float((packed.y & 0xffffu) << 16),
+        __uint_as_float(packed.y & 0xffff0000u));
+}
+
+template <bool kExpertBF16, bool kFusedShared>
+__global__ void moe_reduce_add_kernel(
+    float * x, const void * expert_out, const float * weights, int used,
+    int hidden, bool overwrite, const float * shared_out,
+    const void * shared_gate, const float * shared_norm,
+    uint32_t shared_gate_dtype) {
     const int64_t row = blockIdx.x;
+    float shared_weight = 0.0f;
+    if constexpr (kFusedShared) {
+        const float * n = shared_norm + row * hidden;
+        float gate_sum = 0.0f;
+        for (int i = threadIdx.x; i < hidden; i += blockDim.x) {
+            const float w = shared_gate_dtype == YUUKA_DTYPE_BF16
+                ? load_bf16_device(static_cast<const uint8_t *>(shared_gate) + int64_t(i) * 2)
+                : static_cast<const float *>(shared_gate)[i];
+            gate_sum += w * n[i];
+        }
+        __shared__ float scratch[kThreads];
+        gate_sum = block_reduce_sum<kThreads>(gate_sum, scratch);
+        shared_weight = 1.0f / (1.0f + expf(-gate_sum));
+    } else {
+        (void)shared_out;
+        (void)shared_gate;
+        (void)shared_norm;
+        (void)shared_gate_dtype;
+    }
+    float * dst = x + row * hidden;
+    const float * w_row = weights + row * used;
+    const float * sh_row = kFusedShared ? (shared_out + row * hidden) : nullptr;
     for (int col = threadIdx.x; col < hidden; col += blockDim.x) {
-        moe_reduce_column<0>(x + row * hidden, expert_out + row * used * hidden,
-                             weights + row * used, used, hidden, col, overwrite);
+        float sum = 0.0f;
+        for (int slot = 0; slot < used; ++slot) {
+            const int64_t idx = (row * used + slot) * hidden + col;
+            const float val = kExpertBF16
+                ? load_bf16_device(static_cast<const uint8_t *>(expert_out) + idx * 2)
+                : static_cast<const float *>(expert_out)[idx];
+            sum += w_row[slot] * val;
+        }
+        float total = overwrite ? sum : (dst[col] + sum);
+        if constexpr (kFusedShared) {
+            total += shared_weight * sh_row[col];
+        }
+        dst[col] = total;
     }
 }
 
-__global__ void moe_reduce_add_vec4_kernel(float4 * x, const float4 * expert_out,
-                                           const float * weights, int used, int width,
-                                           bool overwrite) {
+template <bool kExpertBF16, bool kFusedShared>
+__global__ void moe_reduce_add_vec4_kernel(
+    float4 * x, const void * expert_out, const float * weights, int used,
+    int width, bool overwrite, const float4 * shared_out,
+    const void * shared_gate, const float * shared_norm,
+    uint32_t shared_gate_dtype) {
     const int64_t row = blockIdx.x;
+    const int hidden = width * 4;
+    float shared_weight = 0.0f;
+    if constexpr (kFusedShared) {
+        const float * n = shared_norm + row * hidden;
+        float gate_sum = 0.0f;
+        for (int i = threadIdx.x; i < hidden; i += blockDim.x) {
+            const float w = shared_gate_dtype == YUUKA_DTYPE_BF16
+                ? load_bf16_device(static_cast<const uint8_t *>(shared_gate) + int64_t(i) * 2)
+                : static_cast<const float *>(shared_gate)[i];
+            gate_sum += w * n[i];
+        }
+        __shared__ float scratch[kThreads];
+        gate_sum = block_reduce_sum<kThreads>(gate_sum, scratch);
+        shared_weight = 1.0f / (1.0f + expf(-gate_sum));
+    } else {
+        (void)shared_out;
+        (void)shared_gate;
+        (void)shared_norm;
+        (void)shared_gate_dtype;
+    }
     float4 * dst = x + row * width;
-    const float4 * src = expert_out + row * used * width;
-    weights += row * used;
+    const float * w_row = weights + row * used;
+    const float4 * sh_row = kFusedShared ? (shared_out + row * width) : nullptr;
     for (int col = threadIdx.x; col < width; col += blockDim.x) {
         float4 sum{};
         for (int slot = 0; slot < used; ++slot) {
-            const float4 value = src[int64_t(slot) * width + col];
-            const float weight = weights[slot];
+            float4 value;
+            const int64_t offset = (row * used + slot) * width + col;
+            if constexpr (kExpertBF16) {
+                value = unpack_bf16x4(static_cast<const uint2 *>(expert_out)[offset]);
+            } else {
+                using Vec4f = float __attribute__((ext_vector_type(4)));
+                const Vec4f nv = __builtin_nontemporal_load(
+                    static_cast<const Vec4f *>(expert_out) + offset);
+                value = make_float4(nv[0], nv[1], nv[2], nv[3]);
+            }
+            const float weight = w_row[slot];
             sum.x += weight * value.x;
             sum.y += weight * value.y;
             sum.z += weight * value.z;
@@ -838,6 +916,13 @@ __global__ void moe_reduce_add_vec4_kernel(float4 * x, const float4 * expert_out
             sum.y = residual.y + sum.y;
             sum.z = residual.z + sum.z;
             sum.w = residual.w + sum.w;
+        }
+        if constexpr (kFusedShared) {
+            const float4 sh = sh_row[col];
+            sum.x += shared_weight * sh.x;
+            sum.y += shared_weight * sh.y;
+            sum.z += shared_weight * sh.z;
+            sum.w += shared_weight * sh.w;
         }
         dst[col] = sum;
     }
@@ -1454,26 +1539,50 @@ void launch_moe_down_grouped_q8(const int8_t * act_qs, const float2 * act_ds,
     #undef YUUKA_LAUNCH_MOE_DOWN_GROUPED_Q8
 }
 
-void launch_moe_reduce_add(float * x, const float * expert_out,
+void launch_moe_reduce_add(float * x, const void * expert_out,
                            const float * weights, int rows, int used, int hidden,
-                           bool overwrite, hipStream_t stream) {
-    if (rows == 1 && hidden % 32 == 0 && used <= 16) {
+                           bool overwrite, hipStream_t stream,
+                           bool expert_bf16, const float * shared_out,
+                           const void * shared_gate, const float * shared_norm,
+                           uint32_t shared_gate_dtype) {
+    const bool fused_shared = shared_out != nullptr;
+    if (!expert_bf16 && !fused_shared && rows == 1 && hidden % 32 == 0 && used <= 16) {
         if (used == 8) {
             moe_reduce_add_one_kernel<8><<<hidden / 32, 32, 0, stream>>>(
-                x, expert_out, weights, used, hidden, overwrite);
+                x, static_cast<const float *>(expert_out), weights, used, hidden, overwrite);
         } else {
             moe_reduce_add_one_kernel<0><<<hidden / 32, 32, 0, stream>>>(
-                x, expert_out, weights, used, hidden, overwrite);
+                x, static_cast<const float *>(expert_out), weights, used, hidden, overwrite);
         }
-    } else if (rows > 1 && hidden % 4 == 0 &&
-               (reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(expert_out)) %
-                   alignof(float4) == 0) {
-        moe_reduce_add_vec4_kernel<<<static_cast<unsigned>(rows), kThreads, 0, stream>>>(
-            reinterpret_cast<float4 *>(x), reinterpret_cast<const float4 *>(expert_out),
-            weights, used, hidden / 4, overwrite);
+        return;
+    }
+    const size_t expert_align = expert_bf16 ? alignof(uint2) : alignof(float4);
+    const bool use_vec4 = hidden % 4 == 0 &&
+                          (reinterpret_cast<uintptr_t>(x) % alignof(float4) == 0) &&
+                          (reinterpret_cast<uintptr_t>(expert_out) % expert_align == 0) &&
+                          (!fused_shared || reinterpret_cast<uintptr_t>(shared_out) % alignof(float4) == 0);
+    auto dispatch = [&](auto bf16_tag, auto shared_tag) {
+        constexpr bool kBF16 = decltype(bf16_tag)::value;
+        constexpr bool kShared = decltype(shared_tag)::value;
+        if (use_vec4) {
+            moe_reduce_add_vec4_kernel<kBF16, kShared>
+                <<<static_cast<unsigned>(rows), kThreads, 0, stream>>>(
+                    reinterpret_cast<float4 *>(x), expert_out, weights, used, hidden / 4,
+                    overwrite, reinterpret_cast<const float4 *>(shared_out),
+                    shared_gate, shared_norm, shared_gate_dtype);
+        } else {
+            moe_reduce_add_kernel<kBF16, kShared>
+                <<<static_cast<unsigned>(rows), kThreads, 0, stream>>>(
+                    x, expert_out, weights, used, hidden, overwrite,
+                    shared_out, shared_gate, shared_norm, shared_gate_dtype);
+        }
+    };
+    if (expert_bf16) {
+        if (fused_shared) dispatch(std::true_type{}, std::true_type{});
+        else dispatch(std::true_type{}, std::false_type{});
     } else {
-        moe_reduce_add_kernel<<<static_cast<unsigned>(rows), kThreads, 0, stream>>>(
-            x, expert_out, weights, used, hidden, overwrite);
+        if (fused_shared) dispatch(std::false_type{}, std::true_type{});
+        else dispatch(std::false_type{}, std::false_type{});
     }
 }
 

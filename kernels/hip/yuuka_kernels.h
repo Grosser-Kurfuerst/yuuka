@@ -426,9 +426,14 @@ void launch_moe_down_grouped(const float * act, const void * down_exps,
                              int experts, int used, int hidden, int ffn,
                              uint64_t ffn_row_bytes, uint32_t dtype,
                              const int32_t * offsets, hipStream_t stream);
-void launch_moe_reduce_add(float * x, const float * expert_out,
+void launch_moe_reduce_add(float * x, const void * expert_out,
                            const float * weights, int rows, int used, int hidden,
-                           bool overwrite, hipStream_t stream);
+                           bool overwrite, hipStream_t stream,
+                           bool expert_bf16 = false,
+                           const float * shared_out = nullptr,
+                           const void * shared_gate = nullptr,
+                           const float * shared_norm = nullptr,
+                           uint32_t shared_gate_dtype = 0);
 
 /* Q8_1 expert kernels. The activation tile is quantized to int8 with one FP32
  * scale per 32 values in norm_qs/norm_ds (gate and up) and act_qs/act_ds (down);
@@ -465,23 +470,24 @@ int launch_moe_gate_up_mmq(const int8_t * norm_qs, const float2 * norm_ds,
                            float * up_out, int rows, int experts, int used,
                            int hidden, int ffn, uint64_t hidden_row_bytes,
                            uint32_t dtype, int tile_j, const int32_t * offsets,
-                           hipStream_t stream, const void * tiles = nullptr);
+                           hipStream_t stream, const void * tiles = nullptr,
+                           uint32_t flags = 0);
 int launch_moe_gate_up_swiglu_q8_mmq(
     const int8_t * norm_qs, const float2 * norm_ds, const void * gate_exps,
     const void * up_exps, const int32_t * counts, const int32_t * assign_rows,
     const int32_t * assign_slots, int8_t * act_qs, float2 * act_ds, int rows,
     int experts, int used, int hidden, int ffn, uint64_t hidden_row_bytes,
     uint32_t dtype, int tile_j, const int32_t * offsets, hipStream_t stream,
-    const void * tiles = nullptr);
+    const void * tiles = nullptr, uint32_t flags = 0);
 
 int launch_moe_down_mmq(const int8_t * act_qs, const float2 * act_ds,
                         const void * down_exps, const int32_t * counts,
                         const int32_t * assign_rows,
-                        const int32_t * assign_slots, float * out, int rows,
+                        const int32_t * assign_slots, void * out, int rows,
                         int experts, int used, int hidden, int ffn,
                         uint64_t ffn_row_bytes, uint32_t dtype, int tile_j,
                         const int32_t * offsets, hipStream_t stream,
-                        const void * tiles = nullptr);
+                        const void * tiles = nullptr, uint32_t flags = 0);
 
 /* Selected-expert MoE kernels. The decode path reads the routing ids and
  * launches one grid over the rows*used selected slots, so an expert row is only

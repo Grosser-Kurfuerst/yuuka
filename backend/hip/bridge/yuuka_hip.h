@@ -625,8 +625,12 @@ YUUKA_API yuuka_status yuuka_gemv_batch(yuuka_stream * stream, yuuka_buffer * ou
  *   MOE_DOWN:       buf0 act, buf1 down_exps, buf2 counts, buf3 assign_rows,
  *                   buf4 assign_slots, buf5 out, optional buf6 offsets; n={ffn,hidden,rows,experts,used};
  *                   u[0]=dtype
- *   MOE_REDUCE_ADD: buf0 x, buf1 expert_out, buf2 weights;
- *                   n={hidden,rows,used}; u[0]=0 accumulates, 1 overwrites.
+ *   MOE_REDUCE_ADD: buf0 x, buf1 expert_out (FP32, or BF16 when
+ *                   YUUKA_OP_FLAG_MOE_OUT_BF16 is set), buf2 weights;
+ *                   optional all-or-none fused shared expert in buf3 shared_out,
+ *                   buf4 shared_gate, buf5 shared_norm; n={hidden,rows,used};
+ *                   u[0]=0 accumulates, 1 overwrites; u[1]=shared_gate dtype
+ *                   (F32 default or BF16).
  *   MOE_GATE_UP_SELECTED: buf0 norm [rows,hidden], buf1 ids int32[rows*used],
  *                   buf2 gate_exps, buf3 up_exps, buf4 act [rows*used,ffn]
  *                   holding silu(gate)*up; n={hidden,ffn,rows,used,experts};
@@ -670,17 +674,22 @@ YUUKA_API yuuka_status yuuka_gemv_batch(yuuka_stream * stream, yuuka_buffer * ou
  *                    float2[rows,hidden/32], buf2 gate_exps, buf3 up_exps,
  *                    buf4 counts, buf5 assign_rows, buf6 assign_slots,
  *                    optional buf9 offsets, optional buf10 work-tile descriptors;
- *                    n={hidden,ffn,rows,experts,used,tile_j}; u[0]=dtype.
+ *                    n={hidden,ffn,rows,experts,used,tile_j}; u[0]=dtype;
+ *                    flags may include YUUKA_OP_FLAG_MOE_COMPACT_ACT (requires
+ *                    buf9 offsets) to store outputs in compact assignment order.
  *                    u[1]=SPLIT (0): buf7 gate_out, buf8 up_out, both
- *                    float[rows*used,ffn].
+ *                    float[rows*used,ffn] (must not overlap buf10 descriptors).
  *                    u[1]=SWIGLU_Q8 (1): buf7 int8[rows*used,ffn] (aligned
  *                    to 16 bytes), buf8 float2[rows*used,ffn/32] (aligned to
  *                    8 bytes). The two outputs must not overlap other spans.
  *   MOE_DOWN_MMQ: buf0 act_qs int8[rows*used,ffn], buf1 act_ds
  *                 float2[rows*used,ffn/32], buf2 down_exps, buf3 counts,
- *                 buf4 assign_rows, buf5 assign_slots, buf6 out [rows*used,hidden],
+ *                 buf4 assign_rows, buf5 assign_slots, buf6 out [rows*used,hidden]
+ *                 (FP32, or BF16 when YUUKA_OP_FLAG_MOE_OUT_BF16 is set),
  *                 optional buf7 offsets, optional buf8 work-tile descriptors;
- *                 n={ffn,hidden,rows,experts,used,tile_j}; u[0]=dtype
+ *                 n={ffn,hidden,rows,experts,used,tile_j}; u[0]=dtype;
+ *                 flags may include YUUKA_OP_FLAG_MOE_COMPACT_ACT (requires
+ *                 buf7 offsets) and YUUKA_OP_FLAG_MOE_OUT_BF16.
  *
  * Per-layer embedding operations support graph replay at any row count:
  *   PLE_DEQUANT: buf0 packed [rows,cols], buf1 F32 [rows,cols].

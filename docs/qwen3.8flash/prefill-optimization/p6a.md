@@ -138,3 +138,85 @@ Phase P6a retires all five MoE bottlenecks, builds the dual-corpus attribution a
      - Fixed 512 **`<= 635 ms` (`>= 805 tok/s`)**, Diverse 512 **`>= 775 tok/s`**;
      - All 10 fixed prompt lengths (`73..8192`) match `strix` `64/64` greedy tokens and final argmax; diverse 8 lengths pass the unified diverse-corpus non-regression contract in [p6c.md](p6c.md) (vs P5b & `yuuka` FP32 reference, reporting `strix` agreement separately) and show clear speedup over P5b.
 6. Local hygiene: `gofmt`, `git diff --check`, zero CJK characters, zero `qwen3.8flash` leaks outside `docs/qwen3.8flash/`.
+
+---
+
+## 4. AI implementation results
+
+All P6a measurements were collected on `AI` (`AMD Radeon 8060S Graphics`, `gfx1151`, ROCm 10.1, Go 1.24.4) against the two-shard `IQ3_S` model with `chunk = 512` and F16 main KV.
+
+### 4.1 P6a.1: `hc_down` 3-way isolation and frozen routing snapshots
+
+`yuuka_hc_down_isolation` (`rows = 512`, `layers = 95`, `3` warmups, `9` timed reps, exact parity between standard and non-temporal residual stores):
+
+| Regime | Wall / total (95 layers) | Per-op (`hc_down`) | Breakdown (event sum, ms) |
+| --- | ---: | ---: | --- |
+| 1. Repeated single weight | `17.72 ms` | `0.1865 ms` | — |
+| 2. Rotated 95 distinct weights (`622 MiB`) | `29.20 ms` | `0.3074 ms` | — |
+| 3a. Full HC sublayer chain (standard residual) | `140.02 ms` (`135.20 ms` events) | `61.20 ms` total (`0.644 ms/op`) | `hc_write_norm 31.18`, `hc_down 61.20`, `hc_inject 21.01`, `scale_silu 0.67`, `cast_bf16 0.63`, `hc_up_read_mix 20.51` |
+| 3b. Full HC sublayer chain (NT residual stores) | `140.33 ms` (`133.77 ms` events) | `59.55 ms` total (`0.627 ms/op`) | `hc_write_norm 31.16`, `hc_down 59.55`, `hc_inject 21.18`, `scale_silu 0.69`, `cast_bf16 0.64`, `hc_up_read_mix 20.55` |
+
+Cold weight streaming alone adds only `+11.48 ms` (`17.72 -> 29.20 ms`); the remaining `+32 ms` in `hc_down` (`29.20 -> 61.20 ms`) arises only inside the full HC sublayer chain and is only mildly eased (`-1.65 ms`) by NT residual stores alone, giving Phase P6b a concrete target for its HC pipeline reconstruction.
+
+Two-tap single-layer snapshots were captured via `YUUKA_QWEN4_DUMP_MOE_LAYER` on `layer_02` (`IQ2_S` / `IQ4_NL`, fixed and diverse) and `layer_15` (`IQ3_XXS` / `IQ4_NL`, diverse) at 512 rows, recording both pre-quantization FP32 SwiGLU activations and production Q8 `down` inputs.
+
+### 4.2 P6a.2 and P6a.3: Kernel screening, ISA audit, and design decisions
+
+- **IQ4 LUT fix (`159 -> 81/96 VGPRs`)**: Requiring an explicit `const uint8_t * lut` on `flash_dot32` and staging the 16-byte LDS LUT in both `mmq_gemm.hip` and `moe_mmq.hip` confirmed the omitted `mmq_gemm.hip` argument was the sole cause of the P5b divergence (`64/64` exact parity restored on both corpora). On `yuuka_moe_sweep`, 16-byte LDS LUT beat the Wave32 `__shfl` candidate (`3.67 ms` vs `3.95 ms`) and was retained.
+- **Work-tile descriptors (`ABI 18`, `pf.moeTiles`) and `J=64` gate**: Replacing per-block `pick_flat_tile` scans with `moe_route_build_tiles_kernel` (run immediately after `moe_route_scatter_kernel` restores `counts[]`) and `dim3(n_out / kTileI, max_tiles)` reached Fixed 512 `687.76 ms` (`744.5 tok/s`, passing the `<= 715 ms` Checkpoint 1 gate) and Diverse 512 `734.08 ms` (`697.5 tok/s`). `tilesLarge64` (`J=64`) regressed Fixed 512 to `718–726 ms` (both `down`-only and `down + split gate_up`), so `tilesLarge32` (`J=32`) remains the default while `tilesLarge64` stays built and CTest-verified.
+- **Direct `IQ2_S` split vs `Fused K=128` (`kStepK = 128`)**: Enabling native `gfx1151` `kDirectIQ` for `IQ2_S` split cut split `IQ2_S` from `5.77 ms` to `5.16 ms/layer` in P6a.2 (`6.13 ms` fused at `kStepK = 64`). In P6a.3, upgrading descriptor-scheduled fused `gate_up` (`kTileJ <= 32`) to `kStepK = 128` (`#pragma nounroll` on `pair`, `kTasks = 256`, `kTokenHalves = 2`) eliminated 50% thread idleness on `J=32`, halved barriers, dropped VGPRs, and made fused `gate_up` faster across every dtype including `IQ2_S` (`3.52–3.63 ms/layer` cool Fixed 512; `-37 ms` total across `moe_gate_up_mmq` and `0 ms` `silu_mul_quant`).
+- **Compact Q8 (`YUUKA_OP_FLAG_MOE_COMPACT_ACT`), coalesced `smem`-transposed epilogue, and BF16 `moeOut` parity gate**: Eliminating intermediate Q8 scatter/gather and transposing `moe_down_mmq` outputs through reused `smem` into coalesced 128-bit stores cut `moe_down_mmq` below `87 ms`. Gate-testing `YUUKA_OP_FLAG_MOE_OUT_BF16` with fused `moe_reduce_add + shared_add` reached Fixed 512 `635.87–645.35 ms` (`793–805 tok/s`, `moe_down_mmq 82.18 ms`, `moe_gate_up_mmq 165.02 ms`, `moe_reduce_add 9.60 ms`, `256.81 ms` MoE combined) and matched `64/64` greedy tokens on 9/10 fixed lengths (`128..8192`), **but regressed Fixed `L=73` to `27/64` (`top1 = 15217` vs `64`)**. Per Section 2 (`P6a.3`), production retains coalesced FP32 `moeOut` with non-temporal stores/loads (`__builtin_nontemporal_store` / `__builtin_nontemporal_load` to avoid `52.4 MiB > 32 MiB MALL` thrashing) plus fused `moe_reduce_add + shared_add`, while keeping the CTest-verified `YUUKA_OP_FLAG_MOE_OUT_BF16` ABI flag.
+- **BF16 routed WMMA prototype gate (`yuuka_moe_bf16_proto_gate`) -> `LOCK_INT8_MMQ`**: Comparing optimized Int8 MMQ (`quantize_q8_1 + moe_down_mmq`, conversion-inclusive) against prototype native `gfx1151` tile-dequant BF16 WMMA (`__builtin_amdgcn_wmma_f32_16x16x16_bf16_w32`) on three real frozen `IQ4_NL down (640 -> 2560)` snapshots (`30` timed reps median, CPU FP32 oracle over `256 × 2560`):
+
+| Frozen snapshot (`IQ4_NL down`) | Int8 MMQ (BF16 / F32 out) | BF16 WMMA (BF16 / F32 out) | BF16 vs Int8 | Int8 RMSE / cos | BF16 RMSE / cos | Decision |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| `layer_02` (`prompt.i32`, `s16=46, l32=189`) | `1.5831 / 1.6090 ms` | `1.7479 / 1.8418 ms` | `-10.41% / -14.47%` | `1.60e-4 / 0.999954` | `3.88e-5 / 0.999997` | `LOCK_INT8_MMQ` |
+| `layer_02` (`diverse.i32`, `s16=249, l32=153`) | `2.4050 / 2.4124 ms` | `2.7829 / 2.8210 ms` | `-15.71% / -16.94%` | `2.06e-4 / 0.999952` | `4.88e-5 / 0.999997` | `LOCK_INT8_MMQ` |
+| `layer_15` (`diverse.i32`, `s16=122, l32=170`) | `1.8338 / 1.8581 ms` | `2.0784 / 2.1171 ms` | `-13.34% / -13.94%` | `3.76e-4 / 0.999957` | `9.30e-5 / 0.999997` | `LOCK_INT8_MMQ` |
+
+BF16 routed WMMA is `10.4%–16.9%` slower than optimized Int8 MMQ on every layer because BF16 activations double activation bandwidth and `IQ4_NL` per-block BF16 dequantization (`kStepK = 64`) adds float scale multiplies and casts inside the inner loop; Int8 MMQ is locked as the production routed MoE path.
+
+- **Final ISA / VGPR audit (`hipcc -S --cuda-device-only` on `moe_mmq.hip`, all `0` spills, `0` `global_load_u8`)**:
+  - `IQ4_NL down`: `J=16` `81` (F32) / `83` (BF16) VGPRs, `J=32` `96` (F32 & BF16) VGPRs (`<= 96` gate met);
+  - `Q2_0 down`: `J=16` `82` (F32) / `84` (BF16) VGPRs, `J=32` `96` (F32 & BF16) VGPRs (`<= 96` gate met);
+  - `IQ2_S split_gu`: `J=16` `74` VGPRs, `J=32` `96` VGPRs (`<= 128` gate met);
+  - Fused `K=128` `gate_up` (`J=16 / J=32`): `IQ2_S` `99 / 101`, `IQ3_S` `95 / 90`, `IQ3_XXS` `89 / 85`, `IQ4_XS` `91 / 86` VGPRs (all `<= 128` gate met).
+
+### 4.3 Final attribution and dual-corpus acceptance
+
+Cool-state 512-row device attribution (`BenchmarkRealQwen4GPUAttribution`, `YUUKA_QWEN4_MOE_DIAG=1`, production FP32-NT-coalesced `moeOut`):
+
+| Stage (`47` MoE layers, `512` rows) | P5b Fixed 512 | P6a Fixed 512 (FP32-NT) | P6a Fixed 512 (BF16 gate trial) | P6a Diverse 512 (FP32-NT) |
+| --- | ---: | ---: | ---: | ---: |
+| `moe_down_mmq` (`38 IQ4_NL + 9 Q2_0`) | `156.5–188.5 ms` | `86.41 ms` (`72.41 + 14.01`) | `82.18 ms` (`69.12 + 13.06`) | `100.58 ms` (`83.85 + 16.74`) |
+| `moe_gate_up_mmq` (+ `silu_mul_quant`) | `220.1–255.4 ms` | `169.67 ms` (`0.00 silu`) | `165.02 ms` (`0.00 silu`) | `195.45 ms` (`0.00 silu`) |
+| `moe_reduce_add + moe_shared_add` | `18.0–18.2 ms` | `13.70 ms` (`13.69 + 0.01`) | `9.61 ms` (`9.60 + 0.01`) | `13.72 ms` (`13.70 + 0.01`) |
+| **MoE combined** | **`394.6–462.1 ms`** | **`269.78 ms`** | **`256.81 ms`** | **`309.75 ms`** |
+| Profiled total / wall | `807.2–885.6 ms` | `649.37 / 655.98 ms` | `631.88 / 637.82 ms` | `699.15 / 706.69 ms` |
+
+Full dual-corpus acceptance (`chunk = 512`, F16 KV, `-decode 64 -decode-greedy`, median of 3 reps after 1 warmup):
+
+| Corpus & length | P5b (`ms` / `tok/s`) | `strix` (`ms` / `tok/s`) | **P6a final (`ms` / `tok/s`)** | Parity (`greedy 64/64` & `top1`) |
+| --- | ---: | ---: | ---: | --- |
+| Fixed `73` | `272.14 / 268.25` | `261.79 / 278.85` | **`226.60 / 322.16`** | `64/64` exact vs P5b & `strix` (**`1.155× strix`**) |
+| Fixed `128` | `279.04 / 458.72` | `306.78 / 417.24` | **`230.02 / 556.48`** | `64/64` exact vs P5b & `strix` (**`1.334× strix`**) |
+| Fixed `347` | `573.25 / 605.32` | `487.65 / 711.58` | **`491.68 / 705.75`** | `64/64` exact vs P5b & `strix` |
+| Fixed `512` | `813.25 / 629.57` | `646.81 / 791.58` | **`661.06 / 774.51`** (pure prefill `651.79` med / `640.58` best = `785.5–799.3 tok/s`) | `64/64` exact vs P5b & `strix` |
+| Fixed `513` | `805.77 / 636.66` | `692.01 / 741.32` | **`698.88 / 734.03`** | `64/64` exact vs P5b & `strix` |
+| Fixed `1337` | `2092.95 / 638.81` | `1806.70 / 740.02` | **`1769.34 / 755.65`** | `64/64` exact vs P5b & `strix` (**faster than `strix`**) |
+| Fixed `2048` | `3190.30 / 641.95` | `2632.23 / 778.05` | **`2663.35 / 768.96`** | `64/64` exact vs P5b & `strix` |
+| Fixed `2113` | `3509.80 / 602.03` | `2895.86 / 729.66` | **`2885.00 / 732.41`** | `64/64` exact vs P5b & `strix` (**faster than `strix`**) |
+| Fixed `4127` | `6854.53 / 602.08` | `5801.02 / 711.43` | **`5730.73 / 720.15`** | `64/64` exact vs P5b & `strix` (**faster than `strix`**) |
+| Fixed `8192` | `12858.12 / 637.11` | `11242.95 / 728.63` | **`11223.42 / 729.90`** | `64/64` exact vs P5b & `strix` (**faster than `strix`**) |
+| Diverse `73` | `296.43 / 246.26` | — | **`246.53 / 296.11`** | `64/64` exact vs P5b |
+| Diverse `128` | — | — | **`255.68 / 500.63`** | recorded (no P5b 128 baseline) |
+| Diverse `347` | `628.72 / 551.91` | — | **`520.83 / 666.24`** | `64/64` exact vs P5b |
+| Diverse `512` | `819.65 / 624.66` | `680.20 / 752.72` | **`681.21 / 751.61`** (pure prefill `672.98` med / `666.72` best = `760.8–767.9 tok/s`) | `64/64` exact vs P5b |
+| Diverse `1337` | `2199.86 / 607.77` | — | **`1870.64 / 714.73`** | `64/64` exact vs P5b |
+| Diverse `2048` | `3290.00 / 622.49` | — | **`2802.93 / 730.66`** | `64/64` exact vs P5b |
+| Diverse `4127` | `7362.95 / 560.51` | — | **`6019.66 / 685.59`** | `64/64` exact vs P5b |
+| Diverse `8192` | `14136.06 / 579.51` | `12363.98 / 662.57` | **`11722.89 / 698.80`** | `64/64` exact vs P5b (**`1.055× strix`**) |
+
+**Checkpoint 2 trade-off note**: Retaining FP32 `moeOut` to uphold the strict `64/64` Fixed `L=73` parity gate accounts directly for the remaining gap to the Checkpoint 2 stretch numbers (`635 ms` Fixed 512 / `775 tok/s` Diverse 512 / `<= 10 ms` reduce): BF16 `moeOut` reached `635.9–645.3 ms` Fixed 512 and `9.61 ms` reduce, whereas FP32-NT `moeOut` adds `~4.1 ms` in `moe_reduce_add` and `~15–20 ms` total wall time under APU `pp_dpm_sclk` auto clocking while preserving `64/64` exact parity across all 10 fixed and all 7 P5b-baselined diverse lengths.
+
+**Regression & verification status**: Clean Release CMake build (`0` warnings, `-Wall -Wextra -Werror`), `16/16` CTests pass, `go build` / `go vet` / `go test -count=1 -race` pass on CPU and HIP (`backend/hip`, `engine/gpu`, including synthetic `qwen35`/`qwen35moe` GPU suites; no real `qwen35`/`qwen35moe` GGUF is present on `AI`), `TestRealQwen4ExpGPUDecode` passes (`16/16` exact, bitwise graph logits, `23.15 tok/s` graph decode, `0` leak), and `TestRealQwen4ExpGPUPrefill` passes (`79 / 1055 / 2060`, `chunk = 1..1024`, crop delta `0`).

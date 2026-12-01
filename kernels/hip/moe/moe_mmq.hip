@@ -212,7 +212,7 @@ template <int kTileJ, int kStepK, bool kActivationBySlot>
 __device__ __forceinline__ void stage_iq_direct_activations(
     int8_t * tile_b, float2 * scale_b, const int8_t * xs, const float2 * xds,
     const int32_t * assign_rows, const int32_t * assign_slots, int used, int64_t bucket, int a0, int take,
-    int64_t n_in, int64_t k0) {
+    int64_t n_in, int64_t k0, bool compact_act) {
     constexpr int kPairsPerStep = kStepK / 32;
     for (int index = threadIdx.x; index < kTileJ * kPairsPerStep;
          index += kThreads) {
@@ -226,8 +226,15 @@ __device__ __forceinline__ void stage_iq_direct_activations(
         int4 high = make_int4(0, 0, 0, 0);
         if (token < take) {
             const int64_t j = bucket + a0 + token;
-            const int64_t assigned = assign_rows[j];
-            const int64_t row = kActivationBySlot ? assigned * used + assign_slots[j] : assigned;
+            int64_t row;
+            if constexpr (kActivationBySlot) {
+                row = compact_act ? j : int64_t(assign_rows[j]) * used + assign_slots[j];
+            } else {
+                (void)used;
+                (void)assign_slots;
+                (void)compact_act;
+                row = assign_rows[j];
+            }
             const int8_t * src = xs + row * n_in + k0 + pair * 32;
             low = *reinterpret_cast<const int4 *>(src);
             high = *reinterpret_cast<const int4 *>(src + 16);
@@ -310,7 +317,7 @@ template <int kTileJ, int kStepK, bool kActivationBySlot>
 __device__ __forceinline__ void stage_activations_gather(
     int8_t * tile_b, float2 * scale_b, const int8_t * xs, const float2 * xds,
     const int32_t * assign_rows, const int32_t * assign_slots, int64_t bucket,
-    int a0, int take, int64_t used, int64_t n_in, int64_t k0) {
+    int a0, int take, int64_t used, int64_t n_in, int64_t k0, bool compact_act) {
     using T = Tile<kTileJ>;
     constexpr int kPairsPerStep = kStepK / 32;
     constexpr int kRegions = T::kRowGroupsJ * kPairsPerStep;
@@ -338,10 +345,15 @@ __device__ __forceinline__ void stage_activations_gather(
         // take counts; the bucket index adds the tile's start.
         if (token < take) {
             const int64_t j = bucket + a0 + token;
-            const int64_t assigned = assign_rows[j];
-            const int64_t row = kActivationBySlot
-                                    ? assigned * used + assign_slots[j]
-                                    : assigned;
+            int64_t row;
+            if constexpr (kActivationBySlot) {
+                row = compact_act ? j : int64_t(assign_rows[j]) * used + assign_slots[j];
+            } else {
+                (void)used;
+                (void)assign_slots;
+                (void)compact_act;
+                row = assign_rows[j];
+            }
             low = *reinterpret_cast<const uint2 *>(xs + row * n_in + col);
             high = *reinterpret_cast<const uint2 *>(xs + row * n_in + col + 16);
             scale = xds[row * (n_in / 32) + col / 32];
@@ -458,7 +470,7 @@ __device__ __forceinline__ void quantize_gate_up(
     const float (&gate)[T::kTokenTiles][8],
     const float (&up)[T::kTokenTiles][8], unsigned char * smem,
     int8_t * act_qs, float2 * act_ds, const int32_t * rows, const int32_t * slots,
-    int64_t start, int take, int64_t n0, int ffn, int used) {
+    int64_t start, int take, int64_t n0, int ffn, int used, bool compact_act) {
     constexpr int kStatsBytes = kWarps * kFragRows * sizeof(float);
     constexpr int kTokensPerStoreWave = kFragRows / T::kRowGroups;
     // Pad one word per token so different tokens' digits start in different
@@ -503,8 +515,10 @@ __device__ __forceinline__ void quantize_gate_up(
         __syncthreads();
         const int tok = token_base + t * kFragRows + key;
         if ((warp & 1) == 0 && channel_parity == 0 && tok < take) {
-            const int64_t slot = int64_t(rows[start + tok]) * used + slots[start + tok];
-            act_ds[slot * (ffn / 32) + (n0 + row_base) / 32] =
+            const int64_t dst_row = compact_act
+                ? (start + tok)
+                : (int64_t(rows[start + tok]) * used + slots[start + tok]);
+            act_ds[dst_row * (ffn / 32) + (n0 + row_base) / 32] =
                 make_float2(d, d * float(sum + sums[other]));
         }
         if (lane < T::kTileI / 4) {
@@ -513,14 +527,172 @@ __device__ __forceinline__ void quantize_gate_up(
                 const int r = row_group * kTokensPerStoreWave + i;
                 const int token = token_base + t * kFragRows + r;
                 if (token < take) {
-                    const int64_t slot = int64_t(rows[start + token]) * used + slots[start + token];
+                    const int64_t dst_row = compact_act
+                        ? (start + token)
+                        : (int64_t(rows[start + token]) * used + slots[start + token]);
                     const auto * src = digits + (half * kFragRows + r) * kDigitStride;
-                    auto * dst = act_qs + slot * ffn + n0;
+                    auto * dst = act_qs + dst_row * ffn + n0;
                     reinterpret_cast<int32_t *>(dst)[lane] = reinterpret_cast<const int32_t *>(src)[lane];
                 }
             }
         }
         __syncthreads();
+    }
+}
+
+// store_tile_coalesced transposes each 16-token fragment slice through the
+// already-allocated K-loop LDS buffer so each wave issues contiguous 128-bit
+// stores for a single destination row instead of 16-way scattered 4B writes.
+template <typename T, int kStepK, bool kActivationBySlot, bool kOutBF16,
+          bool kTrailingSync>
+__device__ __forceinline__ void store_tile_coalesced(
+    void * out, const float (&sum)[T::kTokenTiles][8], unsigned char * smem,
+    const int32_t * assign_rows, const int32_t * assign_slots,
+    int64_t bucket, int a0, int take, int64_t n0, int64_t n_out, int used,
+    bool compact_act) {
+    const int warp = threadIdx.x / 32;
+    const int lane = threadIdx.x % 32;
+    const int row_group = warp % T::kRowGroups;
+    const int half = warp / T::kRowGroups;
+    const int row_base = row_group * kFragRows;
+    const int token_in_frag = lane & 15;
+    const int channel_parity = lane >> 4;
+
+    if constexpr (kOutBF16) {
+        constexpr int kStageStride = T::kTileI + 8;
+        static_assert(T::kTokenHalves * kFragRows * kStageStride * sizeof(uint16_t) <=
+                      Shared<T, kStepK>::kBytes);
+        auto * stage = reinterpret_cast<uint16_t *>(smem);
+        auto * dst_base = static_cast<uint16_t *>(out);
+        const bool full_vec = (n0 + T::kTileI <= n_out) &&
+                              (reinterpret_cast<uintptr_t>(dst_base) % 16 == 0) &&
+                              (n_out % 8 == 0);
+        constexpr int kVecCols = T::kTileI / 8;
+        constexpr int kTotalSub = kThreads / kVecCols;
+        const int sub_id = threadIdx.x / kVecCols;
+        const int col8 = threadIdx.x % kVecCols;
+        #pragma unroll
+        for (int t = 0; t < T::kTokenTiles; ++t) {
+            uint16_t * row_stage =
+                stage + (half * kFragRows + token_in_frag) * kStageStride + row_base;
+            #pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                row_stage[2 * e + channel_parity] = bf16_rne(sum[t][e]);
+            }
+            __syncthreads();
+            if (full_vec) {
+                #pragma unroll
+                for (int row_slot = sub_id; row_slot < T::kTokenHalves * kFragRows;
+                     row_slot += kTotalSub) {
+                    const int h_idx = row_slot / kFragRows;
+                    const int r = row_slot % kFragRows;
+                    const int token = h_idx * T::kTokensPerWarp + t * kFragRows + r;
+                    if (token < take) {
+                        const int64_t j = bucket + a0 + token;
+                        const int64_t dst_row = (!kActivationBySlot && compact_act)
+                            ? j
+                            : (static_cast<int64_t>(assign_rows[j]) * used + assign_slots[j]);
+                        const uint4 v = reinterpret_cast<const uint4 *>(
+                            stage + row_slot * kStageStride)[col8];
+                        reinterpret_cast<uint4 *>(dst_base + dst_row * n_out + n0)[col8] = v;
+                    }
+                }
+            } else {
+                for (int row_slot = warp; row_slot < T::kTokenHalves * kFragRows;
+                     row_slot += kWarps) {
+                    const int h_idx = row_slot / kFragRows;
+                    const int r = row_slot % kFragRows;
+                    const int token = h_idx * T::kTokensPerWarp + t * kFragRows + r;
+                    if (token < take) {
+                        const int64_t j = bucket + a0 + token;
+                        const int64_t dst_row = (!kActivationBySlot && compact_act)
+                            ? j
+                            : (static_cast<int64_t>(assign_rows[j]) * used + assign_slots[j]);
+                        for (int c = lane; c < T::kTileI; c += 32) {
+                            if (n0 + c < n_out) {
+                                dst_base[dst_row * n_out + n0 + c] =
+                                    stage[row_slot * kStageStride + c];
+                            }
+                        }
+                    }
+                }
+            }
+            if (kTrailingSync || t + 1 < T::kTokenTiles) {
+                __syncthreads();
+            }
+        }
+    } else {
+        constexpr int kStageStride = T::kTileI + 4;
+        static_assert(T::kTokenHalves * kFragRows * kStageStride * sizeof(float) <=
+                      Shared<T, kStepK>::kBytes);
+        auto * stage = reinterpret_cast<float *>(smem);
+        auto * dst_base = static_cast<float *>(out);
+        const bool full_vec = (n0 + T::kTileI <= n_out) &&
+                              (reinterpret_cast<uintptr_t>(dst_base) % 16 == 0) &&
+                              (n_out % 4 == 0);
+        constexpr int kVecCols = T::kTileI / 4;
+        constexpr int kTotalSub = kThreads / kVecCols;
+        const int sub_id = threadIdx.x / kVecCols;
+        const int col4 = threadIdx.x % kVecCols;
+        #pragma unroll
+        for (int t = 0; t < T::kTokenTiles; ++t) {
+            float * row_stage =
+                stage + (half * kFragRows + token_in_frag) * kStageStride + row_base;
+            #pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                row_stage[2 * e + channel_parity] = sum[t][e];
+            }
+            __syncthreads();
+            if (full_vec) {
+                #pragma unroll
+                for (int row_slot = sub_id; row_slot < T::kTokenHalves * kFragRows;
+                     row_slot += kTotalSub) {
+                    const int h_idx = row_slot / kFragRows;
+                    const int r = row_slot % kFragRows;
+                    const int token = h_idx * T::kTokensPerWarp + t * kFragRows + r;
+                    if (token < take) {
+                        const int64_t j = bucket + a0 + token;
+                        const int64_t dst_row = (!kActivationBySlot && compact_act)
+                            ? j
+                            : (static_cast<int64_t>(assign_rows[j]) * used + assign_slots[j]);
+                        const float4 v = reinterpret_cast<const float4 *>(
+                            stage + row_slot * kStageStride)[col4];
+                        if constexpr (kActivationBySlot) {
+                            // Down outputs span 52.4 MiB (> 32 MiB MALL) at 512 rows;
+                            // non-temporal stores avoid RFO traffic and MALL eviction.
+                            using Vec4f = float __attribute__((ext_vector_type(4)));
+                            const Vec4f nv = {v.x, v.y, v.z, v.w};
+                            __builtin_nontemporal_store(
+                                nv, reinterpret_cast<Vec4f *>(dst_base + dst_row * n_out + n0) + col4);
+                        } else {
+                            reinterpret_cast<float4 *>(dst_base + dst_row * n_out + n0)[col4] = v;
+                        }
+                    }
+                }
+            } else {
+                for (int row_slot = warp; row_slot < T::kTokenHalves * kFragRows;
+                     row_slot += kWarps) {
+                    const int h_idx = row_slot / kFragRows;
+                    const int r = row_slot % kFragRows;
+                    const int token = h_idx * T::kTokensPerWarp + t * kFragRows + r;
+                    if (token < take) {
+                        const int64_t j = bucket + a0 + token;
+                        const int64_t dst_row = (!kActivationBySlot && compact_act)
+                            ? j
+                            : (static_cast<int64_t>(assign_rows[j]) * used + assign_slots[j]);
+                        for (int c = lane; c < T::kTileI; c += 32) {
+                            if (n0 + c < n_out) {
+                                dst_base[dst_row * n_out + n0 + c] =
+                                    stage[row_slot * kStageStride + c];
+                            }
+                        }
+                    }
+                }
+            }
+            if (kTrailingSync || t + 1 < T::kTokenTiles) {
+                __syncthreads();
+            }
+        }
     }
 }
 
@@ -608,13 +780,13 @@ __device__ __forceinline__ FlatWork pick_flat_tile(const int32_t * counts, int e
 // what moe_reduce_add and the down projection expect.
 template <uint32_t DType, int kTileJ, int kStepK, bool kActivationBySlot,
           bool kDirectIQ2 = false, bool kFused = false, bool kFlat = false,
-          bool kDesc = false>
+          bool kDesc = false, bool kOutBF16 = false>
 __global__ void moe_gemm_mmq_kernel(
-    float * out, const int8_t * xs, const float2 * xds, const uint8_t * w,
+    void * out, const int8_t * xs, const float2 * xds, const uint8_t * w,
     uint64_t row_bytes, const int32_t * counts, const int32_t * assign_rows,
     const int32_t * assign_slots, const int32_t * offsets, int rows, int used, int n_in, int n_out,
     const uint8_t * up_w, int8_t * act_qs, float2 * act_ds, int experts, TileBucket kind,
-    const void * tiles, int table_idx, uint64_t table_byte_off) {
+    const void * tiles, int table_idx, uint64_t table_byte_off, bool compact_act) {
     using T = Tile<kTileJ, kFused>;
     using S = Shared<T, kStepK>;
     constexpr int kPairsPerStep = kStepK / 32;
@@ -709,15 +881,15 @@ __global__ void moe_gemm_mmq_kernel(
             }
         }
         for (int64_t k0 = 0; k0 < n_in; k0 += kStepK) {
-            if constexpr (kFused && kStepK == 64 && kTileJ <= 32) {
+            if constexpr (kFused && kTileJ <= 32) {
                 if constexpr (kDirectIQ) {
                     stage_iq_direct_activations<kTileJ, kStepK, false>(
                         tile_b, scale_b, xs, xds, assign_rows, assign_slots, used, bucket, a0, take,
-                        n_in, k0);
+                        n_in, k0, false);
                 } else {
                     stage_activations_gather<kTileJ, kStepK, false>(
                         tile_b, scale_b, xs, xds, assign_rows, assign_slots, bucket,
-                        a0, take, used, n_in, k0);
+                        a0, take, used, n_in, k0, false);
                 }
                 const auto * up_weights = up_w + int64_t(expert) * n_out * row_bytes;
                 #pragma nounroll
@@ -737,7 +909,7 @@ __global__ void moe_gemm_mmq_kernel(
                         #pragma unroll
                         for (int e = 0; e < 8; ++e) partial[t][e] = phase == 0 ? sum[t][e] : up_sum[t][e];
                     }
-                    #pragma unroll
+                    #pragma nounroll
                     for (int pair = 0; pair < kPairsPerStep; ++pair) {
                         accumulate_pair<DType, T, kDirectIQ>(partial, tile_a, tile_b, scale_a, scale_b,
                             a_base, b_base, row_base, col_base, lane, pair);
@@ -763,13 +935,13 @@ __global__ void moe_gemm_mmq_kernel(
                         tile_a, scale_a, weights, row_bytes, n0, n_out, k0, iq4_lut);
                     stage_iq_direct_activations<kTileJ, kStepK, kActivationBySlot>(
                         tile_b, scale_b, xs, xds, assign_rows, assign_slots, used, bucket, a0, take,
-                        n_in, k0);
+                        n_in, k0, compact_act);
                 } else {
                     stage_weight_tile<DType, T::kTileI, kStepK>(
                         tile_a, scale_a, weights, row_bytes, n0, n_out, k0, iq4_lut);
                     stage_activations_gather<kTileJ, kStepK, kActivationBySlot>(
                         tile_b, scale_b, xs, xds, assign_rows, assign_slots, bucket,
-                        a0, take, used, n_in, k0);
+                        a0, take, used, n_in, k0, compact_act);
                 }
                 __syncthreads();
                 if constexpr (kDirectIQ && !kDirectIQ2 && kActivationBySlot && kTileJ == 32) {
@@ -852,31 +1024,13 @@ __global__ void moe_gemm_mmq_kernel(
         }
         if constexpr (kFused) {
             quantize_gate_up<T, kStepK>(sum, up_sum, smem, act_qs, act_ds,
-                                             assign_rows, assign_slots, bucket + a0,
-                                             take, n0, n_out, used);
+                                        assign_rows, assign_slots, bucket + a0,
+                                        take, n0, n_out, used, compact_act);
         } else {
-            // Scatter the tile to the slot rows. The slot of an assignment is its
-            // row in the expert output: row * used + slot.
-            #pragma unroll
-            for (int t = 0; t < T::kTokenTiles; ++t) {
-                // token is the position inside this assignment tile; compare it
-                // with take before adding the tile's start to reach the bucket.
-                const int token = col_base + t * kFragRows + (lane & 15);
-                if (token >= take) {
-                    continue;
-                }
-                const int64_t j = bucket + a0 + token;
-                const int64_t slot = static_cast<int64_t>(assign_rows[j]) * used +
-                                     assign_slots[j];
-                float * dst = out + slot * n_out;
-                #pragma unroll
-                for (int e = 0; e < 8; ++e) {
-                    const int64_t gn = n0 + row_base + 2 * e + (lane >> 4);
-                    if (gn < n_out) {
-                        dst[gn] = sum[t][e];
-                    }
-                }
-            }
+            store_tile_coalesced<T, kStepK, kActivationBySlot, kOutBF16,
+                                 !(kDesc || kFlat)>(
+                out, sum, smem, assign_rows, assign_slots, bucket, a0, take,
+                n0, n_out, used, compact_act);
         }
         if (kDesc || kFlat || count - a0 <= kTileJ) break;
     }
@@ -884,8 +1038,8 @@ __global__ void moe_gemm_mmq_kernel(
 
 template <uint32_t DType, int kTileJ, int kStepK, bool kActivationBySlot,
           bool kDirectIQ2 = false, bool kFused = false, bool kFlat = false,
-          bool kDesc = false>
-void launch_tile(float * out, const int8_t * xs, const float2 * xds,
+          bool kDesc = false, bool kOutBF16 = false>
+void launch_tile(void * out, const int8_t * xs, const float2 * xds,
                  const uint8_t * w, uint64_t row_bytes, const int32_t * counts,
                  const int32_t * assign_rows, const int32_t * assign_slots,
                  int rows, int experts, int used, int n_in, int n_out,
@@ -893,13 +1047,14 @@ void launch_tile(float * out, const int8_t * xs, const float2 * xds,
                  const uint8_t * up_w = nullptr, int8_t * act_qs = nullptr,
                  float2 * act_ds = nullptr, TileBucket kind = TileBucket::All,
                  const void * tiles = nullptr, int table_idx = 0,
-                 uint64_t table_byte_off = 0, uint64_t desc_max_tiles = 0) {
+                 uint64_t table_byte_off = 0, uint64_t desc_max_tiles = 0,
+                 bool compact_act = false) {
     using T = Tile<kTileJ, kFused>;
     using S = Shared<T, kStepK>;
     static const hipError_t attribute = hipFuncSetAttribute(
         reinterpret_cast<const void *>(
             &moe_gemm_mmq_kernel<DType, kTileJ, kStepK, kActivationBySlot,
-                                 kDirectIQ2, kFused, kFlat, kDesc>),
+                                 kDirectIQ2, kFused, kFlat, kDesc, kOutBF16>),
         hipFuncAttributeMaxDynamicSharedMemorySize, S::kBytes);
     // A rejected attribute makes the launch below fail with a clear device
     // error through the caller's hipGetLastError check; nothing runs silently.
@@ -926,10 +1081,11 @@ void launch_tile(float * out, const int8_t * xs, const float2 * xds,
         }
         grid = dim3(static_cast<unsigned>(blocks), ch_blocks);
     }
-    moe_gemm_mmq_kernel<DType, kTileJ, kStepK, kActivationBySlot, kDirectIQ2, kFused, kFlat, kDesc>
+    moe_gemm_mmq_kernel<DType, kTileJ, kStepK, kActivationBySlot, kDirectIQ2, kFused, kFlat, kDesc, kOutBF16>
         <<<grid, kThreads, S::kBytes, stream>>>(
             out, xs, xds, w, row_bytes, counts, assign_rows, assign_slots, offsets, rows,
-            used, n_in, n_out, up_w, act_qs, act_ds, experts, kind, tiles, table_idx, table_byte_off);
+            used, n_in, n_out, up_w, act_qs, act_ds, experts, kind, tiles, table_idx,
+            table_byte_off, compact_act);
 }
 
 // assignment_tile_step selects the K step that keeps two blocks resident per
@@ -949,12 +1105,13 @@ constexpr bool supported_tile(int tile_j) {
 #define YUUKA_MOE_DESC_LARGE_J64 0
 #endif
 
-template <uint32_t DType, bool BySlot, bool Fused>
-bool launch_flat_mmq(float * out, const int8_t * xs, const float2 * xds, const uint8_t * w,
+template <uint32_t DType, bool BySlot, bool Fused, bool OutBF16 = false>
+bool launch_flat_mmq(void * out, const int8_t * xs, const float2 * xds, const uint8_t * w,
     uint64_t row_bytes, const int32_t * counts, const int32_t * assign_rows,
     const int32_t * assign_slots, int rows, int experts, int used, int n_in,
     int n_out, int tile_j, const int32_t * offsets, hipStream_t stream,
-    const uint8_t * up_w, int8_t * act_qs, float2 * act_ds, const void * tiles) {
+    const uint8_t * up_w, int8_t * act_qs, float2 * act_ds, const void * tiles,
+    bool compact_act) {
     if (tiles != nullptr && YUUKA_MOE_FLAT_POLICY == 0) {
         yuuka_moe_tiles_layout layout{};
         if (yuuka_moe_tiles_compute_layout(uint64_t(rows), uint64_t(experts), uint64_t(used), &layout)) {
@@ -964,29 +1121,35 @@ bool launch_flat_mmq(float * out, const int8_t * xs, const float2 * xds, const u
             const bool use_j64 = !Fused && ((YUUKA_MOE_DESC_LARGE_J64 == 1 && BySlot) ||
                                             (YUUKA_MOE_DESC_LARGE_J64 == 2) ||
                                             (BySlot && tile_j >= 64));
-            const uint64_t max_large = active_large == 0 ? 0 :
-                std::min(uint64_t(experts), active_large) + assignments / (use_j64 ? 64u : 32u);
+            // Tight mathematical upper bounds on large-bucket tile counts:
+            // for every expert with c >= 17, ceil(c/32) <= 2*c/33 (tight at c=33)
+            // and ceil(c/64) <= c/17 (tight at c=17), while also bounded by
+            // experts + assignments/J.
+            const uint64_t tight_large = active_large == 0 ? 0 :
+                (use_j64 ? active_large : (2u * assignments) / 33u);
+            const uint64_t cap_large = use_j64 ? layout.cap_large64 : layout.cap_large32;
+            const uint64_t max_large = std::min(tight_large, cap_large);
             if (max_s16 <= 65535 && max_large <= 65535) {
-                constexpr int kSmallK = Fused ? 64 : assignment_tile_step<16>();
-                launch_tile<DType, 16, kSmallK, BySlot, false, Fused, false, true>(
+                constexpr int kSmallK = assignment_tile_step<16>();
+                launch_tile<DType, 16, kSmallK, BySlot, false, Fused, false, true, OutBF16>(
                     out, xs, xds, w, row_bytes, counts, assign_rows, assign_slots, rows, experts,
                     used, n_in, n_out, offsets, stream, up_w, act_qs, act_ds, TileBucket::Small,
-                    tiles, 0, layout.off_small16, max_s16);
+                    tiles, 0, layout.off_small16, max_s16, compact_act);
                 if (max_large == 0 || hipPeekAtLastError() != hipSuccess) return true;
                 if constexpr (!Fused) {
                     if (use_j64) {
-                        launch_tile<DType, 64, assignment_tile_step<64>(), BySlot, false, false, false, true>(
+                        launch_tile<DType, 64, assignment_tile_step<64>(), BySlot, false, false, false, true, OutBF16>(
                             out, xs, xds, w, row_bytes, counts, assign_rows, assign_slots, rows, experts,
                             used, n_in, n_out, offsets, stream, up_w, act_qs, act_ds, TileBucket::Large,
-                            tiles, 2, layout.off_large64, max_large);
+                            tiles, 2, layout.off_large64, max_large, compact_act);
                         return true;
                     }
                 }
-                constexpr int kLarge32K = Fused ? 64 : assignment_tile_step<32>();
-                launch_tile<DType, 32, kLarge32K, BySlot, false, Fused, false, true>(
+                constexpr int kLarge32K = assignment_tile_step<32>();
+                launch_tile<DType, 32, kLarge32K, BySlot, false, Fused, false, true, OutBF16>(
                     out, xs, xds, w, row_bytes, counts, assign_rows, assign_slots, rows, experts,
                     used, n_in, n_out, offsets, stream, up_w, act_qs, act_ds, TileBucket::Large,
-                    tiles, 1, layout.off_large32, max_large);
+                    tiles, 1, layout.off_large32, max_large, compact_act);
                 return true;
             }
         }
@@ -999,9 +1162,10 @@ bool launch_flat_mmq(float * out, const int8_t * xs, const float2 * xds, const u
     const auto launch = [&](auto tile, TileBucket kind) {
         constexpr int J = decltype(tile)::value;
         constexpr int K = Fused && J <= 32 ? 64 : assignment_tile_step<J>();
-        launch_tile<DType, J, K, BySlot, false, Fused, true>(out, xs, xds, w, row_bytes,
-            counts, assign_rows, assign_slots, rows, experts, used, n_in, n_out,
-            offsets, stream, up_w, act_qs, act_ds, kind);
+        launch_tile<DType, J, K, BySlot, false, Fused, true, false, OutBF16>(
+            out, xs, xds, w, row_bytes, counts, assign_rows, assign_slots, rows, experts, used,
+            n_in, n_out, offsets, stream, up_w, act_qs, act_ds, kind, nullptr, 0, 0, 0,
+            compact_act);
     };
     if (YUUKA_MOE_FLAT_POLICY == 16 || rows < 128) {
         launch(std::integral_constant<int, 16>{}, TileBucket::All);
@@ -1023,27 +1187,29 @@ bool launch_flat_mmq(float * out, const int8_t * xs, const float2 * xds, const u
     return true;
 }
 
-template <bool kActivationBySlot, bool kFused = false>
-int launch_moe_mmq(float * out, const int8_t * xs, const float2 * xds,
+template <bool kActivationBySlot, bool kFused = false, bool kOutBF16 = false>
+int launch_moe_mmq(void * out, const int8_t * xs, const float2 * xds,
                    const uint8_t * w, uint64_t row_bytes, const int32_t * counts,
                    const int32_t * assign_rows, const int32_t * assign_slots,
                    int rows, int experts, int used, int n_in, int n_out,
                    uint32_t dtype, int tile_j, const int32_t * offsets, hipStream_t stream,
                    const uint8_t * up_w = nullptr, int8_t * act_qs = nullptr,
-                   float2 * act_ds = nullptr, const void * tiles = nullptr) {
+                   float2 * act_ds = nullptr, const void * tiles = nullptr,
+                   bool compact_act = false) {
     if (rows <= 0 || experts <= 0 || used <= 0 || n_in <= 0 || n_out <= 0 ||
-        !supported_tile(tile_j) || (tiles != nullptr && offsets == nullptr)) {
+        !supported_tile(tile_j) || ((tiles != nullptr || compact_act) && offsets == nullptr)) {
         return YUUKA_ERR_INVALID_ARGUMENT;
     }
     // The measured qwen35moe gate/up cell. The direct layout keeps both
     // (assignment, pair) operands contiguous and applies one FP32 scale after
     // the exact int32 dot of each 32-value group.
-    if constexpr (!kActivationBySlot && !kFused) {
+    if constexpr (!kActivationBySlot && !kFused && !kOutBF16) {
         if (dtype == YUUKA_DTYPE_IQ2_XXS && tile_j == 32 && rows == 512 &&
             n_in == 2048 && n_out == 512) {
             launch_tile<YUUKA_DTYPE_IQ2_XXS, 32, 128, false, true>(
                 out, xs, xds, w, row_bytes, counts, assign_rows, assign_slots,
-                rows, experts, used, n_in, n_out, offsets, stream);
+                rows, experts, used, n_in, n_out, offsets, stream, nullptr, nullptr,
+                nullptr, TileBucket::All, nullptr, 0, 0, 0, compact_act);
             return YUUKA_OK;
         }
     }
@@ -1054,9 +1220,9 @@ int launch_moe_mmq(float * out, const int8_t * xs, const float2 * xds,
         uint64_t(n_out) <= 65535 * 64) {
         #define YUUKA_MOE_FLAT_CASE(DT) \
             case DT: \
-                if (launch_flat_mmq<DT, kActivationBySlot, kFused>(out, xs, xds, w, row_bytes, \
+                if (launch_flat_mmq<DT, kActivationBySlot, kFused, kOutBF16>(out, xs, xds, w, row_bytes, \
                     counts, assign_rows, assign_slots, rows, experts, used, n_in, n_out, tile_j, \
-                    offsets, stream, up_w, act_qs, act_ds, tiles)) { \
+                    offsets, stream, up_w, act_qs, act_ds, tiles, compact_act)) { \
                     return YUUKA_OK; \
                 } \
                 break
@@ -1074,9 +1240,10 @@ int launch_moe_mmq(float * out, const int8_t * xs, const float2 * xds,
     #define YUUKA_MOE_MMQ_CASE(DT, J)                                                 \
         if (dtype == (DT) && tile_j == (J)) {                                        \
             launch_tile<DT, J, (kFused && J <= 32) ? 64 : assignment_tile_step<J>(), kActivationBySlot,       \
-                        false, kFused>(                                           \
+                        false, kFused, false, false, kOutBF16>(                        \
                 out, xs, xds, w, row_bytes, counts, assign_rows, assign_slots, rows,  \
-                experts, used, n_in, n_out, offsets, stream, up_w, act_qs, act_ds);   \
+                experts, used, n_in, n_out, offsets, stream, up_w, act_qs, act_ds,    \
+                TileBucket::All, nullptr, 0, 0, 0, compact_act);                      \
             return YUUKA_OK;                                                         \
         }
     YUUKA_MOE_MMQ_CASE(YUUKA_DTYPE_Q4_K, 16)
@@ -1136,11 +1303,17 @@ int launch_moe_gate_up_mmq(const int8_t * norm_qs, const float2 * norm_ds,
                           float * up_out, int rows, int experts, int used,
                           int hidden, int ffn, uint64_t hidden_row_bytes,
                           uint32_t dtype, int tile_j, const int32_t * offsets,
-                          hipStream_t stream, const void * tiles) {
+                          hipStream_t stream, const void * tiles,
+                          uint32_t flags) {
+    if ((flags & ~(YUUKA_OP_FLAG_TAIL | YUUKA_OP_FLAG_MOE_COMPACT_ACT)) != 0u) {
+        return YUUKA_ERR_UNSUPPORTED;
+    }
+    const bool compact_act = (flags & YUUKA_OP_FLAG_MOE_COMPACT_ACT) != 0u;
     int status = launch_moe_mmq<false>(
         gate_out, norm_qs, norm_ds, static_cast<const uint8_t *>(gate_exps),
         hidden_row_bytes, counts, assign_rows, assign_slots, rows, experts, used,
-        hidden, ffn, dtype, tile_j, offsets, stream, nullptr, nullptr, nullptr, tiles);
+        hidden, ffn, dtype, tile_j, offsets, stream, nullptr, nullptr, nullptr,
+        tiles, compact_act);
     if (status != YUUKA_OK) {
         return status;
     }
@@ -1150,7 +1323,8 @@ int launch_moe_gate_up_mmq(const int8_t * norm_qs, const float2 * norm_ds,
     return launch_moe_mmq<false>(
         up_out, norm_qs, norm_ds, static_cast<const uint8_t *>(up_exps),
         hidden_row_bytes, counts, assign_rows, assign_slots, rows, experts, used,
-        hidden, ffn, dtype, tile_j, offsets, stream, nullptr, nullptr, nullptr, tiles);
+        hidden, ffn, dtype, tile_j, offsets, stream, nullptr, nullptr, nullptr,
+        tiles, compact_act);
 }
 
 int launch_moe_gate_up_swiglu_q8_mmq(
@@ -1159,25 +1333,42 @@ int launch_moe_gate_up_swiglu_q8_mmq(
     const int32_t * assign_slots, int8_t * act_qs, float2 * act_ds, int rows,
     int experts, int used, int hidden, int ffn, uint64_t hidden_row_bytes,
     uint32_t dtype, int tile_j, const int32_t * offsets, hipStream_t stream,
-    const void * tiles) {
+    const void * tiles, uint32_t flags) {
+    if ((flags & ~(YUUKA_OP_FLAG_TAIL | YUUKA_OP_FLAG_MOE_COMPACT_ACT)) != 0u) {
+        return YUUKA_ERR_UNSUPPORTED;
+    }
+    const bool compact_act = (flags & YUUKA_OP_FLAG_MOE_COMPACT_ACT) != 0u;
     return launch_moe_mmq<false, true>(
         nullptr, norm_qs, norm_ds, static_cast<const uint8_t *>(gate_exps),
         hidden_row_bytes, counts, assign_rows, assign_slots, rows, experts, used,
         hidden, ffn, dtype, tile_j, offsets, stream, static_cast<const uint8_t *>(up_exps),
-        act_qs, act_ds, tiles);
+        act_qs, act_ds, tiles, compact_act);
 }
 
 int launch_moe_down_mmq(const int8_t * act_qs, const float2 * act_ds,
                        const void * down_exps, const int32_t * counts,
                        const int32_t * assign_rows, const int32_t * assign_slots,
-                       float * out, int rows, int experts, int used, int hidden,
+                       void * out, int rows, int experts, int used, int hidden,
                        int ffn, uint64_t ffn_row_bytes, uint32_t dtype,
                        int tile_j, const int32_t * offsets, hipStream_t stream,
-                       const void * tiles) {
-    return launch_moe_mmq<true>(
+                       const void * tiles, uint32_t flags) {
+    if ((flags & ~(YUUKA_OP_FLAG_TAIL | YUUKA_OP_FLAG_MOE_COMPACT_ACT |
+                   YUUKA_OP_FLAG_MOE_OUT_BF16)) != 0u) {
+        return YUUKA_ERR_UNSUPPORTED;
+    }
+    const bool compact_act = (flags & YUUKA_OP_FLAG_MOE_COMPACT_ACT) != 0u;
+    if ((flags & YUUKA_OP_FLAG_MOE_OUT_BF16) != 0u) {
+        return launch_moe_mmq<true, false, true>(
+            out, act_qs, act_ds, static_cast<const uint8_t *>(down_exps),
+            ffn_row_bytes, counts, assign_rows, assign_slots, rows, experts, used,
+            ffn, hidden, dtype, tile_j, offsets, stream, nullptr, nullptr, nullptr,
+            tiles, compact_act);
+    }
+    return launch_moe_mmq<true, false, false>(
         out, act_qs, act_ds, static_cast<const uint8_t *>(down_exps),
         ffn_row_bytes, counts, assign_rows, assign_slots, rows, experts, used,
-        ffn, hidden, dtype, tile_j, offsets, stream, nullptr, nullptr, nullptr, tiles);
+        ffn, hidden, dtype, tile_j, offsets, stream, nullptr, nullptr, nullptr,
+        tiles, compact_act);
 }
 
 } // namespace yuuka

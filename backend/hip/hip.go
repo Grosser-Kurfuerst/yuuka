@@ -2002,12 +2002,26 @@ func (p *Plan) AddMoEGateUpMMQCompact(normQ8, normDS, gateExps, upExps, counts, 
 	return p.addMoEGateUpMMQ(normQ8, normDS, gateExps, upExps, counts, assignRows, assignSlots, gateOut, upOut, offsets, nil, hidden, ffn, rows, experts, used, tileJ, dtype, C.YUUKA_MOE_GATE_UP_MMQ_SPLIT, 0)
 }
 
-// AddMoEGateUpMMQCompactTiles consumes compact assignments and pre-built work-tile descriptors.
-func (p *Plan) AddMoEGateUpMMQCompactTiles(normQ8, normDS, gateExps, upExps, counts, assignRows, assignSlots, gateOut, upOut, offsets, tiles *Buffer, hidden, ffn, rows, experts, used, tileJ int64, dtype tensor.DType) error {
+const (
+	// MoEFlagCompactAct indexes intermediate Q8 and split gate/up activations
+	// by compact assignment index instead of (row*used + slot).
+	MoEFlagCompactAct uint32 = C.YUUKA_OP_FLAG_MOE_COMPACT_ACT
+	// MoEFlagOutBF16 stores MoE down output and reduce input in BF16.
+	MoEFlagOutBF16 uint32 = C.YUUKA_OP_FLAG_MOE_OUT_BF16
+)
+
+// AddMoEGateUpMMQCompactTilesFlags consumes compact assignments and pre-built
+// work-tile descriptors with optional ABI flags (such as MoEFlagCompactAct).
+func (p *Plan) AddMoEGateUpMMQCompactTilesFlags(normQ8, normDS, gateExps, upExps, counts, assignRows, assignSlots, gateOut, upOut, offsets, tiles *Buffer, hidden, ffn, rows, experts, used, tileJ int64, dtype tensor.DType, flags uint32) error {
 	if err := p.check(offsets, tiles); err != nil {
 		return err
 	}
-	return p.addMoEGateUpMMQ(normQ8, normDS, gateExps, upExps, counts, assignRows, assignSlots, gateOut, upOut, offsets, tiles, hidden, ffn, rows, experts, used, tileJ, dtype, C.YUUKA_MOE_GATE_UP_MMQ_SPLIT, 0)
+	return p.addMoEGateUpMMQ(normQ8, normDS, gateExps, upExps, counts, assignRows, assignSlots, gateOut, upOut, offsets, tiles, hidden, ffn, rows, experts, used, tileJ, dtype, C.YUUKA_MOE_GATE_UP_MMQ_SPLIT, C.uint32_t(flags))
+}
+
+// AddMoEGateUpMMQCompactTiles consumes compact assignments and pre-built work-tile descriptors.
+func (p *Plan) AddMoEGateUpMMQCompactTiles(normQ8, normDS, gateExps, upExps, counts, assignRows, assignSlots, gateOut, upOut, offsets, tiles *Buffer, hidden, ffn, rows, experts, used, tileJ int64, dtype tensor.DType) error {
+	return p.AddMoEGateUpMMQCompactTilesFlags(normQ8, normDS, gateExps, upExps, counts, assignRows, assignSlots, gateOut, upOut, offsets, tiles, hidden, ffn, rows, experts, used, tileJ, dtype, 0)
 }
 
 // AddMoEGateUpSwiGLUQ8MMQCompact appends the compact bucket projections and
@@ -2019,12 +2033,18 @@ func (p *Plan) AddMoEGateUpSwiGLUQ8MMQCompact(normQ8, normDS, gateExps, upExps, 
 	return p.addMoEGateUpMMQ(normQ8, normDS, gateExps, upExps, counts, assignRows, assignSlots, actQ8, actDS, offsets, nil, hidden, ffn, rows, experts, used, tileJ, dtype, C.YUUKA_MOE_GATE_UP_MMQ_SWIGLU_Q8, 0)
 }
 
-// AddMoEGateUpSwiGLUQ8MMQCompactTiles runs fused SwiGLU+Q8 gate/up using pre-built work-tile descriptors.
-func (p *Plan) AddMoEGateUpSwiGLUQ8MMQCompactTiles(normQ8, normDS, gateExps, upExps, counts, assignRows, assignSlots, actQ8, actDS, offsets, tiles *Buffer, hidden, ffn, rows, experts, used, tileJ int64, dtype tensor.DType) error {
+// AddMoEGateUpSwiGLUQ8MMQCompactTilesFlags runs fused SwiGLU+Q8 gate/up using
+// pre-built work-tile descriptors and optional ABI flags (such as MoEFlagCompactAct).
+func (p *Plan) AddMoEGateUpSwiGLUQ8MMQCompactTilesFlags(normQ8, normDS, gateExps, upExps, counts, assignRows, assignSlots, actQ8, actDS, offsets, tiles *Buffer, hidden, ffn, rows, experts, used, tileJ int64, dtype tensor.DType, flags uint32) error {
 	if err := p.check(offsets, tiles); err != nil {
 		return err
 	}
-	return p.addMoEGateUpMMQ(normQ8, normDS, gateExps, upExps, counts, assignRows, assignSlots, actQ8, actDS, offsets, tiles, hidden, ffn, rows, experts, used, tileJ, dtype, C.YUUKA_MOE_GATE_UP_MMQ_SWIGLU_Q8, 0)
+	return p.addMoEGateUpMMQ(normQ8, normDS, gateExps, upExps, counts, assignRows, assignSlots, actQ8, actDS, offsets, tiles, hidden, ffn, rows, experts, used, tileJ, dtype, C.YUUKA_MOE_GATE_UP_MMQ_SWIGLU_Q8, C.uint32_t(flags))
+}
+
+// AddMoEGateUpSwiGLUQ8MMQCompactTiles runs fused SwiGLU+Q8 gate/up using pre-built work-tile descriptors.
+func (p *Plan) AddMoEGateUpSwiGLUQ8MMQCompactTiles(normQ8, normDS, gateExps, upExps, counts, assignRows, assignSlots, actQ8, actDS, offsets, tiles *Buffer, hidden, ffn, rows, experts, used, tileJ int64, dtype tensor.DType) error {
+	return p.AddMoEGateUpSwiGLUQ8MMQCompactTilesFlags(normQ8, normDS, gateExps, upExps, counts, assignRows, assignSlots, actQ8, actDS, offsets, tiles, hidden, ffn, rows, experts, used, tileJ, dtype, 0)
 }
 
 func (p *Plan) addMoEGateUpMMQ(normQ8, normDS, gateExps, upExps, counts, assignRows, assignSlots, out, outAux, offsets, tiles *Buffer, hidden, ffn, rows, experts, used, tileJ int64, dtype tensor.DType, mode, flags C.uint32_t) error {
@@ -2097,12 +2117,18 @@ func (p *Plan) AddMoEDownMMQCompact(actQ8, actDS, downExps, counts, assignRows, 
 	return p.addMoEDownMMQ(actQ8, actDS, downExps, counts, assignRows, assignSlots, out, offsets, nil, ffn, hidden, rows, experts, used, tileJ, dtype, 0)
 }
 
-// AddMoEDownMMQCompactTiles consumes compact assignments and pre-built work-tile descriptors.
-func (p *Plan) AddMoEDownMMQCompactTiles(actQ8, actDS, downExps, counts, assignRows, assignSlots, out, offsets, tiles *Buffer, ffn, hidden, rows, experts, used, tileJ int64, dtype tensor.DType) error {
+// AddMoEDownMMQCompactTilesFlags consumes compact assignments and pre-built
+// work-tile descriptors with optional ABI flags (MoEFlagCompactAct, MoEFlagOutBF16).
+func (p *Plan) AddMoEDownMMQCompactTilesFlags(actQ8, actDS, downExps, counts, assignRows, assignSlots, out, offsets, tiles *Buffer, ffn, hidden, rows, experts, used, tileJ int64, dtype tensor.DType, flags uint32) error {
 	if err := p.check(offsets, tiles); err != nil {
 		return err
 	}
-	return p.addMoEDownMMQ(actQ8, actDS, downExps, counts, assignRows, assignSlots, out, offsets, tiles, ffn, hidden, rows, experts, used, tileJ, dtype, 0)
+	return p.addMoEDownMMQ(actQ8, actDS, downExps, counts, assignRows, assignSlots, out, offsets, tiles, ffn, hidden, rows, experts, used, tileJ, dtype, C.uint32_t(flags))
+}
+
+// AddMoEDownMMQCompactTiles consumes compact assignments and pre-built work-tile descriptors.
+func (p *Plan) AddMoEDownMMQCompactTiles(actQ8, actDS, downExps, counts, assignRows, assignSlots, out, offsets, tiles *Buffer, ffn, hidden, rows, experts, used, tileJ int64, dtype tensor.DType) error {
+	return p.AddMoEDownMMQCompactTilesFlags(actQ8, actDS, downExps, counts, assignRows, assignSlots, out, offsets, tiles, ffn, hidden, rows, experts, used, tileJ, dtype, 0)
 }
 
 func (p *Plan) addMoEDownMMQ(actQ8, actDS, downExps, counts, assignRows, assignSlots, out, offsets, tiles *Buffer, ffn, hidden, rows, experts, used, tileJ int64, dtype tensor.DType, flags C.uint32_t) error {
@@ -2162,13 +2188,20 @@ func (p *Plan) AddMoEReduceAdd(x, expertOut, weights *Buffer, hidden, rows, used
 // AddMoEReduceAddMode writes the weighted expert sum, accumulating into x
 // only when overwrite is false.
 func (p *Plan) AddMoEReduceAddMode(x, expertOut, weights *Buffer, hidden, rows, used int64, overwrite bool) error {
+	return p.AddMoEReduceSharedAddMode(x, expertOut, weights, nil, nil, nil, hidden, rows, used, overwrite, tensor.F32, 0)
+}
+
+// AddMoEReduceSharedAddMode writes the weighted expert sum and, when sharedOut
+// is non-nil, fuses sigmoid(dot(sharedGate, sharedNorm[row])) * sharedOut[row]
+// into the same pass. Passing MoEFlagOutBF16 in flags reads BF16 expertOut.
+func (p *Plan) AddMoEReduceSharedAddMode(x, expertOut, weights, sharedOut, sharedGate, sharedNorm *Buffer, hidden, rows, used int64, overwrite bool, sharedGateDType tensor.DType, flags uint32) error {
 	if hidden <= 0 || rows <= 0 || used <= 0 {
 		return errors.New("hip: invalid MoE reduce dimensions")
 	}
 	if err := p.check(x, expertOut, weights); err != nil {
 		return err
 	}
-	op := C.yuuka_op{code: C.YUUKA_OP_MOE_REDUCE_ADD}
+	op := C.yuuka_op{code: C.YUUKA_OP_MOE_REDUCE_ADD, flags: C.uint32_t(flags)}
 	op.buf[0] = x.ptr
 	op.buf[1] = expertOut.ptr
 	op.buf[2] = weights.ptr
@@ -2177,6 +2210,18 @@ func (p *Plan) AddMoEReduceAddMode(x, expertOut, weights *Buffer, hidden, rows, 
 	op.n[2] = C.uint64_t(used)
 	if overwrite {
 		op.u[0] = 1
+	}
+	if sharedOut != nil || sharedGate != nil || sharedNorm != nil {
+		if sharedOut == nil || sharedGate == nil || sharedNorm == nil {
+			return errors.New("hip: fused MoE reduce+shared requires sharedOut, sharedGate, and sharedNorm")
+		}
+		if err := p.check(sharedOut, sharedGate, sharedNorm); err != nil {
+			return err
+		}
+		op.buf[3] = sharedOut.ptr
+		op.buf[4] = sharedGate.ptr
+		op.buf[5] = sharedNorm.ptr
+		op.u[1] = C.uint32_t(sharedGateDType)
 	}
 	return p.add(op)
 }

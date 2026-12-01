@@ -939,11 +939,13 @@ void test_moe_work_tile_descriptors(yuuka_test::Fixture & f) {
             if (yuuka_plan_add(plan, &bad) != YUUKA_ERR_INVALID_ARGUMENT) {
                 throw std::runtime_error("aliased work-tile buffer accepted");
             }
-            // Reject unsupported ABI 18 flags on MOE_REDUCE_ADD before P6a.3 wires them.
+            // Reject unsupported flags and malformed fused shared args on MOE_REDUCE_ADD.
             auto * red_x = f.alloc(size_t(rows) * 128 * sizeof(float));
             auto * red_exp = f.alloc(slots * 128 * sizeof(float));
-            for (uint32_t bad_flag : {uint32_t(YUUKA_OP_FLAG_MOE_COMPACT_ACT),
-                                      uint32_t(YUUKA_OP_FLAG_MOE_OUT_BF16)}) {
+            auto * red_sh = f.alloc(size_t(rows) * 128 * sizeof(float));
+            auto * red_gate = f.alloc(128 * sizeof(float));
+            auto * red_norm = f.alloc(size_t(rows) * 128 * sizeof(float));
+            for (uint32_t bad_flag : {uint32_t(YUUKA_OP_FLAG_MOE_COMPACT_ACT), 0x100u}) {
                 yuuka_op red{};
                 red.code = YUUKA_OP_MOE_REDUCE_ADD;
                 red.flags = bad_flag;
@@ -955,6 +957,32 @@ void test_moe_work_tile_descriptors(yuuka_test::Fixture & f) {
                 red.n[2] = used;
                 if (yuuka_plan_add(plan, &red) != YUUKA_ERR_UNSUPPORTED) {
                     throw std::runtime_error("unsupported MoE reduce flag accepted");
+                }
+            }
+            {
+                yuuka_op red{};
+                red.code = YUUKA_OP_MOE_REDUCE_ADD;
+                red.buf[0] = red_x;
+                red.buf[1] = red_exp;
+                red.buf[2] = weights;
+                red.buf[3] = red_sh;
+                red.n[0] = 128;
+                red.n[1] = rows;
+                red.n[2] = used;
+                red.u[1] = YUUKA_DTYPE_F32;
+                if (yuuka_plan_add(plan, &red) != YUUKA_ERR_INVALID_ARGUMENT) {
+                    throw std::runtime_error("partial fused MoE reduce+shared buffers accepted");
+                }
+                red.buf[4] = red_gate;
+                red.buf[5] = red_norm;
+                red.u[1] = YUUKA_DTYPE_F16;
+                if (yuuka_plan_add(plan, &red) != YUUKA_ERR_UNSUPPORTED) {
+                    throw std::runtime_error("unsupported fused MoE shared gate dtype accepted");
+                }
+                red.u[1] = YUUKA_DTYPE_F32;
+                red.buf[3] = red_x;
+                if (yuuka_plan_add(plan, &red) != YUUKA_ERR_INVALID_ARGUMENT) {
+                    throw std::runtime_error("aliased fused MoE reduce+shared output accepted");
                 }
             }
         }
@@ -1068,6 +1096,118 @@ void test_moe_work_tile_descriptors(yuuka_test::Fixture & f) {
     std::printf("512-expert work-tile descriptor coverage (s16+l32 and s16+l64): pass\n");
 }
 
+uint16_t host_bf16_rne(float value) {
+    uint32_t bits = 0;
+    std::memcpy(&bits, &value, sizeof(bits));
+    if ((bits & 0x7fffffffu) > 0x7f800000u) {
+        return uint16_t((bits >> 16) | 0x0040u);
+    }
+    return uint16_t((bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16);
+}
+
+float host_bf16_to_f32(uint16_t bits) {
+    const uint32_t u = uint32_t(bits) << 16;
+    float f = 0.0f;
+    std::memcpy(&f, &u, sizeof(f));
+    return f;
+}
+
+void test_moe_reduce_bf16_and_fused_shared(yuuka_test::Fixture & f) {
+    using yuuka_test::check;
+    using yuuka_test::compare;
+    for (int rows : {1, 16}) {
+        for (int hidden : {2560, 2562}) {
+            constexpr int used = 10;
+            const size_t x_count = size_t(rows) * hidden;
+            const size_t exp_count = size_t(rows) * used * hidden;
+            std::vector<float> init_x(x_count), exp_f32(exp_count), weights(size_t(rows) * used);
+            std::vector<float> shared_out(x_count), norm(x_count), gate_f32(hidden);
+            std::vector<uint16_t> exp_bf16(exp_count), gate_bf16(hidden);
+            std::vector<float> exp_bf16_promoted(exp_count);
+            for (size_t i = 0; i < x_count; ++i) {
+                init_x[i] = 0.25f * std::sin(float(i) * 0.07f);
+                shared_out[i] = 0.3f * std::cos(float(i) * 0.05f);
+                norm[i] = 0.15f * std::sin(float(i) * 0.03f + 0.4f);
+            }
+            for (size_t i = 0; i < weights.size(); ++i) {
+                weights[i] = 0.05f + 0.02f * float(i % used);
+            }
+            for (size_t i = 0; i < exp_count; ++i) {
+                exp_f32[i] = 0.4f * std::sin(float(i) * 0.11f - 0.3f);
+                exp_bf16[i] = host_bf16_rne(exp_f32[i]);
+                exp_bf16_promoted[i] = host_bf16_to_f32(exp_bf16[i]);
+            }
+            for (int i = 0; i < hidden; ++i) {
+                gate_f32[i] = 0.1f * std::cos(float(i) * 0.09f);
+                gate_bf16[i] = host_bf16_rne(gate_f32[i]);
+            }
+            auto * d_exp_f32 = f.upload(exp_f32);
+            auto * d_exp_bf16_prom = f.upload(exp_bf16_promoted);
+            auto * d_exp_bf16 = f.upload(exp_bf16);
+            auto * d_weights = f.upload(weights);
+            auto * d_shared = f.upload(shared_out);
+            auto * d_norm = f.upload(norm);
+            auto * d_gate_f32 = f.upload(gate_f32);
+            auto * d_gate_bf16 = f.upload(gate_bf16);
+
+            for (uint32_t overwrite : {0u, 1u}) {
+                for (bool use_bf16_exp : {false, true}) {
+                    for (uint32_t gate_dtype : {uint32_t(YUUKA_DTYPE_F32), uint32_t(YUUKA_DTYPE_BF16)}) {
+                        auto * d_ref = f.upload(init_x);
+                        auto * d_fused = f.upload(init_x);
+                        auto * plan = f.plan();
+                        // Reference: separate MOE_REDUCE_ADD (over FP32/promoted) + MOE_SHARED_ADD.
+                        yuuka_op ref_red{};
+                        ref_red.code = YUUKA_OP_MOE_REDUCE_ADD;
+                        ref_red.buf[0] = d_ref;
+                        ref_red.buf[1] = use_bf16_exp ? d_exp_bf16_prom : d_exp_f32;
+                        ref_red.buf[2] = d_weights;
+                        ref_red.n[0] = hidden;
+                        ref_red.n[1] = rows;
+                        ref_red.n[2] = used;
+                        ref_red.u[0] = overwrite;
+                        check(yuuka_plan_add(plan, &ref_red), "add ref reduce");
+
+                        yuuka_op ref_sh{};
+                        ref_sh.code = YUUKA_OP_MOE_SHARED_ADD;
+                        ref_sh.buf[0] = d_ref;
+                        ref_sh.buf[1] = d_shared;
+                        ref_sh.buf[2] = gate_dtype == YUUKA_DTYPE_BF16 ? d_gate_bf16 : d_gate_f32;
+                        ref_sh.buf[3] = d_norm;
+                        ref_sh.n[0] = hidden;
+                        ref_sh.n[1] = rows;
+                        ref_sh.u[0] = gate_dtype;
+                        check(yuuka_plan_add(plan, &ref_sh), "add ref shared");
+
+                        // Fused: single MOE_REDUCE_ADD with optional BF16 expert_out + shared buffers.
+                        yuuka_op fused{};
+                        fused.code = YUUKA_OP_MOE_REDUCE_ADD;
+                        fused.flags = use_bf16_exp ? YUUKA_OP_FLAG_MOE_OUT_BF16 : 0u;
+                        fused.buf[0] = d_fused;
+                        fused.buf[1] = use_bf16_exp ? d_exp_bf16 : d_exp_f32;
+                        fused.buf[2] = d_weights;
+                        fused.buf[3] = d_shared;
+                        fused.buf[4] = gate_dtype == YUUKA_DTYPE_BF16 ? d_gate_bf16 : d_gate_f32;
+                        fused.buf[5] = d_norm;
+                        fused.n[0] = hidden;
+                        fused.n[1] = rows;
+                        fused.n[2] = used;
+                        fused.u[0] = overwrite;
+                        fused.u[1] = gate_dtype;
+                        check(yuuka_plan_add(plan, &fused), "add fused reduce+shared");
+
+                        f.execute(plan);
+                        const auto got_ref = f.download<float>(d_ref, x_count);
+                        const auto got_fused = f.download<float>(d_fused, x_count);
+                        compare("fused reduce+shared", got_fused, got_ref, 1e-6f);
+                    }
+                }
+            }
+        }
+    }
+    std::printf("MoE BF16 reduce and fused reduce+shared: pass\n");
+}
+
 } // namespace
 
 int main() {
@@ -1088,6 +1228,7 @@ int main() {
         yuuka_test::compare("vector and scalar MoE epilogues", aligned, unaligned, 0.0f);
         test_moe_compact(fixture);
         test_moe_work_tile_descriptors(fixture);
+        test_moe_reduce_bf16_and_fused_shared(fixture);
     } catch (const std::exception & error) {
         std::fprintf(stderr, "%s\n", error.what());
         return 1;
