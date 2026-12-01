@@ -223,6 +223,14 @@ Baseline 512-row prefill attribution (`1399.22 ms` profiled across `3,216` ops):
 
 ---
 
+### Phase P7: common full-chunk costs and measured residuals
+
+P6c closed with two of nine hard throughput gates passing. Fixed 2048 still needed 70.0 ms per full chunk on average. Diverse 8192 needed 683.1 ms per request. Use the historical P6c FP32 runtime control and the post-P6c comparison harness. Start with independent Direct dense MMQ store and fused MoE sign-mask trials. Select a larger MoE staging, dense Q6_K packing or exact HC experiment from the remaining cost. Reserve tail-specific and sparse QSA work for a measured residual.
+
+[Phase P7 handoff](p7.md) gives the build and interleave commands, frozen-routing replay contract, per-step change estimates, stopping rules, numerical comparisons and final nine-gate matrix. P7 has no measured result yet.
+
+---
+
 ### Deferred optional follow-up (Post-P2 Decision Gate — Retired by P2b): MIT `adelj88/rocm_wmma_gemm` for narrow-`K` `BF16` shapes
 
 Superseded by native `gfx1151` `BF16` Direct-WMMA in [P2b](p2b.md) (`hc_down + hc_up + ple_key` dropped from `146.6 ms` to `58.0 ms` with zero external dependencies).
@@ -244,9 +252,10 @@ Superseded by native `gfx1151` `BF16` Direct-WMMA in [P2b](p2b.md) (`hc_down + h
 | **P5b** (done) | 4-channel shared `ssm_alpha/beta` + native-WMMA sparse QSA + official dual-corpus report | `ssm_alpha/beta` (`11.3 -> 4.7 ms`); `hc_down` (`64 ms`) & sparse QSA (`60.3 ms`, `181` VGPR) missed gates | 250–340 | `630 tok/s` (paired `655`) | `637 tok/s` |
 | **P6a** (done) | Dual-corpus MoE diagnostics + work-tile descriptors (`ABI 18`) + fused `K=128` `gate_up` + LDS `IQ4` LUT + compact/coalesced `moe_down` + BF16 gate (`LOCK_INT8_MMQ`) | `MoE` `435 -> 269.8 ms`, `IQ4_NL down` `81–96` VGPRs; `Fixed 73/128/1337/2113/4127/8192` & `Diverse 8192` beat `strix` | 650–850 | `763–775 tok/s` (`661–672 ms`) | `730 tok/s` (`11223 ms`) |
 | **P6b** (done) | `ABI 19` fused FP32 `hc_inject` + opt-in `HCNormBF16` + Direct dense `IQ4` (`24.7 -> 20.0 ms`) + `64..127` short-tail MMQ gate (`73 tok -> 340.5 tok/s`); reverted slower HC stream loop & Q6_K loads | Standalone `21 ms` `hc_inject` removed (`HC 143 -> 130.5` FP32 / `98.4 ms` BF16); `73 tok = 1.22× strix`; `512` & VGPR gates missed | 380–520 | `780 tok/s` FP32 / `854 tok/s` BF16 | Pending P6c.0 |
-| **P6c** | Evidence-gated `HCNormBF16` 10+8 parity & `2048/8192` baselines + HC single-var A/B & MoE/GDN 3-way side-stream + data-gated 4-row sparse QSA + conditional GDN/large-stage follow-up (`12-head dense QSA` deferred) | Retires remaining post-P6b gap by measured wall-time delta; unified 5–7-round interleaved `1.10× strix` acceptance | Step-gated | **Target `>= 1.10× strix`** | **Target `>= 1.10× strix`** |
+| **P6c** (closed) | FP32 control, short-tail parity and five-round dual-corpus acceptance | Two of nine throughput gates passed. BF16 HC and norm caching were rejected | Step-gated | `768.6 tok/s` fixed (`0.992x`) | `738.1 tok/s` fixed (`1.065x`) |
+| **P7** (proposed) | Dense MMQ writeback and MoE decoding trials, followed by the measured residual | Common 512-row cost on fixed and diverse prompts | See [P7](p7.md) per step | Target `>= 1.10x` same-round strix | Target `>= 1.10x` same-round strix |
 | **Reference** | `strix-llama.cpp` (matched `chunk = 512`, F16 KV, `P5b` paired measurement) | — | — | `792 tok/s` (`647 ms`) | `729 tok/s` |
-| **1.1× Target** | `1.1× strix-llama.cpp` (matched `chunk = 512`, F16 KV) | — | — | **`>= 871 tok/s`** (`<= 588 ms`) | **`>= 802 tok/s`** |
+| **Historical P5b planning line** | `1.1× strix-llama.cpp` (matched `chunk = 512`, F16 KV) | — | — | **`>= 871 tok/s`** (`<= 588 ms`) | **`>= 802 tok/s`** |
 
 ---
 
@@ -254,6 +263,6 @@ Superseded by native `gfx1151` `BF16` Direct-WMMA in [P2b](p2b.md) (`hc_down + h
 
 Each phase follows the established cycle on `model/qwen3.8flash-next`:
 
-1. Author a self-contained handoff spec in this directory (`p1.md`..`p5b.md`) verified against exact repository signatures and registered in [README.md](README.md).
+1. Author a self-contained handoff spec in this directory verified against exact repository signatures and registered in [README.md](README.md).
 2. Implement in atomic Conventional Commits with zero CJK characters and zero regressions.
 3. Accept on the `AI` container (`gfx1151`) with full CTest, Go race/HIP tests, real `79 GiB` correctness gates, 10-length aligned + irregular `64/64` greedy parity, and measured attribution deltas before starting the next phase.
