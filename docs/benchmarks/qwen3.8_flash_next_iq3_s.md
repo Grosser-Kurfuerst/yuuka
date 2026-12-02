@@ -605,6 +605,32 @@ result can close that gate. No runtime changes remain from this phase; the
 only code change is the attribution benchmark printing its rows to stdout,
 because Go trims benchmark logs after ten newlines.
 
+### P7.2C acceptance trial
+
+The December 2, 2026 P7.2C trial, on the build with the reconstructed
+hyper-connection norm, uses the same interleaved protocol (five AB/BA rounds,
+`chunk = 512`, F16 KV, one warmup, three measured prefills, 64 greedy decode
+steps).
+
+| Corpus & length | Yuuka tok/s | Strix tok/s | Ratio | 1.10x gate |
+| --- | ---: | ---: | ---: | --- |
+| Fixed 73 | 346.1 | 290.6 | 1.191 | pass |
+| Fixed 128 | 550.0 | 403.5 | 1.363 | pass |
+| Fixed 512 | 806.9 | 805.6 | 1.002 | fail |
+| Fixed 2048 | 813.2 | 806.8 | 1.008 | fail |
+| Fixed 8192 | 750.9 | 702.2 | 1.069 | fail |
+| Diverse 347 | 676.5 | 610.3 | 1.109 | pass |
+| Diverse 512 | 755.1 | 724.7 | 1.042 | fail |
+| Diverse 1337 | 728.2 | 683.2 | 1.066 | fail |
+| Diverse 8192 | 734.5 | 670.4 | 1.096 | fail |
+
+Greedy agreement with `strix` is unchanged: `64/64` on every fixed length in
+every round, and `33/34/29/42` of 64 on the diverse stream. The same-day host
+drift is the size of the reported movement at 8192, so the two long cells are
+not attributed to the change: yuuka fixed 8192 improved 341 ms while strix
+stayed within 6 ms, and strix diverse 8192 itself moved 382 ms slower than its
+P6c median.
+
 ## Reproduction
 
 Build from the commit containing this report and its benchmark runners.

@@ -231,12 +231,6 @@ func (m *Qwen4Model) usePrefillHCFusion(prefix string, rows int64) bool {
 		m.weights[prefix+"up.weight"].dtype == tensor.BF16
 }
 
-// reconPrefillMinRows is the row count above which the reconstructed norm pays
-// for itself. At 512 rows the FP32 norm write stays in the last-level cache and
-// the paired request median moves less than the 4.4 ms cell noise; at 2048 rows
-// the 84 MB per-layer write reaches DRAM and the win is 30x the 11.1 ms noise.
-const reconPrefillMinRows = 1024
-
 // reconPrefillHCNorm reports whether the sublayer norm can stay un-materialized:
 // the producer writes one FP32 scale per (row,stream) and the mix consumer
 // reconstructs each lane's normalized value from the residual, that scale and
@@ -245,8 +239,8 @@ const reconPrefillMinRows = 1024
 // that option is requested. It also requires that nothing modifies the residual
 // between the producer and the consumer.
 func (m *Qwen4Model) reconPrefillHCNorm(prefix string, rows int64) bool {
-	return rows >= reconPrefillMinRows && !m.opts.HCNormBF16 &&
-		os.Getenv("YUUKA_QWEN4_HC_RECON") != "0" && m.fusePrefillInject(prefix, rows)
+	return !m.opts.HCNormBF16 && os.Getenv("YUUKA_QWEN4_HC_RECON") != "0" &&
+		m.fusePrefillInject(prefix, rows)
 }
 
 // fusePrefillInject reports whether the sublayer injection can be accumulated
