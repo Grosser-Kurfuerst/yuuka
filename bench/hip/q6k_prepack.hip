@@ -179,10 +179,43 @@ int run_case(uint8_t * d_w, uint64_t row_bytes, int n0, int64_t k0,
     return bad == 0 ? 0 : 1;
 }
 
+// emit_packed writes every tile of the tensor in the consumer's order:
+// channel block ascending, then K block ascending.
+int emit_packed(const uint8_t * d_w, uint64_t row_bytes, int n_out, int n_in,
+                const char * path) {
+    std::ofstream ofs(path, std::ios::binary);
+    if (!ofs) {
+        std::fprintf(stderr, "cannot write %s\n", path);
+        return 1;
+    }
+    uint8_t * d_packed = nullptr;
+    HIP_CHECK(hipMalloc(&d_packed, kPackedBytes));
+    std::vector<uint8_t> tile(kPackedBytes);
+    const int tasks = kPairs * kChannels;
+    for (int n0 = 0; n0 < n_out; n0 += kChannels) {
+        for (int64_t k0 = 0; k0 < n_in; k0 += kTileK) {
+            HIP_CHECK(hipMemset(d_packed, 0, kPackedBytes));
+            pack_q6k_tile<<<(tasks + 127) / 128, 128>>>(d_w, row_bytes, n0, k0, d_packed);
+            HIP_CHECK(hipGetLastError());
+            HIP_CHECK(hipMemcpy(tile.data(), d_packed, kPackedBytes,
+                                hipMemcpyDeviceToHost));
+            ofs.write(reinterpret_cast<const char *>(tile.data()),
+                      static_cast<std::streamsize>(kPackedBytes));
+        }
+    }
+    HIP_CHECK(hipFree(d_packed));
+    std::printf("emitted %s: %d x %d tiles, %llu bytes\n", path, n_out / kChannels,
+                n_in / kTileK,
+                static_cast<unsigned long long>(uint64_t(n_out / kChannels) *
+                                                uint64_t(n_in / kTileK) * kPackedBytes));
+    return ofs ? 0 : 1;
+}
+
 } // namespace
 
 int main(int argc, char ** argv) {
     std::string bin;
+    std::string emit;
     int n_out = 0;
     int n_in = 0;
     int channel_base = 0;
@@ -198,15 +231,17 @@ int main(int argc, char ** argv) {
             channel_base = std::atoi(argv[++i]);
         } else if (std::strcmp(argv[i], "--synthetic") == 0) {
             synthetic = true;
+        } else if (std::strcmp(argv[i], "--emit") == 0 && i + 1 < argc) {
+            emit = argv[++i];
         } else {
             std::fprintf(stderr,
-                         "usage: %s --bin <file> --n-out N --n-in M [--channel-base C] [--synthetic]\n",
+                         "usage: %s --bin <file> --n-out N --n-in M [--channel-base C] "
+                         "[--synthetic] [--emit <file>]\n",
                          argv[0]);
-            return 2;
         }
     }
-    if (n_out <= 0 || n_in <= 0 || n_in % 128 != 0 || channel_base < 0 ||
-        channel_base + kChannels > n_out) {
+    if (n_out <= 0 || n_in <= 0 || n_in % 128 != 0 || n_out % kChannels != 0 ||
+        channel_base < 0 || channel_base + kChannels > n_out) {
         std::fprintf(stderr, "invalid shape: n_out=%d n_in=%d channel_base=%d\n",
                      n_out, n_in, channel_base);
         return 2;
@@ -245,6 +280,9 @@ int main(int argc, char ** argv) {
         for (int64_t k0 = 0; k0 < n_in; k0 += 128) {
             rc |= run_case(d_w, row_bytes, channel_base, k0, bin.c_str());
         }
+    }
+    if (!emit.empty()) {
+        rc |= emit_packed(d_w, row_bytes, n_out, n_in, emit.c_str());
     }
     HIP_CHECK(hipFree(d_w));
     std::printf("layout: %llu digit bytes + 2 x %llu scale bytes = %llu per %dx%d tile\n",

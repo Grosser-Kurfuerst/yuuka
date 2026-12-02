@@ -416,6 +416,22 @@ YUUKA_API yuuka_status yuuka_gemm_mmq(yuuka_stream * stream, yuuka_buffer * out,
                         const yuuka_buffer * w, uint64_t n_in, uint64_t n_out,
                         uint64_t batch, uint32_t dtype, yuuka_event * completion);
 
+/* Packed Q6_K MMQ prototype:
+ *
+ * out[batch, n_out] = W[n_out, n_in] * x[batch, n_in]
+ *
+ * w holds predecoded tiles instead of GGUF Q6_K blocks. Each tile covers 128
+ * output channels and 128 input values and stores, per 32-value pair and
+ * ascending channel, a 32-byte signed-digit vector followed by one FP32 scale
+ * plane per 16-value slice; a tile is 20,480 bytes. The buffer holds
+ * (n_out/128) * (n_in/128) tiles in channel-major order. n_in must be 2560,
+ * n_out 10240 or 12288, and batch at most 1024, matching the measured Direct
+ * Q6_K shapes. Benchmark-only until a model-owned handle is added. */
+YUUKA_API yuuka_status yuuka_gemm_mmq_packed(yuuka_stream * stream, yuuka_buffer * out,
+                        const yuuka_buffer * qs, const yuuka_buffer * ds,
+                        const yuuka_buffer * w, uint64_t n_in, uint64_t n_out,
+                        uint64_t batch, yuuka_event * completion);
+
 /* rocBLAS prefill route:
  *
  * out[batch, n_out] = W[n_out, n_in] * x[batch, n_in]

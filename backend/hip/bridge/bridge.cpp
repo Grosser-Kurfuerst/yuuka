@@ -4671,6 +4671,66 @@ YUUKA_API yuuka_status yuuka_gemm_mmq(yuuka_stream * stream, yuuka_buffer * out,
     });
 }
 
+YUUKA_API yuuka_status yuuka_gemm_mmq_packed(yuuka_stream * stream, yuuka_buffer * out,
+                        const yuuka_buffer * qs, const yuuka_buffer * ds,
+                        const yuuka_buffer * w, uint64_t n_in, uint64_t n_out,
+                        uint64_t batch, yuuka_event * completion) {
+    return guard([&]() -> yuuka_status {
+        if (stream == nullptr || out == nullptr || qs == nullptr || ds == nullptr ||
+            w == nullptr) {
+            return fail(YUUKA_ERR_INVALID_ARGUMENT, "null stream or buffer");
+        }
+        if (n_in != 2560 || (n_out != 10240 && n_out != 12288) || batch == 0 ||
+            batch > 1024) {
+            return fail(YUUKA_ERR_UNSUPPORTED,
+                        "packed Q6_K gemm requires 2560 input, 10240/12288 output, "
+                        "and 1..1024 rows");
+        }
+        if (out == qs || out == ds || out == w) {
+            return fail(YUUKA_ERR_INVALID_ARGUMENT,
+                        "packed Q6_K gemm output overlaps an input");
+        }
+        const yuuka_status status = check_q8_1_layout(n_in, batch, qs, 0, ds, 0);
+        if (status != YUUKA_OK) {
+            return status;
+        }
+        uint64_t tiles = 0;
+        uint64_t packed_bytes = 0;
+        uint64_t output_elements = 0;
+        uint64_t output_bytes = 0;
+        if (__builtin_mul_overflow(n_out / 128u, n_in / 128u, &tiles) ||
+            __builtin_mul_overflow(tiles, uint64_t(20480), &packed_bytes) ||
+            __builtin_mul_overflow(n_out, batch, &output_elements) ||
+            !checked_float_bytes(output_elements, &output_bytes)) {
+            return fail(YUUKA_ERR_INVALID_ARGUMENT,
+                        "packed Q6_K gemm dimensions overflow");
+        }
+        if (!buffer_range_ok(w, 0, packed_bytes)) {
+            return fail(YUUKA_ERR_INVALID_ARGUMENT,
+                        "packed Q6_K weight buffer is too small");
+        }
+        if (!buffer_range_ok(out, 0, output_bytes)) {
+            return fail(YUUKA_ERR_INVALID_ARGUMENT,
+                        "packed Q6_K output buffer is too small");
+        }
+        yuuka::launch_gemm_mmq_packed_f32out(static_cast<float *>(out->ptr), qs->ptr,
+                                             ds->ptr, w->ptr, n_in, n_out, batch,
+                                             stream->stream);
+        hipError_t err = hipGetLastError();
+        if (err != hipSuccess) {
+            return fail(YUUKA_ERR_DEVICE, "packed Q6_K gemm launch: %s",
+                        hip_error(err));
+        }
+        if (completion != nullptr) {
+            err = hipEventRecord(completion->event, stream->stream);
+            if (err != hipSuccess) {
+                return fail(YUUKA_ERR_DEVICE, "hipEventRecord: %s", hip_error(err));
+            }
+        }
+        return YUUKA_OK;
+    });
+}
+
 YUUKA_API yuuka_status yuuka_gemm_blas(yuuka_stream * stream, yuuka_buffer * out,
                         yuuka_buffer * out16, const yuuka_buffer * x16,
                         const yuuka_buffer * w, uint64_t n_in, uint64_t n_out,

@@ -286,6 +286,34 @@ __device__ __forceinline__ void stage_direct_weights(
     }
 }
 
+// stage_packed_q6_weights copies one predecoded 128x128 tile into the Direct
+// LDS layout. The packed tile stores, per 32-value pair and ascending channel,
+// a 32-byte signed-digit vector and the two FP32 per-16 scale planes, which is
+// exactly the tile stage_direct_q6_weights would produce.
+[[maybe_unused]] __device__ __forceinline__ void stage_packed_q6_weights(
+    int8_t * tile_a, float * scale_a, const uint8_t * packed,
+    int64_t n_in, int64_t n0, int64_t k0) {
+    constexpr uint64_t kTileBytes = 20480;
+    const uint64_t tiles_per_row = uint64_t(n_in / 128);
+    const uint64_t tile_index = uint64_t(n0 / kDirectTileI) * tiles_per_row +
+                                uint64_t(k0 / 128);
+    const uint8_t * base = packed + tile_index * kTileBytes;
+    for (int index = threadIdx.x; index < kDirectTileI * kPairsPerStep; index += kThreads) {
+        const int channel = index % kDirectTileI;
+        const int pair = index / kDirectTileI;
+        const uint64_t slot = uint64_t(pair * kDirectTileI + channel);
+        const uint8_t * src = base + slot * 32;
+        auto * dst = reinterpret_cast<int4 *>(
+            tile_a + fragment_offset<true, kPairsPerStep>(channel / 16, pair, channel % 16, 0));
+        dst[0] = *reinterpret_cast<const int4 *>(src);
+        dst[kPairBytes / (2 * sizeof(int4))] = *reinterpret_cast<const int4 *>(src + 16);
+        scale_a[(2 * pair) * kDirectTileI + channel] =
+            *reinterpret_cast<const float *>(base + 16384 + slot * 4);
+        scale_a[(2 * pair + 1) * kDirectTileI + channel] =
+            *reinterpret_cast<const float *>(base + 16384 + 2048 + slot * 4);
+    }
+}
+
 // One thread owns both 16-byte slices and
 // writes the corresponding scale once. Each slice is contiguous in LDS so
 // both halves of the consumer wave can load the same operand.
@@ -371,7 +399,7 @@ constexpr unsigned kChannelGroup = 8;
 // 16x16 tile. Consequently one activation scale per lane (its column) and eight
 // weight scales per lane (its rows) are applied per block.
 template <uint32_t DType, bool Direct = false, bool FixedShape = Direct,
-          bool MaskRows = false, bool Swizzle = false>
+          bool MaskRows = false, bool Swizzle = false, bool PackedW = false>
 __global__ void gemm_mmq_kernel(float * out, const int8_t * xs, const float2 * xds,
                                 const uint8_t * w, int64_t n_in, int64_t n_out,
                                 int64_t rows, uint64_t row_bytes) {
@@ -465,7 +493,11 @@ __global__ void gemm_mmq_kernel(float * out, const int8_t * xs, const float2 * x
     for (int64_t step = 0; step < steps; ++step) {
         const int64_t k0 = step * kStepK;
         if constexpr (kUseDirect) {
-            if constexpr (kScalePer16) {
+            if constexpr (PackedW) {
+                static_assert(DType == YUUKA_DTYPE_Q6_K,
+                              "only Q6_K has a packed tile layout");
+                stage_packed_q6_weights(tile_a, scale_a, w, n_in, n0, k0);
+            } else if constexpr (kScalePer16) {
                 stage_direct_q6_weights(tile_a, scale_a, w, row_bytes, n0, k0);
             } else if constexpr (DType == YUUKA_DTYPE_IQ4_NL ||
                                  DType == YUUKA_DTYPE_IQ4_XS) {
@@ -628,7 +660,7 @@ __global__ void gemm_mmq_kernel(float * out, const int8_t * xs, const float2 * x
 }
 
 template <uint32_t DType, bool Direct = false, bool FixedShape = Direct,
-          bool MaskRows = false, bool Swizzle = false>
+          bool MaskRows = false, bool Swizzle = false, bool PackedW = false>
 void launch_mmq_tile(float * out, const int8_t * xs, const float2 * xds,
                      const uint8_t * w, int64_t n_in, int64_t n_out, int64_t rows,
                      uint64_t row_bytes, hipStream_t stream) {
@@ -636,27 +668,27 @@ void launch_mmq_tile(float * out, const int8_t * xs, const float2 * xds,
         // Direct admits only the measured K-quant shapes, already aligned to
         // 128 channels. The swizzled wide cells must also fill each group.
         if (n_out >= 8192 && n_out % (kChannelGroup * kDirectTileI) == 0 && rows <= 4096) {
-            launch_mmq_tile<DType, Direct, FixedShape, MaskRows, true>(
+            launch_mmq_tile<DType, Direct, FixedShape, MaskRows, true, PackedW>(
                 out, xs, xds, w, n_in, n_out, rows, row_bytes, stream);
             return;
         }
     }
     if constexpr (Direct && !Swizzle && DType == YUUKA_DTYPE_Q6_K) {
         if (n_in == 2560 && (n_out == 10240 || n_out == 12288)) {
-            launch_mmq_tile<DType, Direct, FixedShape, MaskRows, true>(
+            launch_mmq_tile<DType, Direct, FixedShape, MaskRows, true, PackedW>(
                 out, xs, xds, w, n_in, n_out, rows, row_bytes, stream);
             return;
         }
     }
     static const hipError_t attribute = hipFuncSetAttribute(
-        reinterpret_cast<const void *>(&gemm_mmq_kernel<DType, Direct, FixedShape, MaskRows, Swizzle>),
+        reinterpret_cast<const void *>(&gemm_mmq_kernel<DType, Direct, FixedShape, MaskRows, Swizzle, PackedW>),
         hipFuncAttributeMaxDynamicSharedMemorySize, kSharedBytes);
     // A rejected attribute makes the launch below fail with a clear device
     // error through the caller's hipGetLastError check; nothing runs silently.
     (void)attribute;
     const dim3 grid(static_cast<unsigned>((n_out + kTileI - 1) / kTileI),
                     static_cast<unsigned>((rows + kTileJ - 1) / kTileJ));
-    gemm_mmq_kernel<DType, Direct, FixedShape, MaskRows, Swizzle><<<grid, kThreads, kSharedBytes, stream>>>(
+    gemm_mmq_kernel<DType, Direct, FixedShape, MaskRows, Swizzle, PackedW><<<grid, kThreads, kSharedBytes, stream>>>(
         out, xs, xds, w, n_in, n_out, rows, row_bytes);
 }
 
@@ -709,15 +741,15 @@ bool measured_direct_shape(uint32_t dtype, int64_t n_in, int64_t n_out, int64_t 
     return false;
 }
 
-template <uint32_t DType>
+template <uint32_t DType, bool PackedW = false>
 void launch_direct_mmq(float * out, const int8_t * xs, const float2 * xds,
                        const uint8_t * w, int64_t n_in, int64_t n_out, int64_t rows,
                        uint64_t row_bytes, hipStream_t stream) {
     if (rows % kTileJ != 0) {
-        launch_mmq_tile<DType, true, false, true>(
+        launch_mmq_tile<DType, true, false, true, false, PackedW>(
             out, xs, xds, w, n_in, n_out, rows, row_bytes, stream);
     } else {
-        launch_mmq_tile<DType, true, false>(
+        launch_mmq_tile<DType, true, false, false, false, PackedW>(
             out, xs, xds, w, n_in, n_out, rows, row_bytes, stream);
     }
 }
@@ -829,6 +861,21 @@ void launch_gemm_mmq_f32out(float * out, const void * qs, const void * ds,
         default:
             break;
     }
+}
+
+void launch_gemm_mmq_packed_f32out(float * out, const void * qs, const void * ds,
+                                   const void * w, uint64_t n_in, uint64_t n_out,
+                                   uint64_t batch, hipStream_t stream) {
+    if (n_in != kDirectInput || (n_out != 10240 && n_out != 12288) || batch == 0 ||
+        batch > 1024 || n_in % kStepK != 0 || n_out % kDirectTileI != 0 ||
+        reinterpret_cast<uintptr_t>(qs) % alignof(uint4) != 0 ||
+        reinterpret_cast<uintptr_t>(w) % alignof(uint4) != 0) {
+        return;
+    }
+    launch_direct_mmq<YUUKA_DTYPE_Q6_K, true>(
+        out, static_cast<const int8_t *>(qs), static_cast<const float2 *>(ds),
+        static_cast<const uint8_t *>(w), static_cast<int64_t>(n_in),
+        static_cast<int64_t>(n_out), static_cast<int64_t>(batch), 0, stream);
 }
 
 } // namespace yuuka
