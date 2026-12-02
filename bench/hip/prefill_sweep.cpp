@@ -878,6 +878,8 @@ int main(int argc, char ** argv) {
     const char * packed_tiles = nullptr;
     const char * rotate_weights = nullptr;
     const char * rotate_packed = nullptr;
+    int64_t packed_n_in = 2560;
+    int64_t packed_n_out = 10240;
     std::vector<int64_t> packed_rows = {347, 512};
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--moe-dense") == 0) {
@@ -894,6 +896,10 @@ int main(int argc, char ** argv) {
         } else if (std::strcmp(argv[i], "--q6k-rotate") == 0 && i + 2 < argc) {
             rotate_weights = argv[++i];
             rotate_packed = argv[++i];
+        } else if (std::strcmp(argv[i], "--n-in") == 0 && i + 1 < argc) {
+            packed_n_in = std::strtoll(argv[++i], nullptr, 10);
+        } else if (std::strcmp(argv[i], "--n-out") == 0 && i + 1 < argc) {
+            packed_n_out = std::strtoll(argv[++i], nullptr, 10);
         } else if (std::strcmp(argv[i], "--rows") == 0 && i + 1 < argc) {
             packed_rows.clear();
             char * list = argv[++i];
@@ -931,7 +937,7 @@ int main(int argc, char ** argv) {
         bool ok = true;
         for (int64_t rows : packed_rows) {
             ok = run_q6k_rotate(device, stream, event, weight_paths, packed_paths,
-                                2560, 10240, rows) && ok;
+                                packed_n_in, packed_n_out, rows) && ok;
         }
         yuuka_event_destroy(event);
         yuuka_stream_destroy(stream);
@@ -942,7 +948,7 @@ int main(int argc, char ** argv) {
         bool ok = true;
         for (int64_t rows : packed_rows) {
             ok = run_q6k_packed(device, stream, event, packed_weight, packed_tiles,
-                                2560, 10240, rows) && ok;
+                                packed_n_in, packed_n_out, rows) && ok;
         }
         yuuka_event_destroy(event);
         yuuka_stream_destroy(stream);

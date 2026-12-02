@@ -679,6 +679,13 @@ yuuka_status validate_plan_spans(const yuuka_op & op, std::initializer_list<plan
     return YUUKA_OK;
 }
 
+// q6k_packed_shape admits exactly the measured Direct Q6_K cells that the
+// prepacked tile layout serves.
+bool q6k_packed_shape(uint64_t n_in, uint64_t n_out, int64_t rows) {
+    return n_in == 2560 && rows >= 64 && rows <= 1024 &&
+           (n_out == 6144 || n_out == 10240 || n_out == 12288);
+}
+
 // validate_gemm_plan_op checks a prefill GEMM operation. Path AUTO and WMMA
 // read FP32 activations and accept every supported weight dtype. Path BLAS is
 // the rocBLAS FP16 baseline and therefore requires FP16 activations.
@@ -4680,11 +4687,10 @@ YUUKA_API yuuka_status yuuka_gemm_mmq_packed(yuuka_stream * stream, yuuka_buffer
             w == nullptr) {
             return fail(YUUKA_ERR_INVALID_ARGUMENT, "null stream or buffer");
         }
-        if (n_in != 2560 || (n_out != 10240 && n_out != 12288) || batch == 0 ||
-            batch > 1024) {
+        if (!q6k_packed_shape(n_in, n_out, static_cast<int64_t>(batch))) {
             return fail(YUUKA_ERR_UNSUPPORTED,
-                        "packed Q6_K gemm requires 2560 input, 10240/12288 output, "
-                        "and 1..1024 rows");
+                        "packed Q6_K gemm requires 2560 input, 6144/10240/12288 output, "
+                        "and 64..1024 rows");
         }
         if (out == qs || out == ds || out == w) {
             return fail(YUUKA_ERR_INVALID_ARGUMENT,
