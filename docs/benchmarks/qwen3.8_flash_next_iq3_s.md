@@ -597,11 +597,11 @@ tokens, matching the corpus's recorded `strix` disagreement.
 
 `HCNormBF16` stays off: fixed text is exact under it, but the diverse
 continuation forks at seven of eight lengths. The HC register-cache A/B
-measured no net wall gain and was reverted. The side-stream and 4-row sparse
-QSA steps were not opened: the measured shared-expert share is 16.1..17.5 ms
-(a net overlap bound of about 16 ms), and the sparse-QSA optimistic bound of
-about 0.35 s is still below the 357.5 ms fixed-8192 deficit, so no union
-result can close that gate. No runtime changes remain from this phase; the
+measured no net wall gain and was reverted. The side-stream step was not
+opened: the measured shared-expert share is 16.1..17.5 ms, a net overlap bound
+of about 16 ms. The 4-row sparse QSA step was opened later, when the union
+ratio was measured instead of assumed, and was refuted on timing (see the
+P7.3/P7.4 trials below). No runtime changes remain from this phase; the
 only code change is the attribution benchmark printing its rows to stdout,
 because Go trims benchmark logs after ten newlines.
 
@@ -630,6 +630,31 @@ drift is the size of the reported movement at 8192, so the two long cells are
 not attributed to the change: yuuka fixed 8192 improved 341 ms while strix
 stayed within 6 ms, and strix diverse 8192 itself moved 382 ms slower than its
 P6c median.
+
+### P7.3 and P7.4 trials
+
+Three further trials ran on top of the P7.2C build. None changed the runtime,
+and each closed a measured candidate rather than a hypothesis:
+
+| Trial | Measured | Outcome |
+| --- | --- | --- |
+| `hc_down` row tile 128 / split 4 / split 1 | down projection `52.1 / 47.4 / 99.9 ms` against `39.9 ms` for tile 64, split 2 | refuted, no dispatch change |
+| Routed-expert assignment tile `J=64` | gate/up `3.09 ms` for IQ3_S but `3.45` for IQ2_S and `2.98` for IQ3_XXS against `3.32 / 2.87` at `J=32` | refuted, table unchanged |
+| Four-row QSA union ratio | `0.201` at chunk end 2048, `0.307..0.331` at 4096, `0.351..0.400` at 7680 | measured, kernel attempted |
+| Four-row union attention kernel | `187.7 / 189.6 ms` against `56.6 / 60.3 ms` at chunk end 7680 | refuted, reverted |
+
+The union kernel failed on staging arithmetic rather than on correctness: it
+merges the four rows' selections but still runs one row pass after another, so
+it stages `4 x |union| = 5.6` row-lists where the per-row kernel stages `4`.
+Its output stays within `6.6e-4` of the per-row kernel and the scalar reference,
+and the native suite passes 19/19, but the attention bin grows from 8.2% to
+21.7% of the chunk. A variant that pays would have to keep four rows' online
+softmax state resident, about four times the 99 VGPRs of the current 12-head
+kernel.
+
+After these trials the hard-cell state is the P7.2C table above: three of nine
+cells clear 1.10x and the deficits concentrate in dense GEMM (`56.9 ms` at fixed
+512) and the routed-expert gate/up (`165 ms`).
 
 ## Reproduction
 
