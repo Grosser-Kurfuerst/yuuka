@@ -35,6 +35,7 @@ type Qwen4Session struct {
 	stateBytes               int
 	buffers                  []*hip.Buffer
 	traceBufs                []*hip.Buffer
+	qsaSelTrace              []*hip.Buffer
 	plan, tracePlan          *hip.Plan
 	prefillPlans             map[int]*hip.Plan
 	prefillGen               uint64
@@ -116,6 +117,16 @@ func (m *Qwen4Model) NewSession(table *memory.Table, position int, state []byte,
 	}
 	if s.plan, err = m.buildDecodePlan(s, false); err != nil {
 		return nil, err
+	}
+	if opts.TraceQSASelection {
+		s.qsaSelTrace = make([]*hip.Buffer, n)
+		traceBytes := uint64(m.config.IndexerTopK) * uint64(m.prefillRows) * 4
+		for i := range s.qsaSelTrace {
+			s.qsaSelTrace[i], err = s.alloc(traceBytes)
+			if err != nil {
+				return nil, err
+			}
+		}
 	}
 	if opts.Trace {
 		s.traceBufs = make([]*hip.Buffer, n)
@@ -376,6 +387,24 @@ func (s *Qwen4Session) ForwardTrace(tokens []int32) ([]float32, [][]float32, err
 		}
 	}
 	return s.logits, layers, nil
+}
+
+// QSASelection returns one sparse layer's selected KV blocks for the last
+// prefill chunk: rows rows of budget selections, in plan row order. NewSession
+// must enable TraceQSASelection.
+func (s *Qwen4Session) QSASelection(layer, rows int, budget int64) ([]float32, error) {
+	if layer < 0 || layer >= len(s.qsaSelTrace) {
+		return nil, fmt.Errorf("gpu: QSA trace layer %d out of range", layer)
+	}
+	if rows <= 0 || budget <= 0 {
+		return nil, fmt.Errorf("gpu: invalid QSA trace shape rows=%d budget=%d", rows, budget)
+	}
+	values := make([]float32, int64(rows)*budget)
+	if err := s.model.device.DownloadFloats(values, s.qsaSelTrace[layer]); err != nil {
+		s.failed = err
+		return nil, err
+	}
+	return values, nil
 }
 
 // ProfileStep consumes one token and reports per-operation device timings.

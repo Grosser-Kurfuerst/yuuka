@@ -87,7 +87,8 @@ func NewQwen4RuntimeWithOptions(reader *gguf.Reader, model *qwen4exp.Model, capa
 		table.Release()
 		return nil, errors.Join(err, m.Close())
 	}
-	s, err := m.NewSession(table, 0, nil, SessionOptions{Capacity: capacity, Trace: true})
+	s, err := m.NewSession(table, 0, nil, SessionOptions{Capacity: capacity, Trace: true,
+		TraceQSASelection: opts.TraceQSASelection})
 	if err != nil {
 		table.Release()
 		return nil, errors.Join(err, m.Close())
@@ -114,6 +115,12 @@ func (r *Qwen4Runtime) SetPrefillChunk(rows int) error {
 
 // DeviceArchitecture returns the device's architecture name.
 func (r *Qwen4Runtime) DeviceArchitecture() string { return r.model.DeviceArchitecture() }
+
+// QSASelection returns one sparse layer's selected KV blocks for the last
+// chunk. NewQwen4RuntimeWithOptions must set TraceQSASelection.
+func (r *Qwen4Runtime) QSASelection(layer, rows int, budget int64) ([]float32, error) {
+	return r.session.QSASelection(layer, rows, budget)
+}
 
 // ProfileChunk processes one prompt chunk and reports per-operation timings.
 func (r *Qwen4Runtime) ProfileChunk(tokens []int32, final bool) ([]hip.OpTime, error) {

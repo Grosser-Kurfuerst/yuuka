@@ -167,6 +167,10 @@ type Options struct {
 	// inputs and so the unfused arithmetic stays reachable when a fused kernel
 	// is suspect; production sessions leave it false.
 	LegacyDeltaNet bool
+	// TraceQSASelection forwards SessionOptions.TraceQSASelection so a runtime
+	// can record each sparse layer's selected KV blocks for the union
+	// measurement. Production sessions leave it false.
+	TraceQSASelection bool
 	// HCNormBF16 skips the FP32 hyper-connection norm write when the fused
 	// injection consumes the exact registers, and makes the up/mix read the
 	// BF16 norm. It is a measurement-only toggle: the dual-corpus parity gate

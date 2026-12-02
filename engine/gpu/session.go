@@ -20,6 +20,10 @@ type SessionOptions struct {
 	GraphMinSteps int
 	// Trace allocates per-layer hidden-state buffers for ForwardTrace.
 	Trace bool
+	// TraceQSASelection allocates a per-layer buffer that copies each sparse
+	// layer's selected KV block list, so the four-row union ratio can be
+	// measured. It is a diagnostic switch and is off by default.
+	TraceQSASelection bool
 }
 
 // Session binds one block table and recurrent state to the shared model.

@@ -504,6 +504,12 @@ func (m *Qwen4Model) addQwen4PrefillQSAQueries(p *hip.Plan, s *Qwen4Session, lay
 		}
 	}
 	budget := c.IndexerTopK / ratio
+	copySelection := func() error {
+		if layer >= len(s.qsaSelTrace) || s.qsaSelTrace[layer] == nil {
+			return nil
+		}
+		return p.AddCopy(s.qsaSelTrace[layer], pf.idxSel, budget*rows)
+	}
 	return errors.Join(
 		p.AddRMSNormHeadsBatchAt(pf.q, 0, weight("attn_q_norm.weight"), pf.q, 0, rows, c.HeadCount, dim, 2*dim, eps),
 		p.AddRoPEBatchOffsetAt(pf.q, 0, int(rows), int(c.HeadCount), int(2*dim), int(dim), int(rot), base, 2*w.query, offset),
@@ -520,6 +526,7 @@ func (m *Qwen4Model) addQwen4PrefillQSAQueries(p *hip.Plan, s *Qwen4Session, lay
 		}),
 		m.addQwen4Projections(p, pf.attn, 0, w.query, rows, false,
 			qwen4Projection{prefix + "attn_output.weight", pf.subOut, c.HiddenSize}),
+		copySelection(),
 	)
 }
 

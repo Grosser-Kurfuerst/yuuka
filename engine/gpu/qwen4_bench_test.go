@@ -325,6 +325,116 @@ func capturePerLayerMoECounts(b *testing.B, r *Qwen4Runtime, tokens []int32, pre
 	return perLayer
 }
 
+// BenchmarkRealQwen4QSAUnion reports the four-row union ratio of the sparse
+// QSA selection: for every group of four consecutive rows it prints
+// |union(rows)| / (4 * budget), which bounds what a share-KV-union attention
+// kernel can save. YUUKA_QWEN4_PROFILE_PREFIX selects the chunk end positions
+// and the rows come from YUUKA_QWEN4_PROFILE_ROWS (default 512).
+func BenchmarkRealQwen4QSAUnion(b *testing.B) {
+	b.StopTimer()
+	path := os.Getenv("YUUKA_TEST_QWEN4_MODEL")
+	if path == "" {
+		b.Fatal("set YUUKA_TEST_QWEN4_MODEL to the first model shard")
+	}
+	require := func(err error) {
+		b.Helper()
+		if err != nil {
+			b.Fatal(err)
+		}
+	}
+	reader, err := gguf.Open(path)
+	require(err)
+	defer func() { require(reader.Close()) }()
+	model, err := qwen4exp.Load(reader)
+	require(err)
+
+	rows := 512
+	if text := os.Getenv("YUUKA_QWEN4_PROFILE_ROWS"); text != "" {
+		rows, err = strconv.Atoi(text)
+		require(err)
+	}
+	prefixes, err := parseProfilePrefixes(os.Getenv("YUUKA_QWEN4_PROFILE_PREFIX"))
+	require(err)
+	needTokens := slices.Max(prefixes)
+	tokensPath := os.Getenv("YUUKA_QWEN4_PROFILE_TOKENS")
+	var tokens []int32
+	if tokensPath != "" {
+		tokens, err = loadProfileTokens(tokensPath, needTokens)
+		require(err)
+	} else {
+		tok, err := tokenizer.NewFromGGUF(reader)
+		require(err)
+		tokens, err = tok.Encode(strings.Repeat("The quick brown fox jumps over the lazy dog. ", needTokens))
+		require(err)
+	}
+	r, err := NewQwen4RuntimeWithOptions(reader, model, needTokens+64,
+		Options{PrefillChunk: rows, TraceQSASelection: true})
+	require(err)
+	defer func() { require(r.Close()) }()
+
+	cfg := model.Config
+	for _, prefix := range prefixes {
+		r.Reset()
+		if start := prefix - rows; start > 0 {
+			_, err = r.Forward(tokens[:start])
+			require(err)
+		}
+		_, err = r.Forward(tokens[prefix-rows : prefix])
+		require(err)
+		var groupRatios []float64
+		perLayer := make([]float64, len(cfg.CompressRatios))
+		for layer, ratio := range cfg.CompressRatios {
+			if ratio == 0 {
+				continue
+			}
+			budget := int64(cfg.IndexerTopK) / int64(ratio)
+			values, err := r.QSASelection(layer, rows, budget)
+			require(err)
+			var sum float64
+			groups := 0
+			seen := make(map[float32]struct{}, int(budget))
+			for r0 := 0; r0+4 <= rows; r0 += 4 {
+				clear(seen)
+				for row := r0; row < r0+4; row++ {
+					for _, id := range values[int64(row)*budget : int64(row+1)*budget] {
+						seen[id] = struct{}{}
+					}
+				}
+				ratio4 := float64(len(seen)) / float64(4*budget)
+				sum += ratio4
+				groups++
+				groupRatios = append(groupRatios, ratio4)
+			}
+			if groups > 0 {
+				perLayer[layer] = sum / float64(groups)
+			}
+		}
+		slices.Sort(groupRatios)
+		mean := 0.0
+		if len(groupRatios) > 0 {
+			for _, v := range groupRatios {
+				mean += v
+			}
+			mean /= float64(len(groupRatios))
+		}
+		b.ReportMetric(mean, "union4_ratio")
+		percentile := func(q float64) float64 {
+			if len(groupRatios) == 0 {
+				return 0
+			}
+			idx := int(q * float64(len(groupRatios)-1))
+			return groupRatios[idx]
+		}
+		b.Logf("prefix=%d rows=%d union4 mean=%.3f p10=%.3f p50=%.3f p90=%.3f groups=%d",
+			prefix, rows, mean, percentile(0.1), percentile(0.5), percentile(0.9), len(groupRatios))
+		for layer, ratio := range perLayer {
+			if ratio > 0 {
+				b.Logf("  layer=%d compress=%d union4=%.3f", layer, cfg.CompressRatios[layer], ratio)
+			}
+		}
+	}
+}
+
 func BenchmarkRealQwen4GPUAttribution(b *testing.B) {
 	b.StopTimer()
 	path := os.Getenv("YUUKA_TEST_QWEN4_MODEL")
