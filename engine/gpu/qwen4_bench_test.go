@@ -227,6 +227,58 @@ func dumpQwen4MoELayerSnapshot(
 		layerIdx, meta.GateDType, meta.UpDType, meta.DownDType, outDir)
 }
 
+// dumpDenseTensorSnapshot writes one real tensor's raw GGUF bytes and its
+// location for the benchmark-only Q6_K prepack prototype.
+func dumpDenseTensorSnapshot(b *testing.B, reader *gguf.Reader, modelPath, outDir, name string) {
+	b.Helper()
+	t, ok := reader.Tensor(name)
+	if !ok {
+		b.Fatalf("tensor %q not found", name)
+	}
+	shard := modelPath
+	if t.Shard > 0 {
+		const marker = "-00001-of-"
+		pos := strings.Index(modelPath, marker)
+		if pos < 0 {
+			b.Fatalf("cannot resolve shard %d from %s", t.Shard, modelPath)
+		}
+		shard = modelPath[:pos] + fmt.Sprintf("-%05d-of-", t.Shard+1) + modelPath[pos+len(marker):]
+	}
+	raw := make([]byte, t.Bytes)
+	f, err := os.Open(shard)
+	if err != nil {
+		b.Fatal(err)
+	}
+	_, err = f.ReadAt(raw, int64(t.Absolute))
+	closeErr := f.Close()
+	if err != nil {
+		b.Fatal(err)
+	}
+	if closeErr != nil {
+		b.Fatal(closeErr)
+	}
+	safe := strings.NewReplacer("/", "_", ".", "_").Replace(name)
+	if err := os.WriteFile(filepath.Join(outDir, safe+".bin"), raw, 0o644); err != nil {
+		b.Fatal(err)
+	}
+	meta := map[string]any{
+		"name":       name,
+		"dtype":      t.DType.String(),
+		"dimensions": t.Dimensions,
+		"shard":      t.Shard,
+		"absolute":   t.Absolute,
+		"bytes":      t.Bytes,
+	}
+	encoded, err := json.MarshalIndent(meta, "", "  ")
+	if err != nil {
+		b.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(outDir, safe+".json"), encoded, 0o644); err != nil {
+		b.Fatal(err)
+	}
+	b.Logf("dumped dense tensor %s (%s, %d bytes) to %s", name, t.DType, t.Bytes, outDir)
+}
+
 func capturePerLayerMoECounts(b *testing.B, r *Qwen4Runtime, tokens []int32, prefix, rows int) [][]int32 {
 	b.Helper()
 	require := func(err error) {
@@ -358,6 +410,10 @@ func BenchmarkRealQwen4GPUAttribution(b *testing.B) {
 	dumpDir := os.Getenv("YUUKA_QWEN4_DUMP_DIR")
 	if dumpDir == "" {
 		dumpDir = "/var/tmp/yuuka-moe-dump"
+	}
+	if name := os.Getenv("YUUKA_QWEN4_DUMP_DENSE_TENSOR"); name != "" {
+		require(os.MkdirAll(dumpDir, 0o755))
+		dumpDenseTensorSnapshot(b, reader, path, dumpDir, name)
 	}
 
 	weightNames := make(map[uintptr]string, len(r.model.weights))
