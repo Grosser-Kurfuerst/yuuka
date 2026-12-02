@@ -1648,6 +1648,11 @@ yuuka_status validate_hc_plan_op(const yuuka_op & op) {
         const uint64_t rank = op.n[0], width = op.n[1];
         const uint64_t mixes = op.n[2], batch = op.n[3];
         const bool norm_bf16 = (op.flags & YUUKA_OP_FLAG_HC_NORM_BF16) != 0;
+        const bool reconstruct = (op.flags & YUUKA_OP_FLAG_HC_NORM_SCALES) != 0;
+        if (norm_bf16 && reconstruct) {
+            return fail(YUUKA_ERR_INVALID_ARGUMENT,
+                        "HC up/mix cannot combine BF16 and reconstructed norm");
+        }
         uint64_t channels, weights, activation, norm, out;
         if (rank == 0 || width == 0 || mixes == 0 || batch == 0 ||
             __builtin_mul_overflow(width, mixes, &channels) ||
@@ -1658,8 +1663,20 @@ yuuka_status validate_hc_plan_op(const yuuka_op & op) {
             weights > UINT64_MAX / 2 || activation > UINT64_MAX / 2 || norm > UINT64_MAX / 4) {
             return fail(YUUKA_ERR_INVALID_ARGUMENT, "invalid hyper-connection up/mix dimensions");
         }
+        const uint64_t groups = batch * mixes;
         const uint64_t norm_bytes = norm_bf16 ? norm * 2 : norm * 4;
         const uint64_t norm_align = norm_bf16 ? 2 : 4;
+        if (reconstruct) {
+            if (op.buf[2] != nullptr || op.buf[5] == nullptr || op.buf[6] == nullptr ||
+                op.buf[7] == nullptr) {
+                return fail(YUUKA_ERR_INVALID_ARGUMENT,
+                            "reconstructed HC up/mix needs residual, scales, and norm weights");
+            }
+            return validate_plan_spans(op, {{weights * 2, 2}, {activation * 2, 2},
+                {0, norm_align, false, true}, {out * 4, 4, true}, {norm * 4, 4, true},
+                {norm * 4, 4, false}, {groups * 4, 4, false},
+                {mixes * width * 4, 4, false}});
+        }
         return validate_plan_spans(op, {{weights * 2, 2}, {activation * 2, 2},
             {norm_bytes, norm_align}, {out * 4, 4, true}, {norm * 4, 4, true}});
     }
@@ -1687,10 +1704,11 @@ yuuka_status validate_hc_plan_op(const yuuka_op & op) {
             uint64_t align;
             bool writable;
         };
-        hc_span spans[8];
+        const bool scales = (op.flags & YUUKA_OP_FLAG_HC_NORM_SCALES) != 0;
+        hc_span spans[9];
         int count = 0;
-        spans[count++] = {0, elements * 4, 4, write};
         if (write) {
+            spans[count++] = {0, elements * 4, 4, true};
             spans[count++] = {1, row_elements * 4, 4, false};
             spans[count++] = {2, groups * 4, 4, false};
             spans[count++] = {3, stream_elements * 4, 4, false};
@@ -1712,7 +1730,16 @@ yuuka_status validate_hc_plan_op(const yuuka_op & op) {
                 return fail(YUUKA_ERR_INVALID_ARGUMENT,
                             "HC write/norm injection needs both weights and output");
             }
+            if (scales) {
+                if (op.buf[4] != nullptr || op.buf[5] == nullptr || op.buf[6] == nullptr ||
+                    op.buf[7] == nullptr || op.buf[8] == nullptr) {
+                    return fail(YUUKA_ERR_INVALID_ARGUMENT,
+                                "HC write/norm scales need BF16 norm, fused injection, and buf[8]");
+                }
+                spans[count++] = {8, groups * 4, 4, true};
+            }
         } else {
+            spans[count++] = {0, elements * 4, 4, false};
             spans[count++] = {1, stream_elements * 4, 4, false};
             spans[count++] = {2, elements * 4, 4, true};
             spans[count++] = {3, elements * 2, 2, true};
@@ -1731,6 +1758,14 @@ yuuka_status validate_hc_plan_op(const yuuka_op & op) {
             if ((op.buf[4] == nullptr) != (op.buf[5] == nullptr)) {
                 return fail(YUUKA_ERR_INVALID_ARGUMENT,
                             "HC norm injection needs both weights and output");
+            }
+            if (scales) {
+                if (op.buf[2] != nullptr || op.buf[3] == nullptr || op.buf[4] == nullptr ||
+                    op.buf[8] == nullptr) {
+                    return fail(YUUKA_ERR_INVALID_ARGUMENT,
+                                "HC norm scales need BF16 norm, fused injection, and buf[8]");
+                }
+                spans[count++] = {8, groups * 4, 4, true};
             }
         }
         for (int i = 0; i < count; ++i) {
@@ -3362,7 +3397,7 @@ yuuka_status execute_op(yuuka_op const & op, int32_t token, uint32_t position,
             const auto error = yuuka::launch_hc_norm(
                 op_ptr<float>(op, 2), op_ptr<const float>(op, 0), op_ptr<const float>(op, 1),
                 op.n[0], op.n[1], op.n[2], op.f[0], stream, op_ptr<uint16_t>(op, 3),
-                op_ptr<const uint16_t>(op, 4), op_ptr<float>(op, 5));
+                op_ptr<const uint16_t>(op, 4), op_ptr<float>(op, 5), op_ptr<float>(op, 8));
             if (error != hipSuccess) return fail(YUUKA_ERR_DEVICE, "HC norm: %s", hip_error(error));
             break;
         }
@@ -3370,7 +3405,8 @@ yuuka_status execute_op(yuuka_op const & op, int32_t token, uint32_t position,
             const auto error = yuuka::launch_hc_write_norm(op_ptr<float>(op, 0),
                 op_ptr<const float>(op, 1), op_ptr<const float>(op, 2), op_ptr<const float>(op, 3),
                 op_ptr<float>(op, 4), op_ptr<uint16_t>(op, 5), op.n[0], op.n[1], op.n[2],
-                op.f[0], stream, op_ptr<const uint16_t>(op, 6), op_ptr<float>(op, 7));
+                op.f[0], stream, op_ptr<const uint16_t>(op, 6), op_ptr<float>(op, 7),
+                op_ptr<float>(op, 8));
             if (error != hipSuccess) return fail(YUUKA_ERR_DEVICE, "HC write/norm: %s", hip_error(error));
             break;
         }
@@ -3379,7 +3415,8 @@ yuuka_status execute_op(yuuka_op const & op, int32_t token, uint32_t position,
             const auto error = yuuka::launch_hc_up_read_mix(op_ptr<float>(op, 3),
                 op_ptr<const uint16_t>(op, 1), op_ptr<const uint16_t>(op, 0),
                 op_ptr<const void>(op, 2), op_ptr<float>(op, 4), op.n[0], op.n[1], op.n[2],
-                op.n[3], stream, norm_bf16);
+                op.n[3], stream, norm_bf16, op_ptr<const float>(op, 5),
+                op_ptr<const float>(op, 6), op_ptr<const float>(op, 7));
             if (error != hipSuccess) return fail(YUUKA_ERR_DEVICE, "HC up/mix: %s", hip_error(error));
             break;
         }

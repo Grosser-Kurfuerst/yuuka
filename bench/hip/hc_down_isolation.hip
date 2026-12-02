@@ -40,6 +40,10 @@ constexpr float kEps = 1e-6f;
 constexpr unsigned kNormThreads = 64;
 constexpr unsigned kWave = 32;
 
+__device__ __forceinline__ float expand_bf16(uint16_t bits) {
+    return __uint_as_float(static_cast<uint32_t>(bits) << 16);
+}
+
 uint16_t host_bf16(float value) {
     uint32_t bits = 0;
     std::memcpy(&bits, &value, sizeof(bits));
@@ -125,6 +129,140 @@ float median_ms(std::vector<float> & samples) {
     return samples[samples.size() / 2];
 }
 
+
+// norm_row_scales mirrors norm_vec4_row's reduction and fused injection but
+// writes one FP32 scale per (row, stream) instead of the FP32 norm matrix.
+// The residual update order and the BF16 activation for the down projection
+// are unchanged.
+template <bool FuseInject>
+__global__ void norm_row_scales(float * scale_out, uint2 * bf16, const float4 * src,
+                                const float4 * weight, uint64_t width4, uint64_t streams,
+                                float eps, float4 * residual, const float4 * sub_out,
+                                const float * inject, const uint2 * inject_w,
+                                float * inject_out) {
+    constexpr unsigned kStreamsPerRow = 4;
+    __shared__ float4 scratch[kStreamsPerRow][kNormThreads];
+    __shared__ float scale[kStreamsPerRow];
+    __shared__ float partial[kStreamsPerRow][4][kNormThreads];
+    const unsigned s = threadIdx.x / kNormThreads;
+    const unsigned tid = threadIdx.x % kNormThreads;
+    const uint64_t group = uint64_t(blockIdx.x) * streams + s;
+    src += group * width4;
+    weight += s * width4;
+    residual += group * width4;
+    sub_out += uint64_t(blockIdx.x) * width4;
+    const float gate = 2.0f * gate_activation(inject[group] * (1.0f / float(streams)),
+                                              YUUKA_GATE_SIGMOID);
+    float4 sq{};
+    for (uint64_t c = tid; c < width4; c += kNormThreads) {
+        const float4 v0 = src[c], u = sub_out[c];
+        const float4 v = make_float4(v0.x + gate * u.x, v0.y + gate * u.y,
+                                     v0.z + gate * u.z, v0.w + gate * u.w);
+        residual[c] = v;
+        sq.x = fmaf(v.x, v.x, sq.x);
+        sq.y = fmaf(v.y, v.y, sq.y);
+        sq.z = fmaf(v.z, v.z, sq.z);
+        sq.w = fmaf(v.w, v.w, sq.w);
+    }
+    scratch[s][tid] = sq;
+    __syncthreads();
+    if (tid < kWave) {
+        const float4 hi = scratch[s][tid + kWave];
+        sq.x += hi.x;
+        sq.y += hi.y;
+        sq.z += hi.z;
+        sq.w += hi.w;
+        #pragma unroll
+        for (int stride = kWave / 2; stride > 0; stride >>= 1) {
+            sq.x += __shfl_down(sq.x, stride);
+            sq.y += __shfl_down(sq.y, stride);
+            sq.z += __shfl_down(sq.z, stride);
+            sq.w += __shfl_down(sq.w, stride);
+        }
+        if (tid == 0) {
+            const float sum = (sq.x + sq.z) + (sq.y + sq.w);
+            scale[s] = rsqrtf(__fadd_rn(sum / float(4 * width4), eps));
+        }
+    }
+    __syncthreads();
+    const float norm_scale = scale[s];
+    if (tid == 0) {
+        scale_out[uint64_t(blockIdx.x) * streams + s] = norm_scale;
+    }
+    [[maybe_unused]] float4 injection[4];
+    if constexpr (FuseInject) {
+        #pragma unroll
+        for (int out = 0; out < 4; ++out) injection[out] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    }
+    for (uint64_t c = tid; c < width4; c += kNormThreads) {
+        const float4 v = residual[c], w = weight[c];
+        const float4 result = make_float4(v.x * norm_scale * w.x, v.y * norm_scale * w.y,
+                                          v.z * norm_scale * w.z, v.w * norm_scale * w.w);
+        bf16[group * width4 + c] = pack_bf16x4(result);
+        if constexpr (FuseInject) {
+            const uint64_t base = uint64_t(s) * width4 + c;
+            #pragma unroll
+            for (int out = 0; out < 4; ++out) {
+                const uint2 bits = inject_w[uint64_t(out) * streams * width4 + base];
+                injection[out].x = fmaf(result.x, expand_bf16(uint16_t(bits.x)), injection[out].x);
+                injection[out].y = fmaf(result.y, expand_bf16(uint16_t(bits.x >> 16)), injection[out].y);
+                injection[out].z = fmaf(result.z, expand_bf16(uint16_t(bits.y)), injection[out].z);
+                injection[out].w = fmaf(result.w, expand_bf16(uint16_t(bits.y >> 16)), injection[out].w);
+            }
+        }
+    }
+    if constexpr (FuseInject) {
+        #pragma unroll
+        for (int out = 0; out < 4; ++out) {
+            partial[s][out][tid] = (injection[out].x + injection[out].z) +
+                                   (injection[out].y + injection[out].w);
+        }
+        __syncthreads();
+        if (threadIdx.x < 4) {
+            float total = 0.0f;
+            #pragma unroll
+            for (unsigned source = 0; source < kStreamsPerRow; ++source) {
+                #pragma unroll 4
+                for (unsigned i = 0; i < kNormThreads; ++i) {
+                    total += partial[source][threadIdx.x][i];
+                }
+            }
+            inject_out[uint64_t(blockIdx.x) * streams + threadIdx.x] = total;
+        }
+    }
+}
+
+// read_mix_recon reconstructs the FP32 normalized value at the mix consumer
+// with the producer's original expression: (residual * scale) * weight.
+__global__ void read_mix_recon(float * out, const float * residual, const float * scales,
+                               const float * weight, const float * gate, uint64_t width,
+                               uint64_t streams) {
+    const uint64_t row = blockIdx.x;
+    for (uint64_t c = threadIdx.x; c < width; c += blockDim.x) {
+        float value = 0.0f;
+        for (uint64_t s = 0; s < streams; ++s) {
+            const uint64_t idx = (row * streams + s) * width + c;
+            const float norm = (residual[idx] * scales[row * streams + s]) * weight[s * width + c];
+            value += norm * gate_activation(gate[idx], YUUKA_GATE_SIGMOID);
+        }
+        out[row * width + c] = value * 0.25f;
+    }
+}
+
+// read_mix_fp32 is the split control: the same epilogue over a materialized
+// FP32 norm matrix.
+__global__ void read_mix_fp32(float * out, const float * normed, const float * gate,
+                              uint64_t width, uint64_t streams) {
+    const uint64_t row = blockIdx.x;
+    for (uint64_t c = threadIdx.x; c < width; c += blockDim.x) {
+        float value = 0.0f;
+        for (uint64_t s = 0; s < streams; ++s) {
+            const uint64_t idx = (row * streams + s) * width + c;
+            value += normed[idx] * gate_activation(gate[idx], YUUKA_GATE_SIGMOID);
+        }
+        out[row * width + c] = value * 0.25f;
+    }
+}
 struct DevMem {
     void * ptr = nullptr;
     size_t bytes = 0;
@@ -231,6 +369,8 @@ int main(int argc, char ** argv) {
     DevMem d_y_scratch(split_scratch_bytes);
     DevMem d_hc_low(rank_elems * sizeof(float));
     DevMem d_hc_inject(inj_out_elems * sizeof(float));
+    DevMem d_hc_inject2(inj_out_elems * sizeof(float));
+    DevMem d_scale(size_t(rows) * kStreams * sizeof(float));
 
     std::vector<float> h_res(res_elems);
     std::vector<float> h_sub(sub_elems);
@@ -447,6 +587,167 @@ int main(int argc, char ** argv) {
         }
         std::printf("\n");
     };
+
+
+    // Fused production chain: the norm kernel also emits the injection gate
+    // for the next layer, so the standalone inject GEMM disappears. Two
+    // injection buffers ping-pong exactly as the planner alternates them.
+    constexpr int kOpsFused = 5;
+    const char * fused_names[kOpsFused] = {"norm", "down", "scale_silu", "cast", "mix"};
+    std::vector<hipEvent_t> fevs(kLayers * kOpsFused + 1, nullptr);
+    for (auto & ev : fevs) HIP_CHECK(hipEventCreate(&ev));
+    std::vector<std::vector<float>> fused_out(4);
+    auto run_fused_chain = [&](int mode, const char * label) {
+        auto submit = [&](bool record_ops) {
+            int ev_idx = 0;
+            if (record_ops) HIP_CHECK(hipEventRecord(fevs[ev_idx++], stream));
+            float * inject = static_cast<float *>(d_hc_inject.ptr);
+            float * inject_out = static_cast<float *>(d_hc_inject2.ptr);
+            for (int l = 0; l < kLayers; ++l) {
+                const float * norm_w = static_cast<const float *>(d_norm_w.ptr) + size_t(l) * norm_elems;
+                const uint16_t * down_w = static_cast<const uint16_t *>(d_down.ptr) + size_t(l) * down_elems;
+                const uint16_t * inj_w = static_cast<const uint16_t *>(d_inject_w.ptr) + size_t(l) * inject_elems;
+                const uint16_t * up_w = static_cast<const uint16_t *>(d_up.ptr) + size_t(l) * up_elems;
+                if (mode == 3) {
+                    HIP_CHECK(yuuka::launch_hc_write_norm(
+                        static_cast<float *>(d_residual.ptr), static_cast<const float *>(d_sub_out.ptr),
+                        inject, norm_w, nullptr, static_cast<uint16_t *>(d_x_bf16.ptr),
+                        kHidden, kStreams, rows, kEps, stream, inj_w, inject_out,
+                        static_cast<float *>(d_scale.ptr)));
+                } else if (mode == 2) {
+                    norm_row_scales<true><<<static_cast<unsigned>(rows), kStreams * kNormThreads, 0, stream>>>(
+                        static_cast<float *>(d_scale.ptr), static_cast<uint2 *>(d_x_bf16.ptr),
+                        static_cast<const float4 *>(d_residual.ptr),
+                        reinterpret_cast<const float4 *>(norm_w), kHidden / 4, kStreams, kEps,
+                        static_cast<float4 *>(d_residual.ptr),
+                        static_cast<const float4 *>(d_sub_out.ptr), inject,
+                        reinterpret_cast<const uint2 *>(inj_w), inject_out);
+                    HIP_CHECK(hipGetLastError());
+                } else {
+                    HIP_CHECK(yuuka::launch_hc_write_norm(
+                        static_cast<float *>(d_residual.ptr), static_cast<const float *>(d_sub_out.ptr),
+                        inject, norm_w, static_cast<float *>(d_hc_norm.ptr),
+                        static_cast<uint16_t *>(d_x_bf16.ptr), kHidden, kStreams, rows, kEps,
+                        stream, inj_w, inject_out));
+                }
+                if (record_ops) HIP_CHECK(hipEventRecord(fevs[ev_idx++], stream));
+
+                if (!yuuka::launch_gemm_bf16_wmma_direct(
+                        static_cast<float *>(d_hc_low.ptr), d_y_scratch.ptr, split_scratch_bytes,
+                        d_x_bf16.ptr, down_w, kWidth, kRank, rows, stream)) {
+                    std::fprintf(stderr, "launch_gemm_bf16_wmma_direct failed in fused chain\n");
+                    std::exit(2);
+                }
+                HIP_CHECK(hipGetLastError());
+                if (record_ops) HIP_CHECK(hipEventRecord(fevs[ev_idx++], stream));
+
+                yuuka::launch_hc_scale_silu(
+                    static_cast<float *>(d_hc_low.ptr), rows * kRank, 1.0f / float(kStreams), stream);
+                HIP_CHECK(hipGetLastError());
+                if (record_ops) HIP_CHECK(hipEventRecord(fevs[ev_idx++], stream));
+
+                const uint64_t cast_n4 = (rows * kRank) / 4;
+                const unsigned cast_blocks =
+                    static_cast<unsigned>(std::min<uint64_t>((cast_n4 - 1) / 256 + 1, 65535));
+                cast_f32_to_bf16_vec4_iso<<<cast_blocks, 256, 0, stream>>>(
+                    static_cast<uint2 *>(d_x_bf16.ptr), static_cast<const float4 *>(d_hc_low.ptr), cast_n4);
+                HIP_CHECK(hipGetLastError());
+                if (record_ops) HIP_CHECK(hipEventRecord(fevs[ev_idx++], stream));
+
+                if (mode == 0) {
+                    HIP_CHECK(yuuka::launch_hc_up_read_mix(
+                        static_cast<float *>(d_sub_in.ptr), static_cast<const uint16_t *>(d_x_bf16.ptr),
+                        up_w, static_cast<const float *>(d_hc_norm.ptr),
+                        static_cast<float *>(d_hc_gate.ptr), kRank, kHidden, kStreams, rows, stream));
+                } else if (mode == 3) {
+                    HIP_CHECK(yuuka::launch_hc_up_read_mix(
+                        static_cast<float *>(d_sub_in.ptr), static_cast<const uint16_t *>(d_x_bf16.ptr),
+                        up_w, nullptr, static_cast<float *>(d_hc_gate.ptr), kRank, kHidden,
+                        kStreams, rows, stream, false, static_cast<const float *>(d_residual.ptr),
+                        static_cast<const float *>(d_scale.ptr),
+                        static_cast<const float *>(norm_w)));
+                } else {
+                    if (!yuuka::launch_gemm_bf16_wmma_direct(
+                            static_cast<float *>(d_hc_gate.ptr), d_y_scratch.ptr, split_scratch_bytes,
+                            d_x_bf16.ptr, up_w, kRank, kWidth, rows, stream)) {
+                        std::fprintf(stderr, "mix GEMM failed in fused chain\n");
+                        std::exit(2);
+                    }
+                    HIP_CHECK(hipGetLastError());
+                    if (mode == 1) {
+                        read_mix_fp32<<<static_cast<unsigned>(rows), 256, 0, stream>>>(
+                            static_cast<float *>(d_sub_in.ptr), static_cast<const float *>(d_hc_norm.ptr),
+                            static_cast<const float *>(d_hc_gate.ptr), kHidden, kStreams);
+                    } else {
+                        read_mix_recon<<<static_cast<unsigned>(rows), 256, 0, stream>>>(
+                            static_cast<float *>(d_sub_in.ptr), static_cast<const float *>(d_residual.ptr),
+                            static_cast<const float *>(d_scale.ptr),
+                            static_cast<const float *>(norm_w),
+                            static_cast<const float *>(d_hc_gate.ptr), kHidden, kStreams);
+                    }
+                    HIP_CHECK(hipGetLastError());
+                }
+                if (record_ops) HIP_CHECK(hipEventRecord(fevs[ev_idx++], stream));
+                std::swap(inject, inject_out);
+            }
+        };
+
+        std::vector<float> wall_samples;
+        wall_samples.reserve(reps);
+        for (int it = -warmups; it < reps; ++it) {
+            HIP_CHECK(hipMemcpyAsync(d_residual.ptr, d_residual_init.ptr,
+                                     res_elems * sizeof(float), hipMemcpyDeviceToDevice, stream));
+            HIP_CHECK(hipMemcpyAsync(d_hc_inject.ptr, h_inj.data(),
+                                     inj_out_elems * sizeof(float), hipMemcpyHostToDevice, stream));
+            HIP_CHECK(hipStreamSynchronize(stream));
+            HIP_CHECK(hipEventRecord(ev_start, stream));
+            submit(false);
+            HIP_CHECK(hipEventRecord(ev_stop, stream));
+            HIP_CHECK(hipEventSynchronize(ev_stop));
+            float ms = 0.0f;
+            HIP_CHECK(hipEventElapsedTime(&ms, ev_start, ev_stop));
+            if (it >= 0) wall_samples.push_back(ms);
+        }
+        const float wall_med = median_ms(wall_samples);
+
+        HIP_CHECK(hipMemcpyAsync(d_residual.ptr, d_residual_init.ptr,
+                                 res_elems * sizeof(float), hipMemcpyDeviceToDevice, stream));
+        HIP_CHECK(hipMemcpyAsync(d_hc_inject.ptr, h_inj.data(),
+                                 inj_out_elems * sizeof(float), hipMemcpyHostToDevice, stream));
+        HIP_CHECK(hipStreamSynchronize(stream));
+        submit(true);
+        HIP_CHECK(hipEventSynchronize(fevs.back()));
+        double totals[kOpsFused]{};
+        double sum_all = 0.0;
+        for (int l = 0; l < kLayers; ++l) {
+            for (int k = 0; k < kOpsFused; ++k) {
+                float ms = 0.0f;
+                const int idx = l * kOpsFused + k;
+                HIP_CHECK(hipEventElapsedTime(&ms, fevs[idx], fevs[idx + 1]));
+                totals[k] += ms;
+                sum_all += ms;
+            }
+        }
+        HIP_CHECK(hipStreamSynchronize(stream));
+        fused_out[mode].resize(sub_elems);
+        HIP_CHECK(hipMemcpy(fused_out[mode].data(), d_sub_in.ptr, sub_elems * sizeof(float),
+                            hipMemcpyDeviceToHost));
+        std::printf("regime=%s wall_95_ms=%.4f event_sum_ms=%.4f", label, wall_med, sum_all);
+        for (int k = 0; k < kOpsFused; ++k) {
+            std::printf(" %s=%.4f", fused_names[k], totals[k]);
+        }
+        std::printf("\n");
+    };
+
+    run_fused_chain(0, "4a_fused_prod");
+    run_fused_chain(1, "4b_fused_split");
+    run_fused_chain(2, "4c_fused_recon");
+    run_fused_chain(3, "4d_fused_recon_prod");
+    for (int mode = 1; mode <= 3; ++mode) {
+        const int differ =
+            std::memcmp(fused_out[0].data(), fused_out[mode].data(), sub_elems * sizeof(float)) != 0;
+        std::printf("fused_mode%d_vs_prod=%s\n", mode, differ ? "MISMATCH" : "exact");
+    }
 
     run_chain(false, true, "3a_chain_std_prod");
     run_chain(false, false, "3a_chain_std_iso");

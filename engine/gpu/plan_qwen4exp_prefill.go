@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"os"
 
 	"github.com/yuuka-ai/yuuka/backend/hip"
 	"github.com/yuuka-ai/yuuka/tensor"
@@ -140,7 +141,7 @@ func (m *Qwen4Model) buildPrefillPlan(s *Qwen4Session, rows int, mode prefillOut
 				return nil, fmt.Errorf("gpu: %sPLE: %w", prefix, err)
 			}
 		}
-		activeInject, err = m.addPrefillHCMix(p, prefix+"hc_attn_", n, normReady, activeInject)
+		activeInject, err = m.addPrefillHCMix(p, prefix+"hc_attn_", n, normReady, activeInject, !normReady)
 		if err != nil {
 			return nil, err
 		}
@@ -230,6 +231,24 @@ func (m *Qwen4Model) usePrefillHCFusion(prefix string, rows int64) bool {
 		m.weights[prefix+"up.weight"].dtype == tensor.BF16
 }
 
+// reconPrefillMinRows is the row count above which the reconstructed norm pays
+// for itself. At 512 rows the FP32 norm write stays in the last-level cache and
+// the paired request median moves less than the 4.4 ms cell noise; at 2048 rows
+// the 84 MB per-layer write reaches DRAM and the win is 30x the 11.1 ms noise.
+const reconPrefillMinRows = 1024
+
+// reconPrefillHCNorm reports whether the sublayer norm can stay un-materialized:
+// the producer writes one FP32 scale per (row,stream) and the mix consumer
+// reconstructs each lane's normalized value from the residual, that scale and
+// the stream norm weights. The reconstruction is bit-identical to the FP32
+// norm matrix, so it is independent of the BF16-norm option and stays off when
+// that option is requested. It also requires that nothing modifies the residual
+// between the producer and the consumer.
+func (m *Qwen4Model) reconPrefillHCNorm(prefix string, rows int64) bool {
+	return rows >= reconPrefillMinRows && !m.opts.HCNormBF16 &&
+		os.Getenv("YUUKA_QWEN4_HC_RECON") != "0" && m.fusePrefillInject(prefix, rows)
+}
+
 // fusePrefillInject reports whether the sublayer injection can be accumulated
 // inside the norm kernel. A mixed-dtype injection projection keeps the
 // standalone FP32-activation path.
@@ -251,9 +270,10 @@ func (m *Qwen4Model) otherInject(active *hip.Buffer) *hip.Buffer {
 // addPrefillHCMix projects the low-rank sublayer input and mixes the streams.
 // It returns the buffer holding this sublayer's injection gates. normReady
 // means the preceding residual update already wrote the norm; readyInject is
-// the fused injection output of that update.
+// the fused injection output of that update. recon is only valid when the
+// residual is not modified between the producer and this mix.
 func (m *Qwen4Model) addPrefillHCMix(p *hip.Plan, prefix string, rows int64,
-	normReady bool, readyInject *hip.Buffer) (*hip.Buffer, error) {
+	normReady bool, readyInject *hip.Buffer, recon bool) (*hip.Buffer, error) {
 	pf, c := &m.prefill, m.config
 	if !m.usePrefillHCFusion(prefix, rows) {
 		if err := m.addQwen4HCMix(p, &pf.qwen4Activations, prefix, rows, 0, true); err != nil {
@@ -263,6 +283,8 @@ func (m *Qwen4Model) addPrefillHCMix(p *hip.Plan, prefix string, rows int64,
 	}
 	width := m.width.hc
 	fused := m.fusePrefillInject(prefix, rows)
+	recon = recon && m.reconPrefillHCNorm(prefix, rows)
+
 	inject := pf.hcInject
 	injectReady := false
 	if !normReady {
@@ -274,9 +296,16 @@ func (m *Qwen4Model) addPrefillHCMix(p *hip.Plan, prefix string, rows int64,
 		if fused {
 			injectW, injectOut = m.weights[prefix+"inject.weight"].buf, pf.hcInject
 		}
-		if err := p.AddHCNormBF16At(pf.residual, m.weights[prefix+"norm.weight"].buf, norm, pf.xF16,
-			injectW, injectOut, [6]uint64{}, c.HiddenSize, c.HCCount, rows,
-			float32(c.RMSNormEps)); err != nil {
+		normW := m.weights[prefix+"norm.weight"].buf
+		var err error
+		if recon {
+			err = p.AddHCNormScalesAt(pf.residual, normW, pf.xF16, pf.hcNormScales, injectW,
+				injectOut, [9]uint64{}, c.HiddenSize, c.HCCount, rows, float32(c.RMSNormEps))
+		} else {
+			err = p.AddHCNormBF16At(pf.residual, normW, norm, pf.xF16, injectW, injectOut,
+				[6]uint64{}, c.HiddenSize, c.HCCount, rows, float32(c.RMSNormEps))
+		}
+		if err != nil {
 			return nil, err
 		}
 		injectReady = fused
@@ -303,6 +332,11 @@ func (m *Qwen4Model) addPrefillHCMix(p *hip.Plan, prefix string, rows int64,
 	if err := p.AddCastBF16At(pf.hcLowRank, 0, pf.hcLowRankBF16, 0, rows*c.HCLowRank); err != nil {
 		return nil, err
 	}
+	if recon {
+		return inject, p.AddHCUpReadMixReconAt(m.weights[prefix+"up.weight"].buf, pf.hcLowRankBF16,
+			pf.residual, pf.hcNormScales, m.weights[prefix+"norm.weight"].buf, pf.subIn,
+			pf.hcGate, [8]uint64{}, c.HCLowRank, c.HiddenSize, c.HCCount, rows)
+	}
 	normBF16 := fused && m.opts.HCNormBF16
 	norm := pf.hcNorm
 	if normBF16 {
@@ -315,10 +349,13 @@ func (m *Qwen4Model) addPrefillHCMix(p *hip.Plan, prefix string, rows int64,
 // addPrefillHCWriteNorm updates the residual with the finished sublayer and
 // writes the next sublayer norm. When the next injection is fused, it also
 // accumulates that injection into the inactive ping-pong buffer and returns it.
+// recon is only valid when nothing modifies the residual before the norm is
+// consumed.
 func (m *Qwen4Model) addPrefillHCWriteNorm(p *hip.Plan, prefix string, rows int64,
-	activeInject *hip.Buffer) (*hip.Buffer, error) {
+	activeInject *hip.Buffer, recon bool) (*hip.Buffer, error) {
 	pf, c := &m.prefill, m.config
 	fused := m.fusePrefillInject(prefix, rows)
+	recon = recon && m.reconPrefillHCNorm(prefix, rows)
 	norm := pf.hcNorm
 	var injectW, injectOut *hip.Buffer
 	next := activeInject
@@ -330,9 +367,17 @@ func (m *Qwen4Model) addPrefillHCWriteNorm(p *hip.Plan, prefix string, rows int6
 			norm = nil
 		}
 	}
-	err := p.AddHCWriteNormAt(pf.residual, pf.subOut, activeInject,
-		m.weights[prefix+"norm.weight"].buf, norm, pf.xF16, injectW, injectOut,
-		[8]uint64{}, c.HiddenSize, c.HCCount, rows, float32(c.RMSNormEps))
+	normW := m.weights[prefix+"norm.weight"].buf
+	var err error
+	if recon {
+		err = p.AddHCWriteNormScalesAt(pf.residual, pf.subOut, activeInject, normW, pf.xF16,
+			pf.hcNormScales, injectW, injectOut, [9]uint64{}, c.HiddenSize, c.HCCount, rows,
+			float32(c.RMSNormEps))
+	} else {
+		err = p.AddHCWriteNormAt(pf.residual, pf.subOut, activeInject, normW, norm, pf.xF16,
+			injectW, injectOut, [8]uint64{}, c.HiddenSize, c.HCCount, rows,
+			float32(c.RMSNormEps))
+	}
 	return next, err
 }
 
@@ -343,11 +388,11 @@ func (m *Qwen4Model) addQwen4PrefillFFN(p *hip.Plan, layer int, prefix string, r
 	a := pf.qwen4Activations
 	ffnPrefix := prefix + "hc_ffn_"
 	if m.usePrefillHCFusion(ffnPrefix, rows) {
-		next, err := m.addPrefillHCWriteNorm(p, ffnPrefix, rows, activeInject)
+		next, err := m.addPrefillHCWriteNorm(p, ffnPrefix, rows, activeInject, true)
 		if err != nil {
 			return nil, err
 		}
-		if activeInject, err = m.addPrefillHCMix(p, ffnPrefix, rows, true, next); err != nil {
+		if activeInject, err = m.addPrefillHCMix(p, ffnPrefix, rows, true, next, true); err != nil {
 			return nil, err
 		}
 	} else {
@@ -375,7 +420,7 @@ func (m *Qwen4Model) addQwen4PrefillFFN(p *hip.Plan, layer int, prefix string, r
 		return activeInject, nil
 	}
 	if nextNorm != "" {
-		return m.addPrefillHCWriteNorm(p, nextNorm, rows, activeInject)
+		return m.addPrefillHCWriteNorm(p, nextNorm, rows, activeInject, false)
 	}
 	return activeInject, p.AddHCWriteCombineAt(pf.residual, pf.subOut, activeInject, off, 0, 0,
 		c.HiddenSize, c.HCCount, rows)

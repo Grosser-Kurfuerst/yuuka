@@ -45,10 +45,13 @@ __device__ __forceinline__ void stage_tile(uint4 * tile, const uint4 * src,
 }
 #endif
 
-template <int TileN, bool Mix = false, bool NormBF16 = false>
+template <int TileN, bool Mix = false, bool NormBF16 = false, bool Reconstruct = false>
 __global__ void gemm_bf16_direct(float * out, const uint4 * x, const uint4 * w,
                                  int64_t width, int64_t channels, int64_t rows,
-                                 const void * normed = nullptr) {
+                                 const void * normed = nullptr,
+                                 const float * residual = nullptr,
+                                 const float * scales = nullptr,
+                                 const float * norm_w = nullptr) {
 #if defined(__gfx1151__)
     constexpr int kNFrags = TileN / 64, kMFrags = kTileM / 32;
     const int warp = threadIdx.x / 32;
@@ -111,7 +114,10 @@ __global__ void gemm_bf16_direct(float * out, const uint4 * x, const uint4 * w,
                         for (int s = 0; s < streams; ++s) {
                             const int64_t index = (row * streams + s) * channels + col;
                             float norm;
-                            if constexpr (NormBF16) {
+                            if constexpr (Reconstruct) {
+                                norm = (residual[index] * scales[row * streams + s]) *
+                                       norm_w[s * channels + col];
+                            } else if constexpr (NormBF16) {
                                 norm = load_bf16_device(
                                     static_cast<const uint16_t *>(normed) + index);
                             } else {
@@ -137,6 +143,9 @@ __global__ void gemm_bf16_direct(float * out, const uint4 * x, const uint4 * w,
     (void)channels;
     (void)rows;
     (void)normed;
+    (void)residual;
+    (void)scales;
+    (void)norm_w;
 #endif
 }
 
@@ -246,7 +255,13 @@ bool launch_gemm_bf16_wmma_direct(float * out, void * scratch, uint64_t scratch_
 
 hipError_t launch_hc_up_read_mix(float * out, const uint16_t * x, const uint16_t * w,
     const void * normed, float * scratch, uint64_t rank, uint64_t hidden,
-    uint64_t streams, uint64_t rows, hipStream_t stream, bool norm_bf16) {
+    uint64_t streams, uint64_t rows, hipStream_t stream, bool norm_bf16,
+    const float * residual, const float * scales, const float * norm_w) {
+    const bool reconstruct = residual != nullptr;
+    if (reconstruct && (norm_bf16 || normed != nullptr || scales == nullptr ||
+                        norm_w == nullptr)) {
+        return hipErrorInvalidValue;
+    }
 #if defined(YUUKA_DIRECT_BF16_WMMA)
     const auto addresses = reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(w) |
                            reinterpret_cast<uintptr_t>(out);
@@ -254,9 +269,13 @@ hipError_t launch_hc_up_read_mix(float * out, const uint16_t * x, const uint16_t
     if (streams == 4 && rank % kStep == 0 && hidden % 64 == 0 && rows >= 32 &&
         rows <= 65535 * kTileM && hidden / 64 <= UINT32_MAX / kThreads &&
         addresses % alignof(uint4) == 0 &&
-        reinterpret_cast<uintptr_t>(normed) % norm_alignment == 0) {
+        (reconstruct || reinterpret_cast<uintptr_t>(normed) % norm_alignment == 0)) {
         const dim3 grid(hidden / 64, (rows + kTileM - 1) / kTileM);
-        if (norm_bf16) {
+        if (reconstruct) {
+            gemm_bf16_direct<64, true, false, true><<<grid, kThreads, 0, stream>>>(
+                out, reinterpret_cast<const uint4 *>(x), reinterpret_cast<const uint4 *>(w),
+                rank, hidden, rows, nullptr, residual, scales, norm_w);
+        } else if (norm_bf16) {
             gemm_bf16_direct<64, true, true><<<grid, kThreads, 0, stream>>>(
                 out, reinterpret_cast<const uint4 *>(x), reinterpret_cast<const uint4 *>(w),
                 rank, hidden, rows, normed);
@@ -268,7 +287,7 @@ hipError_t launch_hc_up_read_mix(float * out, const uint16_t * x, const uint16_t
         return hipGetLastError();
     }
 #endif
-    if (norm_bf16) {
+    if (norm_bf16 || reconstruct) {
         // The portable fallback blends FP32 normalized rows only.
         return hipErrorNotSupported;
     }

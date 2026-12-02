@@ -292,6 +292,15 @@ next sublayer's injection into the inactive ping-pong buffer, so the read and
 write spans never alias. When the fusion is active the norm may omit the FP32
 copy and keep only the BF16 view, and the up/mix operation then reads that BF16
 norm. The mixed-dtype case keeps the standalone projection on the FP32 norm.
+The producer can also drop the norm matrix itself: with the scale flag it stores
+one FP32 scale per (row, stream) next to the BF16 view, and the up/mix consumer
+reconstructs each lane as `(residual * scale) * norm_weight`, which reproduces
+the materialized FP32 norm bit for bit. The reconstruction is only valid while
+nothing modifies the residual between the producer and the consumer; the Qwen4
+prefill planner therefore enables it for adjacent sublayer pairs from 1024 rows,
+where the removed norm write no longer fits in the last-level cache, and keeps
+the FP32 matrix for shorter chunks. The BF16-norm option and any mixed-dtype
+injection keep the materialized FP32 norm.
 The up/mix operation stages each BF16 input tile and rank slice once per
 stream, holds one stream's accumulators at a time, and blends the norm in
 stream order. Its native kernel leaves the gate scratch untouched.

@@ -2798,6 +2798,86 @@ func (p *Plan) AddHCWriteNormAt(residual, subOut, inject, weight, norm, bf16, in
 		residual, subOut, inject, weight, norm, bf16, injectW, injectOut)
 }
 
+// AddHCNormScalesAt is AddHCNormBF16At without the FP32 norm matrix: the
+// producer writes one FP32 scale per (row,stream) and keeps the BF16 norm for
+// the down projection.
+func (p *Plan) AddHCNormScalesAt(src, weight, bf16, scales, injectW, injectOut *Buffer, offsets [9]uint64, hidden, streams, rows int64, eps float32) error {
+	if bf16 == nil || scales == nil || injectW == nil || injectOut == nil {
+		return errors.New("hip: reconstructed HC norm needs BF16 norm, scales, and fused injection")
+	}
+	op := C.yuuka_op{code: C.YUUKA_OP_HC_NORM}
+	op.flags = C.YUUKA_OP_FLAG_HC_NORM_SCALES
+	op.n[0], op.n[1], op.n[2] = C.uint64_t(hidden), C.uint64_t(streams), C.uint64_t(rows)
+	op.f[0] = C.float(eps)
+	buffers := []*Buffer{src, weight, nil, bf16, injectW, injectOut, nil, nil, scales}
+	for i, buf := range buffers {
+		if buf == nil {
+			continue
+		}
+		if err := p.check(buf); err != nil {
+			return err
+		}
+		op.buf[i] = buf.ptr
+		op.off[i] = C.uint64_t(offsets[i])
+	}
+	return p.add(op)
+}
+
+// AddHCWriteNormScalesAt is AddHCWriteNormAt without the FP32 norm matrix: the
+// producer writes one FP32 scale per (row,stream) to scales, keeps the BF16
+// norm for the down projection, and fuses the injection. The matching consumer
+// is AddHCUpReadMixReconAt.
+func (p *Plan) AddHCWriteNormScalesAt(residual, subOut, inject, weight, bf16, scales, injectW, injectOut *Buffer, offsets [9]uint64, hidden, streams, rows int64, eps float32) error {
+	if bf16 == nil || scales == nil || injectW == nil || injectOut == nil {
+		return errors.New("hip: reconstructed HC norm needs BF16 norm, scales, and fused injection")
+	}
+	op := C.yuuka_op{code: C.YUUKA_OP_HC_WRITE_NORM}
+	op.flags = C.YUUKA_OP_FLAG_HC_NORM_SCALES
+	op.n[0], op.n[1], op.n[2] = C.uint64_t(hidden), C.uint64_t(streams), C.uint64_t(rows)
+	op.f[0] = C.float(eps)
+	buffers := []*Buffer{residual, subOut, inject, weight, nil, bf16, injectW, injectOut, scales}
+	for i, buf := range buffers {
+		if buf == nil {
+			continue
+		}
+		if err := p.check(buf); err != nil {
+			return err
+		}
+		op.buf[i] = buf.ptr
+		op.off[i] = C.uint64_t(offsets[i])
+	}
+	return p.add(op)
+}
+
+// AddHCUpReadMixReconAt mixes the streams from a scale-only producer,
+// reconstructing each lane's FP32 normalized value from the residual, the
+// per-(row,stream) scale, and the stream norm weights. scratch stays unused on
+// the direct route and is validated for the fallback only.
+func (p *Plan) AddHCUpReadMixReconAt(weight, x, residual, scales, normWeight, dst, scratch *Buffer, offsets [8]uint64, rank, hidden, streams, rows int64) error {
+	if rank <= 0 || hidden <= 0 || streams <= 0 || rows <= 0 {
+		return errors.New("hip: invalid hyper-connection up/mix dimensions")
+	}
+	if residual == nil || scales == nil || normWeight == nil {
+		return errors.New("hip: reconstructed HC up/mix needs residual, scales, and norm weights")
+	}
+	op := C.yuuka_op{code: C.YUUKA_OP_HC_UP_READ_MIX}
+	op.flags = C.YUUKA_OP_FLAG_HC_NORM_SCALES
+	op.n[0], op.n[1] = C.uint64_t(rank), C.uint64_t(hidden)
+	op.n[2], op.n[3] = C.uint64_t(streams), C.uint64_t(rows)
+	buffers := []*Buffer{weight, x, nil, dst, scratch, residual, scales, normWeight}
+	for i, buf := range buffers {
+		if buf == nil {
+			continue
+		}
+		if err := p.check(buf); err != nil {
+			return err
+		}
+		op.buf[i] = buf.ptr
+		op.off[i] = C.uint64_t(offsets[i])
+	}
+	return p.add(op)
+}
+
 // AddHCUpReadMixAt projects packed BF16 input and mixes the normalized
 // streams. normBF16 selects the BF16 normalized buffer from the norm output of
 // the preceding fused HC norm. The caller supplies gate scratch for the

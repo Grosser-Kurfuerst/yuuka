@@ -194,6 +194,10 @@ typedef enum yuuka_op_code {
 #define YUUKA_OP_FLAG_MOE_OUT_BF16 0x80u
 // HC_UP_READ_MIX reads buf2 as BF16 normalized values instead of FP32.
 #define YUUKA_OP_FLAG_HC_NORM_BF16 0x100u
+/* HC norm writes one FP32 scale per (row,stream) to buf[8] instead of the
+ * FP32 norm matrix; the mix consumer reconstructs each lane. HC up/mix reads
+ * residual (buf[5]), scales (buf[6]) and the stream norm weights (buf[7]). */
+#define YUUKA_OP_FLAG_HC_NORM_SCALES 0x200u
 
 /* Pre-built MoE work-tile descriptor and deterministic 16-byte-aligned table
  * layout produced by MOE_ROUTE (when buf[8] is non-null) and consumed by
