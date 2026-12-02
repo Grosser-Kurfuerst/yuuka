@@ -333,6 +333,8 @@ struct SnapshotMeta {
     std::string tokens_path;
     std::string down_dtype;
     std::string assignment_layout;
+    std::string gate_dtype;
+    std::string up_dtype;
     int layer_idx = 0;
     int rows = 0;
     int hidden_size = 0;
@@ -342,7 +344,18 @@ struct SnapshotMeta {
     int down_shard = 0;
     uint64_t down_absolute = 0;
     uint64_t down_bytes = 0;
+    uint32_t gate_dtype_id = 0;
+    uint32_t up_dtype_id = 0;
+    int gate_shard = 0;
+    uint64_t gate_absolute = 0;
+    uint64_t gate_bytes = 0;
+    int up_shard = 0;
+    uint64_t up_absolute = 0;
+    uint64_t up_bytes = 0;
+    bool gate_fused = false;
+    int gate_tile_j = 0;
 };
+
 
 bool parse_json_str(const std::string & doc, const char * key, std::string & out) {
     const std::string pat = std::string("\"") + key + "\"";
@@ -367,6 +380,25 @@ bool parse_json_u64(const std::string & doc, const char * key, uint64_t & out) {
     char * end = nullptr;
     out = std::strtoull(doc.c_str() + colon + 1, &end, 10);
     return end != doc.c_str() + colon + 1;
+}
+
+bool parse_json_bool(const std::string & doc, const char * key, bool & out) {
+    const std::string pat = std::string("\"") + key + "\"";
+    const size_t pos = doc.find(pat);
+    if (pos == std::string::npos) return false;
+    const size_t colon = doc.find(':', pos + pat.size());
+    if (colon == std::string::npos) return false;
+    const size_t value = doc.find_first_not_of(" \t\r\n", colon + 1);
+    if (value == std::string::npos) return false;
+    if (doc.compare(value, 4, "true") == 0) {
+        out = true;
+        return true;
+    }
+    if (doc.compare(value, 5, "false") == 0) {
+        out = false;
+        return true;
+    }
+    return false;
 }
 
 template <typename T>
@@ -461,6 +493,321 @@ ErrorMetrics compare_vs_ref(const std::vector<float> & got,
     return m;
 }
 
+uint64_t moe_row_bytes(uint32_t dtype_id, int n) {
+    switch (dtype_id) {
+        case YUUKA_DTYPE_IQ2_XXS: return uint64_t(n / 256) * 66;
+        case YUUKA_DTYPE_IQ2_S:   return uint64_t(n / 256) * 82;
+        case YUUKA_DTYPE_IQ3_XXS: return uint64_t(n / 256) * 98;
+        case YUUKA_DTYPE_IQ3_S:   return uint64_t(n / 256) * 110;
+        case YUUKA_DTYPE_IQ4_XS:  return uint64_t(n / 256) * 136;
+        case YUUKA_DTYPE_IQ4_NL:  return uint64_t(n / 32) * 18;
+        case YUUKA_DTYPE_Q2_0:    return uint64_t(n / 64) * 18;
+        case YUUKA_DTYPE_Q4_K:    return uint64_t(n / 256) * 144;
+        case YUUKA_DTYPE_Q5_K:    return uint64_t(n / 256) * 176;
+        case YUUKA_DTYPE_Q6_K:    return uint64_t(n / 256) * 210;
+        case YUUKA_DTYPE_Q8_0:    return uint64_t(n / 32) * 34;
+        case YUUKA_DTYPE_F16:     return uint64_t(n) * 2;
+        case YUUKA_DTYPE_BF16:    return uint64_t(n) * 2;
+        case YUUKA_DTYPE_F32:     return uint64_t(n) * 4;
+        default: return 0;
+    }
+}
+
+struct GateUpTiles {
+    std::vector<uint8_t> prod;
+    int n_s16 = 0;
+    int n_l32 = 0;
+    int n_l64 = 0;
+};
+
+// Mirrors moe_route_build_tiles_kernel: deterministic ascending
+// (expert, first, take) descriptors plus the int32[4] bucket header.
+GateUpTiles build_gate_up_tiles(const std::vector<int32_t> & counts, int experts,
+                                int rows, int used) {
+    yuuka_moe_tiles_layout layout{};
+    if (!yuuka_moe_tiles_compute_layout(uint64_t(rows), uint64_t(experts), uint64_t(used), &layout)) {
+        std::fprintf(stderr, "tile layout overflow\n");
+        std::exit(1);
+    }
+    GateUpTiles out;
+    out.prod.assign(layout.total_bytes, 0);
+    auto * s16 = reinterpret_cast<yuuka_moe_work_tile *>(out.prod.data() + layout.off_small16);
+    auto * l32 = reinterpret_cast<yuuka_moe_work_tile *>(out.prod.data() + layout.off_large32);
+    auto * l64 = reinterpret_cast<yuuka_moe_work_tile *>(out.prod.data() + layout.off_large64);
+    for (int e = 0; e < experts; ++e) {
+        const int c = counts[e];
+        if (c <= 0) continue;
+        if (c <= 16) {
+            s16[out.n_s16++] = {e, 0, c};
+        } else {
+            for (int f = 0; f < c; f += 32) l32[out.n_l32++] = {e, f, std::min(32, c - f)};
+            for (int f = 0; f < c; f += 64) l64[out.n_l64++] = {e, f, std::min(64, c - f)};
+        }
+    }
+    const int32_t header[4] = {out.n_s16, out.n_l32, out.n_l64, 0};
+    std::memcpy(out.prod.data(), header, sizeof(header));
+    return out;
+}
+
+bool bytes_equal(const void * a, const void * b, size_t n, size_t * first) {
+    const auto * pa = static_cast<const uint8_t *>(a);
+    const auto * pb = static_cast<const uint8_t *>(b);
+    for (size_t i = 0; i < n; ++i) {
+        if (pa[i] != pb[i]) {
+            if (first != nullptr) *first = i;
+            return false;
+        }
+    }
+    return true;
+}
+
+// Replays the production fused gate/up SwiGLU Q8 MMQ launch from a frozen
+// snapshot and checks moe_q8.i8 / moe_ds.f32x2 bit for bit before timing the
+// J=16 bucket, the J=32 bucket, and the production mixed launch.
+int run_gate_up(const std::string & dump_dir, int warmup, int reps) {
+    std::ifstream mfs(dump_dir + "/meta.json");
+    if (!mfs) {
+        std::fprintf(stderr, "cannot open %s/meta.json\n", dump_dir.c_str());
+        return 1;
+    }
+    std::stringstream ss;
+    ss << mfs.rdbuf();
+    const std::string doc = ss.str();
+
+    SnapshotMeta meta{};
+    uint64_t tmp = 0;
+    auto parse_int = [&](const char * key, int & dst) -> bool {
+        uint64_t v = 0;
+        if (!parse_json_u64(doc, key, v)) return false;
+        dst = int(v);
+        return true;
+    };
+    auto parse_u32 = [&](const char * key, uint32_t & dst) -> bool {
+        uint64_t v = 0;
+        if (!parse_json_u64(doc, key, v)) return false;
+        dst = uint32_t(v);
+        return true;
+    };
+    if (!parse_json_str(doc, "model_path", meta.model_path) ||
+        !parse_json_str(doc, "assignment_layout", meta.assignment_layout) ||
+        !parse_json_str(doc, "gate_dtype", meta.gate_dtype) ||
+        !parse_json_str(doc, "up_dtype", meta.up_dtype) ||
+        !parse_json_u64(doc, "layer_idx", tmp) ||
+        !parse_int("rows", meta.rows) ||
+        !parse_int("hidden_size", meta.hidden_size) ||
+        !parse_int("expert_ffn_size", meta.expert_ffn_size) ||
+        !parse_int("expert_count", meta.expert_count) ||
+        !parse_int("expert_used_count", meta.expert_used_count) ||
+        !parse_u32("gate_dtype_id", meta.gate_dtype_id) ||
+        !parse_u32("up_dtype_id", meta.up_dtype_id) ||
+        !parse_int("gate_shard", meta.gate_shard) ||
+        !parse_json_u64(doc, "gate_absolute", meta.gate_absolute) ||
+        !parse_json_u64(doc, "gate_bytes", meta.gate_bytes) ||
+        !parse_int("up_shard", meta.up_shard) ||
+        !parse_json_u64(doc, "up_absolute", meta.up_absolute) ||
+        !parse_json_u64(doc, "up_bytes", meta.up_bytes) ||
+        !parse_json_bool(doc, "gate_fused", meta.gate_fused) ||
+        !parse_int("gate_tile_j", meta.gate_tile_j)) {
+        std::fprintf(stderr, "failed parsing gate/up fields in meta.json\n");
+        return 1;
+    }
+    meta.layer_idx = int(tmp);
+
+    if (meta.assignment_layout != "compact_routing_compact_act") {
+        std::fprintf(stderr, "gate/up replay needs compact_routing_compact_act, got %s\n",
+                     meta.assignment_layout.c_str());
+        return 1;
+    }
+    if (!meta.gate_fused || (meta.gate_tile_j != 16 && meta.gate_tile_j != 32)) {
+        std::fprintf(stderr, "snapshot is not a fused J=16/J=32 gate/up launch (fused=%d tile_j=%d)\n",
+                     int(meta.gate_fused), meta.gate_tile_j);
+        return 1;
+    }
+    if (meta.gate_dtype_id != meta.up_dtype_id) {
+        std::fprintf(stderr, "gate/up dtypes differ: %u vs %u\n",
+                     meta.gate_dtype_id, meta.up_dtype_id);
+        return 1;
+    }
+
+    const int rows = meta.rows;
+    const int hidden = meta.hidden_size;
+    const int ffn = meta.expert_ffn_size;
+    const int experts = meta.expert_count;
+    const int used = meta.expert_used_count;
+    const int64_t slots = int64_t(rows) * used;
+    const uint64_t row_bytes = moe_row_bytes(meta.gate_dtype_id, hidden);
+    const uint64_t tensor_bytes = uint64_t(experts) * uint64_t(ffn) * row_bytes;
+    if (row_bytes == 0 || hidden % 32 != 0 || meta.gate_bytes != tensor_bytes ||
+        meta.up_bytes != tensor_bytes) {
+        std::fprintf(stderr,
+                     "gate/up tensor size mismatch: row_bytes=%llu gate=%llu up=%llu expected=%llu\n",
+                     static_cast<unsigned long long>(row_bytes),
+                     static_cast<unsigned long long>(meta.gate_bytes),
+                     static_cast<unsigned long long>(meta.up_bytes),
+                     static_cast<unsigned long long>(tensor_bytes));
+        return 1;
+    }
+
+    const auto x_q8 = read_bin_file<int8_t>(dump_dir + "/x_q8.i8");
+    const auto x_ds = read_bin_file<float2>(dump_dir + "/x_ds.f32x2");
+    const auto snap_q8 = read_bin_file<int8_t>(dump_dir + "/moe_q8.i8");
+    const auto snap_ds = read_bin_file<float2>(dump_dir + "/moe_ds.f32x2");
+    const auto counts = read_bin_file<int32_t>(dump_dir + "/moe_counts.i32");
+    const auto offsets = read_bin_file<int32_t>(dump_dir + "/moe_offsets.i32");
+    const auto assign_rows = read_bin_file<int32_t>(dump_dir + "/assign_rows.i32");
+    const auto assign_slots = read_bin_file<int32_t>(dump_dir + "/assign_slots.i32");
+    auto expect_size = [&](const char * what, size_t got, size_t want) {
+        if (got != want) {
+            std::fprintf(stderr, "%s: size %zu != %zu\n", what, got, want);
+            std::exit(1);
+        }
+    };
+    expect_size("x_q8", x_q8.size(), size_t(rows) * hidden);
+    expect_size("x_ds", x_ds.size(), size_t(rows) * (hidden / 32));
+    expect_size("moe_q8", snap_q8.size(), size_t(slots) * ffn);
+    expect_size("moe_ds", snap_ds.size(), size_t(slots) * (ffn / 32));
+    expect_size("moe_counts", counts.size(), size_t(experts));
+    expect_size("moe_offsets", offsets.size(), size_t(experts));
+    expect_size("assign_rows", assign_rows.size(), size_t(slots));
+    expect_size("assign_slots", assign_slots.size(), size_t(slots));
+
+    const std::string gate_path = resolve_shard_path(meta.model_path, meta.gate_shard);
+    const std::string up_path = resolve_shard_path(meta.model_path, meta.up_shard);
+    const auto gate_w = pread_tensor(gate_path, meta.gate_absolute, meta.gate_bytes);
+    const auto up_w = pread_tensor(up_path, meta.up_absolute, meta.up_bytes);
+
+    const GateUpTiles tiles = build_gate_up_tiles(counts, experts, rows, used);
+
+    int8_t * d_xq8 = nullptr;
+    float2 * d_xds = nullptr;
+    uint8_t * d_gw = nullptr;
+    uint8_t * d_uw = nullptr;
+    int32_t * d_counts = nullptr;
+    int32_t * d_offsets = nullptr;
+    int32_t * d_ar = nullptr;
+    int32_t * d_as = nullptr;
+    void * d_tiles = nullptr;
+    int8_t * d_act_q8 = nullptr;
+    float2 * d_act_ds = nullptr;
+    HIP_CHECK(hipMalloc(&d_xq8, x_q8.size()));
+    HIP_CHECK(hipMalloc(&d_xds, x_ds.size() * sizeof(float2)));
+    HIP_CHECK(hipMalloc(&d_gw, gate_w.size()));
+    HIP_CHECK(hipMalloc(&d_uw, up_w.size()));
+    HIP_CHECK(hipMalloc(&d_counts, counts.size() * sizeof(int32_t)));
+    HIP_CHECK(hipMalloc(&d_offsets, offsets.size() * sizeof(int32_t)));
+    HIP_CHECK(hipMalloc(&d_ar, assign_rows.size() * sizeof(int32_t)));
+    HIP_CHECK(hipMalloc(&d_as, assign_slots.size() * sizeof(int32_t)));
+    HIP_CHECK(hipMalloc(&d_tiles, tiles.prod.size()));
+    HIP_CHECK(hipMalloc(&d_act_q8, size_t(slots) * ffn));
+    HIP_CHECK(hipMalloc(&d_act_ds, size_t(slots) * (ffn / 32) * sizeof(float2)));
+    HIP_CHECK(hipMemcpy(d_xq8, x_q8.data(), x_q8.size(), hipMemcpyHostToDevice));
+    HIP_CHECK(hipMemcpy(d_xds, x_ds.data(), x_ds.size() * sizeof(float2), hipMemcpyHostToDevice));
+    HIP_CHECK(hipMemcpy(d_gw, gate_w.data(), gate_w.size(), hipMemcpyHostToDevice));
+    HIP_CHECK(hipMemcpy(d_uw, up_w.data(), up_w.size(), hipMemcpyHostToDevice));
+    HIP_CHECK(hipMemcpy(d_counts, counts.data(), counts.size() * sizeof(int32_t), hipMemcpyHostToDevice));
+    HIP_CHECK(hipMemcpy(d_offsets, offsets.data(), offsets.size() * sizeof(int32_t), hipMemcpyHostToDevice));
+    HIP_CHECK(hipMemcpy(d_ar, assign_rows.data(), assign_rows.size() * sizeof(int32_t), hipMemcpyHostToDevice));
+    HIP_CHECK(hipMemcpy(d_as, assign_slots.data(), assign_slots.size() * sizeof(int32_t), hipMemcpyHostToDevice));
+    HIP_CHECK(hipMemcpy(d_tiles, tiles.prod.data(), tiles.prod.size(), hipMemcpyHostToDevice));
+
+    hipStream_t stream = nullptr;
+    hipEvent_t ev0 = nullptr, ev1 = nullptr;
+    HIP_CHECK(hipStreamCreate(&stream));
+    HIP_CHECK(hipEventCreate(&ev0));
+    HIP_CHECK(hipEventCreate(&ev1));
+
+    auto set_header = [&](int32_t h0, int32_t h1, int32_t h2) {
+        const int32_t header[4] = {h0, h1, h2, 0};
+        HIP_CHECK(hipMemcpy(d_tiles, header, sizeof(header), hipMemcpyHostToDevice));
+    };
+    auto launch = [&]() {
+        const int st = yuuka::launch_moe_gate_up_swiglu_q8_mmq(
+            d_xq8, d_xds, d_gw, d_uw, d_counts, d_ar, d_as, d_act_q8, d_act_ds,
+            rows, experts, used, hidden, ffn, row_bytes, meta.gate_dtype_id,
+            meta.gate_tile_j, d_offsets, stream, d_tiles,
+            YUUKA_OP_FLAG_MOE_COMPACT_ACT);
+        if (st != YUUKA_OK) {
+            std::fprintf(stderr, "launch_moe_gate_up_swiglu_q8_mmq failed: %d\n", st);
+            std::exit(1);
+        }
+        HIP_CHECK(hipGetLastError());
+    };
+
+    // Replay the production launch and require bitwise agreement with the
+    // snapshot before any timing.
+    set_header(tiles.n_s16, tiles.n_l32, tiles.n_l64);
+    launch();
+    HIP_CHECK(hipStreamSynchronize(stream));
+    std::vector<int8_t> got_q8(size_t(slots) * ffn);
+    std::vector<float2> got_ds(size_t(slots) * (ffn / 32));
+    HIP_CHECK(hipMemcpy(got_q8.data(), d_act_q8, got_q8.size(), hipMemcpyDeviceToHost));
+    HIP_CHECK(hipMemcpy(got_ds.data(), d_act_ds, got_ds.size() * sizeof(float2), hipMemcpyDeviceToHost));
+    size_t q8_diff = 0, ds_diff = 0;
+    const bool q8_ok = bytes_equal(got_q8.data(), snap_q8.data(), got_q8.size(), &q8_diff);
+    const bool ds_ok = bytes_equal(got_ds.data(), snap_ds.data(), got_ds.size() * sizeof(float2), &ds_diff);
+
+    auto measure = [&](int32_t h0, int32_t h1, int32_t h2) -> double {
+        set_header(h0, h1, h2);
+        for (int w = 0; w < warmup; ++w) launch();
+        HIP_CHECK(hipStreamSynchronize(stream));
+        std::vector<float> ms;
+        ms.reserve(reps);
+        for (int r = 0; r < reps; ++r) {
+            HIP_CHECK(hipEventRecord(ev0, stream));
+            launch();
+            HIP_CHECK(hipEventRecord(ev1, stream));
+            HIP_CHECK(hipEventSynchronize(ev1));
+            float elapsed = 0.0f;
+            HIP_CHECK(hipEventElapsedTime(&elapsed, ev0, ev1));
+            ms.push_back(elapsed);
+        }
+        std::sort(ms.begin(), ms.end());
+        return double(ms[reps / 2]);
+    };
+
+    const double t_prod = measure(tiles.n_s16, tiles.n_l32, tiles.n_l64);
+    const double t_j16 = measure(tiles.n_s16, 0, 0);
+    const double t_j32 = tiles.n_l32 > 0 ? measure(0, tiles.n_l32, 0) : 0.0;
+
+    std::printf("gate_up layer=%d gate=%s up=%s tile_j=%d rows=%d slots=%lld\n",
+                meta.layer_idx, meta.gate_dtype.c_str(), meta.up_dtype.c_str(),
+                meta.gate_tile_j, rows, static_cast<long long>(slots));
+    std::printf("tiles s16=%d l32=%d l64=%d\n", tiles.n_s16, tiles.n_l32, tiles.n_l64);
+    if (q8_ok) {
+        std::printf("replay moe_q8=OK\n");
+    } else {
+        std::printf("replay moe_q8=MISMATCH offset=%zu\n", q8_diff);
+    }
+    if (ds_ok) {
+        std::printf("replay moe_ds=OK\n");
+    } else {
+        std::printf("replay moe_ds=MISMATCH offset=%zu\n", ds_diff);
+    }
+    if (tiles.n_l32 > 0) {
+        std::printf("latency(median of %d): J16=%.4f J32=%.4f production=%.4f ms\n",
+                    reps, t_j16, t_j32, t_prod);
+    } else {
+        std::printf("latency(median of %d): J16=%.4f J32=n/a production=%.4f ms\n",
+                    reps, t_j16, t_prod);
+    }
+
+    HIP_CHECK(hipEventDestroy(ev0));
+    HIP_CHECK(hipEventDestroy(ev1));
+    HIP_CHECK(hipStreamDestroy(stream));
+    HIP_CHECK(hipFree(d_xq8));
+    HIP_CHECK(hipFree(d_xds));
+    HIP_CHECK(hipFree(d_gw));
+    HIP_CHECK(hipFree(d_uw));
+    HIP_CHECK(hipFree(d_counts));
+    HIP_CHECK(hipFree(d_offsets));
+    HIP_CHECK(hipFree(d_ar));
+    HIP_CHECK(hipFree(d_as));
+    HIP_CHECK(hipFree(d_tiles));
+    HIP_CHECK(hipFree(d_act_q8));
+    HIP_CHECK(hipFree(d_act_ds));
+    return (q8_ok && ds_ok) ? 0 : 1;
+}
+
 } // namespace
 
 int main(int argc, char ** argv) {
@@ -468,6 +815,7 @@ int main(int argc, char ** argv) {
     int warmup = 5;
     int reps = 30;
     int ref_slots_limit = 256;
+    bool gate_up = false;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--dump-dir") == 0 && i + 1 < argc) {
             dump_dir = argv[++i];
@@ -477,16 +825,24 @@ int main(int argc, char ** argv) {
             reps = std::atoi(argv[++i]);
         } else if (std::strcmp(argv[i], "--ref-slots") == 0 && i + 1 < argc) {
             ref_slots_limit = std::atoi(argv[++i]);
+        } else if (std::strcmp(argv[i], "--gate-up") == 0) {
+            gate_up = true;
         } else {
-            std::fprintf(stderr, "Usage: %s --dump-dir <dir> [--warmup N] [--reps N] [--ref-slots N]\n", argv[0]);
+            std::fprintf(stderr,
+                         "Usage: %s --dump-dir <dir> [--gate-up] [--warmup N] [--reps N] [--ref-slots N]\n",
+                         argv[0]);
             return 2;
         }
     }
     if (dump_dir.empty() || warmup < 0 || reps <= 0 || ref_slots_limit <= 0) {
-        std::fprintf(stderr, "Usage: %s --dump-dir <dir> [--warmup N] [--reps N] [--ref-slots N]\n", argv[0]);
+        std::fprintf(stderr,
+                     "Usage: %s --dump-dir <dir> [--gate-up] [--warmup N] [--reps N] [--ref-slots N]\n",
+                     argv[0]);
         return 2;
     }
-
+    if (gate_up) {
+        return run_gate_up(dump_dir, warmup, reps);
+    }
     std::ifstream mfs(dump_dir + "/meta.json");
     if (!mfs) {
         std::fprintf(stderr, "cannot open %s/meta.json\n", dump_dir.c_str());
