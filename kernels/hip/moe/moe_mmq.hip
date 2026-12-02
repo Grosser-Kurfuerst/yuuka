@@ -288,11 +288,25 @@ struct Tile {
     static_assert(kTokensPerWarp * kTokenHalves == kTileJ);
 };
 
+// Dtypes whose expert rows the fused descriptor path decodes directly into
+// the WMMA operand layout. The kernel guards the device path with the target
+// architecture; the host-side sizing uses the same predicate without the
+// guard, so a non-gfx1151 build may reserve the second weight slice without
+// using it.
+template <uint32_t DType, bool kActivationBySlot, bool kFused>
+constexpr bool is_direct_iq_codebook() {
+    return (kFused || kActivationBySlot || DType == YUUKA_DTYPE_IQ2_S) &&
+        (DType == YUUKA_DTYPE_IQ2_S ||
+         DType == YUUKA_DTYPE_IQ3_S || DType == YUUKA_DTYPE_IQ3_XXS ||
+         DType == YUUKA_DTYPE_IQ4_XS || DType == YUUKA_DTYPE_IQ4_NL || DType == YUUKA_DTYPE_Q2_0);
+}
+
 // Shared maps the tile to the dynamic shared-memory slices. The A slice holds
 // the decoded weight tile, the B slice the gathered Q8_1 activation tile, and
 // the scale slices the per-16/per-32 weight scales and per-32 activation
 // scales of the same K step.
-template <typename T, int kStepK>
+
+template <typename T, int kStepK, bool kDualA = false>
 struct Shared {
     static constexpr int kPairsPerStep = kStepK / 32;
     static constexpr int kABytes = T::kRowGroups * kPairsPerStep * kPairBytes;
@@ -301,7 +315,14 @@ struct Shared {
     static constexpr int kBScaleBytes = kPairsPerStep * T::kWidth * sizeof(float2);
     static constexpr int kAScaleOffset = kABytes + kBBytes;
     static constexpr int kBScaleOffset = kAScaleOffset + kAScaleBytes;
-    static constexpr int kBytes = kBScaleOffset + kBScaleBytes;
+    // A second weight-digit and weight-scale slice for the fused J=32
+    // descriptor bucket, where gate and up are staged together and share one
+    // activation tile. The weight slices are disjoint; the activation bytes
+    // and their scales stay single.
+    static constexpr int kALayoutBytes = kBScaleOffset + kBScaleBytes;
+    static constexpr int kA2Offset = kALayoutBytes;
+    static constexpr int kAScale2Offset = kA2Offset + (kDualA ? kABytes : 0);
+    static constexpr int kBytes = kAScale2Offset + (kDualA ? kAScaleBytes : 0);
     static_assert(kStepK % 32 == 0);
     static_assert(kBytes <= 64 * 1024, "exceeds the gfx1151 LDS budget");
 };
@@ -788,16 +809,14 @@ __global__ void moe_gemm_mmq_kernel(
     const uint8_t * up_w, int8_t * act_qs, float2 * act_ds, int experts, TileBucket kind,
     const void * tiles, int table_idx, uint64_t table_byte_off, bool compact_act) {
     using T = Tile<kTileJ, kFused>;
-    using S = Shared<T, kStepK>;
     constexpr int kPairsPerStep = kStepK / 32;
 #if defined(__gfx1151__)
-    constexpr bool kDirectIQ = (kFused || kActivationBySlot || DType == YUUKA_DTYPE_IQ2_S) &&
-        (DType == YUUKA_DTYPE_IQ2_S ||
-         DType == YUUKA_DTYPE_IQ3_S || DType == YUUKA_DTYPE_IQ3_XXS ||
-         DType == YUUKA_DTYPE_IQ4_XS || DType == YUUKA_DTYPE_IQ4_NL || DType == YUUKA_DTYPE_Q2_0);
+    constexpr bool kDirectIQ = is_direct_iq_codebook<DType, kActivationBySlot, kFused>();
 #else
     constexpr bool kDirectIQ = false;
 #endif
+    constexpr bool kDualA = kDesc && kFused && kTileJ == 32 && kDirectIQ;
+    using S = Shared<T, kStepK, kDualA>;
     int expert = int(blockIdx.x);
     int work_first = 0;
     int work_take = 0;
@@ -892,42 +911,84 @@ __global__ void moe_gemm_mmq_kernel(
                         a0, take, used, n_in, k0, false);
                 }
                 const auto * up_weights = up_w + int64_t(expert) * n_out * row_bytes;
-                #pragma nounroll
-                for (int phase = 0; phase < 2; ++phase) {
-                    const auto * matrix = phase == 0 ? weights : up_weights;
-                    if constexpr (kDirectIQ) {
-                        stage_iq_direct_weights<DType, T::kTileI, kStepK>(
-                            tile_a, scale_a, matrix, row_bytes, n0, n_out, k0, iq4_lut);
-                    } else {
-                        stage_weight_tile<DType, T::kTileI, kStepK>(
-                            tile_a, scale_a, matrix, row_bytes, n0, n_out, k0, iq4_lut);
-                    }
+                if constexpr (kDualA) {
+                    int8_t * tile_a2 = reinterpret_cast<int8_t *>(smem + S::kA2Offset);
+                    float * scale_a2 = reinterpret_cast<float *>(smem + S::kAScale2Offset);
+                    stage_iq_direct_weights<DType, T::kTileI, kStepK>(
+                        tile_a, scale_a, weights, row_bytes, n0, n_out, k0, iq4_lut);
+                    stage_iq_direct_weights<DType, T::kTileI, kStepK>(
+                        tile_a2, scale_a2, up_weights, row_bytes, n0, n_out, k0, iq4_lut);
                     __syncthreads();
                     float partial[T::kTokenTiles][8];
                     #pragma unroll
                     for (int t = 0; t < T::kTokenTiles; ++t) {
                         #pragma unroll
-                        for (int e = 0; e < 8; ++e) partial[t][e] = phase == 0 ? sum[t][e] : up_sum[t][e];
+                        for (int e = 0; e < 8; ++e) partial[t][e] = sum[t][e];
                     }
                     #pragma nounroll
                     for (int pair = 0; pair < kPairsPerStep; ++pair) {
                         accumulate_pair<DType, T, kDirectIQ>(partial, tile_a, tile_b, scale_a, scale_b,
                             a_base, b_base, row_base, col_base, lane, pair);
                     }
-                    if (phase == 0) {
+                    #pragma unroll
+                    for (int t = 0; t < T::kTokenTiles; ++t) {
                         #pragma unroll
-                        for (int t = 0; t < T::kTokenTiles; ++t) {
-                            #pragma unroll
-                            for (int e = 0; e < 8; ++e) sum[t][e] = partial[t][e];
-                        }
-                    } else {
+                        for (int e = 0; e < 8; ++e) sum[t][e] = partial[t][e];
+                    }
+                    #pragma unroll
+                    for (int t = 0; t < T::kTokenTiles; ++t) {
                         #pragma unroll
-                        for (int t = 0; t < T::kTokenTiles; ++t) {
-                            #pragma unroll
-                            for (int e = 0; e < 8; ++e) up_sum[t][e] = partial[t][e];
-                        }
+                        for (int e = 0; e < 8; ++e) partial[t][e] = up_sum[t][e];
+                    }
+                    #pragma nounroll
+                    for (int pair = 0; pair < kPairsPerStep; ++pair) {
+                        accumulate_pair<DType, T, kDirectIQ>(partial, tile_a2, tile_b, scale_a2, scale_b,
+                            a_base, b_base, row_base, col_base, lane, pair);
+                    }
+                    #pragma unroll
+                    for (int t = 0; t < T::kTokenTiles; ++t) {
+                        #pragma unroll
+                        for (int e = 0; e < 8; ++e) up_sum[t][e] = partial[t][e];
                     }
                     __syncthreads();
+                } else {
+                    #pragma nounroll
+                    for (int phase = 0; phase < 2; ++phase) {
+                        const auto * matrix = phase == 0 ? weights : up_weights;
+                        if constexpr (kDirectIQ) {
+                            stage_iq_direct_weights<DType, T::kTileI, kStepK>(
+                                tile_a, scale_a, matrix, row_bytes, n0, n_out, k0, iq4_lut);
+                        } else {
+                            stage_weight_tile<DType, T::kTileI, kStepK>(
+                                tile_a, scale_a, matrix, row_bytes, n0, n_out, k0, iq4_lut);
+                        }
+                        __syncthreads();
+                        float partial[T::kTokenTiles][8];
+                        #pragma unroll
+                        for (int t = 0; t < T::kTokenTiles; ++t) {
+                            #pragma unroll
+                            for (int e = 0; e < 8; ++e) partial[t][e] = phase == 0 ? sum[t][e] : up_sum[t][e];
+                        }
+                        #pragma nounroll
+                        for (int pair = 0; pair < kPairsPerStep; ++pair) {
+                            accumulate_pair<DType, T, kDirectIQ>(partial, tile_a, tile_b, scale_a, scale_b,
+                                a_base, b_base, row_base, col_base, lane, pair);
+                        }
+                        if (phase == 0) {
+                            #pragma unroll
+                            for (int t = 0; t < T::kTokenTiles; ++t) {
+                                #pragma unroll
+                                for (int e = 0; e < 8; ++e) sum[t][e] = partial[t][e];
+                            }
+                        } else {
+                            #pragma unroll
+                            for (int t = 0; t < T::kTokenTiles; ++t) {
+                                #pragma unroll
+                                for (int e = 0; e < 8; ++e) up_sum[t][e] = partial[t][e];
+                            }
+                        }
+                        __syncthreads();
+                    }
                 }
             } else {
                 if constexpr (kDirectIQ2 || kDirectIQ) {
@@ -1050,7 +1111,10 @@ void launch_tile(void * out, const int8_t * xs, const float2 * xds,
                  uint64_t table_byte_off = 0, uint64_t desc_max_tiles = 0,
                  bool compact_act = false) {
     using T = Tile<kTileJ, kFused>;
-    using S = Shared<T, kStepK>;
+    constexpr bool kDualA =
+        kDesc && kFused && kTileJ == 32 &&
+        is_direct_iq_codebook<DType, kActivationBySlot, kFused>();
+    using S = Shared<T, kStepK, kDualA>;
     static const hipError_t attribute = hipFuncSetAttribute(
         reinterpret_cast<const void *>(
             &moe_gemm_mmq_kernel<DType, kTileJ, kStepK, kActivationBySlot,
