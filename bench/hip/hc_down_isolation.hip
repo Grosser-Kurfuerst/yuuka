@@ -596,8 +596,10 @@ int main(int argc, char ** argv) {
     const char * fused_names[kOpsFused] = {"norm", "down", "scale_silu", "cast", "mix"};
     std::vector<hipEvent_t> fevs(kLayers * kOpsFused + 1, nullptr);
     for (auto & ev : fevs) HIP_CHECK(hipEventCreate(&ev));
-    std::vector<std::vector<float>> fused_out(4);
+    std::vector<std::vector<float>> fused_out(7);
     auto run_fused_chain = [&](int mode, const char * label) {
+        const uint64_t down_tile_m = mode == 4 ? 128 : 64;
+        const uint64_t down_splits = mode == 5 ? 4 : mode == 6 ? 1 : 0;
         auto submit = [&](bool record_ops) {
             int ev_idx = 0;
             if (record_ops) HIP_CHECK(hipEventRecord(fevs[ev_idx++], stream));
@@ -608,7 +610,7 @@ int main(int argc, char ** argv) {
                 const uint16_t * down_w = static_cast<const uint16_t *>(d_down.ptr) + size_t(l) * down_elems;
                 const uint16_t * inj_w = static_cast<const uint16_t *>(d_inject_w.ptr) + size_t(l) * inject_elems;
                 const uint16_t * up_w = static_cast<const uint16_t *>(d_up.ptr) + size_t(l) * up_elems;
-                if (mode == 3) {
+                if (mode >= 3) {
                     HIP_CHECK(yuuka::launch_hc_write_norm(
                         static_cast<float *>(d_residual.ptr), static_cast<const float *>(d_sub_out.ptr),
                         inject, norm_w, nullptr, static_cast<uint16_t *>(d_x_bf16.ptr),
@@ -632,9 +634,10 @@ int main(int argc, char ** argv) {
                 }
                 if (record_ops) HIP_CHECK(hipEventRecord(fevs[ev_idx++], stream));
 
-                if (!yuuka::launch_gemm_bf16_wmma_direct(
+                if (!yuuka::launch_gemm_bf16_wmma_direct_tilem(
                         static_cast<float *>(d_hc_low.ptr), d_y_scratch.ptr, split_scratch_bytes,
-                        d_x_bf16.ptr, down_w, kWidth, kRank, rows, stream)) {
+                        d_x_bf16.ptr, down_w, kWidth, kRank, rows, down_tile_m, down_splits,
+                        stream)) {
                     std::fprintf(stderr, "launch_gemm_bf16_wmma_direct failed in fused chain\n");
                     std::exit(2);
                 }
@@ -659,7 +662,7 @@ int main(int argc, char ** argv) {
                         static_cast<float *>(d_sub_in.ptr), static_cast<const uint16_t *>(d_x_bf16.ptr),
                         up_w, static_cast<const float *>(d_hc_norm.ptr),
                         static_cast<float *>(d_hc_gate.ptr), kRank, kHidden, kStreams, rows, stream));
-                } else if (mode == 3) {
+                } else if (mode >= 3) {
                     HIP_CHECK(yuuka::launch_hc_up_read_mix(
                         static_cast<float *>(d_sub_in.ptr), static_cast<const uint16_t *>(d_x_bf16.ptr),
                         up_w, nullptr, static_cast<float *>(d_hc_gate.ptr), kRank, kHidden,
@@ -743,7 +746,10 @@ int main(int argc, char ** argv) {
     run_fused_chain(1, "4b_fused_split");
     run_fused_chain(2, "4c_fused_recon");
     run_fused_chain(3, "4d_fused_recon_prod");
-    for (int mode = 1; mode <= 3; ++mode) {
+    run_fused_chain(4, "4e_fused_recon_tile128");
+    run_fused_chain(5, "4f_fused_recon_split4");
+    run_fused_chain(6, "4g_fused_recon_split1");
+    for (int mode = 1; mode <= 6; ++mode) {
         const int differ =
             std::memcmp(fused_out[0].data(), fused_out[mode].data(), sub_elems * sizeof(float)) != 0;
         std::printf("fused_mode%d_vs_prod=%s\n", mode, differ ? "MISMATCH" : "exact");

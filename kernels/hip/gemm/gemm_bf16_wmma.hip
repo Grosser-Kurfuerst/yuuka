@@ -45,7 +45,7 @@ __device__ __forceinline__ void stage_tile(uint4 * tile, const uint4 * src,
 }
 #endif
 
-template <int TileN, bool Mix = false, bool NormBF16 = false, bool Reconstruct = false>
+template <int TileM, int TileN, bool Mix = false, bool NormBF16 = false, bool Reconstruct = false>
 __global__ void gemm_bf16_direct(float * out, const uint4 * x, const uint4 * w,
                                  int64_t width, int64_t channels, int64_t rows,
                                  const void * normed = nullptr,
@@ -53,24 +53,24 @@ __global__ void gemm_bf16_direct(float * out, const uint4 * x, const uint4 * w,
                                  const float * scales = nullptr,
                                  const float * norm_w = nullptr) {
 #if defined(__gfx1151__)
-    constexpr int kNFrags = TileN / 64, kMFrags = kTileM / 32;
+    constexpr int kNFrags = TileN / 64, kMFrags = TileM / 32;
     const int warp = threadIdx.x / 32;
     const int lane = threadIdx.x % 32;
     const int half_wave = lane >> 4;
-    const int m_wave = warp / 4 * (kTileM / 2);
+    const int m_wave = warp / 4 * (TileM / 2);
     const int n_wave = warp % 4 * kNFrags * 16;
-    const int64_t m0 = int64_t(blockIdx.y) * kTileM;
+    const int64_t m0 = int64_t(blockIdx.y) * TileM;
     const int64_t n0 = int64_t(blockIdx.x) * TileN;
     const int64_t slice_width = width / gridDim.z;
     const int64_t k_begin = blockIdx.z * slice_width;
     const int64_t k_end = k_begin + slice_width;
 
-    __shared__ uint4 input_tile[kTileM * kSpans];
+    __shared__ uint4 input_tile[TileM * kSpans];
     __shared__ uint4 weight_tile[TileN * kSpans];
     constexpr int streams = Mix ? 4 : 1;
     Accum output[streams][kMFrags][kNFrags]{};
     for (int64_t k = k_begin; k < k_end; k += kStep) {
-        stage_tile<kTileM, true>(input_tile, x, m0, rows, k, width);
+        stage_tile<TileM, true>(input_tile, x, m0, rows, k, width);
         #pragma unroll
         for (int s = 0; s < streams; ++s) {
             stage_tile<TileN, false>(weight_tile, w, n0 + s * channels, channels, k, width);
@@ -85,7 +85,7 @@ __global__ void gemm_bf16_direct(float * out, const uint4 * x, const uint4 * w,
                 }
                 #pragma unroll
                 for (int i = 0; i < kMFrags; ++i) {
-                    const Operand a = load_operand<kTileM>(
+                    const Operand a = load_operand<TileM>(
                         input_tile, m_wave + i * 16 + (lane & 15), k16, half_wave);
                     #pragma unroll
                     for (int j = 0; j < kNFrags; ++j) {
@@ -200,9 +200,11 @@ __global__ void gemm_bf16_packed(float * out, const uint16_t * x, const uint16_t
 
 namespace yuuka {
 
-bool launch_gemm_bf16_wmma_direct(float * out, void * scratch, uint64_t scratch_bytes,
-                                 const void * x, const void * w, uint64_t n_in,
-                                 uint64_t n_out, uint64_t batch, hipStream_t stream) {
+template <int TileM>
+bool launch_bf16_direct_impl(float * out, void * scratch, uint64_t scratch_bytes,
+                             const void * x, const void * w, uint64_t n_in,
+                             uint64_t n_out, uint64_t batch, int split_hint,
+                             hipStream_t stream) {
 #if defined(YUUKA_DIRECT_BF16_WMMA)
     if (n_in == 0 || n_in % kStep != 0 || n_out == 0 || n_out % 64 != 0 || batch < 32 ||
         (reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(w)) % alignof(uint4) != 0) {
@@ -210,16 +212,17 @@ bool launch_gemm_bf16_wmma_direct(float * out, void * scratch, uint64_t scratch_
     }
     const auto * input = static_cast<const uint4 *>(x);
     const auto * weights = static_cast<const uint4 *>(w);
-    const uint64_t row_tiles = (batch + kTileM - 1) / kTileM;
+    const uint64_t row_tiles = (batch + TileM - 1) / TileM;
     if (n_out >= 512 && n_out % 128 == 0) {
-        gemm_bf16_direct<128><<<dim3(n_out / 128, row_tiles), kThreads, 0, stream>>>(
+        gemm_bf16_direct<TileM, 128><<<dim3(n_out / 128, row_tiles), kThreads, 0, stream>>>(
             out, input, weights, n_in, n_out, batch);
         return true;
     }
 
     // Keep one accumulation for short prompts to preserve greedy parity.
     // Larger tiles can fill the device with fewer K slices.
-    const int preferred_splits = batch == 128 ? 8 : batch <= 384 ? 4 : 2;
+    const int preferred_splits = split_hint > 0 ? split_hint
+                                               : (batch == 128 ? 8 : batch <= 384 ? 4 : 2);
     const uint64_t elements = batch * n_out;
     const bool can_split = batch >= 128 && n_out < 512 && n_in >= 2048 &&
         n_in % (preferred_splits * kStep) == 0 &&
@@ -227,7 +230,7 @@ bool launch_gemm_bf16_wmma_direct(float * out, void * scratch, uint64_t scratch_
         reinterpret_cast<uintptr_t>(scratch) % alignof(float4) == 0;
     const int splits = can_split ? preferred_splits : 1;
     auto * partial = static_cast<float *>(scratch);
-    gemm_bf16_direct<64><<<dim3(n_out / 64, row_tiles, splits), kThreads, 0, stream>>>(
+    gemm_bf16_direct<TileM, 64><<<dim3(n_out / 64, row_tiles, splits), kThreads, 0, stream>>>(
         can_split ? partial : out, input, weights, n_in, n_out, batch);
     if (can_split && hipPeekAtLastError() == hipSuccess) {
         // Each native tile has a multiple of four output elements.
@@ -253,6 +256,25 @@ bool launch_gemm_bf16_wmma_direct(float * out, void * scratch, uint64_t scratch_
 #endif
 }
 
+bool launch_gemm_bf16_wmma_direct(float * out, void * scratch, uint64_t scratch_bytes,
+                                 const void * x, const void * w, uint64_t n_in,
+                                 uint64_t n_out, uint64_t batch, hipStream_t stream) {
+    return launch_bf16_direct_impl<kTileM>(out, scratch, scratch_bytes, x, w, n_in, n_out,
+                                           batch, 0, stream);
+}
+
+bool launch_gemm_bf16_wmma_direct_tilem(float * out, void * scratch, uint64_t scratch_bytes,
+                                       const void * x, const void * w, uint64_t n_in,
+                                       uint64_t n_out, uint64_t batch, uint64_t tile_m,
+                                       uint64_t splits, hipStream_t stream) {
+    if (tile_m == 128) {
+        return launch_bf16_direct_impl<128>(out, scratch, scratch_bytes, x, w, n_in, n_out,
+                                            batch, int(splits), stream);
+    }
+    return launch_bf16_direct_impl<kTileM>(out, scratch, scratch_bytes, x, w, n_in, n_out,
+                                           batch, int(splits), stream);
+}
+
 hipError_t launch_hc_up_read_mix(float * out, const uint16_t * x, const uint16_t * w,
     const void * normed, float * scratch, uint64_t rank, uint64_t hidden,
     uint64_t streams, uint64_t rows, hipStream_t stream, bool norm_bf16,
@@ -272,15 +294,15 @@ hipError_t launch_hc_up_read_mix(float * out, const uint16_t * x, const uint16_t
         (reconstruct || reinterpret_cast<uintptr_t>(normed) % norm_alignment == 0)) {
         const dim3 grid(hidden / 64, (rows + kTileM - 1) / kTileM);
         if (reconstruct) {
-            gemm_bf16_direct<64, true, false, true><<<grid, kThreads, 0, stream>>>(
+            gemm_bf16_direct<kTileM, 64, true, false, true><<<grid, kThreads, 0, stream>>>(
                 out, reinterpret_cast<const uint4 *>(x), reinterpret_cast<const uint4 *>(w),
                 rank, hidden, rows, nullptr, residual, scales, norm_w);
         } else if (norm_bf16) {
-            gemm_bf16_direct<64, true, true><<<grid, kThreads, 0, stream>>>(
+            gemm_bf16_direct<kTileM, 64, true, true><<<grid, kThreads, 0, stream>>>(
                 out, reinterpret_cast<const uint4 *>(x), reinterpret_cast<const uint4 *>(w),
                 rank, hidden, rows, normed);
         } else {
-            gemm_bf16_direct<64, true, false><<<grid, kThreads, 0, stream>>>(
+            gemm_bf16_direct<kTileM, 64, true, false><<<grid, kThreads, 0, stream>>>(
                 out, reinterpret_cast<const uint4 *>(x), reinterpret_cast<const uint4 *>(w),
                 rank, hidden, rows, normed);
         }
