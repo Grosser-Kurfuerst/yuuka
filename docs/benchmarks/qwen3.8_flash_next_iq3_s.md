@@ -1632,6 +1632,24 @@ final blocks at 16384 and 32768. These measurements locate costs
 inside the prompt. The throughput table uses complete unprofiled
 requests.
 
+The same traces also give cumulative indexer cost. Starting at the
+first PLE marker of the measured request, sum all score and selection
+dispatch durations through the indicated number of 512-token intervals.
+The last row includes the final interval through request completion.
+Strix's separate expansion of compressed IDs is listed independently.
+
+| Tokens covered | Yuuka score + select, s | Strix score + select, s | Strix expand, s | Score + select difference, s | Unprofiled gap to 1.20×, s |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 8192 | 0.0675 | 0.0099 | 0.0130 | 0.0576 | 0.9242 |
+| 16384 | 0.2462 | 0.0540 | 0.0309 | 0.1922 | 0.9365 |
+| 32768 | 0.8935 | 0.1966 | 0.0690 | 0.6969 | 1.9720 |
+| 65536 | 3.0972 | 0.6698 | 0.1544 | 2.4274 | 4.7967 |
+
+At 65536 the indexer difference amounts to about half the unprofiled
+request gap. At 8192 it accounts for about 6%. The dispatch sums
+measure work in each engine's trace. Only a complete unprofiled pair
+measures how much of that difference a change recovers.
+
 ### QSA score strip width on long diverse requests
 
 An isolated build of `4de81da` reused the existing HIP library and
@@ -1665,6 +1683,16 @@ The last column is the median of the three time differences.
 | 16384 | 21.900 | 21.429 | 1.00510, 1.02149, 1.03021 | 1.02149 | 0.461 |
 | 32768 | 46.560 | 46.202 | 1.00714, 1.01745, 0.96022 | 1.00714 | 0.330 |
 | 65536 | 91.743 | 90.714 | 1.01076, 1.00125, 1.01285 | 1.01076 | 0.976 |
+
+The 128-row experimental compare executable had SHA-256
+`4389f8acd833da046eb3bee0f1925e6484dff4b8f934110c7bfef25524526167`
+and loaded the production HIP library
+`834526d360bceacd653ae7cc37150eede0e5363f8a3d5df9c82e63345876a2da`.
+It reproduced all 16 finite prefill logit rows, every 64-step greedy
+continuation and all 16 post-decode logit rows from the 16-row build.
+The real-model GPU decode, prefill and QSA first-eviction tests also
+passed with the experimental strip. The final-layer crop in the
+prefill test had a maximum logit difference of zero.
 
 A second replay on the last 512 rows at 65536 rotated four strip widths
 through four orders. Widths 16, 128, 256 and 512 took 767.48, 743.95,
