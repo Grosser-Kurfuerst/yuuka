@@ -948,6 +948,37 @@ __device__ __forceinline__ int32_t unpack_q2_byte(uint32_t byte) {
     return static_cast<int32_t>(((digits | 0x80808080u) - 0x01010101u) ^ 0x80808080u);
 }
 
+#if defined(__gfx1151__)
+__device__ constexpr uint32_t iq4nl_pack_lut_word(int i) {
+    return uint32_t(uint8_t(k_values_iq4nl[i])) |
+           (uint32_t(uint8_t(k_values_iq4nl[i + 1])) << 8) |
+           (uint32_t(uint8_t(k_values_iq4nl[i + 2])) << 16) |
+           (uint32_t(uint8_t(k_values_iq4nl[i + 3])) << 24);
+}
+
+__device__ __forceinline__ uint32_t iq4nl_perm_lookup4(uint32_t nibble_bytes) {
+    constexpr uint32_t lut0 = iq4nl_pack_lut_word(0), lut1 = iq4nl_pack_lut_word(4);
+    constexpr uint32_t lut2 = iq4nl_pack_lut_word(8), lut3 = iq4nl_pack_lut_word(12);
+    const uint32_t indices = nibble_bytes & 0x07070707u;
+    const uint32_t lo = __builtin_amdgcn_perm(lut1, lut0, indices);
+    const uint32_t hi = __builtin_amdgcn_perm(lut3, lut2, indices);
+    const uint32_t mask = ((nibble_bytes >> 3) & 0x01010101u) * 255u;
+    return (lo & ~mask) | (hi & mask);
+}
+
+__device__ __forceinline__ void iq4nl_dot32_perm(
+    const uint8_t * block, int32_t (&w)[8], float & scale_lo, float & scale_hi) {
+    scale_lo = load_f16_device(block);
+    scale_hi = scale_lo;
+    #pragma unroll
+    for (int l = 0; l < 4; ++l) {
+        const uint32_t packed = load_u32_pair(block + 2 + 4 * l);
+        w[l] = static_cast<int32_t>(iq4nl_perm_lookup4(packed));
+        w[l + 4] = static_cast<int32_t>(iq4nl_perm_lookup4(packed >> 4));
+    }
+}
+#endif
+
 template <uint32_t DType>
 __device__ __forceinline__ void flash_dot32(
     const uint8_t * blk, int j, int32_t (&w)[8], float & scale0, float & scale1,

@@ -329,8 +329,12 @@ is recorded in the
 On 16- and 32-assignment tiles, the `qwen4exp` int8 WMMA gate/up operation
 uses a 64-value K step, stages the input once, and quantizes the SwiGLU
 product directly to Q8_1 for the down projection. Packed IQ and Q2_0
-operands can use native gfx1151 int8 WMMA for down projections. IQ4
-32-value staging unpacks the nibble groups through a register lookup.
+operands can use native gfx1151 int8 WMMA for down projections. The
+descriptor-based IQ4_NL down path with FP32 output decodes the unchanged
+codebook with lane-local byte permutations and retains the existing LDS
+operand staging. Dense IQ4, IQ4_XS and the other MoE paths keep their
+existing decoders. The frozen replay can build the LDS lookup control with
+`YUUKA_BENCH_IQ4_LDS_CONTROL=ON`.
 IQ2_S and wider assignment tiles use split gate/up projections and a
 standalone quantization pass. Aligned multi-row expert reduction and
 shared-expert output use `float4` accesses. The gate/up opcode uses

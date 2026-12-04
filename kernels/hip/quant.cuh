@@ -101,7 +101,7 @@ __device__ __forceinline__ uint32_t load_u32_pair(const uint8_t * p) {
 
 // The IQ4 codebook is derived from ggml (MIT License), in the same order as
 // tensor/iq_tables.go. See kernels/hip/iq_decode.cuh for attribution.
-inline __device__ __constant__ int8_t k_values_iq4nl[16] = {
+inline __device__ __constant__ constexpr int8_t k_values_iq4nl[16] = {
     -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113
 };
 

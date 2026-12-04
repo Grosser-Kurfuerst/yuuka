@@ -146,7 +146,7 @@ __device__ __forceinline__ void stage_iq_weights(int8_t * tile_a, float * scale_
 // stage_iq_direct_weights stages the two contiguous 16-byte slices of each
 // 32-value group for the native WMMA operand layout. Keeping the task loop
 // un-unrolled keeps IQ4_NL J=16/J=32 at <= 96 VGPRs (16 waves/SIMD, 0 spills).
-template <uint32_t DType, int kTileI, int kStepK>
+template <uint32_t DType, int kTileI, int kStepK, bool kPermIQ4 = false>
 __device__ __forceinline__ void stage_iq_direct_weights(
     int8_t * tile_a, float * scale_a, const uint8_t * w, uint64_t row_bytes,
     int64_t n0, int64_t n_out, int64_t k0, const uint8_t * iq4_lut) {
@@ -185,6 +185,12 @@ __device__ __forceinline__ void stage_iq_direct_weights(
         int32_t w8[8];
         float scale_lo = 0.0f;
         float scale_hi = 0.0f;
+#if defined(__gfx1151__)
+        if constexpr (kPermIQ4) {
+            static_assert(DType == YUUKA_DTYPE_IQ4_NL);
+            iq4nl_dot32_perm(blk, w8, scale_lo, scale_hi);
+        } else
+#endif
         if constexpr (DType == YUUKA_DTYPE_IQ2_XXS) {
             iq2xxs_dot32(blk, j, w8, scale_lo, scale_hi);
         } else if constexpr (DType == YUUKA_DTYPE_IQ2_S) {
@@ -815,6 +821,12 @@ __global__ void moe_gemm_mmq_kernel(
 #else
     constexpr bool kDirectIQ = false;
 #endif
+#if defined(__gfx1151__) && !defined(YUUKA_BENCH_IQ4_LDS_CONTROL)
+    constexpr bool kPermIQ4 = kDirectIQ && kDesc && kActivationBySlot && !kOutBF16 &&
+                              DType == YUUKA_DTYPE_IQ4_NL;
+#else
+    constexpr bool kPermIQ4 = false;
+#endif
     constexpr bool kDualA = kDesc && kFused && kTileJ == 32 && kDirectIQ;
     using S = Shared<T, kStepK, kDualA>;
     int expert = int(blockIdx.x);
@@ -858,7 +870,7 @@ __global__ void moe_gemm_mmq_kernel(
     }
 
     __shared__ uint4 iq4_lookup;
-    if constexpr (DType == YUUKA_DTYPE_IQ4_NL || DType == YUUKA_DTYPE_IQ4_XS) {
+    if constexpr (!kPermIQ4 && (DType == YUUKA_DTYPE_IQ4_NL || DType == YUUKA_DTYPE_IQ4_XS)) {
         if (threadIdx.x == 0) {
             iq4_lookup = make_uint4(0xbfad9881u, 0xf6eaddcfu, 0x26190d01u, 0x71594535u);
         }
@@ -992,7 +1004,7 @@ __global__ void moe_gemm_mmq_kernel(
                 }
             } else {
                 if constexpr (kDirectIQ2 || kDirectIQ) {
-                    stage_iq_direct_weights<DType, T::kTileI, kStepK>(
+                    stage_iq_direct_weights<DType, T::kTileI, kStepK, kPermIQ4>(
                         tile_a, scale_a, weights, row_bytes, n0, n_out, k0, iq4_lut);
                     stage_iq_direct_activations<kTileJ, kStepK, kActivationBySlot>(
                         tile_b, scale_b, xs, xds, assign_rows, assign_slots, used, bucket, a0, take,

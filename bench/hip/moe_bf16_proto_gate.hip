@@ -9,6 +9,9 @@
 // independent CPU FP32 reference over the real GGUF weights.
 
 #include "common.cuh"
+#if !defined(YUUKA_BENCH_IQ4_LDS_CONTROL)
+#include "iq_decode.cuh"
+#endif
 #include "quant.cuh"
 #include "yuuka_hip.h"
 #include "yuuka_kernels.h"
@@ -354,6 +357,7 @@ struct SnapshotMeta {
     uint64_t up_bytes = 0;
     bool gate_fused = false;
     int gate_tile_j = 0;
+    int down_tile_j = 0;
 };
 
 
@@ -559,6 +563,151 @@ bool bytes_equal(const void * a, const void * b, size_t n, size_t * first) {
         }
     }
     return true;
+}
+
+#if !defined(YUUKA_BENCH_IQ4_LDS_CONTROL)
+__global__ void check_iq4_perm_lookup(int * failures) {
+#if defined(__gfx1151__)
+    const uint32_t byte = threadIdx.x;
+    const uint32_t packed = byte | (((byte + 59) & 255u) << 8) |
+        (((byte + 117) & 255u) << 16) | (((byte + 201) & 255u) << 24);
+    uint32_t refs[2]{};
+    for (int i = 0; i < 4; ++i) {
+        refs[0] |= uint32_t(uint8_t(k_values_iq4nl[(packed >> (8 * i)) & 15u])) << (8 * i);
+        refs[1] |= uint32_t(uint8_t(k_values_iq4nl[(packed >> (8 * i + 4)) & 15u])) << (8 * i);
+    }
+    failures[byte] = iq4nl_perm_lookup4(packed) != refs[0] ||
+                     iq4nl_perm_lookup4(packed >> 4) != refs[1];
+#else
+    failures[threadIdx.x] = 1;
+#endif
+}
+
+bool verify_iq4_perm_lookup(hipStream_t stream) {
+    std::array<int, 256> failures{};
+    int * device_failures = nullptr;
+    HIP_CHECK(hipMalloc(&device_failures, sizeof(failures)));
+    check_iq4_perm_lookup<<<1, failures.size(), 0, stream>>>(device_failures);
+    HIP_CHECK(hipGetLastError());
+    HIP_CHECK(hipStreamSynchronize(stream));
+    HIP_CHECK(hipMemcpy(failures.data(), device_failures, sizeof(failures), hipMemcpyDeviceToHost));
+    HIP_CHECK(hipFree(device_failures));
+    const auto mismatch = std::find(failures.begin(), failures.end(), 1);
+    if (mismatch != failures.end()) {
+        std::fprintf(stderr, "IQ4_NL perm LUT differs for packed byte pattern %td\n", mismatch - failures.begin());
+        return false;
+    }
+    std::printf("iq4_perm_lookup=exact patterns=%zu\n", failures.size());
+    return true;
+}
+#endif
+
+template <typename T>
+T * upload_replay_buffer(const std::vector<T> & data) {
+    T * dev = nullptr;
+    const size_t bytes = data.size() * sizeof(T);
+    HIP_CHECK(hipMalloc(&dev, bytes));
+    HIP_CHECK(hipMemcpy(dev, data.data(), bytes, hipMemcpyHostToDevice));
+    return dev;
+}
+
+int run_iq4_down(const std::string & dump_dir, const SnapshotMeta & meta, int warmup, int reps) {
+    if (meta.assignment_layout != "compact_routing_compact_act") {
+        std::fprintf(stderr, "IQ4_NL down replay needs compact_routing_compact_act\n");
+        return 1;
+    }
+    const int ffn = meta.expert_ffn_size;
+    const int hidden = meta.hidden_size;
+    const int experts = meta.expert_count;
+    const size_t slots = size_t(meta.rows) * meta.expert_used_count;
+    const uint64_t row_bytes = uint64_t(ffn / 32) * 18;
+    const auto q8 = read_bin_file<int8_t>(dump_dir + "/moe_q8.i8");
+    const auto ds = read_bin_file<float2>(dump_dir + "/moe_ds.f32x2");
+    const auto reference = read_bin_file<float>(dump_dir + "/moe_out_ref.f32");
+    const auto counts = read_bin_file<int32_t>(dump_dir + "/moe_counts.i32");
+    const auto offsets = read_bin_file<int32_t>(dump_dir + "/moe_offsets.i32");
+    const auto assign_rows = read_bin_file<int32_t>(dump_dir + "/assign_rows.i32");
+    const auto assign_slots = read_bin_file<int32_t>(dump_dir + "/assign_slots.i32");
+    if (q8.size() != slots * ffn || ds.size() != slots * (ffn / 32) ||
+        reference.size() != slots * hidden || counts.size() != size_t(experts) ||
+        offsets.size() != size_t(experts) || assign_rows.size() != slots || assign_slots.size() != slots ||
+        meta.down_bytes != uint64_t(experts) * hidden * row_bytes) {
+        std::fprintf(stderr, "invalid IQ4_NL down snapshot buffer sizes\n");
+        return 1;
+    }
+    hipStream_t stream = nullptr;
+    HIP_CHECK(hipStreamCreate(&stream));
+#if !defined(YUUKA_BENCH_IQ4_LDS_CONTROL)
+    constexpr const char * variant = "perm";
+    if (!verify_iq4_perm_lookup(stream)) {
+        HIP_CHECK(hipStreamDestroy(stream));
+        return 1;
+    }
+#else
+    constexpr const char * variant = "lds";
+#endif
+    const auto weights = pread_tensor(resolve_shard_path(meta.model_path, meta.down_shard),
+                                      meta.down_absolute, meta.down_bytes);
+    const GateUpTiles tiles = build_gate_up_tiles(counts, experts, meta.rows, meta.expert_used_count);
+    auto * d_q8 = upload_replay_buffer(q8);
+    auto * d_ds = upload_replay_buffer(ds);
+    auto * d_weights = upload_replay_buffer(weights);
+    auto * d_counts = upload_replay_buffer(counts);
+    auto * d_offsets = upload_replay_buffer(offsets);
+    auto * d_rows = upload_replay_buffer(assign_rows);
+    auto * d_slots = upload_replay_buffer(assign_slots);
+    auto * d_tiles = upload_replay_buffer(tiles.prod);
+    float * d_out = nullptr;
+    const size_t output_bytes = reference.size() * sizeof(float);
+    HIP_CHECK(hipMalloc(&d_out, output_bytes));
+    const auto launch = [&]() {
+        const int st = yuuka::launch_moe_down_mmq(
+            d_q8, d_ds, d_weights, d_counts, d_rows, d_slots, d_out, meta.rows, experts,
+            meta.expert_used_count, hidden, ffn, row_bytes, YUUKA_DTYPE_IQ4_NL, meta.down_tile_j,
+            d_offsets, stream, d_tiles, YUUKA_OP_FLAG_MOE_COMPACT_ACT);
+        if (st != YUUKA_OK) {
+            std::fprintf(stderr, "IQ4_NL down replay launch rejected: %d\n", st);
+            std::exit(2);
+        }
+        HIP_CHECK(hipGetLastError());
+    };
+
+    HIP_CHECK(hipMemsetAsync(d_out, 0xa5, output_bytes, stream));
+    launch();
+    HIP_CHECK(hipStreamSynchronize(stream));
+    std::vector<float> out(reference.size());
+    HIP_CHECK(hipMemcpy(out.data(), d_out, output_bytes, hipMemcpyDeviceToHost));
+    size_t first = 0;
+    const bool exact = bytes_equal(out.data(), reference.data(), output_bytes, &first);
+    std::printf("iq4_down variant=%s layer=%d rows=%d tile_j=%d s16=%d l32=%d l64=%d\n",
+                variant, meta.layer_idx, meta.rows, meta.down_tile_j,
+                tiles.n_s16, tiles.n_l32, tiles.n_l64);
+    if (exact) {
+        hipEvent_t begin = nullptr, end = nullptr;
+        HIP_CHECK(hipEventCreate(&begin));
+        HIP_CHECK(hipEventCreate(&end));
+        for (int w = 0; w < warmup; ++w) launch();
+        HIP_CHECK(hipStreamSynchronize(stream));
+        std::vector<float> samples(reps);
+        for (float & sample : samples) {
+            HIP_CHECK(hipEventRecord(begin, stream));
+            launch();
+            HIP_CHECK(hipEventRecord(end, stream));
+            HIP_CHECK(hipEventSynchronize(end));
+            HIP_CHECK(hipEventElapsedTime(&sample, begin, end));
+        }
+        std::sort(samples.begin(), samples.end());
+        std::printf("iq4_down_reference=exact median_ms=%.4f reps=%d\n", samples[reps / 2], reps);
+        HIP_CHECK(hipEventDestroy(begin));
+        HIP_CHECK(hipEventDestroy(end));
+    } else {
+        std::fprintf(stderr, "IQ4_NL down replay differs from production at byte %zu\n", first);
+    }
+
+    HIP_CHECK(hipStreamDestroy(stream));
+    void * buffers[] = {d_q8, d_ds, d_weights, d_counts, d_offsets, d_rows, d_slots, d_tiles, d_out};
+    for (void * buf : buffers) HIP_CHECK(hipFree(buf));
+    return exact ? 0 : 1;
 }
 
 // Replays the production fused gate/up SwiGLU Q8 MMQ launch from a frozen
@@ -816,6 +965,7 @@ int main(int argc, char ** argv) {
     int reps = 30;
     int ref_slots_limit = 256;
     bool gate_up = false;
+    bool replay_down = false;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--dump-dir") == 0 && i + 1 < argc) {
             dump_dir = argv[++i];
@@ -827,16 +977,18 @@ int main(int argc, char ** argv) {
             ref_slots_limit = std::atoi(argv[++i]);
         } else if (std::strcmp(argv[i], "--gate-up") == 0) {
             gate_up = true;
+        } else if (std::strcmp(argv[i], "--replay-down") == 0) {
+            replay_down = true;
         } else {
             std::fprintf(stderr,
-                         "Usage: %s --dump-dir <dir> [--gate-up] [--warmup N] [--reps N] [--ref-slots N]\n",
+                         "Usage: %s --dump-dir <dir> [--gate-up|--replay-down] [--warmup N] [--reps N] [--ref-slots N]\n",
                          argv[0]);
             return 2;
         }
     }
-    if (dump_dir.empty() || warmup < 0 || reps <= 0 || ref_slots_limit <= 0) {
+    if (dump_dir.empty() || warmup < 0 || reps <= 0 || ref_slots_limit <= 0 || (gate_up && replay_down)) {
         std::fprintf(stderr,
-                     "Usage: %s --dump-dir <dir> [--gate-up] [--warmup N] [--reps N] [--ref-slots N]\n",
+                     "Usage: %s --dump-dir <dir> [--gate-up|--replay-down] [--warmup N] [--reps N] [--ref-slots N]\n",
                      argv[0]);
         return 2;
     }
@@ -892,6 +1044,13 @@ int main(int argc, char ** argv) {
                      meta.rows, meta.hidden_size, meta.expert_ffn_size,
                      meta.expert_count, meta.expert_used_count);
         return 1;
+    }
+    if (replay_down) {
+        if (!parse_int("down_tile_j", meta.down_tile_j)) {
+            std::fprintf(stderr, "missing down_tile_j in IQ4_NL down metadata\n");
+            return 1;
+        }
+        return run_iq4_down(dump_dir, meta, warmup, reps);
     }
 
     const int rows = meta.rows;
