@@ -284,6 +284,13 @@ run records those fields; a result without them is an anecdote, not a result.
 Do not compare results collected under different power profiles, clock states,
 or background load without labeling the difference.
 
+The HIP comparison driver uses the automatic packed HC down selection for
+`qwen4exp` by default. Pass `-no-packed-hc-down` for the original-layout control
+or `-packed-hc-down` to require the packed route. The driver records model
+open time and resident packed bytes on stderr. For the GPU attribution
+benchmark, set `YUUKA_QWEN4_PACKED_HC_DOWN` to `0` for the control or `1` to
+require the packed route.
+
 #### Persistent `-serve` mode and AB/BA round interleaving
 
 For large models (such as 35B MoE weights on a 128 GiB UMA host), reloading

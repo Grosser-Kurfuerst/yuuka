@@ -502,7 +502,15 @@ func BenchmarkRealQwen4GPUAttribution(b *testing.B) {
 	if os.Getenv("YUUKA_QWEN4_HC_NORM_BF16") == "1" {
 		opts.HCNormBF16 = true
 	}
-	opts.PackedHCDown = os.Getenv("YUUKA_QWEN4_PACKED_HC_DOWN") == "1"
+	switch value := os.Getenv("YUUKA_QWEN4_PACKED_HC_DOWN"); value {
+	case "":
+	case "0":
+		opts.DisablePackedHCDown = true
+	case "1":
+		opts.PackedHCDown = true
+	default:
+		b.Fatalf("invalid YUUKA_QWEN4_PACKED_HC_DOWN %q (want 0 or 1)", value)
+	}
 	r, err := NewQwen4RuntimeWithOptions(reader, model, max(needTokens, chunk)+64, opts)
 	require(err)
 	defer func() { require(r.Close()) }()

@@ -296,6 +296,7 @@ func runGenerate(args []string) error {
 	contextSize := fs.Int("ctx", 4096, "context capacity")
 	backend := fs.String("backend", "cpu", "execution backend: cpu or hip")
 	graph := fs.Bool("graph", false, "enable HIP Graph decode replay with fallback")
+	noPackedHCDown := fs.Bool("no-packed-hc-down", false, "use the original HC down weights for qwen4exp HIP prefill")
 	chunkSize := fs.Int("chunk-size", defaultChunkSize, "HIP prompt chunk size override (automatic for eligible F16 KV prompts)")
 	maxTokens := fs.Int("max-tokens", 128, "maximum generated tokens")
 	temperature := fs.Float64("temperature", 0, "sampling temperature (0 = greedy)")
@@ -357,7 +358,7 @@ func runGenerate(args []string) error {
 		return err
 	}
 	chunk := prefillChunkOption(fs, *chunkSize, len(ids))
-	runner, err := buildEngine(l, *contextSize, sampler, *backend, chunk, kvFormat, *graph)
+	runner, err := buildEngine(l, *contextSize, sampler, *backend, chunk, kvFormat, *graph, *noPackedHCDown)
 	if err != nil {
 		return err
 	}
@@ -404,6 +405,7 @@ func runBench(args []string) error {
 	contextSize := fs.Int("ctx", 0, "context capacity (default: prompt + decode + 64)")
 	backend := fs.String("backend", "cpu", "execution backend: cpu or hip")
 	graph := fs.Bool("graph", false, "enable HIP Graph decode replay with fallback")
+	noPackedHCDown := fs.Bool("no-packed-hc-down", false, "use the original HC down weights for qwen4exp HIP prefill")
 	chunkSize := fs.Int("chunk-size", defaultChunkSize, "HIP prompt chunk size override (automatic for eligible F16 KV prompts)")
 	warmup := fs.Int("warmup", 1, "warmup repetitions")
 	reps := fs.Int("reps", 3, "measured repetitions")
@@ -450,7 +452,7 @@ func runBench(args []string) error {
 		return err
 	}
 	chunk := prefillChunkOption(fs, *chunkSize, len(ids))
-	runner, err := buildEngine(l, capacity, sampler, *backend, chunk, kvFormat, *graph)
+	runner, err := buildEngine(l, capacity, sampler, *backend, chunk, kvFormat, *graph, *noPackedHCDown)
 	if err != nil {
 		return err
 	}
@@ -563,12 +565,12 @@ func (c chunkSizeOption) resolve(arch string, cfg *qwen35.Config, quantization s
 	return c.rows
 }
 
-func buildEngine(l *loadedModel, capacity int, sampler *engine.Sampler, backend string, chunk chunkSizeOption, format qwen35.KVFormat, graph bool) (*engine.Engine, error) {
+func buildEngine(l *loadedModel, capacity int, sampler *engine.Sampler, backend string, chunk chunkSizeOption, format qwen35.KVFormat, graph, noPackedHCDown bool) (*engine.Engine, error) {
 	switch backend {
 	case "cpu":
 		return l.cpuEngine(capacity, sampler, format)
 	case "hip":
-		runtime, err := newHIPRuntime(l, capacity, format, chunk, graph)
+		runtime, err := newHIPRuntime(l, capacity, format, chunk, graph, noPackedHCDown)
 		if err != nil {
 			return nil, err
 		}

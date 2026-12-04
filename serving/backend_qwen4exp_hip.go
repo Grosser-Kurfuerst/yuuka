@@ -13,9 +13,10 @@ import (
 // Qwen4ExpGPUBackend serves HIP requests over shared main and indexer KV pages.
 // The caller keeps the GGUF reader open until the backend closes.
 type Qwen4ExpGPUBackend struct {
-	model *gpu.Qwen4Model
-	key   string
-	graph bool
+	model         *gpu.Qwen4Model
+	key           string
+	graph         bool
+	graphMinSteps int
 }
 
 // NewQwen4ExpGPUBackend opens the shared device model and KV pools.
@@ -29,7 +30,7 @@ func NewQwen4ExpGPUBackend(reader *gguf.Reader, model *qwen4exp.Model, key strin
 // storage type. key must include the format for prefix-cache correctness.
 func NewQwen4ExpGPUBackendWithKV(reader *gguf.Reader, model *qwen4exp.Model, key string,
 	blocks, blockSize, prefillChunk int, graph bool, kvType tensor.DType) (*Qwen4ExpGPUBackend, error) {
-	m, err := gpu.OpenQwen4(reader, model, gpu.Options{
+	return NewQwen4ExpGPUBackendWithOptions(reader, model, key, gpu.Options{
 		Blocks:        blocks,
 		BlockSize:     blockSize,
 		PrefillChunk:  prefillChunk,
@@ -38,10 +39,17 @@ func NewQwen4ExpGPUBackendWithKV(reader *gguf.Reader, model *qwen4exp.Model, key
 		KVType:        kvType,
 		KVTypeSet:     true,
 	})
+}
+
+// NewQwen4ExpGPUBackendWithOptions opens a shared model with explicit HIP
+// options. key must include the KV format for prefix-cache correctness.
+func NewQwen4ExpGPUBackendWithOptions(reader *gguf.Reader, model *qwen4exp.Model, key string,
+	opts gpu.Options) (*Qwen4ExpGPUBackend, error) {
+	m, err := gpu.OpenQwen4(reader, model, opts)
 	if err != nil {
 		return nil, err
 	}
-	return &Qwen4ExpGPUBackend{model: m, key: key, graph: graph}, nil
+	return &Qwen4ExpGPUBackend{model: m, key: key, graph: opts.EnableGraph, graphMinSteps: opts.GraphMinSteps}, nil
 }
 
 // ModelKey returns the prefix-cache identity.
@@ -61,7 +69,7 @@ func (b *Qwen4ExpGPUBackend) NewSession(table *memory.Table, capacity, position 
 	s, err := b.model.NewSession(table, position, state, gpu.SessionOptions{
 		Capacity:      capacity,
 		EnableGraph:   b.graph,
-		GraphMinSteps: 1,
+		GraphMinSteps: b.graphMinSteps,
 	})
 	if err != nil {
 		return nil, err

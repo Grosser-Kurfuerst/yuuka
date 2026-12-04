@@ -11,7 +11,7 @@ import (
 	"github.com/yuuka-ai/yuuka/model/qwen35"
 )
 
-func newHIPRuntime(l *loadedModel, capacity int, format qwen35.KVFormat, chunk chunkSizeOption, graph bool) (engine.Runtime, error) {
+func newHIPRuntime(l *loadedModel, capacity int, format qwen35.KVFormat, chunk chunkSizeOption, graph, noPackedHCDown bool) (engine.Runtime, error) {
 	if chunk.rows <= 0 {
 		return nil, fmt.Errorf("chunk size must be positive")
 	}
@@ -20,6 +20,7 @@ func newHIPRuntime(l *loadedModel, capacity int, format qwen35.KVFormat, chunk c
 		EnableGraph: graph, GraphMinSteps: 1,
 	}
 	if l.qwen4 != nil {
+		opts.DisablePackedHCDown = noPackedHCDown
 		runtime, err := gpu.NewQwen4RuntimeWithOptions(l.reader, l.qwen4, capacity, opts)
 		if err != nil {
 			return nil, fmt.Errorf("HIP runtime: %w", err)

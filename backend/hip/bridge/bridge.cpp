@@ -65,6 +65,10 @@ const char * hip_error(hipError_t err) {
     return hipGetErrorString(err);
 }
 
+bool is_gfx1151(const char * arch) {
+    return std::strncmp(arch, "gfx1151", 7) == 0 && (arch[7] == '\0' || arch[7] == ':');
+}
+
 bool check_gemv_shapes(uint64_t n_in, uint32_t dtype) {
     switch (dtype) {
         case YUUKA_DTYPE_F32:
@@ -4034,6 +4038,8 @@ YUUKA_API yuuka_status yuuka_device_info_get(const yuuka_device * dev,
         info->pci_domain = dev->prop.pciDomainID;
         info->pci_bus = dev->prop.pciBusID;
         info->pci_device = dev->prop.pciDeviceID;
+        info->packed_hc_down_bf16 =
+            is_gfx1151(dev->prop.gcnArchName) && yuuka::has_packed_hc_down_bf16();
         return YUUKA_OK;
     });
 }
@@ -5064,10 +5070,7 @@ YUUKA_API yuuka_status yuuka_plan_create(yuuka_device * dev, yuuka_plan ** out) 
         if (dev == nullptr || out == nullptr) {
             return fail(YUUKA_ERR_INVALID_ARGUMENT, "device or plan handle is null");
         }
-        const char * arch = dev->prop.gcnArchName;
-        const bool gfx1151 = std::strncmp(arch, "gfx1151", 7) == 0 &&
-                             (arch[7] == '\0' || arch[7] == ':');
-        *out = new yuuka_plan{{}, gfx1151};
+        *out = new yuuka_plan{{}, is_gfx1151(dev->prop.gcnArchName)};
         return YUUKA_OK;
     });
 }

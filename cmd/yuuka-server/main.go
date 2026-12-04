@@ -37,13 +37,14 @@ import (
 const maxRequestBody = 8 << 20
 
 type backendConfig struct {
-	Backend      string
-	Blocks       int
-	BlockSize    int
-	PrefillChunk int
-	Graph        bool
-	ModelKey     string
-	KVFormat     memory.KVFormat
+	Backend        string
+	Blocks         int
+	BlockSize      int
+	PrefillChunk   int
+	NoPackedHCDown bool
+	Graph          bool
+	ModelKey       string
+	KVFormat       memory.KVFormat
 }
 
 type server struct {
@@ -69,6 +70,7 @@ func main() {
 	concurrency := flag.Int("max-concurrency", 4, "maximum active requests")
 	queue := flag.Int("max-queue", 64, "maximum pending requests")
 	prefillChunk := flag.Int("prefill-chunk", 512, "prompt tokens processed per prefill opportunity")
+	noPackedHCDown := flag.Bool("no-packed-hc-down", false, "use the original HC down weights for qwen4exp HIP prefill")
 	requestTimeout := flag.Duration("request-timeout", 5*time.Minute, "per-request deadline")
 	queueTimeout := flag.Duration("queue-timeout", 30*time.Second, "maximum queue wait")
 	prefixCache := flag.Bool("prefix-cache", true, "enable prompt prefix caching")
@@ -142,13 +144,14 @@ func main() {
 		log.Fatalf("--ctx %d exceeds model context %d", *contextSize, model.contextLength)
 	}
 	backend, err := newBackend(reader, model, backendConfig{
-		Backend:      *backendName,
-		Blocks:       *kvBlocks,
-		BlockSize:    *blockSize,
-		PrefillChunk: *prefillChunk,
-		Graph:        *graph,
-		ModelKey:     key,
-		KVFormat:     kvFormat,
+		Backend:        *backendName,
+		Blocks:         *kvBlocks,
+		BlockSize:      *blockSize,
+		PrefillChunk:   *prefillChunk,
+		NoPackedHCDown: *noPackedHCDown,
+		Graph:          *graph,
+		ModelKey:       key,
+		KVFormat:       kvFormat,
 	})
 	if err != nil {
 		log.Fatal(err)

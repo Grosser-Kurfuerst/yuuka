@@ -27,15 +27,16 @@ var ErrUnsupported = errors.New("hip: unsupported")
 
 // DeviceInfo describes the opened HIP device.
 type DeviceInfo struct {
-	Name         string
-	GCNArch      string
-	HIPVersion   string
-	TotalMemory  uint64
-	ComputeUnits uint32
-	ClockMHz     uint32
-	PCIDomain    int32
-	PCIBus       int32
-	PCIDevice    int32
+	Name             string
+	GCNArch          string
+	HIPVersion       string
+	TotalMemory      uint64
+	ComputeUnits     uint32
+	ClockMHz         uint32
+	PCIDomain        int32
+	PCIBus           int32
+	PCIDevice        int32
+	PackedHCDownBF16 bool
 }
 
 // Device is an opened HIP device.
@@ -46,7 +47,7 @@ type Device struct {
 }
 
 // RequiredABI is the shared-library ABI this package was compiled against.
-const RequiredABI = 20
+const RequiredABI = 21
 
 // Open opens a HIP device by index after checking the library ABI version.
 func Open(index int) (*Device, error) {
@@ -65,15 +66,16 @@ func Open(index int) (*Device, error) {
 	d := &Device{
 		ptr: ptr,
 		info: DeviceInfo{
-			Name:         C.GoString(&info.name[0]),
-			GCNArch:      C.GoString(&info.gcn_arch[0]),
-			HIPVersion:   C.GoString(&info.hip_version[0]),
-			TotalMemory:  uint64(info.total_memory),
-			ComputeUnits: uint32(info.compute_units),
-			ClockMHz:     uint32(info.clock_mhz),
-			PCIDomain:    int32(info.pci_domain),
-			PCIBus:       int32(info.pci_bus),
-			PCIDevice:    int32(info.pci_device),
+			Name:             C.GoString(&info.name[0]),
+			GCNArch:          C.GoString(&info.gcn_arch[0]),
+			HIPVersion:       C.GoString(&info.hip_version[0]),
+			TotalMemory:      uint64(info.total_memory),
+			ComputeUnits:     uint32(info.compute_units),
+			ClockMHz:         uint32(info.clock_mhz),
+			PCIDomain:        int32(info.pci_domain),
+			PCIBus:           int32(info.pci_bus),
+			PCIDevice:        int32(info.pci_device),
+			PackedHCDownBF16: info.packed_hc_down_bf16 != 0,
 		},
 	}
 	return d, nil

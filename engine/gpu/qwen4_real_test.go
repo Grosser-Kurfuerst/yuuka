@@ -44,7 +44,7 @@ func TestRealQwen4ExpGPUPackedHCDown(t *testing.T) {
 	qwen4OK(t, err)
 	const capacity = 1071
 	openStart := time.Now()
-	r, err := NewQwen4RuntimeWithOptions(reader, spec, capacity, Options{PrefillChunk: 512, PackedHCDown: true})
+	r, err := NewQwen4RuntimeWithOptions(reader, spec, capacity, Options{PrefillChunk: 512})
 	qwen4OK(t, err)
 	defer func() { qwen4OK(t, r.Close()) }()
 	m := r.model
@@ -55,7 +55,7 @@ func TestRealQwen4ExpGPUPackedHCDown(t *testing.T) {
 		packedIDs[packed.ID()] = true
 	}
 	wantBytes := uint64(len(packedIDs) * packedHCDownInput * packedHCDownOutput * 2)
-	if wantBytes == 0 || usage.PackedHCDownBytes != wantBytes {
+	if !m.opts.PackedHCDown || wantBytes == 0 || usage.PackedHCDownBytes != wantBytes {
 		t.Fatalf("packed HC down resident bytes %d, want %d", usage.PackedHCDownBytes, wantBytes)
 	}
 	t.Logf("packed HC down opened in %s, %d weights, %d packed bytes", time.Since(openStart).Round(time.Millisecond), len(packedIDs), wantBytes)

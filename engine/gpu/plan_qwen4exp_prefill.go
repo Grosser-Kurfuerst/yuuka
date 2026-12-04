@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"strings"
 
 	"github.com/yuuka-ai/yuuka/backend/hip"
 	"github.com/yuuka-ai/yuuka/tensor"
@@ -225,7 +226,8 @@ func (m *Qwen4Model) buildPrefillPlan(s *Qwen4Session, rows int, mode prefillOut
 
 func (m *Qwen4Model) usePrefillHCFusion(prefix string, rows int64) bool {
 	c := m.config
-	return rows >= 32 && m.prefillBLAS && m.DeviceArchitecture() == "gfx1151" &&
+	arch, _, _ := strings.Cut(m.DeviceArchitecture(), ":")
+	return rows >= qwen4HCFusionMinRows && m.prefillBLAS && arch == "gfx1151" &&
 		c.HCCount == 4 && c.HiddenSize%64 == 0 && c.HCLowRank%64 == 0 &&
 		m.weights[prefix+"down.weight"].dtype == tensor.BF16 &&
 		m.weights[prefix+"up.weight"].dtype == tensor.BF16

@@ -145,6 +145,77 @@ func TestQwen4ValidateAndMemoryGate(t *testing.T) {
 	}
 }
 
+func TestQwen4PackedHCDownAdmission(t *testing.T) {
+	const packedBytes = 10
+	for _, tt := range []struct {
+		name       string
+		opts       Options
+		rows       int
+		native     bool
+		weightSize uint64
+		want       uint64
+		wantErr    string
+	}{
+		{name: "auto", rows: 32, native: true, weightSize: packedBytes, want: packedBytes},
+		{name: "short chunk", rows: 31, native: true, weightSize: packedBytes},
+		{name: "unsupported native capability", rows: 512, weightSize: packedBytes},
+		{name: "ineligible weights", rows: 512, native: true},
+		{name: "disabled", opts: Options{DisablePackedHCDown: true}, rows: 32, native: true, weightSize: packedBytes},
+		{name: "required native capability", opts: Options{PackedHCDown: true}, rows: 32,
+			weightSize: packedBytes, wantErr: "native gfx1151"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := selectQwen4PackedHCDown(tt.opts, tt.rows, tt.native, tt.weightSize)
+			if tt.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+					t.Fatalf("packed HC down selection error %v, want %q", err, tt.wantErr)
+				}
+				return
+			}
+			qwen4OK(t, err)
+			if got != tt.want {
+				t.Fatalf("selected %d packed bytes, want %d", got, tt.want)
+			}
+		})
+	}
+
+	base := Qwen4MemoryUsage{BackboneDeviceBytes: 90, ActivationBytes: 5, TotalDeviceBytes: 95}
+	withPacked := base
+	withPacked.PackedHCDownBytes = packedBytes
+	withPacked.TotalDeviceBytes += packedBytes
+	const uploadBytes = 4
+	for _, tt := range []struct {
+		name        string
+		available   uint64
+		deviceTotal uint64
+		required    bool
+		want        Qwen4MemoryUsage
+		wantErr     string
+	}{
+		{name: "fits at UMA limit", available: 121, deviceTotal: 200, want: withPacked},
+		{name: "upload staging exceeds packed UMA budget", available: 120, deviceTotal: 200, want: base},
+		{name: "packed exceeds device capacity", available: 200, deviceTotal: 108, want: base},
+		{name: "original exceeds device capacity", available: 200, deviceTotal: 98,
+			wantErr: "packed_hc_down=0"},
+		{name: "required packed exceeds budget", available: 120, deviceTotal: 200, required: true,
+			wantErr: "packed_hc_down=10"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := admitQwen4Load(base, packedBytes, uploadBytes, tt.available, tt.deviceTotal, tt.required)
+			if tt.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+					t.Fatalf("admission error %v, want %q", err, tt.wantErr)
+				}
+				return
+			}
+			qwen4OK(t, err)
+			if got != tt.want {
+				t.Fatalf("resident budget %+v, want %+v", got, tt.want)
+			}
+		})
+	}
+}
+
 func TestQwen4GPUStagedWeightUpload(t *testing.T) {
 	qwen4RequireHIP(t)
 	reader, model := qwen4Fixture(t)

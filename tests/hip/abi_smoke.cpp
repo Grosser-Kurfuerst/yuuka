@@ -39,6 +39,18 @@ int main() {
                 static_cast<unsigned long long>(info.total_memory / (1024 * 1024)),
                 info.hip_version);
 
+    uint32_t packed_hc_down = 0;
+#if defined(YUUKA_TEST_PACKED_HC_DOWN)
+    packed_hc_down = std::strncmp(info.gcn_arch, "gfx1151", 7) == 0 &&
+                     (info.gcn_arch[7] == '\0' || info.gcn_arch[7] == ':');
+#endif
+    if (info.packed_hc_down_bf16 != packed_hc_down) {
+        std::fprintf(stderr, "packed HC down capability: got %u, expected %u\n",
+                     info.packed_hc_down_bf16, packed_hc_down);
+        yuuka_device_close(device);
+        return 1;
+    }
+
     constexpr uint64_t n = 1024;
     const uint64_t bytes = n * sizeof(float);
     std::vector<float> host_a(n);

@@ -8,7 +8,7 @@
 extern "C" {
 #endif
 
-#define YUUKA_HIP_ABI_VERSION 20
+#define YUUKA_HIP_ABI_VERSION 21
 
 /* Output activation for gated RMSNorm and recurrent operators. */
 #define YUUKA_GATE_SILU 0u
@@ -49,6 +49,8 @@ typedef struct yuuka_device_info {
     int32_t pci_domain;
     int32_t pci_bus;
     int32_t pci_device;
+    /* True only if this device and native build support packed HC down. */
+    uint32_t packed_hc_down_bf16;
 } yuuka_device_info;
 
 /* Returns the ABI version compiled into the shared library. */

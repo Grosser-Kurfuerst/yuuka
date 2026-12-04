@@ -30,7 +30,7 @@ type config struct {
 	decode, greedySteps                 int
 	maxPrompt, maxDecode                int
 	writeTokens, forceTiled, hcNormBF16 bool
-	packedHCDown                        bool
+	packedHCDown, noPackedHCDown        bool
 	graph, decodeGreedy, decodeOnce     bool
 	serve                               bool
 }
@@ -56,7 +56,8 @@ func main() {
 	flag.IntVar(&cfg.maxDecode, "max-decode", 64, "maximum decode length in -serve mode")
 	flag.BoolVar(&cfg.forceTiled, "tiled-attention", false, "force the tiled paged attention reference")
 	flag.BoolVar(&cfg.hcNormBF16, "hc-norm-bf16", false, "read the hyper-connection norm from the BF16 buffer")
-	flag.BoolVar(&cfg.packedHCDown, "packed-hc-down", false, "use packed BF16 hyper-connection down weights for Qwen4 prefill on gfx1151")
+	flag.BoolVar(&cfg.packedHCDown, "packed-hc-down", false, "require packed BF16 HC down weights for qwen4exp HIP prefill")
+	flag.BoolVar(&cfg.noPackedHCDown, "no-packed-hc-down", false, "use the original HC down weights for qwen4exp HIP prefill")
 	flag.Parse()
 	if err := run(cfg); err != nil {
 		fmt.Fprintln(os.Stderr, err)
@@ -67,6 +68,9 @@ func main() {
 func run(cfg config) (runErr error) {
 	if cfg.model == "" || cfg.chunk <= 0 || cfg.chunk > 4096 || cfg.greedySteps < 0 || cfg.greedySteps > 64 {
 		return errors.New("invalid benchmark arguments")
+	}
+	if cfg.packedHCDown && cfg.noPackedHCDown {
+		return errors.New("-packed-hc-down and -no-packed-hc-down are mutually exclusive")
 	}
 	if cfg.serve {
 		if cfg.writeTokens || cfg.maxPrompt <= 0 || cfg.maxPrompt > math.MaxInt32-64 ||
@@ -129,7 +133,7 @@ func run(cfg config) (runErr error) {
 		Blocks: (capacity + blockSize - 1) / blockSize, BlockSize: blockSize,
 		PrefillChunk: initChunk, KVType: format.DType(), KVTypeSet: true,
 		ForceTiledAttention: cfg.forceTiled, EnableGraph: cfg.graph, GraphMinSteps: 1,
-		HCNormBF16: cfg.hcNormBF16, PackedHCDown: cfg.packedHCDown,
+		HCNormBF16: cfg.hcNormBF16, PackedHCDown: cfg.packedHCDown, DisablePackedHCDown: cfg.noPackedHCDown,
 	}
 	sessionOpts := gpu.SessionOptions{Capacity: capacity, EnableGraph: cfg.graph, GraphMinSteps: 1}
 	var alloc *memory.Allocator

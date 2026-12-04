@@ -41,8 +41,9 @@ type qwen4Activations struct {
 const qwen4UploadChunk = 16 << 20
 
 const (
-	packedHCDownInput  = 10240
-	packedHCDownOutput = 320
+	packedHCDownInput    = 10240
+	packedHCDownOutput   = 320
+	qwen4HCFusionMinRows = 32
 )
 
 type qwen4BufferSpec struct {
@@ -110,6 +111,9 @@ func (d *qwen4MoEDiag) isDumpLayer(layer int) bool {
 // OpenQwen4 validates the loaded model and admits its device footprint before
 // allocating. The reader and model must describe the same GGUF weights.
 func OpenQwen4(reader *gguf.Reader, model *qwen4exp.Model, opts Options) (_ *Qwen4Model, err error) {
+	if opts.PackedHCDown && opts.DisablePackedHCDown {
+		return nil, fmt.Errorf("gpu: packed HC down cannot be both required and disabled")
+	}
 	if opts.Blocks <= 0 || opts.BlockSize <= 0 || opts.Blocks > math.MaxInt32/opts.BlockSize {
 		return nil, fmt.Errorf("gpu: invalid qwen4exp paging geometry")
 	}
@@ -143,7 +147,8 @@ func OpenQwen4(reader *gguf.Reader, model *qwen4exp.Model, opts Options) (_ *Qwe
 		key: c.SSMGroupCount * c.SSMStateSize,
 	}
 	m.width.conv = 2*m.width.key + c.SSMInnerSize
-	if opts.PackedHCDown && (m.width.hc != packedHCDownInput || c.HCLowRank != packedHCDownOutput || c.HCCount != 4) {
+	packableShape := m.width.hc == packedHCDownInput && c.HCLowRank == packedHCDownOutput && c.HCCount == 4
+	if opts.PackedHCDown && !packableShape {
 		return nil, fmt.Errorf("gpu: packed HC down requires four streams and 10240 by 320 weights")
 	}
 	for _, width := range []int64{m.width.hc, 2 * m.width.query, m.width.kv, m.width.indexer, m.width.conv,
@@ -169,6 +174,7 @@ func OpenQwen4(reader *gguf.Reader, model *qwen4exp.Model, opts Options) (_ *Qwe
 		return nil
 	}
 	var largestPacked int
+	var packedHCDownBytes uint64
 	for _, w := range weights {
 		largestPacked = max(largestPacked, len(w.packed))
 		if (w.dtype == tensor.F16 || w.dtype == tensor.BF16) && w.prefillMatrix {
@@ -177,14 +183,13 @@ func OpenQwen4(reader *gguf.Reader, model *qwen4exp.Model, opts Options) (_ *Qwe
 		if err := add(&u.BackboneDeviceBytes, w.bytes()); err != nil {
 			return nil, err
 		}
-		if opts.PackedHCDown && w.packHCDown {
-			if err := add(&u.PackedHCDownBytes, w.bytes()); err != nil {
-				return nil, err
-			}
+		if packableShape && w.packHCDown {
+			// This is a subset of the checked backbone byte count.
+			packedHCDownBytes += w.bytes()
 		}
 	}
-	if opts.PackedHCDown && u.PackedHCDownBytes == 0 {
-		return nil, fmt.Errorf("gpu: packed HC down requires BF16 down and up weights")
+	if !m.prefillBLAS {
+		packedHCDownBytes = 0
 	}
 	for _, spec := range acts {
 		if err := add(&u.ActivationBytes, spec.bytes); err != nil {
@@ -214,7 +219,6 @@ func OpenQwen4(reader *gguf.Reader, model *qwen4exp.Model, opts Options) (_ *Qwe
 			return nil, err
 		}
 	}
-	m.usage = u
 	m.device, err = hip.Open(0)
 	if err != nil {
 		return nil, err
@@ -224,24 +228,24 @@ func OpenQwen4(reader *gguf.Reader, model *qwen4exp.Model, opts Options) (_ *Qwe
 			err = errors.Join(err, m.Close())
 		}
 	}()
-	if opts.PackedHCDown && m.DeviceArchitecture() != "gfx1151" {
-		return nil, fmt.Errorf("gpu: packed HC down requires gfx1151")
+	info := m.device.Info()
+	packedHCDownBytes, err = selectQwen4PackedHCDown(opts, chunk, info.PackedHCDownBF16, packedHCDownBytes)
+	if err != nil {
+		return nil, err
 	}
 	available, err := qwen4MemAvailable()
 	if err != nil {
 		return nil, err
 	}
-	admission := u
+	var uploadBytes uint64
 	if largestPacked > qwen4UploadChunk {
-		if admission.TotalDeviceBytes > math.MaxUint64-qwen4UploadChunk {
-			return nil, fmt.Errorf("gpu: qwen4exp upload memory budget overflows")
-		}
-		admission.TotalDeviceBytes += qwen4UploadChunk
-		admission.ActivationBytes += qwen4UploadChunk
+		uploadBytes = qwen4UploadChunk
 	}
-	if err := admitQwen4Memory(admission, available, m.device.Info().TotalMemory); err != nil {
+	m.usage, err = admitQwen4Load(u, packedHCDownBytes, uploadBytes, available, info.TotalMemory, opts.PackedHCDown)
+	if err != nil {
 		return nil, err
 	}
+	m.opts.PackedHCDown = m.usage.PackedHCDownBytes != 0
 	m.alloc, err = memory.NewAllocator(m.blocks, m.blockSize)
 	if err != nil {
 		return nil, err
@@ -388,6 +392,57 @@ func qwen4MemAvailable() (uint64, error) {
 	return 0, fmt.Errorf("gpu: invalid MemAvailable in /proc/meminfo")
 }
 
+func selectQwen4PackedHCDown(opts Options, chunk int, native bool, packedBytes uint64) (uint64, error) {
+	if opts.DisablePackedHCDown {
+		return 0, nil
+	}
+	var requirement string
+	switch {
+	case packedBytes == 0:
+		requirement = "eligible BF16 HC down and up weights and BF16 prefill scratch"
+	case chunk < qwen4HCFusionMinRows:
+		requirement = "a prefill capacity of at least 32 rows"
+	case !native:
+		requirement = "a native gfx1151 build and device"
+	default:
+		return packedBytes, nil
+	}
+	if opts.PackedHCDown {
+		return 0, fmt.Errorf("gpu: packed HC down requires %s", requirement)
+	}
+	return 0, nil
+}
+
+// admitQwen4Load selects the resident footprint before any device allocations.
+// The upload span contributes to admission and is released before model open returns.
+func admitQwen4Load(u Qwen4MemoryUsage, packedBytes, uploadBytes, available, deviceTotal uint64, requirePacked bool) (Qwen4MemoryUsage, error) {
+	if uploadBytes > math.MaxUint64-u.TotalDeviceBytes {
+		return Qwen4MemoryUsage{}, fmt.Errorf("gpu: qwen4exp upload memory budget overflows")
+	}
+	admission := u
+	admission.TotalDeviceBytes += uploadBytes
+	admission.ActivationBytes += uploadBytes
+	if packedBytes > math.MaxUint64-admission.TotalDeviceBytes {
+		if requirePacked {
+			return Qwen4MemoryUsage{}, fmt.Errorf("gpu: qwen4exp packed HC down memory budget overflows")
+		}
+	} else if packedBytes != 0 {
+		packed := admission
+		packed.PackedHCDownBytes = packedBytes
+		packed.TotalDeviceBytes += packedBytes
+		err := admitQwen4Memory(packed, available, deviceTotal)
+		if err == nil {
+			u.PackedHCDownBytes = packedBytes
+			u.TotalDeviceBytes += packedBytes
+			return u, nil
+		}
+		if requirePacked {
+			return Qwen4MemoryUsage{}, err
+		}
+	}
+	return u, admitQwen4Memory(admission, available, deviceTotal)
+}
+
 func admitQwen4Memory(u Qwen4MemoryUsage, available, deviceTotal uint64) error {
 	reserve := min(uint64(2<<30), available/10)
 	if u.TotalDeviceBytes > deviceTotal || u.TotalDeviceBytes > available-reserve {
@@ -515,7 +570,7 @@ func (m *Qwen4Model) VocabSize() int { return int(m.config.VocabSize) }
 func (m *Qwen4Model) DeviceArchitecture() string { return m.device.Info().GCNArch }
 
 // SetPackedHCDown selects the packed or original prefill route for subsequent
-// submissions. Enabling it requires a model opened with Options.PackedHCDown.
+// submissions. Enabling it requires an open model with packed weights.
 // It keeps both weight layouts resident and invalidates cached prefill plans.
 func (m *Qwen4Model) SetPackedHCDown(enabled bool) error {
 	m.stepMu.Lock()

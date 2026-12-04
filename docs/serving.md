@@ -109,6 +109,7 @@ Admission policy:
 | `--max-concurrency` | 4 | Maximum active requests |
 | `--max-queue` | 64 | Maximum pending requests |
 | `--prefill-chunk` | 512 | Prompt tokens per prefill opportunity |
+| `--no-packed-hc-down` | false | Keep the original HC down projections for `qwen4exp` HIP prefill |
 | `--request-timeout` | 5m | Per-request deadline, including queue wait |
 | `--queue-timeout` | 30s | Maximum time a request may remain queued |
 | `--prefix-cache` | true | Enable prompt prefix caching |
@@ -290,7 +291,9 @@ accepts `--kv-type` and `--npu`.
 packed weight sizes, and F16 cache budgets. `yuuka run`, `yuuka bench`, and
 `yuuka-server` support `qwen4exp` on CPU and HIP. The CLI and server stop
 generation on the tokenizer EOS or the PLE reset token. Benchmarks ignore both
-stops to measure a fixed decode length.
+stops to measure a fixed decode length. All three entry points select the
+[packed HC down route](kernels.md#52-prefill-matmul) when eligible.
+`--no-packed-hc-down` selects the original HC path for comparison.
 
 ### 9.2 HTTP
 

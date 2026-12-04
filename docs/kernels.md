@@ -177,23 +177,26 @@ and K is a multiple of 128 and 256, respectively. From 64 rows the measured
 shapes take the int8 WMMA direct layout with masked token tiles. Small
 batches retain decode activation precision.
 
-The native gfx1151 packed HC-down trial uses the existing GEMM descriptor with
+The native gfx1151 packed HC-down route uses the existing GEMM descriptor with
 the `BF16_HC_PACKED` path. The path accepts BF16 weights for the 10240-by-320
 projection, 32–4096 input rows, a declared scratch span, and aligned weights,
 activation and scratch buffers. Its channel tile and split-K selection,
 accumulation order and FP32 reduction match the original native BF16 path
 with the same scratch reservation.
 
-`Options.PackedHCDown` and the comparison driver's `-packed-hc-down` load
-one packed copy of each eligible BF16 HC down weight at model open. The
-packing layout is `[output/64][input/16][2][64][8]` in little-endian BF16.
-The memory budget includes the additional copies before allocation. The
-model retains the original weights for decode, prefill below 32 rows and
-any projection that uses the original path. The option defaults off.
-`SetPackedHCDown` switches cached prefill plans between the two layouts
-while keeping both resident in the same model. Both copies are released at
-model close. The comparison driver reports the open time and persistent
-packed byte count on stderr.
+`qwen4exp` selects this route at model open when it can use BF16 HC fusion
+on a native gfx1151 build, its prefill capacity is at least 32 rows, and the
+UMA admission budget fits one packed copy of every eligible down weight plus
+the upload staging span. If the packed budget fails, the default selection
+checks admission with the original weights. Allocation and transfer errors
+are returned. The packing layout is `[output/64][input/16][2][64][8]` in
+little-endian BF16. The original weights serve decode, prefill below 32 rows,
+and projections outside the packed shape.
+
+`Options.DisablePackedHCDown` keeps the original layout at model open.
+`Options.PackedHCDown` requires the packed route and errors if eligibility or
+admission fails. `SetPackedHCDown` switches subsequent prefill plans when both
+layouts are resident. Model close releases both layouts.
 
 The prefill output tail is an `N >> M` shape with a small row block. It uses the
 streaming matvec whenever the row count, dtype, K alignment, and the output

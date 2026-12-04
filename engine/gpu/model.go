@@ -177,10 +177,13 @@ type Options struct {
 	// in the prefill optimization record has not accepted it, so production
 	// sessions keep the FP32 norm.
 	HCNormBF16 bool
-	// PackedHCDown allocates and selects packed BF16 HC down weights for
-	// qwen4exp prefill on gfx1151. The original weights remain resident for
-	// decode and the selectable prefill control.
+	// PackedHCDown requires packed BF16 HC down weights at model open and
+	// reports an error if the qwen4exp prefill route cannot be selected.
 	PackedHCDown bool
+	// DisablePackedHCDown keeps the original BF16 HC down weights for prefill.
+	// By default, eligible qwen4exp models select the packed route when the
+	// additional weights fit in the UMA budget.
+	DisablePackedHCDown bool
 }
 
 const (
