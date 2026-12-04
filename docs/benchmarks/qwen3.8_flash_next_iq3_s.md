@@ -1074,6 +1074,66 @@ this screen averaged 33, 31 and 37 ms per chunk. Different runs of
 the two engines give different ratios. The frozen-prefix A/B above
 isolates the input-layout effect.
 
+Five more alternating pairs toggled only the HC input layout in complete
+requests starting at position zero. Both arms used the same model, HIP
+library, KV pages and 512-row limit. Each arm rebuilt its plan before
+one warmup and two timed prefills. All 248,320 finite logits matched the
+frozen control in every repetition.
+
+| Corpus | Tokens | Median paired speedup | Median prefill time saved |
+| --- | ---: | ---: | ---: |
+| Fixed | 512 | 1.0298 | 17 ms |
+| Diverse | 512 | 1.0336 | 20 ms |
+| Diverse | 1337 | 1.0235 | 39 ms |
+| Diverse | 4127 | 1.0259 | 138 ms |
+
+Two experiments extended the packed input to partial chunks while keeping
+the production split-K count for each shape and the same activation capacity.
+One stored the last incomplete group of 16 in row-major order. The other
+transposed that group at its actual width and computed its base and stride
+outside the WMMA K loop. The same 95-weight HC chain compared each layout
+with a row-major input, including norm, down and post-mix. All replays
+passed their finite bitwise checks. The table gives the medians of
+the eight alternating paired ratios after three warmups.
+
+| Rows | Row-major last group | Compact last group | Compact time saved |
+| ---: | ---: | ---: | ---: |
+| 73 | 0.733 | 0.853 | −4.6 ms |
+| 128 | 0.968 | 0.951 | −0.8 ms |
+| 209 | 0.858 | 0.953 | −1.4 ms |
+| 313 | 0.870 | 0.972 | −1.2 ms |
+| 347 | 0.887 | 0.992 | −0.4 ms |
+| 495 | 1.113 | 1.268 | 20.3 ms |
+
+The compact layout improved the 495-row tail of the 16879-token input in
+isolation. That tail occurs once in the 33-chunk request. Its isolated
+20.3 ms saving covers about 2% of the 1218 ms gap in the single-round
+screen. Both variants slowed the 209-row tail of the 12497-token input.
+Production continues to select packed inputs at 512 rows.
+
+On the production build, an instrumented 512-row chunk at diverse
+position 8192 took 697.6 ms. Routed gate/up, dense GEMM and routed down
+took 210.5, 188.3 and 102.1 ms. At position 15872 the three took
+217.3, 205.9 and 104.0 ms of 743.0 ms. Sparse attention accounted for
+52.1 and 55.6 ms, respectively. A separate layer-3 replay moved physical
+key-row mapping from workgroup shared memory to each wave. With seeded
+Q/K/V and the actual selected IDs, F16 append plus attention matched
+bitwise. Across 16 alternating pairs it improved by 1.0096× and 1.0139×
+at positions 7680 and 15872, saving about 0.05–0.07 ms per replay.
+
+The independent 16330-token chat request was repeated with this build
+using the same HTTP settings and source excerpts. With the model already
+loaded and prefix caching off, the first and second requests recorded
+31.800 s and 21.622 s of server prefill, respectively. Both returned
+HTTP 200 and two completion tokens. The second prefill reached 755.3 tok/s.
+The exact rendered and encoded chat IDs had SHA-256
+`7e71637e2e7725d4518e0011c170edc0c9fb4c0afc6816e6786e1f25ae0047ca`.
+One matched serve round fed these IDs to both comparison drivers, using
+one warmup, two timed prefills, 64 greedy steps and the same 512-row cap.
+Yuuka reached 757.0 tok/s and strix 660.6 tok/s (1.146×). All 64 greedy
+continuation IDs matched. This additional request falls outside the
+canonical 13-case suite.
+
 ### Expert weight traffic on consecutive diverse chunks
 
 Two instrumented 512-row submissions at positions 7680 and 11776 took
