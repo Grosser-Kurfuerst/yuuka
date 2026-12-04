@@ -1241,6 +1241,53 @@ outputs. Across the same layers and two suffixes, direct reads from the
 original layout gave 0.877–0.901 relative to staging. The three-arm run
 used all six orders over 18 repetitions.
 
+### Long-chunk expert reads and dense activation staging
+
+At `9a43221`, the production gate/up kernel replayed the real weights,
+Q8 activations and routing from layers 2, 7 and 17 at 8192+512 and
+12288+209. Both Q8 output arrays matched their frozen references.
+Separate rocprofv3 runs collected `FETCH_SIZE`, `L2CacheHit` and
+`MemUnitBusy` after one warmup, using the median of three launches of
+the mixed J16/J32 schedule. J16 contains experts with 1–16 assignments.
+The selected-weight column counts both GGUF matrices once per expert in
+that bucket. `FETCH_SIZE` counts read requests leaving the GPU L2 by
+transaction size and includes all inputs. The APU also has a system-level
+cache between L2 and DRAM.
+
+| Layer and gate/up dtype | Prefix + rows | J16 experts | J16 selected weights, MiB | J16 L2 external reads, MiB | L2 hit | Memory unit busy |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 2, IQ2_S | 8192+512 | 286 | 286.3 | 1441.8 | 1.8% | 84.8% |
+| 2, IQ2_S | 12288+209 | 330 | 330.3 | 1667.0 | 1.6% | 86.2% |
+| 7, IQ3_XXS | 8192+512 | 254 | 303.9 | 1336.3 | 2.2% | 86.6% |
+| 7, IQ3_XXS | 12288+209 | 268 | 320.6 | 1418.9 | 1.6% | 88.2% |
+| 17, IQ3_S | 8192+512 | 199 | 267.2 | 1147.7 | 5.0% | 93.8% |
+| 17, IQ3_S | 12288+209 | 192 | 257.8 | 1095.5 | 6.4% | 95.8% |
+
+In layer 2, arranging the IQ2_S block fields of neighboring channels
+together kept the weight byte count constant. In the two-arm counter run
+the J16 reads fell from 1442.3 to 358.2 MiB at 8192+512 and from
+1667.3 to 412.5 MiB at 12288+209. In separate event timing without
+counter collection, 15 alternating pairs after three warmups gave
+1.1256× and 1.1216× for J16. The complete mixed gate/up replay gave
+1.0612× and 1.1058×. J32 gave 0.9789× and 0.9936×. Both layouts
+produced identical Q8 digits and scales.
+
+Two other candidates used the original GGUF weights. Both passed their
+finite bitwise checks and used 16 alternating pairs after five warmups.
+
+- Exchanging the WMMA operands in fused gate/up let each lane reuse one
+  channel scale across its token results. Including the SwiGLU output
+  transpose and Q8 quantization, layers 2, 7 and 17 reached
+  1.015, 0.947 and 0.932× at 8192+512, and 1.016, 0.952 and 0.944×
+  at 12288+209.
+- Writing dense Q8 activations directly into a 64-row WMMA layout
+  reduced workgroup scratch from 30 to 20 KiB. Each shape rotated five
+  real Q6_K matrices with nonuniform FP32 input. Including quantization,
+  the QKV, gate and SSM output projections reached 1.010, 1.008 and
+  0.887× at 512 rows, 1.003, 0.971 and 1.085× at 347, and
+  0.945, 0.937 and 0.878× at 209. The Q8 digits, both scale fields,
+  padded rows and complete FP32 outputs were checked for each shape.
+
 ## Reproduction
 
 Build from the commit containing this report and its benchmark runners.
