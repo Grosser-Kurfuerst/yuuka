@@ -709,6 +709,61 @@ for pair in 0,4096,8192,12288,15872:512 8192:31 12288:209 16384:495; do
 done
 ```
 
+### Routed IQ4_NL and packed HC down
+
+The December 4 candidate combined the gfx1151 IQ4_NL down change
+(`8c01a2f`) with the opt-in packed BF16 HC down path (`987836a`).
+The following screen used the same two model shards, strix build,
+five prompts, request capacity and single-repetition protocol as the
+long-context baseline above. Both processes ran sequentially. The GPU
+temperature was 52 °C at the start and 67 °C at the end. The Yuuka
+binary SHA-256 was
+`223f7fa99e37679bef346a1d1557d620266a06fd5b50844251cc8ea982eb4a8f`
+and its HIP library SHA-256 was
+`de406c04c7e5ecf8fc6354bba1a151a1dee420482ac0afbc6e0ead3b7ac518dd`.
+Add `--yuuka-flag=-packed-hc-down --save-logits` to the baseline screen
+command to select the candidate and save the final decoded logit rows.
+
+| Corpus | Tokens | Yuuka tok/s | Strix tok/s | Paired ratio | Yuuka time above the 1.20× target |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Fixed | 512 | 831.2 | 793.1 | 1.048 | 78 ms |
+| Diverse | 4127 | 723.6 | 680.5 | 1.063 | 649 ms |
+| Diverse | 8223 | 733.6 | 688.4 | 1.066 | 1256 ms |
+| Diverse | 12497 | 737.5 | 650.9 | 1.133 | 946 ms |
+| Diverse | 16879 | 729.0 | 642.5 | 1.135 | 1262 ms |
+
+The 64 greedy continuation IDs and final argmax matched the preceding
+Yuuka baseline on all five prompts. Relative to strix, the common greedy
+prefix lengths were 64, 6, 31, 43 and 24 respectively. The throughput
+measurement ends when prefill returns its last-token logits. All five
+single-round ratios were below 1.20.
+
+A separate run compared the complete prefill logit row against the
+frozen baseline using all 13 canonical inputs. Both arms returned
+finite FP32 values and identical bytes for every vocabulary logit at
+every prompt length, including the 31-, 209- and 495-row tails above
+8192 tokens. This run used zero decode steps so the saved rows were
+the direct results of prefill.
+
+The isolated IQ4_NL experiment replayed the full down projection with
+the frozen routes from layers 7 and 17 on both 512-token streams. Over
+three paired rounds of 25 repetitions after three warmups, the median
+candidate/control duration ranged from 0.935 to 0.947. The FP32 outputs
+were bitwise identical. In five separate whole-model pairs with seven
+timed prefills per arm, the median time saved was 8.7 ms at fixed 512
+and 5.1 ms at diverse 512. One pair overlapped a build and favored the
+control on both streams.
+
+The HC-only comparison used the same executable and library on both
+arms, with original IQ4 decoding. Each arm loaded once per round and ran
+fixed 512, diverse 512 and diverse 12497 with one warmup and two timed
+prefills per case. Across three alternating rounds, the median paired
+speedups were 1.005, 1.002 and 1.025 respectively. At 12497 the time
+saved in round order was 528, −148 and 447 ms. All paired prefill logit
+rows were bitwise identical. The 95 packed weights added 622,592,000
+resident device bytes. Median model load times were 20.58 s with the
+original weights and 20.04 s with the additional packed weights.
+
 ## Reproduction
 
 Build from the commit containing this report and its benchmark runners.
