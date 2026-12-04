@@ -1584,6 +1584,54 @@ the same warmup and repetition settings and sized capacity per request.
 The 8192 and 16384 pairs gave 1.199× and 1.144× there. These screens
 leave the multi-round comparison open.
 
+### Long-context logits and GPU time at matching positions
+
+Each engine returned the complete 248,320-element FP32 logit row after
+prefill on the four power-of-two diverse prompts, with zero decode
+steps. A separate pass ran the branch starting binary and its HIP
+library from `1a74f26` on the same token IDs, at capacity 65600 with
+F16 KV and chunk 512. All four finite rows from `4de81da` matched
+the starting binary byte for byte.
+
+| Tokens | Yuuka / strix first token | Prefill cosine | Common top 10 | Common greedy prefix / 64 |
+| ---: | ---: | ---: | ---: | ---: |
+| 8192 | 494 / 494 | 0.9986565 | 10 | 42 |
+| 16384 | 548 / 82 | 0.9864968 | 9 | 0 |
+| 32768 | 248046 / 248046 | 0.9710741 | 9 | 46 |
+| 65536 | 14208 / 14208 | 0.9969883 | 9 | 5 |
+
+At 16384 tokens both engines ranked the same two candidates highest.
+Yuuka scored token 548 at 19.99656 and token 82 at 19.17190.
+Strix scored them at 19.29720 and 20.02224 respectively. The greedy
+prefix column uses the separate 64-step run in the preceding table.
+
+Separate rocprofv3 traces of the two engines recorded one warmup and
+one measured 65536-token prefill, with zero decode steps. For each
+position below, the second prefill provides seven consecutive
+512-token intervals between PLE convolution launches. The elapsed
+columns use the first and last device timestamps. Yuuka's two indexer
+columns sum dispatch time for scoring the visible compressed keys and
+for selecting the highest-scoring keys, respectively. All entries are
+milliseconds per interval.
+
+| Starting position | Yuuka elapsed | Strix elapsed | Yuuka indexer scores | Yuuka indexer selection |
+| ---: | ---: | ---: | ---: | ---: |
+| 4096 | 715.68 | 791.15 | 2.72 | 3.11 |
+| 8192 | 747.60 | 825.12 | 4.00 | 5.82 |
+| 16384 | 757.93 | 830.11 | 6.45 | 8.31 |
+| 32768 | 756.86 | 844.39 | 12.52 | 12.80 |
+| 61440 | 766.51 | 838.55 | 21.58 | 22.89 |
+
+At position 61440 strix spent 6.80 ms in its indexer score kernel and
+2.81 ms in its workgroup top-k kernel. In a separate Yuuka operator
+profile, the final block of the 65536-token request took 783.82 ms.
+Routed gate/up used 224.18 ms, dense projections 192.94 ms, routed
+down 110.46 ms, sparse attention 65.87 ms, and QSA selection including
+its score pass 48.30 ms. QSA selection took 14.12 and 24.49 ms on the
+final blocks at 16384 and 32768. These measurements locate costs
+inside the prompt. The throughput table uses complete unprofiled
+requests.
+
 ## Reproduction
 
 Build from the commit containing this report and its benchmark runners.
