@@ -1134,6 +1134,47 @@ Yuuka reached 757.0 tok/s and strix 660.6 tok/s (1.146×). All 64 greedy
 continuation IDs matched. This additional request falls outside the
 canonical 13-case suite.
 
+### Three-round comparison at all 13 lengths
+
+Runtime `9a43221` and strix `ee30b949e8bf` ran the full
+`long-acceptance` suite in the AI container with the binary, library,
+model and input hashes recorded above. Both engines used one request,
+F16 KV, a 512-row cap, 16943 positions, graph off and a reset before
+each prefill. Each process handled all 13 cases, with one warmup, two
+timed prefills and 64 greedy steps on the last repetition per case.
+Engine order was Yuuka/strix, strix/Yuuka, Yuuka/strix. The GPU lock
+excluded other experiments and builds across all three pairs. GPU
+temperature was 63 °C at the start and 67 °C at the end.
+
+Rates below are medians of each engine's round throughputs. The ratios
+use the two engines' median prefill times **within the same round**.
+The gap is the median time Yuuka would need to save to reach 1.15×
+on fixed or 1.20× on diverse. A dash marks a case above its target.
+
+| Corpus | Tokens | Yuuka tok/s | Strix tok/s | Three paired ratios | Median paired ratio | Gap, ms |
+| --- | ---: | ---: | ---: | --- | ---: | ---: |
+| Fixed | 73 | 334.1 | 277.2 | 1.201, 2.109, 1.278 | 1.278 | — |
+| Fixed | 128 | 562.8 | 382.4 | 1.472, 1.500, 1.400 | 1.472 | — |
+| Fixed | 512 | 853.0 | 796.4 | 1.071, 1.092, 1.104 | 1.092 | 30 |
+| Fixed | 2048 | 846.4 | 790.7 | 1.065, 1.084, 1.107 | 1.084 | 140 |
+| Fixed | 8192 | 807.5 | 726.5 | 1.117, 1.097, 1.150 | 1.117 | 288 |
+| Diverse | 347 | 702.6 | 621.7 | 1.119, 1.133, 1.168 | 1.133 | 28 |
+| Diverse | 512 | 803.1 | 743.9 | 1.097, 1.074, 1.128 | 1.097 | 55 |
+| Diverse | 1337 | 765.5 | 695.8 | 1.098, 1.113, 1.145 | 1.113 | 127 |
+| Diverse | 4127 | 747.5 | 681.2 | 1.104, 1.092, 1.128 | 1.104 | 441 |
+| Diverse | 8192 | 756.3 | 689.2 | 1.101, 1.087, 1.125 | 1.101 | 897 |
+| Diverse | 8223 | 744.1 | 676.0 | 1.101, 1.138, 1.142 | 1.138 | 571 |
+| Diverse | 12497 | 731.9 | 661.3 | 1.107, 1.141, 1.147 | 1.141 | 839 |
+| Diverse | 16879 | 756.4 | 648.8 | 1.171, 1.171, 1.142 | 1.171 | 550 |
+
+All eight diverse medians fell below 1.20×. Two of the five fixed
+medians exceeded 1.15×. The three prompts above 8192 tokens required
+34, 34 and 17 ms less per chunk on average, respectively. All five
+fixed cases matched all 64 greedy IDs in every round. The diverse
+common greedy prefixes in table order were 16, 30, 5, 6, 42, 31, 43
+and 24 IDs in every round. This three-round serve screen precedes the
+five- or seven-round acceptance protocol.
+
 ### Expert weight traffic on consecutive diverse chunks
 
 Two instrumented 512-row submissions at positions 7680 and 11776 took
@@ -1359,7 +1400,7 @@ YUUKA_TEST_MODEL="$QWEN35_MODEL" YUUKA_TEST_PREFILL_NARROW_CONTROL="$HISTORICAL_
 ## Known limits
 
 - One model quantization and one gfx1151 device. The P7 release comparison
-  covered up to 8192 tokens. The December 4 single-round screen covered
+  covered up to 8192 tokens. The December 5 three-round screen covered
   diverse prompts up to 16879 tokens.
 - Release comparison uses one fixed text stream, one request, F16 main KV,
   and chunk size capped at 512. The serving TTFT result uses an exact
