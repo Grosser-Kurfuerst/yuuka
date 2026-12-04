@@ -656,6 +656,59 @@ After these trials the hard-cell state is the P7.2C table above: three of nine
 cells clear 1.10x and the deficits concentrate in dense GEMM (`56.9 ms` at fixed
 512) and the routed-expert gate/up (`165 ms`).
 
+## Long-context prefill baseline, December 4
+
+The baseline runtime was `1a74f26abacdb8802b12a9fcc3b3d7f0b2f441eb`.
+The two IQ3_S GGUF shard hashes and the strix revision and HIP build options
+matched the environment table. This run used Go 1.27.4, Linux 7.0.14-28-pve,
+HIP 7.16.26385 and the same gfx1151 device. GPU DPM was `auto` and the CPU
+governor was `performance`. GPU temperature was 47 °C at the start and
+67 °C at the end. The fixed stream had its original SHA-256. The diverse
+stream retained its original 8192-token prefix and extended it with repository
+code, documents and questions. Its 16879 little-endian int32 IDs hashed to
+`175f1ebe5dfb195ef7d68c26825bc0e2c157d4035b8617bbe9f7d39bc75c5e05`.
+
+Both engines ran with one request, F16 KV, chunk 512, no prefix hits and the
+same 16943-position logical capacity. Each process handled the five inputs in
+table order. There was one warmup and one measured prefill per input, with 64
+greedy decode steps on the measured repetition. The Yuuka process exited
+before strix ran. These numbers are a single-round screen. The 1.20× release
+gate uses the median of paired ratios across rounds.
+
+| Corpus | Prompt tokens | Yuuka tok/s | Strix tok/s | Ratio | Time to save for 1.20×, s | Equal continuation positions / 64 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Fixed | 512 | 828.9 | 751.7 | 1.103 | 0.050 | 64 |
+| Diverse | 4127 | 709.9 | 655.1 | 1.084 | 0.563 | 9 |
+| Diverse | 8223 | 690.0 | 657.8 | 1.049 | 1.500 | 33 |
+| Diverse | 12497 | 670.4 | 636.1 | 1.054 | 2.271 | 43 |
+| Diverse | 16879 | 678.5 | 634.1 | 1.070 | 2.695 | 24 |
+
+Independent instrumented runs timed 512-row chunks of that same diverse
+stream. After 15872 prefix tokens, dense GEMM consumed 233.1 ms, routed
+gate/up 210.2 ms, expert down 110.0 ms, sparse attention 61.5 ms and key
+selection 14.3 ms of a 782.9 ms wall time. After 8192 prefix tokens the
+31-row tail took 300.4 ms, including 171.7 ms of dense GEMM. The 209-row
+tail after 12288 tokens took 435.9 ms and the 495-row tail after 16384
+tokens took 764.5 ms. Each profile includes HIP event instrumentation.
+
+The screen uses the generated token files and drivers in the
+[long-context protocol](../qwen3.8flash/prefill-optimization/README.md#5-long-context-acceptance-at-120-strix)
+with the following arguments.
+
+```bash
+python3 bench/prefill-compare/interleave.py --model "$MODEL" \
+  --yuuka-bin "$YUUKA_COMPARE" --strix-bin "$STRIX_COMPARE" \
+  --fixed-tokens "$RUN/corpora/prompt.i32" --diverse-tokens "$RUN/corpora/diverse-long.i32" \
+  --output-dir "$RUN/long-screen" --mode serve --chunk 512 --kv-type f16 \
+  --cases fixed:512,diverse:4127,diverse:8223,diverse:12497,diverse:16879 \
+  --rounds 1 --warmup 1 --reps 1 --decode 64 --decode-once
+export YUUKA_TEST_QWEN4_MODEL="$MODEL" YUUKA_QWEN4_PROFILE_TOKENS="$RUN/corpora/diverse-long.i32"
+for pair in 0,4096,8192,12288,15872:512 8192:31 12288:209 16384:495; do
+  YUUKA_QWEN4_PROFILE_PREFIX="${pair%:*}" YUUKA_QWEN4_PROFILE_ROWS="${pair#*:}" \
+    go test -tags hip ./engine/gpu -run '^$' -bench '^BenchmarkRealQwen4GPUAttribution$' -benchtime=1x -v
+done
+```
+
 ## Reproduction
 
 Build from the commit containing this report and its benchmark runners.
@@ -814,8 +867,9 @@ YUUKA_TEST_MODEL="$QWEN35_MODEL" YUUKA_TEST_PREFILL_NARROW_CONTROL="$HISTORICAL_
 
 ## Known limits
 
-- One model quantization and one gfx1151 device. The longest timed prompt is
-  8192 tokens. The larger GGUF context limit remains a metadata value here.
+- One model quantization and one gfx1151 device. The P7 release comparison
+  covered up to 8192 tokens. The December 4 single-round screen covered
+  diverse prompts up to 16879 tokens.
 - Release comparison uses one fixed text stream, one request, F16 main KV,
   and chunk size capped at 512. The serving TTFT result uses an exact
   512-token prefix and one active request.
