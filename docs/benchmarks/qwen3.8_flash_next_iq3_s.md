@@ -898,6 +898,41 @@ with median 1.0210. At 8223 they were 1.0149, 1.0151 and 1.0061, with
 median 1.0149. A production build with all three changes matched the
 frozen Yuuka prefill logits byte for byte at all 13 canonical inputs.
 
+### Direct QSA keys, paired-row GDN and short HC tails against strix
+
+This December 4 single-round screen combined all three kernels. It used
+the AI container, the two model shard hashes, both token streams and the
+strix binary recorded above. The Yuuka comparison binary SHA-256 was
+`ed1d93899df36b89c9a6e6e836419bfaccdaa1c4f33622a44a7cedc110752375`
+and the HIP library SHA-256 was
+`ad01d8fe567fd3548fc0e0c002385c823d822f11d37006d1fb54a98cd43f62a3`.
+Each engine served the 13 cases in one process, with one request, F16 KV,
+chunk cap 512, one warmup, one measured prefill, no prefix reuse, and a
+64-step greedy continuation. Yuuka ran first. The GPU temperature was
+67 °C at the start and 66 °C at the end. The latency gap compares each
+Yuuka prefill time with the time allowed by its corpus target. A dash
+indicates that the measured ratio exceeded the target in this round.
+
+| Corpus | Tokens | Yuuka tok/s | Strix tok/s | Paired ratio | Latency gap, ms | Common greedy prefix / 64 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Fixed | 73 | 364.2 | 257.9 | 1.413 | — | 64 |
+| Fixed | 128 | 557.1 | 380.0 | 1.466 | — | 64 |
+| Fixed | 512 | 824.0 | 787.9 | 1.046 | 56 | 64 |
+| Fixed | 2048 | 811.9 | 791.3 | 1.026 | 272 | 64 |
+| Fixed | 8192 | 782.1 | 723.8 | 1.081 | 632 | 64 |
+| Diverse | 347 | 699.7 | 609.0 | 1.149 | 21 | 16 |
+| Diverse | 512 | 784.3 | 728.0 | 1.077 | 67 | 30 |
+| Diverse | 1337 | 747.1 | 696.5 | 1.073 | 190 | 5 |
+| Diverse | 4127 | 719.5 | 673.7 | 1.068 | 631 | 6 |
+| Diverse | 8192 | 736.4 | 686.2 | 1.073 | 1177 | 42 |
+| Diverse | 8223 | 754.5 | 669.0 | 1.128 | 655 | 31 |
+| Diverse | 12497 | 742.5 | 664.2 | 1.118 | 1152 | 43 |
+| Diverse | 16879 | 736.5 | 661.2 | 1.114 | 1645 | 24 |
+
+All 13 continuation-prefix lengths matched the previous default screen.
+The three prompts above 8192 still needed 39, 46 and 50 ms per chunk on
+average to reach 1.20× in this round.
+
 ## Reproduction
 
 Build from the commit containing this report and its benchmark runners.
