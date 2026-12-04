@@ -30,6 +30,7 @@ type Qwen4Session struct {
 	pleConv                  []*hip.Buffer
 	plePrev                  []int32
 	pleRowIDs                []uint64
+	pleGatherScratch         []qwen4PLEGatherScratch
 	pleStageHost             []byte
 	stateParts               []qwen4StatePart
 	stateBytes               int
@@ -258,10 +259,13 @@ func (s *Qwen4Session) stagePLE(token int32) error {
 }
 
 func (s *Qwen4Session) packPLE(data []byte, token int32, prev []int32) error {
-	m := s.model
-	m.config.PLE.HashRows(s.pleRowIDs, token, prev)
+	return s.model.packPLERows(data, token, prev, s.pleRowIDs)
+}
+
+func (m *Qwen4Model) packPLERows(data []byte, token int32, prev []int32, rowIDs []uint64) error {
+	m.config.PLE.HashRows(rowIDs, token, prev)
 	stride := m.pleRowBytes
-	for head, row := range s.pleRowIDs {
+	for head, row := range rowIDs {
 		if row >= uint64(m.pleTable.Rows) {
 			return fmt.Errorf("gpu: PLE head %d row %d is out of range", head, row)
 		}

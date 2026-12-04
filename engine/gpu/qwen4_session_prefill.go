@@ -6,9 +6,21 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"sync"
 
 	"github.com/yuuka-ai/yuuka/backend/hip"
 )
+
+const (
+	qwen4PLEParallelMinRows = 128
+	qwen4PLEWorkers         = 8
+)
+
+type qwen4PLEGatherScratch struct {
+	prev   []int32
+	rowIDs []uint64
+	err    error
+}
 
 func (s *Qwen4Session) closePrefillPlans() error {
 	var err error
@@ -64,15 +76,74 @@ func (s *Qwen4Session) stagePLEBatch(tokens []int32) ([]int32, error) {
 	if len(s.pleStageHost) < size {
 		s.pleStageHost = make([]byte, size)
 	}
-	prev := slices.Clone(s.plePrev)
+	dst := s.pleStageHost[:size]
+	prev, err := s.gatherPLEBatch(dst, tokens, rowSize)
+	if err != nil {
+		return nil, err
+	}
+	return prev, m.device.Upload(m.prefill.pleStaged, dst)
+}
+
+func (m *Qwen4Model) gatherPLERange(dst []byte, tokens []int32, rowSize int, prev []int32, rowIDs []uint64) error {
 	for row, token := range tokens {
-		if err := s.packPLE(s.pleStageHost[row*rowSize:(row+1)*rowSize], token, prev); err != nil {
-			return nil, err
+		if err := m.packPLERows(dst[row*rowSize:(row+1)*rowSize], token, prev, rowIDs); err != nil {
+			return err
 		}
 		copy(prev, prev[1:])
 		prev[len(prev)-1] = token
 	}
-	return prev, m.device.Upload(m.prefill.pleStaged, s.pleStageHost[:size])
+	return nil
+}
+
+// gatherPLEBatch requires the model lock. The returned history remains valid
+// until the next gather. Only runChunk commits it to the session.
+func (s *Qwen4Session) gatherPLEBatch(dst []byte, tokens []int32, rowSize int) ([]int32, error) {
+	m := s.model
+	if len(tokens) < qwen4PLEParallelMinRows {
+		prev := slices.Clone(s.plePrev)
+		if err := m.gatherPLERange(dst, tokens, rowSize, prev, s.pleRowIDs); err != nil {
+			return nil, err
+		}
+		return prev, nil
+	}
+	if m.pleReadAdvice != nil {
+		if err := m.pleReadAdvice.AdviseRandomRead(); err != nil {
+			return nil, err
+		}
+		m.pleReadAdvice = nil
+	}
+	if s.pleGatherScratch == nil {
+		s.pleGatherScratch = make([]qwen4PLEGatherScratch, qwen4PLEWorkers)
+		for i := range s.pleGatherScratch {
+			s.pleGatherScratch[i].prev = make([]int32, len(s.plePrev))
+			s.pleGatherScratch[i].rowIDs = make([]uint64, len(s.pleRowIDs))
+		}
+	}
+
+	var wg sync.WaitGroup
+	wg.Add(qwen4PLEWorkers)
+	for i := range s.pleGatherScratch {
+		worker := &s.pleGatherScratch[i]
+		go func() {
+			defer wg.Done()
+			begin := i * len(tokens) / qwen4PLEWorkers
+			end := (i + 1) * len(tokens) / qwen4PLEWorkers
+			// HashRows handles EOS and sequence start from the raw history.
+			take := min(begin, len(worker.prev))
+			cut := len(worker.prev) - take
+			copy(worker.prev[:cut], s.plePrev[take:])
+			copy(worker.prev[cut:], tokens[begin-take:begin])
+			worker.err = m.gatherPLERange(dst[begin*rowSize:end*rowSize], tokens[begin:end], rowSize,
+				worker.prev, worker.rowIDs)
+		}()
+	}
+	wg.Wait()
+	for i := range s.pleGatherScratch {
+		if err := s.pleGatherScratch[i].err; err != nil {
+			return nil, err
+		}
+	}
+	return s.pleGatherScratch[qwen4PLEWorkers-1].prev, nil
 }
 
 // runChunk requires the model lock and validated tokens. Recurrent and paged

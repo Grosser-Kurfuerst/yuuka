@@ -77,14 +77,15 @@ type Qwen4Model struct {
 	poolK, poolV      []*hip.Buffer
 	poolIdx           []*hip.Buffer
 
-	weights      map[string]weight
-	packedHCDown map[string]*hip.Buffer
-	outputName   string
-	all          []*hip.Buffer
-	act          qwen4Activations
-	pleTable     tensor.Matrix
-	pleRowBytes  uint64
-	opts         Options
+	weights       map[string]weight
+	packedHCDown  map[string]*hip.Buffer
+	outputName    string
+	all           []*hip.Buffer
+	act           qwen4Activations
+	pleTable      tensor.Matrix
+	pleRowBytes   uint64
+	pleReadAdvice *gguf.Tensor
+	opts          Options
 
 	prefill              qwen4PrefillBuffers
 	prefillBufs          []*hip.Buffer
@@ -127,6 +128,16 @@ func OpenQwen4(reader *gguf.Reader, model *qwen4exp.Model, opts Options) (_ *Qwe
 	}
 	if _, ok := reader.Tensor("output.weight"); ok {
 		m.outputName = "output.weight"
+	}
+	if table, ok := reader.Tensor("per_layer_token_embd.weight"); ok && len(model.Config.PLE.Layers) != 0 {
+		data, err := table.Data()
+		if err != nil {
+			return nil, err
+		}
+		// Apply advice only to the mapping used by the PLE table.
+		if len(data) == len(m.pleTable.Data) && &data[0] == &m.pleTable.Data[0] {
+			m.pleReadAdvice = table
+		}
 	}
 	m.pleRowBytes, err = model.PLETable.DType.RowBytes(model.Config.PLE.HeadDim)
 	if err != nil {
@@ -654,5 +665,6 @@ func (m *Qwen4Model) Close() error {
 		err = errors.Join(err, m.device.Close())
 	}
 	m.pleTable = tensor.Matrix{}
+	m.pleReadAdvice = nil
 	return err
 }

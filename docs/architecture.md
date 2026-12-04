@@ -317,7 +317,11 @@ matrix state are the exception: they stay contiguous per session and are
 snapshotted when a prefix is shared.
 
 The `qwen4exp` runtime keeps the PLE embedding table in the reader's host
-mapping and uploads only a token's packed rows into a reusable staging buffer.
+mapping and uploads only the selected packed rows into a reusable staging
+buffer. For HIP prefill chunks of at least 128 tokens, the host gathers rows
+in eight independent segments with the preceding tokens for each segment.
+The first such chunk applies Linux `MADV_RANDOM` to the mapping pages wholly
+inside the PLE tensor. Single-token decode and smaller chunks gather serially.
 The device budget includes the packed backbone, main KV, compressed indexer
 pools, and activations. Open checks the budget against device memory and Linux
 `MemAvailable`, retaining an OS/runtime reserve. Startup copies packed weights
