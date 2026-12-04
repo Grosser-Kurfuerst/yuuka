@@ -464,13 +464,19 @@ __device__ __forceinline__ SparseOperand sparse_pv_operand(const SparseTile & ti
 #endif
 
 // A block covers all 12 query heads for a single row and KV head. Its waves
-// split QK over K columns, then split PV over output columns. The key and
-// value tiles share one LDS allocation, with the probabilities staged apart.
-template <uint32_t DType>
+// split QK over K columns, then split PV over output columns. K and V share
+// one LDS tile when both are staged, with probabilities staged separately.
+template <uint32_t DType, bool DirectK = false>
 __global__ void attention_sparse_wmma(const float * q, const void * keys, const void * values,
                                        float * out, const int32_t * table, const int32_t * selected,
                                        int heads, int kv_heads, int budget, float scale,
                                        QSAWindow window) {
+    static_assert(!DirectK || DType == YUUKA_DTYPE_F16);
+#if defined(__gfx1151__)
+    constexpr bool kReadKDirectly = DirectK;
+#else
+    constexpr bool kReadKDirectly = false;
+#endif
     const int row = blockIdx.y, kv_head = blockIdx.x;
     const int visible = int(start_position(window) + row + 1);
     const int full = visible / 4;
@@ -514,10 +520,19 @@ __global__ void attention_sparse_wmma(const float * q, const void * keys, const 
                                                   selected_tokens, full, window);
         }
         __syncthreads();
-        stage_sparse_kv<DType>(tile, keys, physical, count, kv_column, kv_dim);
-        __syncthreads();
+        if constexpr (!kReadKDirectly) {
+            stage_sparse_kv<DType>(tile, keys, physical, count, kv_column, kv_dim);
+            __syncthreads();
+        }
 
 #if defined(__gfx1151__)
+        const uint4 * key_row = nullptr;
+        if constexpr (kReadKDirectly) {
+            if (low_lane < count) {
+                key_row = static_cast<const uint4 *>(keys) +
+                          (physical[low_lane] * kv_dim + kv_column) / 8;
+            }
+        }
         SparseAccum score{};
 #else
         FragAcc score;
@@ -527,7 +542,19 @@ __global__ void attention_sparse_wmma(const float * q, const void * keys, const 
         for (int k = 0; k < 4; ++k) {
             const int d = warp * 64 + k * 16;
 #if defined(__gfx1151__)
-            const auto a = sparse_qk_operand(tile, low_lane, d, half_wave);
+            SparseOperand a;
+            if constexpr (kReadKDirectly) {
+                // The two vectors have the same half-wave order as the
+                // staged tile. Masked key rows supply all-zero operands.
+                uint4 first_half{}, other_half{};
+                if (key_row != nullptr) {
+                    first_half = key_row[d / 8 + half_wave];
+                    other_half = key_row[d / 8 + (half_wave ^ 1)];
+                }
+                a = sparse_operand(first_half, other_half);
+            } else {
+                a = sparse_qk_operand(tile, low_lane, d, half_wave);
+            }
             const auto b = sparse_qk_operand(qh, low_lane, d, half_wave);
             score = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, score);
 #else
@@ -862,7 +889,7 @@ hipError_t launch_qsa_attention(const float * q, const void * keys, const void *
             reinterpret_cast<uintptr_t>(q) % alignof(float4) == 0) {
             const dim3 grid(kv_heads, window.rows);
             if (window.dtype == YUUKA_DTYPE_F16 && pools % alignof(uint4) == 0) {
-                attention_sparse_wmma<YUUKA_DTYPE_F16><<<grid, kSparseThreads, 0, stream>>>(
+                attention_sparse_wmma<YUUKA_DTYPE_F16, true><<<grid, kSparseThreads, 0, stream>>>(
                     q, keys, values, out, table, selected, heads, kv_heads, budget, scale, window);
                 return hipGetLastError();
             }
@@ -893,5 +920,17 @@ hipError_t launch_qsa_attention(const float * q, const void * keys, const void *
     attention_merge<<<heads, kThreads, 0, stream>>>(scratch, q, out, heads, dim, window);
     return hipGetLastError();
 }
+
+#if defined(YUUKA_TEST_QSA_SPARSE_F16)
+hipError_t launch_qsa_sparse_f16_staged_for_test(
+    const float * q, const void * keys, const void * values, float * out,
+    const int32_t * table, const int32_t * selected, int heads, int kv_heads,
+    int budget, float scale, QSAWindow window, hipStream_t stream) {
+    const dim3 grid(kv_heads, window.rows);
+    attention_sparse_wmma<YUUKA_DTYPE_F16><<<grid, kSparseThreads, 0, stream>>>(
+        q, keys, values, out, table, selected, heads, kv_heads, budget, scale, window);
+    return hipGetLastError();
+}
+#endif
 
 } // namespace yuuka

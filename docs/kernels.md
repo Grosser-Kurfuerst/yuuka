@@ -399,10 +399,13 @@ shape maps three four-head workgroups to each KV head. With a
 4-token group and a 512-block budget, 2051 visible tokens are still dense.
 A chunk reaching 2052 visible tokens runs sparse QSA throughout.
 With four-token groups, 12 query heads per KV head, width 256, and at least
-64 rows, the aligned F16, F32, and Q8_0 sparse paths share each 16-key LDS
-tile across the 12 query heads for both WMMA products. gfx1151 uses native
-FP16 WMMA with FP32 accumulators, XOR-swizzled Q/K layout, and paired-key
-V staging in the same KV tile. Other supported targets use rocWMMA.
+64 rows, the aligned F16, F32, and Q8_0 sparse paths process 16 keys at a
+time across the 12 query heads. gfx1151 uses native FP16 WMMA with FP32
+accumulators, XOR-swizzled queries, and paired-key V staging in LDS.
+Its F16 path loads packed K operands directly from the resolved physical KV
+rows in the same half-wave order as the staged operands. Masked key lanes
+supply zero operands without reading the KV pool. The LDS Q/K path for
+F32 and Q8_0 and the rocWMMA paths on other supported targets still stage K.
 A chunk whose last row is the first to evict uses scalar sparse QSA.
 Other small or misaligned shapes use the scalar route as well.
 

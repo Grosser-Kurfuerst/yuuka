@@ -233,6 +233,23 @@ if(YUUKA_ENABLE_HIP)
         add_test(NAME hip_qsa_correctness COMMAND yuuka_hip_qsa_test)
         set_tests_properties(hip_qsa_correctness PROPERTIES SKIP_RETURN_CODE 77)
 
+        if(CMAKE_HIP_ARCHITECTURES STREQUAL "gfx1151")
+            add_executable(yuuka_hip_qsa_sparse_f16_test
+                tests/hip/qsa_sparse_f16_test.hip
+                kernels/hip/attention/qsa.hip
+                kernels/hip/prefill/attention_wmma.hip
+            )
+            target_include_directories(yuuka_hip_qsa_sparse_f16_test PRIVATE
+                ${CMAKE_CURRENT_SOURCE_DIR}/backend/hip/bridge
+                ${CMAKE_CURRENT_SOURCE_DIR}/kernels/hip
+            )
+            target_compile_definitions(yuuka_hip_qsa_sparse_f16_test PRIVATE YUUKA_TEST_QSA_SPARSE_F16)
+            target_compile_options(yuuka_hip_qsa_sparse_f16_test PRIVATE -Wall -Wextra -Werror)
+            target_link_libraries(yuuka_hip_qsa_sparse_f16_test PRIVATE hip::device roc::rocwmma)
+            add_test(NAME hip_qsa_sparse_f16_exact COMMAND yuuka_hip_qsa_sparse_f16_test)
+            set_tests_properties(hip_qsa_sparse_f16_exact PROPERTIES SKIP_RETURN_CODE 77)
+        endif()
+
         add_executable(yuuka_hip_ple_test tests/hip/ple_test.cpp)
         target_link_libraries(yuuka_hip_ple_test PRIVATE yuuka_hip)
         add_test(NAME hip_ple_correctness COMMAND yuuka_hip_ple_test)

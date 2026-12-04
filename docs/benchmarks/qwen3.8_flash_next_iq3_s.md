@@ -933,6 +933,17 @@ All 13 continuation-prefix lengths matched the previous default screen.
 The three prompts above 8192 still needed 39, 46 and 50 ms per chunk on
 average to reach 1.20× in this round.
 
+The F16 direct-key path was also timed independently. A 512-row sparse
+attention replay used selected block IDs from layer 3 of the diverse
+prompt, permuted physical pages and seeded Q/K/V. Each of the 3,145,728
+FP32 outputs matched the staged implementation bit for bit. The median
+paired speedups at positions 7680 and 15872 were 1.1162 and 1.1088,
+with median device times of 5.336 to 4.789 ms and 5.463 to 4.939 ms.
+In the full model, seven pairs toggled only the F16 key path and restored
+the same diverse prefix state before each arm. A 512-row continuation
+at position 8192 gave 1.0067 and a 209-row continuation at position
+12288 gave 1.0052. Every final logit row matched a full prefill from zero.
+
 ## Reproduction
 
 Build from the commit containing this report and its benchmark runners.
