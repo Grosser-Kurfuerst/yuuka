@@ -177,6 +177,13 @@ and K is a multiple of 128 and 256, respectively. From 64 rows the measured
 shapes take the int8 WMMA direct layout with masked token tiles. Small
 batches retain decode activation precision.
 
+For 17–31 rows, the aligned gfx1151 FP32-input WMMA path for the
+10240-by-320 HC down projection uses one wave per 16-by-16 output tile.
+It loads the original BF16 weights, converts the inputs and weights to FP16
+with round-to-nearest-even, and retains the original sequence of K16 WMMA
+accumulations into FP32. Misaligned inputs or weights use the staged WMMA
+tile.
+
 The native gfx1151 packed HC-down route uses the existing GEMM descriptor with
 the `BF16_HC_PACKED` path. The path accepts BF16 weights for the 10240-by-320
 projection, 32–4096 input rows, a declared scratch span, and aligned weights,

@@ -588,6 +588,26 @@ using DirectOperand = _Float16 __attribute__((ext_vector_type(16)));
 using DirectAccum = float __attribute__((ext_vector_type(8)));
 using DirectWords = uint32_t __attribute__((ext_vector_type(8)));
 
+#if defined(YUUKA_DIRECT_FP16_WMMA)
+__device__ __forceinline__ uint32_t short_tail_pack_half_pair(float low, float high) {
+    return __builtin_bit_cast(uint32_t, __floats2half2_rn(low, high));
+}
+
+__device__ __forceinline__ uint32_t short_tail_bf16_to_half_pair(uint32_t bits) {
+    return short_tail_pack_half_pair(__uint_as_float(bits << 16),
+                                     __uint_as_float(bits & 0xffff0000u));
+}
+
+__device__ __forceinline__ DirectOperand short_tail_operand(uint4 own) {
+    // The GFX11 WMMA operand starts with the lane's own eight K values.
+    // The other eight come from the lane for the same row in the other half-wave.
+    const DirectWords words{own.x, own.y, own.z, own.w,
+                            __shfl_xor(own.x, 16), __shfl_xor(own.y, 16),
+                            __shfl_xor(own.z, 16), __shfl_xor(own.w, 16)};
+    return __builtin_bit_cast(DirectOperand, words);
+}
+#endif
+
 // Each 16-value fragment has two planes of eight values. Each plane
 // advances one 16-byte bank group per row. XOR the K span into the row
 // index to spread adjacent K stores across distinct bank groups.
@@ -662,6 +682,59 @@ __device__ __forceinline__ void stage_direct_fp16_weights(
             dst[direct_half8_offset<TileN>(col, slot * kHalfVectors + block)] = packed;
         }
     }
+}
+#endif
+
+#if defined(YUUKA_DIRECT_FP16_WMMA)
+constexpr int kHCShortK = 10240;
+constexpr int kHCShortN = 320;
+
+// One wave owns a 16x16 output tile and accumulates the original K16 WMMA
+// fragments in order. It consumes the original FP32 input and BF16 weights.
+__global__ void hc_down_short_tail_kernel(float * out, const float * x,
+                                          const uint16_t * weights, int rows) {
+#if defined(__gfx1151__)
+    const int lane = threadIdx.x;
+    const int half_wave = lane / 16;
+    const int m0 = blockIdx.y * 16;
+    const int m = m0 + lane % 16;
+    const int n = blockIdx.x * 16 + lane % 16;
+    const uint16_t * w = weights + n * kHCShortK + 8 * half_wave;
+    // Mask invalid M rows before loading them. All lanes still enter WMMA.
+    const float * input = x + (m < rows ? m * kHCShortK + 8 * half_wave : 0);
+    DirectAccum accum{};
+    #pragma unroll 2
+    for (int k = 0; k < kHCShortK; k += 16) {
+        uint4 a_half{};
+        if (m < rows) {
+            const auto * vec = reinterpret_cast<const float4 *>(input + k);
+            const float4 lo = vec[0], hi = vec[1];
+            a_half = make_uint4(short_tail_pack_half_pair(lo.x, lo.y),
+                                short_tail_pack_half_pair(lo.z, lo.w),
+                                short_tail_pack_half_pair(hi.x, hi.y),
+                                short_tail_pack_half_pair(hi.z, hi.w));
+        }
+        const uint4 b_bf16 = *reinterpret_cast<const uint4 *>(w + k);
+        const uint4 b_half = make_uint4(short_tail_bf16_to_half_pair(b_bf16.x),
+                                       short_tail_bf16_to_half_pair(b_bf16.y),
+                                       short_tail_bf16_to_half_pair(b_bf16.z),
+                                       short_tail_bf16_to_half_pair(b_bf16.w));
+        const DirectOperand a = short_tail_operand(a_half);
+        const DirectOperand b = short_tail_operand(b_half);
+        accum = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, accum);
+    }
+
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int token = m0 + 2 * i + half_wave;
+        if (token < rows) out[token * kHCShortN + n] = accum[i];
+    }
+#else
+    (void)out;
+    (void)x;
+    (void)weights;
+    (void)rows;
+#endif
 }
 #endif
 
@@ -783,6 +856,16 @@ void launch_wmma_selected(float * out, const float * x, const uint8_t * w,
                           int64_t n_in, int64_t n_out, int64_t rows,
                           uint64_t row_bytes, hipStream_t stream) {
 #if defined(YUUKA_DIRECT_FP16_WMMA)
+    if constexpr (DType == YUUKA_DTYPE_BF16) {
+        if (n_in == kHCShortK && n_out == kHCShortN && rows >= 17 && rows <= 31 &&
+            reinterpret_cast<uintptr_t>(x) % alignof(float4) == 0 &&
+            reinterpret_cast<uintptr_t>(w) % alignof(uint4) == 0) {
+            const dim3 grid(kHCShortN / 16, 2);
+            hc_down_short_tail_kernel<<<grid, 32, 0, stream>>>(
+                out, x, reinterpret_cast<const uint16_t *>(w), static_cast<int>(rows));
+            return;
+        }
+    }
     if constexpr (DType == YUUKA_DTYPE_Q4_K || DType == YUUKA_DTYPE_Q5_K ||
                   DType == YUUKA_DTYPE_Q6_K) {
         if (launch_wmma_direct<DType, false>(out, x, w, nullptr, n_in, n_out,

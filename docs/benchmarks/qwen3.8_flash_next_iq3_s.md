@@ -867,6 +867,37 @@ partitioning and produced bitwise-identical Q8 digits and scale pairs.
 The original mixed WMMA schedule was faster on all four replays,
 including fixed and diverse 512-row inputs at position zero.
 
+### HC down on short final chunks
+
+On gfx1151 the 17–31-row FP32-input, BF16-weight HC projection uses 40
+one-wave workgroups across its 320 output channels and two 16-row tiles.
+The staged implementation used five workgroups. A replay over all 95 HC
+matrices used the original GGUF BF16 weights and seeded FP32 activations.
+After two warmups, nine alternating pairs gave the following device times.
+All valid FP32 outputs matched bitwise, including the incomplete row tile.
+
+| Rows | Staged, ms | One-wave tile, ms | Median paired speedup |
+| ---: | ---: | ---: | ---: |
+| 17 | 86.95 | 24.76 | 3.511 |
+| 23 | 89.69 | 25.52 | 3.513 |
+| 31 | 95.15 | 27.87 | 3.415 |
+
+The full model used the same F16 KV and chunk cap of 512. Both arms
+included the direct F16 QSA key read and the two-row GDN convolution.
+With the same resident weights, page table and restored prefix state,
+seven alternating pairs timed the last 31 rows of each diverse prompt.
+Each arm ran one warmup and one measured suffix per pair. The 4096-token
+prefix gave 280.54 to 211.81 ms (1.323×); the 8192-token prefix gave
+279.80 to 211.49 ms (1.323×). Every suffix reproduced the complete
+finite FP32 logit row from an ordinary prefill from position zero.
+
+A separate run timed each complete prompt from position zero with one
+warmup and two repetitions per arm, three alternating pairs and no decode.
+The paired speedups at 4127 tokens were 1.0102, 1.0297 and 1.0210,
+with median 1.0210. At 8223 they were 1.0149, 1.0151 and 1.0061, with
+median 1.0149. A production build with all three changes matched the
+frozen Yuuka prefill logits byte for byte at all 13 canonical inputs.
+
 ## Reproduction
 
 Build from the commit containing this report and its benchmark runners.

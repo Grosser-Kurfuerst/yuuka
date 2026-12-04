@@ -1219,6 +1219,70 @@ uint16_t pack_bf16(float value) {
     return uint16_t((bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16);
 }
 
+bool test_hc_short_tail_wmma(yuuka_device * device, yuuka_stream * stream, yuuka_event * event) {
+    constexpr int kWidth = 10240, kRank = 320, kPaddedRows = 32;
+    std::mt19937 rng(4187);
+    std::uniform_real_distribution<float> xdist(-2.0f, 2.0f);
+    std::uniform_real_distribution<float> wdist(-0.06f, 0.06f);
+    std::vector<float> input(size_t(kPaddedRows) * kWidth);
+    std::vector<uint16_t> weights(size_t(kRank) * kWidth);
+    for (float & value : input) value = xdist(rng);
+    for (uint16_t & value : weights) value = pack_bf16(wdist(rng));
+
+    Buffer wb, xb, ob;
+    std::vector<float> reference(size_t(kPaddedRows) * kRank);
+    std::vector<float> actual(reference.size()), shifted(input.size() + 1);
+    bool ok = alloc(device, wb, weights.size() * sizeof(uint16_t)) &&
+              alloc(device, xb, shifted.size() * sizeof(float)) &&
+              alloc(device, ob, reference.size() * sizeof(float)) && upload_vec(wb, weights);
+    for (int rows : {17, 23, 31}) {
+        if (!ok) break;
+        const size_t valid = size_t(rows) * kRank;
+        std::vector<float> padded(input.size());
+        std::copy_n(input.data(), size_t(rows) * kWidth, padded.data());
+        // The 32-row WMMA call selects the established 32x64 tile.
+        ok = upload_vec(xb, padded) &&
+            check(yuuka_gemm_wmma(stream, ob.buf, xb.buf, wb.buf, kWidth, kRank, kPaddedRows,
+                                   YUUKA_DTYPE_BF16, event), "32-row HC WMMA reference") &&
+            check(yuuka_event_wait(event), "wait for HC WMMA reference") &&
+            download_vec(ob, reference) &&
+            check_gemm_partial_output(ob, valid, actual, [&]() {
+                return check(yuuka_gemm_wmma(stream, ob.buf, xb.buf, wb.buf, kWidth, kRank, rows,
+                                             YUUKA_DTYPE_BF16, event), "short HC WMMA") &&
+                       check(yuuka_event_wait(event), "wait for short HC WMMA");
+            });
+        const auto exact = [&]() {
+            return std::all_of(reference.begin(), reference.begin() + valid,
+                               [](float v) { return std::isfinite(v); }) &&
+                std::memcmp(reference.data(), actual.data(), valid * sizeof(float)) == 0;
+        };
+        ok = ok && exact();
+        if (ok) {
+            // A four-byte offset is valid for the staged path and ineligible
+            // for the native aligned operand loads.
+            std::copy(padded.begin(), padded.end(), shifted.begin() + 1);
+            yuuka_plan * plan = nullptr;
+            yuuka_op op{};
+            op.code = YUUKA_OP_GEMM;
+            op.buf[0] = wb.buf; op.buf[1] = xb.buf; op.buf[2] = ob.buf;
+            op.off[1] = sizeof(float);
+            op.n[0] = kWidth; op.n[1] = kRank; op.n[2] = rows;
+            op.u[0] = YUUKA_DTYPE_BF16; op.u[1] = YUUKA_GEMM_PATH_WMMA;
+            ok = upload_vec(xb, shifted) && check(yuuka_plan_create(device, &plan), "create shifted HC plan") &&
+                check(yuuka_plan_add(plan, &op), "add shifted HC WMMA") &&
+                check_gemm_partial_output(ob, valid, actual, [&]() {
+                    return execute(plan, stream, event, 0);
+                }) && exact();
+            if (plan != nullptr) yuuka_plan_destroy(plan);
+        }
+        if (!ok) std::fprintf(stderr, "short HC WMMA differs from padded reference at %d rows\n", rows);
+    }
+    release(ob);
+    release(xb);
+    release(wb);
+    return ok;
+}
+
 float unpack_bf16(uint16_t value) {
     const uint32_t bits = uint32_t(value) << 16;
     float out;
@@ -2880,6 +2944,7 @@ int main(int argc, char ** argv) {
     }
     bool ok = true;
     if (run_wmma) {
+        ok = test_hc_short_tail_wmma(device, stream, event) && ok;
         std::mt19937 rng(4321);
         const struct {
             yuuka_dtype dtype;
