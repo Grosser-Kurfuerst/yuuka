@@ -764,6 +764,80 @@ rows were bitwise identical. The 95 packed weights added 622,592,000
 resident device bytes. Median model load times were 20.58 s with the
 original weights and 20.04 s with the additional packed weights.
 
+### Default prefill path across all 13 lengths
+
+Runtime `6f6ebd8` selected 622,592,000 packed HC bytes on gfx1151. A
+single resident model with both layouts also ran five alternating pairs at
+seven lengths, with three timed prefills per arm. The median paired speedups
+at fixed 73, 128, 512 and 2048 were 1.047, 1.010, 1.018 and 1.019. At
+diverse 347, 512 and 1337 they were 1.014, 1.019 and 1.016. Both layouts
+produced the same prefill logit bytes at each length.
+
+The following screen used the two shard hashes above, strix
+`ee30b949e8bf`, F16 KV, chunk cap 512 and a 16943-position capacity.
+The Yuuka binary and library SHA-256 values were
+`0d37f214c84cfd51656d510d647cfb11433859da3e4165da6c9e943f5ca8728c` and
+`b30b7439c30c05260dc3e9440ffec83d0b2359ca7987fea24091cfbc9072fb81`.
+The strix driver SHA-256 was
+`2adef84e003ae9ea29e35347d862804893c4f7be4baa680426272b6005e71055`.
+GPU temperature went from 46 to 68 °C. Run the December 4 screen command
+above with `--suite long-acceptance` in place of `--cases` and omit the
+Yuuka override. Each engine ran all 13 cases in one process, with Yuuka
+first, one warmup, one timed prefill and 64 greedy decode steps after the
+timed prefill. The last column counts consecutive matching continuation IDs.
+
+| Corpus | Tokens | Yuuka tok/s | Strix tok/s | Paired ratio | Greedy prefix / 64 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Fixed | 73 | 371.5 | 254.8 | 1.458 | 64 |
+| Fixed | 128 | 576.7 | 363.4 | 1.587 | 64 |
+| Fixed | 512 | 859.1 | 767.9 | 1.119 | 64 |
+| Fixed | 2048 | 823.4 | 775.3 | 1.062 | 64 |
+| Fixed | 8192 | 776.1 | 704.0 | 1.102 | 64 |
+| Diverse | 347 | 689.9 | 584.5 | 1.180 | 16 |
+| Diverse | 512 | 783.7 | 708.3 | 1.106 | 30 |
+| Diverse | 1337 | 748.2 | 678.4 | 1.103 | 5 |
+| Diverse | 4127 | 718.2 | 649.5 | 1.106 | 6 |
+| Diverse | 8192 | 727.8 | 667.7 | 1.090 | 42 |
+| Diverse | 8223 | 711.3 | 650.9 | 1.093 | 31 |
+| Diverse | 12497 | 705.2 | 666.6 | 1.058 | 43 |
+| Diverse | 16879 | 703.1 | 669.3 | 1.051 | 24 |
+
+At 8223, 12497 and 16879 tokens, the respective latency reductions required
+for 1.20× in this round were 1.03, 2.10 and 2.99 seconds. For 16879 this
+is 91 ms per chunk averaged over 32 full chunks and the 495-token tail.
+Two of the 13 cells exceeded 1.20× in this screen. The release criterion
+uses five paired rounds.
+
+The same binaries and inputs ran three additional paired rounds on the
+AI container with no Yuuka flags. Each arm loaded once per round and ran
+fixed 512 followed by the three long diverse inputs. The first engine
+alternated Yuuka, strix, Yuuka. Each case used one warmup, two timed
+prefills and one 64-step greedy continuation. GPU temperature was 51 °C
+at the start and 68 °C at the end. Experimental builds on the same APU
+overlapped part of the series. In particular, the wide spread at fixed 512
+limits what can be inferred from an individual round.
+
+| Corpus | Tokens | Yuuka tok/s | Strix tok/s | Ratios in round order | Median paired ratio | Median time to save for 1.20× |
+| --- | ---: | ---: | ---: | --- | ---: | ---: |
+| Fixed | 512 | 842.5 | 776.6 | 1.087, 0.886, 1.069 | 1.069 | 66 ms |
+| Diverse | 8223 | 708.3 | 650.4 | 1.087, 1.089, 1.097 | 1.089 | 1.075 s |
+| Diverse | 12497 | 715.9 | 638.7 | 1.093, 1.187, 1.102 | 1.102 | 1.399 s |
+| Diverse | 16879 | 717.3 | 648.6 | 1.068, 1.145, 1.098 | 1.098 | 1.988 s |
+
+The last column takes the median of `yuuka_seconds - strix_seconds / 1.20`
+across matched rounds. Spread over each prompt's chunks, the long cases
+need approximately 63, 56 and 60 ms per chunk. Their common greedy
+prefixes with strix were 31, 43 and 24 out of 64 in every round.
+
+With 8192 diverse tokens already in the KV cache, a separate instrumented
+512-row chunk spent 220.7 ms in dense projections, 217.7 ms in routed
+gate/up, 105.7 ms in routed down and 60.7 ms in sparse attention. The
+209-row tail after 12288 tokens took 110.6, 146.7, 69.4 and 28.5 ms
+in those operations. At layer 2, the full chunk routed to 378 distinct
+experts and the tail to 350. Only 41% as many rows still touched 93% as
+many experts in that layer. This motivates replaying both routing
+distributions when screening a change to expert weight access.
+
 ## Reproduction
 
 Build from the commit containing this report and its benchmark runners.
