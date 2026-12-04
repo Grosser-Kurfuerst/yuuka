@@ -1537,6 +1537,53 @@ estimated savings of 4.67, 3.25 and 3.18 ms per model chunk at 512,
 production trace measured 30.04 ms of gate projections per full chunk
 across the 36 GDN layers.
 
+### Diverse prompts through 65536 tokens
+
+On December 5, runtime `4de81da` and strix `ee30b949e8bf` ran all 16
+cases on the AI container and gfx1151 described above. The 65536-token
+stream from benchmark revision `022dfc1` retains the original 16879
+token IDs and appends technical questions, documentation and source
+code. All 128 consecutive 512-token blocks are distinct. Its SHA-256 is
+`7cef83227786f1f25354a6ba5c7caf8a48e0ea9061a41ae7bccc316c54049828`.
+The fixed stream retained its original bytes.
+
+One serve round ran Yuuka first and strix second, with a single model
+and request on the device, 65600 logical positions, F16 KV, chunk 512,
+one warmup, two measured prefills and 64 greedy tokens on the last
+repetition. Yuuka ran with graph replay off. Strix reported 65792
+physical context positions. GPU temperature was 67 °C at both endpoints,
+DPM was `auto` and the CPU governor was `performance`. Yuuka reported
+57,511,003,664 device bytes after model load. The prefill samples
+exclude decode. The final column gives the common greedy prefix.
+
+| Corpus | Tokens | Yuuka tok/s | Strix tok/s | Paired ratio | Common / 64 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Diverse | 347 | 735.2 | 620.3 | 1.1853 | 16 |
+| Diverse | 512 | 831.8 | 738.7 | 1.1260 | 30 |
+| Diverse | 1337 | 786.2 | 679.9 | 1.1562 | 5 |
+| Diverse | 4127 | 773.8 | 677.9 | 1.1415 | 6 |
+| Diverse | 8192 | 748.1 | 680.9 | 1.0987 | 42 |
+| Diverse | 8223 | 772.3 | 670.1 | 1.1526 | 31 |
+| Diverse | 12497 | 761.7 | 657.7 | 1.1581 | 43 |
+| Diverse | 16384 | 754.4 | 657.0 | 1.1483 | 0 |
+| Diverse | 16879 | 757.7 | 657.0 | 1.1533 | 24 |
+| Diverse | 32768 | 733.4 | 639.4 | 1.1470 | 46 |
+| Diverse | 65536 | 711.4 | 625.4 | 1.1375 | 5 |
+| Fixed | 73 | 369.7 | 278.2 | 1.3289 | 64 |
+| Fixed | 128 | 572.9 | 395.6 | 1.4480 | 64 |
+| Fixed | 512 | 874.3 | 789.5 | 1.1075 | 64 |
+| Fixed | 2048 | 868.7 | 791.6 | 1.0974 | 64 |
+| Fixed | 8192 | 829.8 | 718.3 | 1.1552 | 64 |
+
+Four of four diverse inputs below 8192 cleared 1.10× in this screen.
+All seven diverse inputs from 8192 onward fell below 1.20×. At the
+observed reference rates, 8192, 16384, 32768 and 65536 needed savings
+of 0.924, 0.937, 1.972 and 4.797 seconds respectively. An independent
+single cold-mode pair, with one new process per engine and case, used
+the same warmup and repetition settings and sized capacity per request.
+The 8192 and 16384 pairs gave 1.199× and 1.144× there. These screens
+leave the multi-round comparison open.
+
 ## Reproduction
 
 Build from the commit containing this report and its benchmark runners.
@@ -1697,7 +1744,8 @@ YUUKA_TEST_MODEL="$QWEN35_MODEL" YUUKA_TEST_PREFILL_NARROW_CONTROL="$HISTORICAL_
 
 - One model quantization and one gfx1151 device. The P7 release comparison
   covered up to 8192 tokens. The December 5 three-round screen covered
-  diverse prompts up to 16879 tokens.
+  diverse prompts up to 16879 tokens. The 65536-token comparison above
+  is a separate single-round screen.
 - Release comparison uses one fixed text stream, one request, F16 main KV,
   and chunk size capped at 512. The serving TTFT result uses an exact
   512-token prefix and one active request.
