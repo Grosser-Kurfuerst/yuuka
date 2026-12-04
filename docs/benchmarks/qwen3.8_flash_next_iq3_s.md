@@ -933,6 +933,26 @@ All 13 continuation-prefix lengths matched the previous default screen.
 The three prompts above 8192 still needed 39, 46 and 50 ms per chunk on
 average to reach 1.20× in this round.
 
+The same production binaries then ran three alternating rounds on the five
+cases below. Each engine loaded once per round, warmed each prompt once,
+timed two prefills, and decoded 64 greedy tokens on the last repetition.
+The GPU lock covered both engines and excluded experimental builds. The
+throughputs are the medians of each engine's round medians. The ratio and
+time gap use the paired times within each round.
+
+| Corpus | Tokens | Yuuka tok/s | Strix tok/s | Ratios in round order | Median paired ratio | Median time to save for corpus target |
+| --- | ---: | ---: | ---: | --- | ---: | ---: |
+| Fixed | 512 | 823.2 | 757.4 | 1.152, 1.137, 1.032 | 1.137 | 7 ms |
+| Diverse | 512 | 815.9 | 756.4 | 1.079, 1.054, 1.029 | 1.054 | 76 ms |
+| Diverse | 8223 | 752.8 | 674.2 | 1.117, 1.107, 1.117 | 1.117 | 759 ms |
+| Diverse | 12497 | 733.4 | 660.9 | 1.073, 1.100, 1.110 | 1.100 | 1408 ms |
+| Diverse | 16879 | 728.7 | 655.1 | 1.085, 1.093, 1.112 | 1.093 | 2054 ms |
+
+All three rounds reproduced the common greedy prefixes from the 13-case
+screen. The long prompts require about 45, 56 and 62 ms less per chunk
+on average for the 1.20× target. Across these five cases only fixed 512
+reached its corpus target in an individual round.
+
 The F16 direct-key path was also timed independently. A 512-row sparse
 attention replay used selected block IDs from layer 3 of the diverse
 prompt, permuted physical pages and seeded Q/K/V. Each of the 3,145,728
@@ -943,6 +963,33 @@ In the full model, seven pairs toggled only the F16 key path and restored
 the same diverse prefix state before each arm. A 512-row continuation
 at position 8192 gave 1.0067 and a 209-row continuation at position
 12288 gave 1.0052. Every final logit row matched a full prefill from zero.
+
+The GDN convolution was also toggled independently on the same real
+prefixes. Seven alternating pairs gave 1.0156 at 8192+512 and 0.9882
+at 12288+209. The new path won two of seven pairs on the latter suffix.
+In a seeded single-layer replay of the production geometry, 15 alternating
+pairs timed the full prepared recurrent operator, including convolution,
+preparation, scan and output normalization. The candidate gave 1.0977 at
+31 rows, 1.2560 at 209, 1.1563 at 347, 1.1408 at 495 and 1.1280 at
+512. In the 209-row case the device convolution fell from 0.142 to
+0.058 ms. That isolated saving did not carry over to the complete model
+suffix in the seven-pair measurement.
+
+A separate single-model comparison toggled the QSA key and GDN convolution
+changes together. Both arms used the same packed HC weights, original HC
+tail kernel, KV pages and session. Each complete prompt began at position
+zero after a reset. There was one warmup and two timed prefills per arm
+in each of three alternating pairs, with no decode. All 248,320 finite
+FP32 logits from every timed request matched the frozen control byte for
+byte. Times saved are the medians of the matched time differences.
+
+| Corpus | Tokens | Control / candidate in round order | Median paired speedup | Time saved |
+| --- | ---: | --- | ---: | ---: |
+| Fixed | 512 | 1.0009, 1.0125, 1.0069 | 1.0069 | 4 ms |
+| Diverse | 1337 | 1.0093, 1.0229, 1.0071 | 1.0093 | 16 ms |
+| Diverse | 8223 | 0.9978, 1.0064, 1.0124 | 1.0064 | 72 ms |
+| Diverse | 12497 | 1.0186, 0.9927, 1.0076 | 1.0076 | 130 ms |
+| Diverse | 16879 | 1.0170, 0.9767, 1.0148 | 1.0148 | 340 ms |
 
 ### Expert weight traffic on consecutive diverse chunks
 
