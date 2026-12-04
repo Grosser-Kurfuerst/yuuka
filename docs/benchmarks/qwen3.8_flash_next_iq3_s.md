@@ -1475,6 +1475,68 @@ difference between the 207.9 ms sum and the 107.0 ms union of those
 intervals. The uninstrumented paired rates above measure end-to-end
 throughput.
 
+The IQ4_NL down replay then compared the existing serial J16/J32
+launch with the same two kernels on independent nonblocking streams.
+The timed span included the stream fork, join and final event. Each arm
+replaced a poisoned output with the frozen FP32 slot results, checked
+byte for byte. The compact assignments covered each output slot once.
+No extra weight layout was required.
+
+| Diverse prefix + rows | Layer 2 serial / two streams | Layer 7 | Layer 17 |
+| --- | ---: | ---: | ---: |
+| 8192 + 512 | 1.045 | 1.040 | 0.981 |
+| 12288 + 209 | 1.033 | 1.045 | 1.062 |
+
+These are median paired speedups over 16 alternating pairs after five
+warmups. At 8192+512, layer 2's median fell from 2.383 to 2.277 ms.
+A separate trace of that cell showed 1.91–2.05 ms of actual overlap
+per two-stream launch. The small elapsed-time saving despite overlapping
+dispatches limits what this split alone can contribute to a full chunk.
+
+Another replay ran the shared FFN alongside the routed input quantizer
+and mixed gate/up kernels. It loaded the three real shared matrices for
+each layer and the frozen inputs and outputs from one request. The
+serial control reused Q8 scratch as in production. A second serial arm
+and the two-stream candidate used separate scratch. Each arm reproduced
+the shared FP32 output and the routed Q8 digits and scales byte for
+byte. Eighteen triplets rotated all six orders after five warmups.
+
+| Diverse prefix + rows | Layer 2 production-order / two streams | Layer 7 | Layer 17 |
+| --- | ---: | ---: | ---: |
+| 0 + 512 | 1.019 | 1.032 | 1.015 |
+| 8192 + 512 | 1.016 | 1.019 | 1.018 |
+| 12288 + 209 | 1.027 | 1.026 | 1.052 |
+
+At 8192+512 the median paired savings were 0.094, 0.088 and 0.083 ms
+per tested layer. In the complete Yuuka trace, the shared FFNs across
+all 47 routed layers took an average of 18.63 ms per full chunk after
+8192 tokens. This includes their quantization, projections and SiLU.
+The three representative layers recovered only a fraction of that
+work through concurrency.
+
+A GDN replay overlapped the gate projection with convolution, state
+preparation and scan. The timed interval began after QKV and the
+quantized input were ready and ended after the joined normalization.
+The gate projection used model weights for each of the four gate
+types. The remaining weights, inputs and initial states used a fixed
+seed. Both schedules reproduced the production wrapper's gate output,
+normalized output, convolution output and two final states bit for bit,
+with finite values in all 12 cases.
+
+| Gate weight type | Layers | 512 rows | 347 rows | 209 rows |
+| --- | ---: | ---: | ---: | ---: |
+| Q4_K | 10 | 1.074 | 1.101 | 1.122 |
+| Q5_K | 4 | 1.078 | 1.096 | 1.124 |
+| Q6_K | 14 | 1.031 | 1.043 | 1.057 |
+| IQ4_XS | 8 | 1.136 | 1.062 | 1.193 |
+
+The table gives median paired speedups over 16 alternating pairs.
+Weighting each type's median time saving by its layer count gives
+estimated savings of 4.67, 3.25 and 3.18 ms per model chunk at 512,
+347 and 209 rows. These estimates use isolated GDN replays. The
+production trace measured 30.04 ms of gate projections per full chunk
+across the 36 GDN layers.
+
 ## Reproduction
 
 Build from the commit containing this report and its benchmark runners.
