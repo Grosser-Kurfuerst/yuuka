@@ -123,6 +123,9 @@ if(YUUKA_ENABLE_HIP)
         )
         target_link_libraries(yuuka_hc_down_isolation PRIVATE hip::device)
         target_compile_options(yuuka_hc_down_isolation PRIVATE -Wall -Wextra -Werror)
+        if(CMAKE_HIP_ARCHITECTURES STREQUAL "gfx1151")
+            target_compile_definitions(yuuka_hc_down_isolation PRIVATE YUUKA_BENCH_HC_DOWN_PACKED)
+        endif()
 
         add_executable(yuuka_moe_bf16_proto_gate
             bench/hip/moe_bf16_proto_gate.hip

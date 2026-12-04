@@ -280,11 +280,15 @@ static inline int yuuka_moe_tiles_compute_layout(uint64_t rows, uint64_t experts
  * Otherwise BF16 reserves the legacy 2*n[1]*n[2] bytes. WMMA is the custom rocWMMA
  * kernel, which accepts FP32 x and every supported weight dtype. MMQ is the
  * int8 route: Q4_K/Q5_K/Q6_K, IQ4_NL, or IQ4_XS weights, Q8_1 activations in buf[1], their
- * float2 block scales in buf[3], and FP32 output. */
+ * float2 block scales in buf[3], and FP32 output. BF16_HC_PACKED uses the BLAS
+ * buffer slots, BF16_SCRATCH, and native WMMA only on gfx1151. Its BF16
+ * weight layout is [n_out/64][n_in/16][2][64][8]; n_in=10240, n_out=320,
+ * and 32..4096 rows. The input and weights have 16-byte alignment. */
 #define YUUKA_GEMM_PATH_AUTO 0u
 #define YUUKA_GEMM_PATH_BLAS 1u
 #define YUUKA_GEMM_PATH_WMMA 2u
 #define YUUKA_GEMM_PATH_MMQ 3u
+#define YUUKA_GEMM_PATH_BF16_HC_PACKED 4u
 
 #define YUUKA_MOE_GATE_UP_MMQ_SPLIT 0u
 #define YUUKA_MOE_GATE_UP_MMQ_SWIGLU_Q8 1u

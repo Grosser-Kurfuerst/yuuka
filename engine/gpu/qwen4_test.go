@@ -134,6 +134,15 @@ func TestQwen4ValidateAndMemoryGate(t *testing.T) {
 		t.Fatal("admission ignored the device total")
 	}
 	qwen4OK(t, admitQwen4Memory(usage, 200, 95))
+	usage.PackedHCDownBytes = 10
+	usage.TotalDeviceBytes += usage.PackedHCDownBytes
+	if err := admitQwen4Memory(usage, 200, 100); err == nil || !strings.Contains(err.Error(), "packed_hc_down=10") {
+		t.Fatalf("admission did not report the packed HC down budget: %v", err)
+	}
+	if _, err := OpenQwen4(reader, model, Options{BlockSize: 16, Blocks: 4, PackedHCDown: true}); err == nil ||
+		!strings.Contains(err.Error(), "10240 by 320") {
+		t.Fatalf("packed HC down did not reject the fixture shape: %v", err)
+	}
 }
 
 func TestQwen4GPUStagedWeightUpload(t *testing.T) {

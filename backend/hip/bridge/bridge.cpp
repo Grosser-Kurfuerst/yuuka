@@ -700,14 +700,24 @@ yuuka_status validate_gemm_plan_op(const yuuka_op & op) {
     const uint64_t batch = op.n[2];
     const uint32_t dtype = op.u[0];
     const uint32_t path = op.u[1];
+    const bool packed_hc = path == YUUKA_GEMM_PATH_BF16_HC_PACKED;
+    const bool input_16bit = path == YUUKA_GEMM_PATH_BLAS || packed_hc;
     if (!check_gemv_shapes(n_in, dtype)) {
         return fail(YUUKA_ERR_UNSUPPORTED,
                     "unsupported gemm dtype %u or input width %llu",
                     dtype, static_cast<unsigned long long>(n_in));
     }
     if (path != YUUKA_GEMM_PATH_AUTO && path != YUUKA_GEMM_PATH_BLAS &&
-        path != YUUKA_GEMM_PATH_WMMA && path != YUUKA_GEMM_PATH_MMQ) {
+        path != YUUKA_GEMM_PATH_WMMA && path != YUUKA_GEMM_PATH_MMQ && !packed_hc) {
         return fail(YUUKA_ERR_UNSUPPORTED, "unknown gemm path %u", path);
+    }
+    if (packed_hc && (dtype != YUUKA_DTYPE_BF16 || n_in != 10240 || n_out != 320 ||
+                      batch < 32 || batch > 4096)) {
+        return fail(YUUKA_ERR_UNSUPPORTED, "packed HC BF16 GEMM requires 10240 x 320 and 32..4096 rows");
+    }
+    if (packed_hc && ((op.flags & YUUKA_OP_FLAG_BF16_SCRATCH) == 0 ||
+                      (op.flags & ~(YUUKA_OP_FLAG_BF16_SCRATCH | YUUKA_OP_FLAG_TAIL)) != 0)) {
+        return fail(YUUKA_ERR_INVALID_ARGUMENT, "packed HC BF16 GEMM requires a declared scratch span");
     }
     if (path == YUUKA_GEMM_PATH_MMQ) {
         if (dtype != YUUKA_DTYPE_Q4_K && dtype != YUUKA_DTYPE_Q5_K &&
@@ -722,7 +732,7 @@ yuuka_status validate_gemm_plan_op(const yuuka_op & op) {
                         "mmq route requires the Q8_1 scale buffer");
         }
     }
-    if (path == YUUKA_GEMM_PATH_BLAS) {
+    if (input_16bit) {
         if (dtype != YUUKA_DTYPE_F16 && dtype != YUUKA_DTYPE_BF16) {
             return fail(YUUKA_ERR_UNSUPPORTED,
                         "rocBLAS route requires F16 or BF16 weights, got %u", dtype);
@@ -751,9 +761,9 @@ yuuka_status validate_gemm_plan_op(const yuuka_op & op) {
     uint64_t input_bytes = 0;
     uint64_t output_bytes = 0;
     const uint64_t input_element_bytes =
-        path == YUUKA_GEMM_PATH_BLAS   ? uint64_t(2)
-        : path == YUUKA_GEMM_PATH_MMQ  ? uint64_t(1)
-                                       : uint64_t(sizeof(float));
+        input_16bit ? uint64_t(2)
+        : path == YUUKA_GEMM_PATH_MMQ ? uint64_t(1)
+                                     : uint64_t(sizeof(float));
     if (__builtin_mul_overflow(input_elements, input_element_bytes, &input_bytes) ||
         __builtin_mul_overflow(output_elements, uint64_t(sizeof(float)), &output_bytes)) {
         return fail(YUUKA_ERR_INVALID_ARGUMENT, "gemm dimensions overflow");
@@ -767,7 +777,7 @@ yuuka_status validate_gemm_plan_op(const yuuka_op & op) {
     if (!buffer_range_ok(op.buf[2], op.off[2], output_bytes)) {
         return fail(YUUKA_ERR_INVALID_ARGUMENT, "gemm output buffer is too small");
     }
-    if (path == YUUKA_GEMM_PATH_BLAS) {
+    if (input_16bit) {
         uint64_t scratch_bytes = 0;
         if (__builtin_mul_overflow(output_elements, uint64_t(2), &scratch_bytes) ||
             !buffer_range_ok(op.buf[3], op.off[3], scratch_bytes)) {
@@ -781,8 +791,9 @@ yuuka_status validate_gemm_plan_op(const yuuka_op & op) {
                 }
                 scratch_bytes = op.n[3];
             }
-            return validate_plan_spans(op, {{weight_bytes, 2}, {input_bytes, 2},
-                {output_bytes, 4, true}, {scratch_bytes, 2, true}});
+            const uint64_t alignment = packed_hc ? 16 : 2;
+            return validate_plan_spans(op, {{weight_bytes, alignment}, {input_bytes, alignment},
+                {output_bytes, 4, true}, {scratch_bytes, alignment, true}});
         }
     }
     if (path == YUUKA_GEMM_PATH_MMQ) {
@@ -3024,6 +3035,17 @@ yuuka_status launch_gemm_dispatch(yuuka_op const & op, yuuka_stream * owner) {
     const uint64_t batch = op.n[2];
     const uint32_t dtype = op.u[0];
     const uint32_t path = op.u[1];
+    if (path == YUUKA_GEMM_PATH_BF16_HC_PACKED) {
+        if (!yuuka::launch_hc_down_bf16_packed(out, op_ptr<void>(op, 3), op.n[3],
+                                               op_ptr<const void>(op, 1), w, batch, stream)) {
+            return fail(YUUKA_ERR_UNSUPPORTED, "packed HC BF16 GEMM requires native gfx1151 WMMA");
+        }
+        const hipError_t err = hipGetLastError();
+        if (err != hipSuccess) {
+            return fail(YUUKA_ERR_DEVICE, "packed HC BF16 WMMA launch: %s", hip_error(err));
+        }
+        return YUUKA_OK;
+    }
     if (path == YUUKA_GEMM_PATH_BLAS) {
         const void * x16 = op_ptr<const void>(op, 1);
         void * out16 = op_ptr<void>(op, 3);
@@ -5071,6 +5093,10 @@ YUUKA_API yuuka_status yuuka_plan_add(yuuka_plan * plan, const yuuka_op * op) {
                 status = validate_gemv_plan_op(*op, true);
                 break;
             case YUUKA_OP_GEMM:
+                if (op->u[1] == YUUKA_GEMM_PATH_BF16_HC_PACKED &&
+                    (!plan->gfx1151 || !yuuka::has_packed_hc_down_bf16())) {
+                    return fail(YUUKA_ERR_UNSUPPORTED, "packed HC BF16 GEMM requires a native gfx1151 build and device");
+                }
                 status = validate_gemm_plan_op(*op);
                 break;
             case YUUKA_OP_GEMM_SWIGLU:

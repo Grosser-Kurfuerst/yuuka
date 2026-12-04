@@ -17,6 +17,7 @@ type qwen4WeightSpec struct {
 	packed        []byte
 	floats        []float32
 	prefillMatrix bool
+	packHCDown    bool
 }
 
 func (w qwen4WeightSpec) bytes() uint64 {
@@ -139,9 +140,14 @@ func qwen4Weights(reader *gguf.Reader, model *qwen4exp.Model, blockSize int) ([]
 		}
 		weights = append(weights, qwen4WeightSpec{name: name, floats: values, dtype: tensor.F32})
 	}
-	addHC := func(prefix string, h qwen4exp.HyperConnection, inject bool) {
+	addHC := func(prefix string, h qwen4exp.HyperConnection, inject, packDown bool) {
 		addFloats(prefix+"norm.weight", h.Norm)
+		before := len(weights)
 		addMatrix(prefix+"down.weight", h.Down, false)
+		if len(weights) > before {
+			weights[before].packHCDown = packDown && h.Down.DType == tensor.BF16 && h.Up.DType == tensor.BF16 &&
+				h.Down.Cols == packedHCDownInput && h.Down.Rows == packedHCDownOutput
+		}
 		addMatrix(prefix+"up.weight", h.Up, false)
 		if inject {
 			addMatrix(prefix+"inject.weight", h.Inject, false)
@@ -151,11 +157,13 @@ func qwen4Weights(reader *gguf.Reader, model *qwen4exp.Model, blockSize int) ([]
 	if _, untied := reader.Tensor("output.weight"); untied {
 		addMatrix("output.weight", model.Output, false)
 	}
-	addHC("output_hc_", model.OutputHC, false)
+	addHC("output_hc_", model.OutputHC, false, false)
 	for i, layer := range model.Layers {
 		p := fmt.Sprintf("blk.%d.", i)
-		addHC(p+"hc_attn_", layer.AttnHC, true)
-		addHC(p+"hc_ffn_", layer.FFNHC, true)
+		addHC(p+"hc_attn_", layer.AttnHC, true, true)
+		// The final sparse-attention FFN runs one row at a time with or without crop.
+		batchedFFN := i != len(model.Layers)-1 || layer.QSA == nil || layer.PLE != nil
+		addHC(p+"hc_ffn_", layer.FFNHC, true, batchedFFN)
 		if w := layer.PLE; w != nil {
 			addMatrix(p+"ple_key.weight", w.Key, false)
 			addMatrix(p+"ple_value.weight", w.Value, false)

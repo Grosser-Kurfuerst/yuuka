@@ -1339,6 +1339,58 @@ bool test_gemm_blas_bf16(yuuka_device * device, yuuka_stream * stream, yuuka_eve
                  std::memcmp(repeat.data(), out.data(), out.size() * sizeof(float)) == 0;
             if (!ok) std::fprintf(stderr, "Native BF16 GEMM is not deterministic\n");
         }
+        if (ok && k == 10240 && n == 320 && reserved_splits != 0) {
+            std::vector<uint16_t> packed(weights.size());
+            size_t dst = 0;
+            for (int64_t n0 = 0; n0 < n; n0 += 64) {
+                for (int64_t k0 = 0; k0 < k; k0 += 16) {
+                    for (int half = 0; half < 2; ++half) {
+                        for (int col = 0; col < 64; ++col) {
+                            std::copy_n(weights.data() + (n0 + col) * k + k0 + half * 8,
+                                        8, packed.data() + dst);
+                            dst += 8;
+                        }
+                    }
+                }
+            }
+            Buffer packed_buf;
+            yuuka_plan * packed_plan = nullptr;
+            ok = alloc(device, packed_buf, packed.size() * sizeof(uint16_t) + 16) &&
+                 upload_vec(packed_buf, packed) &&
+                 check(yuuka_plan_create(device, &packed_plan), "create packed HC down plan");
+            auto packed_op = gemm;
+            packed_op.u[1] = YUUKA_GEMM_PATH_BF16_HC_PACKED;
+            packed_op.buf[0] = packed_buf.buf;
+            if (ok) {
+                auto invalid = packed_op;
+                invalid.n[2] = 31;
+                ok = yuuka_plan_add(packed_plan, &invalid) == YUUKA_ERR_UNSUPPORTED;
+                invalid = packed_op;
+                invalid.off[0] = 2;
+                ok = ok && yuuka_plan_add(packed_plan, &invalid) == YUUKA_ERR_INVALID_ARGUMENT;
+                invalid = packed_op;
+                invalid.buf[2] = temp.buf;
+                ok = ok && yuuka_plan_add(packed_plan, &invalid) == YUUKA_ERR_INVALID_ARGUMENT;
+                invalid = packed_op;
+                invalid.n[3] = temp.bytes + 16;
+                ok = ok && yuuka_plan_add(packed_plan, &invalid) == YUUKA_ERR_INVALID_ARGUMENT;
+                invalid = packed_op;
+                invalid.flags = 0;
+                ok = ok && yuuka_plan_add(packed_plan, &invalid) == YUUKA_ERR_INVALID_ARGUMENT;
+            }
+            std::vector<float> actual(out.size());
+            const std::vector<uint8_t> poison(output.bytes, 0xa5);
+            ok = ok && upload_vec(output, poison) &&
+                 check(yuuka_plan_add(packed_plan, &packed_op), "add packed HC down") &&
+                 execute(packed_plan, stream, event, 0) &&
+                 check(yuuka_memcpy_d2h_at(actual.data(), output.buf, output_offset,
+                                         actual.size() * sizeof(float)), "download packed HC down") &&
+                 std::memcmp(actual.data(), out.data(), out.size() * sizeof(float)) == 0;
+            std::printf("Packed HC down BF16 M=%lld bitwise and validation: %s\n",
+                        static_cast<long long>(rows), ok ? "ok" : "FAILED");
+            yuuka_plan_destroy(packed_plan);
+            release(packed_buf);
+        }
 #endif
         if (ok && check_streams) {
             Buffer peer_input, peer_out, peer_temp;

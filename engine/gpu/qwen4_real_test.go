@@ -19,6 +19,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/yuuka-ai/yuuka/backend/hip"
 	"github.com/yuuka-ai/yuuka/gguf"
 	"github.com/yuuka-ai/yuuka/memory"
 	"github.com/yuuka-ai/yuuka/model/qwen4exp"
@@ -29,6 +30,73 @@ const (
 	qwen4RealSteps      = 16
 	qwen4SharedCapacity = 2080
 )
+
+func TestRealQwen4ExpGPUPackedHCDown(t *testing.T) {
+	path := os.Getenv("YUUKA_TEST_QWEN4_MODEL")
+	if testing.Short() || path == "" || os.Getenv("YUUKA_TEST_QWEN4_PACKED_HC_DOWN") != "1" {
+		t.Skip("set YUUKA_TEST_QWEN4_MODEL and YUUKA_TEST_QWEN4_PACKED_HC_DOWN=1 for packed HC down parity")
+	}
+	qwen4RequireHIP(t)
+	reader, err := gguf.Open(path)
+	qwen4OK(t, err)
+	defer func() { qwen4OK(t, reader.Close()) }()
+	spec, err := qwen4exp.Load(reader)
+	qwen4OK(t, err)
+	const capacity = 1071
+	openStart := time.Now()
+	r, err := NewQwen4RuntimeWithOptions(reader, spec, capacity, Options{PrefillChunk: 512, PackedHCDown: true})
+	qwen4OK(t, err)
+	defer func() { qwen4OK(t, r.Close()) }()
+	m := r.model
+	usage := m.MemoryUsage()
+	allocs := m.Allocations()
+	packedIDs := make(map[uintptr]bool, len(m.packedHCDown))
+	for _, packed := range m.packedHCDown {
+		packedIDs[packed.ID()] = true
+	}
+	wantBytes := uint64(len(packedIDs) * packedHCDownInput * packedHCDownOutput * 2)
+	if wantBytes == 0 || usage.PackedHCDownBytes != wantBytes {
+		t.Fatalf("packed HC down resident bytes %d, want %d", usage.PackedHCDownBytes, wantBytes)
+	}
+	t.Logf("packed HC down opened in %s, %d weights, %d packed bytes", time.Since(openStart).Round(time.Millisecond), len(packedIDs), wantBytes)
+	forward := func(tokens []int32, enabled bool) []float32 {
+		t.Helper()
+		qwen4OK(t, m.SetPackedHCDown(enabled))
+		qwen4OK(t, r.session.Reset())
+		logits, err := r.Forward(tokens)
+		qwen4OK(t, err)
+		selected := false
+		for rows, plan := range r.session.prefillPlans {
+			for _, op := range plan.Ops() {
+				if op.Code == hip.OpGemm && packedIDs[op.Bufs[0]] {
+					if rows < 32 {
+						t.Fatalf("packed HC down selected for a %d-row plan", rows)
+					}
+					selected = true
+				}
+			}
+		}
+		if selected != enabled {
+			t.Fatalf("packed HC down plan selection %t, want %t", selected, enabled)
+		}
+		return slices.Clone(logits)
+	}
+	input := qwen4Tokens(1007)
+	if tokenPath := os.Getenv("YUUKA_QWEN4_PROFILE_TOKENS"); tokenPath != "" {
+		input, err = loadProfileTokens(tokenPath, len(input))
+		qwen4OK(t, err)
+	}
+	for _, length := range []int{73, 543, 721, 1007} {
+		want := forward(input[:length], false)
+		got := forward(input[:length], true)
+		if !slices.EqualFunc(want, got, func(a, b float32) bool { return math.Float32bits(a) == math.Float32bits(b) }) {
+			t.Fatalf("packed HC down changed final logits at %d tokens", length)
+		}
+	}
+	if m.Allocations() != allocs || m.MemoryUsage() != usage {
+		t.Fatal("switching packed HC down changed persistent residency")
+	}
+}
 
 type qwen4SharedRealModel struct {
 	mu         sync.Mutex

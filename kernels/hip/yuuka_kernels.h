@@ -101,6 +101,9 @@ bool launch_gemm_bf16_wmma_direct_tilem(float * out, void * scratch, uint64_t sc
                                        const void * x, const void * w, uint64_t n_in,
                                        uint64_t n_out, uint64_t batch, uint64_t tile_m,
                                        uint64_t splits, hipStream_t stream);
+bool has_packed_hc_down_bf16();
+bool launch_hc_down_bf16_packed(float * out, void * scratch, uint64_t scratch_bytes,
+                               const void * x, const void * packed, uint64_t rows, hipStream_t stream);
 void launch_cast_f32_to_bf16(void * dst, const float * src, uint64_t n, hipStream_t stream);
 void launch_cast_bf16_to_f32(float * dst, const void * src, uint64_t n, hipStream_t stream);
 

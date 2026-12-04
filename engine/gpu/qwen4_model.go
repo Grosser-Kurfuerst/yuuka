@@ -21,6 +21,7 @@ import (
 // mapping size. Session state and allocator overhead are separate.
 type Qwen4MemoryUsage struct {
 	BackboneDeviceBytes, PLEHostMmapBytes uint64
+	PackedHCDownBytes                     uint64
 	KVPoolBytes, IndexerPoolBytes         uint64
 	ActivationBytes, PrefillBytes         uint64
 	TotalDeviceBytes                      uint64
@@ -38,6 +39,11 @@ type qwen4Activations struct {
 
 // Keep the host-to-device transfer bounded even for a full expert matrix.
 const qwen4UploadChunk = 16 << 20
+
+const (
+	packedHCDownInput  = 10240
+	packedHCDownOutput = 320
+)
 
 type qwen4BufferSpec struct {
 	target **hip.Buffer
@@ -70,13 +76,14 @@ type Qwen4Model struct {
 	poolK, poolV      []*hip.Buffer
 	poolIdx           []*hip.Buffer
 
-	weights     map[string]weight
-	outputName  string
-	all         []*hip.Buffer
-	act         qwen4Activations
-	pleTable    tensor.Matrix
-	pleRowBytes uint64
-	opts        Options
+	weights      map[string]weight
+	packedHCDown map[string]*hip.Buffer
+	outputName   string
+	all          []*hip.Buffer
+	act          qwen4Activations
+	pleTable     tensor.Matrix
+	pleRowBytes  uint64
+	opts         Options
 
 	prefill              qwen4PrefillBuffers
 	prefillBufs          []*hip.Buffer
@@ -136,6 +143,9 @@ func OpenQwen4(reader *gguf.Reader, model *qwen4exp.Model, opts Options) (_ *Qwe
 		key: c.SSMGroupCount * c.SSMStateSize,
 	}
 	m.width.conv = 2*m.width.key + c.SSMInnerSize
+	if opts.PackedHCDown && (m.width.hc != packedHCDownInput || c.HCLowRank != packedHCDownOutput || c.HCCount != 4) {
+		return nil, fmt.Errorf("gpu: packed HC down requires four streams and 10240 by 320 weights")
+	}
 	for _, width := range []int64{m.width.hc, 2 * m.width.query, m.width.kv, m.width.indexer, m.width.conv,
 		c.HCLowRank, c.VocabSize, c.ExpertFFNSize, c.SharedFFNSize, c.IndexerTopK} {
 		if width <= 0 || width > math.MaxInt32 {
@@ -167,6 +177,14 @@ func OpenQwen4(reader *gguf.Reader, model *qwen4exp.Model, opts Options) (_ *Qwe
 		if err := add(&u.BackboneDeviceBytes, w.bytes()); err != nil {
 			return nil, err
 		}
+		if opts.PackedHCDown && w.packHCDown {
+			if err := add(&u.PackedHCDownBytes, w.bytes()); err != nil {
+				return nil, err
+			}
+		}
+	}
+	if opts.PackedHCDown && u.PackedHCDownBytes == 0 {
+		return nil, fmt.Errorf("gpu: packed HC down requires BF16 down and up weights")
 	}
 	for _, spec := range acts {
 		if err := add(&u.ActivationBytes, spec.bytes); err != nil {
@@ -206,6 +224,9 @@ func OpenQwen4(reader *gguf.Reader, model *qwen4exp.Model, opts Options) (_ *Qwe
 			err = errors.Join(err, m.Close())
 		}
 	}()
+	if opts.PackedHCDown && m.DeviceArchitecture() != "gfx1151" {
+		return nil, fmt.Errorf("gpu: packed HC down requires gfx1151")
+	}
 	available, err := qwen4MemAvailable()
 	if err != nil {
 		return nil, err
@@ -288,7 +309,45 @@ func (m *Qwen4Model) uploadWeights(weights []qwen4WeightSpec, largestPacked int)
 		}
 		m.weights[w.name] = weight{buf: buf, dtype: w.dtype}
 	}
+	if m.opts.PackedHCDown {
+		m.packedHCDown = make(map[string]*hip.Buffer)
+		// Keep the original weight upload order and reuse its bounded host stage.
+		for _, w := range weights {
+			if !w.packHCDown {
+				continue
+			}
+			dst := host[:len(w.packed)]
+			packHCDownWeights(dst, w.packed)
+			buf, err := m.device.Alloc(w.bytes())
+			if err != nil {
+				return fmt.Errorf("gpu: allocate packed HC down %s: %w", w.name, err)
+			}
+			m.all = append(m.all, buf)
+			if err := m.device.Upload(buf, dst); err != nil {
+				return fmt.Errorf("gpu: upload packed HC down %s: %w", w.name, err)
+			}
+			m.packedHCDown[w.name] = buf
+		}
+	}
 	return nil
+}
+
+// packHCDownWeights interleaves the two 16-byte K spans of each fragment
+// across 64 output channels. Both slices are disjoint and contain one BF16 tensor.
+func packHCDownWeights(dst, src []byte) {
+	const channels, spanBytes = 64, 16
+	offset := 0
+	for n0 := 0; n0 < packedHCDownOutput; n0 += channels {
+		for k := 0; k < 2*packedHCDownInput; k += 2 * spanBytes {
+			for half := 0; half < 2; half++ {
+				for n := n0; n < n0+channels; n++ {
+					pos := n*2*packedHCDownInput + k + half*spanBytes
+					copy(dst[offset:offset+spanBytes], src[pos:pos+spanBytes])
+					offset += spanBytes
+				}
+			}
+		}
+	}
 }
 
 func (m *Qwen4Model) uploadPackedChunks(dst, stage *hip.Buffer, host, packed []byte) error {
@@ -332,8 +391,8 @@ func qwen4MemAvailable() (uint64, error) {
 func admitQwen4Memory(u Qwen4MemoryUsage, available, deviceTotal uint64) error {
 	reserve := min(uint64(2<<30), available/10)
 	if u.TotalDeviceBytes > deviceTotal || u.TotalDeviceBytes > available-reserve {
-		return fmt.Errorf("gpu: qwen4exp UMA admission denied: backbone=%d kv=%d indexer=%d act=%d prefill=%d total=%d available=%d reserve=%d device_total=%d bytes",
-			u.BackboneDeviceBytes, u.KVPoolBytes, u.IndexerPoolBytes, u.ActivationBytes,
+		return fmt.Errorf("gpu: qwen4exp UMA admission denied: backbone=%d packed_hc_down=%d kv=%d indexer=%d act=%d prefill=%d total=%d available=%d reserve=%d device_total=%d bytes",
+			u.BackboneDeviceBytes, u.PackedHCDownBytes, u.KVPoolBytes, u.IndexerPoolBytes, u.ActivationBytes,
 			u.PrefillBytes, u.TotalDeviceBytes, available, reserve, deviceTotal)
 	}
 	return nil
@@ -455,6 +514,22 @@ func (m *Qwen4Model) VocabSize() int { return int(m.config.VocabSize) }
 // DeviceArchitecture returns the device's architecture name.
 func (m *Qwen4Model) DeviceArchitecture() string { return m.device.Info().GCNArch }
 
+// SetPackedHCDown selects the packed or original prefill route for subsequent
+// submissions. Enabling it requires a model opened with Options.PackedHCDown.
+// It keeps both weight layouts resident and invalidates cached prefill plans.
+func (m *Qwen4Model) SetPackedHCDown(enabled bool) error {
+	m.stepMu.Lock()
+	defer m.stepMu.Unlock()
+	if m.closed || (enabled && len(m.packedHCDown) == 0) {
+		return fmt.Errorf("gpu: packed HC down requires an open model with packed weights")
+	}
+	if m.opts.PackedHCDown != enabled {
+		m.opts.PackedHCDown = enabled
+		m.prefillGen++
+	}
+	return nil
+}
+
 // Allocator returns the allocator shared by the model's KV and indexer pools.
 func (m *Qwen4Model) Allocator() *memory.Allocator { return m.alloc }
 
@@ -513,6 +588,7 @@ func (m *Qwen4Model) Close() error {
 		err = errors.Join(err, m.all[i].Close())
 	}
 	m.all = nil
+	m.packedHCDown = nil
 	if m.event != nil {
 		err = errors.Join(err, m.event.Close())
 	}

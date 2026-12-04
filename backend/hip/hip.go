@@ -1054,16 +1054,24 @@ func (p *Plan) AddGemmBlasAt(w *Buffer, wOff uint64, x16, out16, out *Buffer, ou
 // AddGemmBlasTypedAt appends FP32-accumulating GEMM with matching F16 or BF16
 // weights and activations. It reserves a 16-bit output span in out16.
 func (p *Plan) AddGemmBlasTypedAt(w *Buffer, wOff uint64, x16, out16, out *Buffer, outOff uint64, nIn, nOut, batch int64, dtype tensor.DType) error {
-	return p.addGemmBlasTypedAt(w, wOff, x16, out16, out, outOff, nIn, nOut, batch, dtype, false)
+	return p.addGemmBlasTypedAt(w, wOff, x16, out16, out, outOff, nIn, nOut, batch, dtype, gemmPathBLAS, false)
 }
 
 // AddGemmBF16At appends FP32-accumulating BF16 GEMM. It reserves the entire
 // scratch buffer for writes by this operation, including native Split-K.
 func (p *Plan) AddGemmBF16At(w *Buffer, wOff uint64, x16, scratch, out *Buffer, outOff uint64, nIn, nOut, batch int64) error {
-	return p.addGemmBlasTypedAt(w, wOff, x16, scratch, out, outOff, nIn, nOut, batch, tensor.BF16, true)
+	return p.addGemmBlasTypedAt(w, wOff, x16, scratch, out, outOff, nIn, nOut, batch, tensor.BF16, gemmPathBLAS, true)
 }
 
-func (p *Plan) addGemmBlasTypedAt(w *Buffer, wOff uint64, x16, out16, out *Buffer, outOff uint64, nIn, nOut, batch int64, dtype tensor.DType, reserveScratch bool) error {
+// AddPackedHCDownBF16 appends the gfx1151 10240-by-320 projection using the
+// prepacked weight operand layout, BF16 activations, and FP32 output and scratch.
+func (p *Plan) AddPackedHCDownBF16(w, x16, scratch, out *Buffer, batch int64) error {
+	return p.addGemmBlasTypedAt(w, 0, x16, scratch, out, 0, 10240, 320, batch,
+		tensor.BF16, C.YUUKA_GEMM_PATH_BF16_HC_PACKED, true)
+}
+
+func (p *Plan) addGemmBlasTypedAt(w *Buffer, wOff uint64, x16, out16, out *Buffer, outOff uint64, nIn, nOut, batch int64,
+	dtype tensor.DType, route GemmPath, reserveScratch bool) error {
 	if nIn <= 0 || nOut <= 0 || batch <= 0 {
 		return errors.New("hip: GEMM dimensions must be positive")
 	}
@@ -1104,7 +1112,7 @@ func (p *Plan) addGemmBlasTypedAt(w *Buffer, wOff uint64, x16, out16, out *Buffe
 		op.n[3] = C.uint64_t(out16.bytes)
 	}
 	op.u[0] = C.uint32_t(dtype)
-	op.u[1] = C.uint32_t(gemmPathBLAS)
+	op.u[1] = C.uint32_t(route)
 	return p.add(op)
 }
 

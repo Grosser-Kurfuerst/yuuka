@@ -1,6 +1,6 @@
 // 3-way isolation harness for qwen4exp hc_down (10240 -> 320, 512 rows, 95 ops):
 //   1. Single weight buffer repeated 95 times (standalone control);
-//   2. Rotating across 95 distinct 6.55 MiB weight buffers (622 MiB cold weights);
+//   2. Rotating across 95 distinct 6.25 MiB weight buffers (594 MiB cold weights);
 //   3. Full 95-layer HCWriteNorm -> hc_down -> hc_inject -> scale_silu ->
 //      cast_bf16 -> hc_up_read_mix sublayer chain, both standard and with
 //      non-temporal residual stores, reporting uninstrumented chain wall time
@@ -16,6 +16,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -48,6 +49,21 @@ uint16_t host_bf16(float value) {
     uint32_t bits = 0;
     std::memcpy(&bits, &value, sizeof(bits));
     return static_cast<uint16_t>(bits >> 16);
+}
+
+void pack_down_weights(uint16_t * packed, const uint16_t * weights) {
+    constexpr size_t kChannels = 64;
+    for (size_t n0 = 0; n0 < kRank; n0 += kChannels) {
+        for (size_t k0 = 0; k0 < kWidth; k0 += 16) {
+            for (size_t half = 0; half < 2; ++half) {
+                for (size_t n = n0; n < n0 + kChannels; ++n) {
+                    std::memcpy(packed, weights + n * kWidth + k0 + 8 * half,
+                                8 * sizeof(uint16_t));
+                    packed += 8;
+                }
+            }
+        }
+    }
 }
 
 // Mirrors norm_vec4<true, true> in kernels/hip/ops/hc.hip with optional
@@ -282,6 +298,8 @@ int main(int argc, char ** argv) {
     uint64_t rows = kRowsDefault;
     int warmups = 3;
     int reps = 9;
+    bool packed_down = false;
+    bool packed_first = false;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--rows") == 0 && i + 1 < argc) {
             rows = std::strtoull(argv[++i], nullptr, 10);
@@ -289,6 +307,11 @@ int main(int argc, char ** argv) {
             warmups = std::atoi(argv[++i]);
         } else if (std::strcmp(argv[i], "--reps") == 0 && i + 1 < argc) {
             reps = std::atoi(argv[++i]);
+        } else if (std::strcmp(argv[i], "--packed-down") == 0) {
+            packed_down = true;
+        } else if (std::strcmp(argv[i], "--packed-down-first") == 0) {
+            packed_down = true;
+            packed_first = true;
         } else {
             std::fprintf(stderr, "unknown or incomplete argument: %s\n", argv[i]);
             return 2;
@@ -307,6 +330,17 @@ int main(int argc, char ** argv) {
     }
     hipDeviceProp_t prop{};
     HIP_CHECK(hipGetDeviceProperties(&prop, 0));
+    if (packed_down) {
+#if defined(YUUKA_BENCH_HC_DOWN_PACKED)
+        if (std::strncmp(prop.gcnArchName, "gfx1151", std::strlen("gfx1151")) != 0) {
+            std::fprintf(stderr, "packed HC down requires gfx1151\n");
+            return 2;
+        }
+#else
+        std::fprintf(stderr, "packed HC down requires a gfx1151 benchmark build\n");
+        return 2;
+#endif
+    }
     std::printf("device=%s arch=%s rows=%llu layers=%d warmup=%d reps=%d\n",
                 prop.name, prop.gcnArchName, static_cast<unsigned long long>(rows),
                 kLayers, warmups, reps);
@@ -314,8 +348,8 @@ int main(int argc, char ** argv) {
     hipStream_t stream = nullptr;
     HIP_CHECK(hipStreamCreate(&stream));
 
-    const size_t down_elems = size_t(kRank) * kWidth;          // 3,276,800 BF16 = 6.55 MiB
-    const size_t up_elems = size_t(kWidth) * kRank;            // 3,276,800 BF16 = 6.55 MiB
+    const size_t down_elems = size_t(kRank) * kWidth;          // 3,276,800 BF16 = 6.25 MiB
+    const size_t up_elems = size_t(kWidth) * kRank;            // 3,276,800 BF16 = 6.25 MiB
     const size_t inject_elems = size_t(kStreams) * kWidth;     // 40,960 BF16 = 80 KiB
     const size_t norm_elems = size_t(kStreams) * kHidden;      // 10,240 FP32 = 40 KiB
 
@@ -338,10 +372,23 @@ int main(int argc, char ** argv) {
 
     // Allocate 95 distinct weight sets to match real qwen4exp cold-weight traffic.
     DevMem d_down(size_t(kLayers) * down_elems * sizeof(uint16_t));
+    std::unique_ptr<DevMem> d_down_packed;
+    std::vector<uint16_t> h_down_packed;
+    if (packed_down) {
+        d_down_packed = std::make_unique<DevMem>(d_down.bytes);
+        h_down_packed.resize(down_elems);
+    }
     DevMem d_up(size_t(kLayers) * up_elems * sizeof(uint16_t));
     DevMem d_inject_w(size_t(kLayers) * inject_elems * sizeof(uint16_t));
     DevMem d_norm_w(size_t(kLayers) * norm_elems * sizeof(float));
     for (int l = 0; l < kLayers; ++l) {
+        if (packed_down) {
+            // Different contents expose accidental reuse of one layer's weights.
+            h_down[size_t(l) * kWidth] = host_bf16(float(l + 1) / 512.0f);
+            pack_down_weights(h_down_packed.data(), h_down.data());
+            HIP_CHECK(hipMemcpy(static_cast<uint16_t *>(d_down_packed->ptr) + size_t(l) * down_elems,
+                                h_down_packed.data(), down_elems * sizeof(uint16_t), hipMemcpyHostToDevice));
+        }
         HIP_CHECK(hipMemcpy(static_cast<uint16_t *>(d_down.ptr) + size_t(l) * down_elems,
                             h_down.data(), down_elems * sizeof(uint16_t), hipMemcpyHostToDevice));
         HIP_CHECK(hipMemcpy(static_cast<uint16_t *>(d_up.ptr) + size_t(l) * up_elems,
@@ -396,21 +443,54 @@ int main(int argc, char ** argv) {
     HIP_CHECK(hipEventCreate(&ev_start));
     HIP_CHECK(hipEventCreate(&ev_stop));
 
-    auto run_down_only = [&](bool rotate_weights, const char * label) {
+    const auto launch_down = [&](int layer, bool packed, uint64_t tile_m = 64, uint64_t splits = 0) {
+        bool launched;
+#if defined(YUUKA_BENCH_HC_DOWN_PACKED)
+        if (packed) {
+            const auto * w = static_cast<const uint16_t *>(d_down_packed->ptr) + size_t(layer) * down_elems;
+            launched = yuuka::launch_hc_down_bf16_packed(
+                static_cast<float *>(d_hc_low.ptr), d_y_scratch.ptr, split_scratch_bytes,
+                d_x_bf16.ptr, w, rows, stream);
+        } else
+#else
+        (void)packed;
+#endif
+        {
+            const auto * w = static_cast<const uint16_t *>(d_down.ptr) + size_t(layer) * down_elems;
+            launched = yuuka::launch_gemm_bf16_wmma_direct_tilem(
+                static_cast<float *>(d_hc_low.ptr), d_y_scratch.ptr, split_scratch_bytes,
+                d_x_bf16.ptr, w, kWidth, kRank, rows, tile_m, splits, stream);
+        }
+        if (!launched) {
+            std::fprintf(stderr, "HC down launch rejected layer %d, packed=%d\n", layer, int(packed));
+            std::exit(2);
+        }
+        HIP_CHECK(hipGetLastError());
+    };
+    if (packed_down) {
+        std::vector<float> reference(rank_elems), candidate(rank_elems);
+        for (int l = 0; l < kLayers; ++l) {
+            launch_down(l, false);
+            HIP_CHECK(hipStreamSynchronize(stream));
+            HIP_CHECK(hipMemcpy(reference.data(), d_hc_low.ptr, d_hc_low.bytes, hipMemcpyDeviceToHost));
+            launch_down(l, true);
+            HIP_CHECK(hipStreamSynchronize(stream));
+            HIP_CHECK(hipMemcpy(candidate.data(), d_hc_low.ptr, d_hc_low.bytes, hipMemcpyDeviceToHost));
+            if (std::memcmp(reference.data(), candidate.data(), d_hc_low.bytes) != 0) {
+                std::fprintf(stderr, "packed HC down mismatches FP32 reference at layer %d\n", l);
+                return 1;
+            }
+        }
+        std::printf("packed_down_reference=exact layers=%d packed_bytes=%zu\n", kLayers, d_down_packed->bytes);
+    }
+
+    auto run_down_only = [&](bool rotate_weights, bool packed, const char * label) {
         std::vector<float> samples;
         samples.reserve(reps);
         for (int it = -warmups; it < reps; ++it) {
             HIP_CHECK(hipEventRecord(ev_start, stream));
             for (int l = 0; l < kLayers; ++l) {
-                const uint16_t * w = static_cast<const uint16_t *>(d_down.ptr) +
-                                     (rotate_weights ? size_t(l) * down_elems : 0);
-                if (!yuuka::launch_gemm_bf16_wmma_direct(
-                        static_cast<float *>(d_hc_low.ptr), d_y_scratch.ptr, split_scratch_bytes,
-                        d_x_bf16.ptr, w, kWidth, kRank, rows, stream)) {
-                    std::fprintf(stderr, "launch_gemm_bf16_wmma_direct returned false\n");
-                    std::exit(2);
-                }
-                HIP_CHECK(hipGetLastError());
+                launch_down(rotate_weights ? l : 0, packed);
             }
             HIP_CHECK(hipEventRecord(ev_stop, stream));
             HIP_CHECK(hipEventSynchronize(ev_stop));
@@ -423,8 +503,14 @@ int main(int argc, char ** argv) {
                     label, med, med / float(kLayers));
     };
 
-    run_down_only(false, "1_same_weight");
-    run_down_only(true, "2_rotate_95_weights");
+    if (packed_down) {
+        for (bool packed : {packed_first, !packed_first}) {
+            run_down_only(true, packed, packed ? "2b_rotate_95_packed_weights" : "2_rotate_95_weights");
+        }
+    } else {
+        run_down_only(false, false, "1_same_weight");
+        run_down_only(true, false, "2_rotate_95_weights");
+    }
 
     // Verify bit-exact parity between standard and non-temporal HCWriteNorm.
     auto check_nt_parity = [&]() {
@@ -596,7 +682,7 @@ int main(int argc, char ** argv) {
     const char * fused_names[kOpsFused] = {"norm", "down", "scale_silu", "cast", "mix"};
     std::vector<hipEvent_t> fevs(kLayers * kOpsFused + 1, nullptr);
     for (auto & ev : fevs) HIP_CHECK(hipEventCreate(&ev));
-    std::vector<std::vector<float>> fused_out(7);
+    std::vector<std::vector<float>> fused_out(8);
     auto run_fused_chain = [&](int mode, const char * label) {
         const uint64_t down_tile_m = mode == 4 ? 128 : 64;
         const uint64_t down_splits = mode == 5 ? 4 : mode == 6 ? 1 : 0;
@@ -607,7 +693,6 @@ int main(int argc, char ** argv) {
             float * inject_out = static_cast<float *>(d_hc_inject2.ptr);
             for (int l = 0; l < kLayers; ++l) {
                 const float * norm_w = static_cast<const float *>(d_norm_w.ptr) + size_t(l) * norm_elems;
-                const uint16_t * down_w = static_cast<const uint16_t *>(d_down.ptr) + size_t(l) * down_elems;
                 const uint16_t * inj_w = static_cast<const uint16_t *>(d_inject_w.ptr) + size_t(l) * inject_elems;
                 const uint16_t * up_w = static_cast<const uint16_t *>(d_up.ptr) + size_t(l) * up_elems;
                 if (mode >= 3) {
@@ -634,14 +719,7 @@ int main(int argc, char ** argv) {
                 }
                 if (record_ops) HIP_CHECK(hipEventRecord(fevs[ev_idx++], stream));
 
-                if (!yuuka::launch_gemm_bf16_wmma_direct_tilem(
-                        static_cast<float *>(d_hc_low.ptr), d_y_scratch.ptr, split_scratch_bytes,
-                        d_x_bf16.ptr, down_w, kWidth, kRank, rows, down_tile_m, down_splits,
-                        stream)) {
-                    std::fprintf(stderr, "launch_gemm_bf16_wmma_direct failed in fused chain\n");
-                    std::exit(2);
-                }
-                HIP_CHECK(hipGetLastError());
+                launch_down(l, mode == 7, down_tile_m, down_splits);
                 if (record_ops) HIP_CHECK(hipEventRecord(fevs[ev_idx++], stream));
 
                 yuuka::launch_hc_scale_silu(
@@ -742,26 +820,35 @@ int main(int argc, char ** argv) {
         std::printf("\n");
     };
 
-    run_fused_chain(0, "4a_fused_prod");
-    run_fused_chain(1, "4b_fused_split");
-    run_fused_chain(2, "4c_fused_recon");
-    run_fused_chain(3, "4d_fused_recon_prod");
-    run_fused_chain(4, "4e_fused_recon_tile128");
-    run_fused_chain(5, "4f_fused_recon_split4");
-    run_fused_chain(6, "4g_fused_recon_split1");
-    for (int mode = 1; mode <= 6; ++mode) {
-        const int differ =
-            std::memcmp(fused_out[0].data(), fused_out[mode].data(), sub_elems * sizeof(float)) != 0;
-        std::printf("fused_mode%d_vs_prod=%s\n", mode, differ ? "MISMATCH" : "exact");
+    bool packed_chain_exact = true;
+    if (packed_down) {
+        for (bool packed : {packed_first, !packed_first}) {
+            run_fused_chain(packed ? 7 : 3, packed ? "4h_fused_recon_packed_down" : "4d_fused_recon_prod");
+        }
+        packed_chain_exact = std::memcmp(fused_out[3].data(), fused_out[7].data(),
+                                         sub_elems * sizeof(float)) == 0;
+        std::printf("packed_chain_reference=%s\n", packed_chain_exact ? "exact" : "MISMATCH");
+    } else {
+        run_fused_chain(0, "4a_fused_prod");
+        run_fused_chain(1, "4b_fused_split");
+        run_fused_chain(2, "4c_fused_recon");
+        run_fused_chain(3, "4d_fused_recon_prod");
+        run_fused_chain(4, "4e_fused_recon_tile128");
+        run_fused_chain(5, "4f_fused_recon_split4");
+        run_fused_chain(6, "4g_fused_recon_split1");
+        for (int mode = 1; mode <= 6; ++mode) {
+            const int differ =
+                std::memcmp(fused_out[0].data(), fused_out[mode].data(), sub_elems * sizeof(float)) != 0;
+            std::printf("fused_mode%d_vs_prod=%s\n", mode, differ ? "MISMATCH" : "exact");
+        }
+        run_chain(false, true, "3a_chain_std_prod");
+        run_chain(false, false, "3a_chain_std_iso");
+        run_chain(true, false, "3b_chain_nt_residual");
     }
-
-    run_chain(false, true, "3a_chain_std_prod");
-    run_chain(false, false, "3a_chain_std_iso");
-    run_chain(true, false, "3b_chain_nt_residual");
 
     for (auto & ev : evs) HIP_CHECK(hipEventDestroy(ev));
     HIP_CHECK(hipEventDestroy(ev_start));
     HIP_CHECK(hipEventDestroy(ev_stop));
     HIP_CHECK(hipStreamDestroy(stream));
-    return 0;
+    return packed_chain_exact ? 0 : 1;
 }

@@ -30,6 +30,7 @@ type config struct {
 	decode, greedySteps                 int
 	maxPrompt, maxDecode                int
 	writeTokens, forceTiled, hcNormBF16 bool
+	packedHCDown                        bool
 	graph, decodeGreedy, decodeOnce     bool
 	serve                               bool
 }
@@ -55,6 +56,7 @@ func main() {
 	flag.IntVar(&cfg.maxDecode, "max-decode", 64, "maximum decode length in -serve mode")
 	flag.BoolVar(&cfg.forceTiled, "tiled-attention", false, "force the tiled paged attention reference")
 	flag.BoolVar(&cfg.hcNormBF16, "hc-norm-bf16", false, "read the hyper-connection norm from the BF16 buffer")
+	flag.BoolVar(&cfg.packedHCDown, "packed-hc-down", false, "use packed BF16 hyper-connection down weights for Qwen4 prefill on gfx1151")
 	flag.Parse()
 	if err := run(cfg); err != nil {
 		fmt.Fprintln(os.Stderr, err)
@@ -127,7 +129,7 @@ func run(cfg config) (runErr error) {
 		Blocks: (capacity + blockSize - 1) / blockSize, BlockSize: blockSize,
 		PrefillChunk: initChunk, KVType: format.DType(), KVTypeSet: true,
 		ForceTiledAttention: cfg.forceTiled, EnableGraph: cfg.graph, GraphMinSteps: 1,
-		HCNormBF16: cfg.hcNormBF16,
+		HCNormBF16: cfg.hcNormBF16, PackedHCDown: cfg.packedHCDown,
 	}
 	sessionOpts := gpu.SessionOptions{Capacity: capacity, EnableGraph: cfg.graph, GraphMinSteps: 1}
 	var alloc *memory.Allocator
@@ -144,17 +146,24 @@ func run(cfg config) (runErr error) {
 			return err
 		}
 		vocab = int(model.Config.VocabSize)
+		loadStart := time.Now()
 		device, err := gpu.OpenQwen4(reader, model, opts)
 		if err != nil {
 			return err
 		}
 		defer func() { runErr = errors.Join(runErr, device.Close()) }()
+		usage := device.MemoryUsage()
+		fmt.Fprintf(os.Stderr, "qwen4_model_load_ms=%.3f packed_hc_down_bytes=%d total_device_bytes=%d\n",
+			float64(time.Since(loadStart))/float64(time.Millisecond), usage.PackedHCDownBytes, usage.TotalDeviceBytes)
 		alloc = device.Allocator()
 		setPrefillChunk = device.SetPrefillChunk
 		newSession = func(table *memory.Table) (comparisonSession, error) {
 			return device.NewSession(table, 0, nil, sessionOpts)
 		}
 	default:
+		if cfg.packedHCDown {
+			return errors.New("-packed-hc-down requires the qwen4exp model architecture")
+		}
 		model, err := qwen35.Load(reader)
 		if err != nil {
 			return err

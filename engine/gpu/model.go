@@ -177,6 +177,10 @@ type Options struct {
 	// in the prefill optimization record has not accepted it, so production
 	// sessions keep the FP32 norm.
 	HCNormBF16 bool
+	// PackedHCDown allocates and selects packed BF16 HC down weights for
+	// qwen4exp prefill on gfx1151. The original weights remain resident for
+	// decode and the selectable prefill control.
+	PackedHCDown bool
 }
 
 const (
@@ -240,6 +244,9 @@ type Model struct {
 
 // Open uploads weights and allocates the device pool shared by all sessions.
 func Open(reader *gguf.Reader, model *qwen35.Model, opts Options) (*Model, error) {
+	if opts.PackedHCDown {
+		return nil, fmt.Errorf("gpu: packed HC down requires qwen4exp")
+	}
 	if model == nil || reader == nil {
 		return nil, fmt.Errorf("gpu: model and reader are required")
 	}

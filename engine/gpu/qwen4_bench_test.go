@@ -502,6 +502,7 @@ func BenchmarkRealQwen4GPUAttribution(b *testing.B) {
 	if os.Getenv("YUUKA_QWEN4_HC_NORM_BF16") == "1" {
 		opts.HCNormBF16 = true
 	}
+	opts.PackedHCDown = os.Getenv("YUUKA_QWEN4_PACKED_HC_DOWN") == "1"
 	r, err := NewQwen4RuntimeWithOptions(reader, model, max(needTokens, chunk)+64, opts)
 	require(err)
 	defer func() { require(r.Close()) }()
@@ -532,6 +533,9 @@ func BenchmarkRealQwen4GPUAttribution(b *testing.B) {
 	weightNames := make(map[uintptr]string, len(r.model.weights))
 	for name, w := range r.model.weights {
 		weightNames[w.buf.ID()] = name
+	}
+	for name, packed := range r.model.packedHCDown {
+		weightNames[packed.ID()] = name
 	}
 	hcNames := strings.NewReplacer("hc_attn_", "hc_", "hc_ffn_", "hc_")
 	type shapeTiming struct {
