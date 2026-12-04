@@ -98,7 +98,84 @@ On a 128 GiB UMA host, never keep `yuuka-compare` and `strix-compare` resident c
     --output-dir /tmp/accept-5r --mode serve --suite acceptance --rounds 5 --warmup 1 --reps 3 --decode 64
   ```
 
-### 5. Milestone / pre-merge full gate
+### 5. Long-context acceptance at 1.20× strix
+
+Use `--suite long-acceptance` for the 13-case throughput gate. Each engine
+reads the same raw little-endian int32 prefix in every paired round.
+
+| Corpus | Prompt lengths |
+| --- | --- |
+| Fixed | 73, 128, 512, 2048, 8192 |
+| Diverse | 347, 512, 1337, 4127, 8192, 8223, 12497, 16879 |
+
+From a Git checkout containing `c95d916`, generate the inputs with the same
+two-shard IQ3_S GGUF used for the [model benchmark](../../benchmarks/qwen3.8_flash_next_iq3_s.md).
+Set `MODEL` to its first shard. The generator uses Go and the GGUF tokenizer
+with no GPU allocation.
+
+```bash
+RUN=$(mktemp -d /var/tmp/yuuka-long-acceptance.XXXXXX)
+go run ./bench/prefill-compare/corpus --model "$MODEL" --output-dir "$RUN/corpora"
+```
+
+The generator verifies these files before writing them.
+
+| File | IDs | SHA-256 |
+| --- | ---: | --- |
+| `prompt.i32` | 8192 | `e613216db780a72fdbe796b31c63b4afabf273199dbc67f799b5c082d18e3e30` |
+| `diverse.i32` | 8192 | `2670a440755edcf5b0a2c2cb187ac2995ff177428d416646f1d2e9397f8bb417` |
+| `diverse-long.i32` | 16879 | `175f1ebe5dfb195ef7d68c26825bc0e2c157d4035b8617bbe9f7d39bc75c5e05` |
+
+The first 8192 IDs of `diverse-long.i32` are exactly `diverse.i32`, including
+the existing 4127-token prefix. The generator reads the original six Git
+blobs and checks their LF-joined text hash. It separately encodes the added
+questions, source code and phase documents listed in the [generator](../../../bench/prefill-compare/corpus/main.go),
+using the same pinned commit for all source files. The independent encoding
+preserves the original ID boundary. Pass `diverse.i32` to reproduce the
+historical `--suite acceptance` run.
+
+Build the [comparison drivers](p7.md#2-p70--freeze-the-comparison-and-measure-the-noise)
+for the candidate Yuuka and the HIP Release of strix revision `ee30b949e8bf`.
+Set `YUUKA_COMPARE` and `STRIX_COMPARE` to those binaries and verify that the
+Yuuka binary resolves its matching HIP library. Match the GPU, toolchain,
+clocks and power policy on both arms, and archive the binary, library and
+two GGUF shard hashes. Run one engine at a time, with F16 KV, chunk cap 512,
+no prefix hits, graph off and 64 greedy decode steps. The longest request
+needs 16879 prompt IDs plus 64 decode positions. Serve requests capacity
+for all 16943 positions at startup. Cold sizes the context per request.
+
+```bash
+compare=(
+  python3 bench/prefill-compare/interleave.py
+  --model "$MODEL" --yuuka-bin "$YUUKA_COMPARE" --strix-bin "$STRIX_COMPARE"
+  --fixed-tokens "$RUN/corpora/prompt.i32" --diverse-tokens "$RUN/corpora/diverse-long.i32"
+  --suite long-acceptance --chunk 512 --kv-type f16 --warmup 1 --reps 3 --decode 64
+  --no-decode-once
+)
+calibration=fixed:73,fixed:512,diverse:4127,diverse:8192,diverse:8223,diverse:12497,diverse:16879
+"${compare[@]}" --mode serve --rounds 1 --cases "$calibration" --output-dir "$RUN/calib-serve"
+"${compare[@]}" --mode cold --rounds 1 --cases "$calibration" --output-dir "$RUN/calib-cold"
+"${compare[@]}" --mode cold --rounds 5 --output-dir "$RUN/accept-5r"
+```
+
+Use the cold run for direct comparison to the P7 protocol. Use serve for a
+gate run only after its matched calibration differences are within normal
+round-to-round spread. Keep the same decode policy for the calibration arms.
+Record the run mode and decode policy with every table.
+
+For each case and round, use the median of each engine's three positive
+`samples_ns`. The paired throughput ratio is the strix median time divided
+by the Yuuka median time. `paired_ratio` is the median of those ratios over
+rounds, compared at full precision to 1.20 for each case. `ratio` still
+reports the historical ratio of engine throughput medians. Keep raw pairs
+and order from `records.jsonl` together with `summary.json`. The summary
+includes `throughput_gate` for a full five- or seven-round run with both
+recorded token hashes, the specified repetition settings, `--no-decode-once`
+and no `--yuuka-flag` overrides. Other runs report the paired measurement
+only. Check the applicable
+numerical parity separately using the [P7 release criteria](p7.md#7-release-decision-and-evidence-to-leave-behind).
+
+### 6. Milestone / pre-merge full gate
 
 Run before phase sign-off or merging to `main`:
 

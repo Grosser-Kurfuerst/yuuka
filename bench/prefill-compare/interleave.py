@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import glob
+import hashlib
 import json
 from pathlib import Path
 import statistics
@@ -20,23 +21,22 @@ import subprocess
 import sys
 import time
 
+FIXED_ACCEPTANCE = [("fixed", length) for length in (73, 128, 512, 2048, 8192)]
 SUITES: dict[str, list[tuple[str, int]]] = {
-    "acceptance": [
-        ("fixed", 73),
-        ("fixed", 128),
-        ("fixed", 512),
-        ("fixed", 2048),
-        ("fixed", 8192),
-        ("diverse", 347),
-        ("diverse", 512),
-        ("diverse", 1337),
-        ("diverse", 8192),
+    "acceptance": FIXED_ACCEPTANCE + [("diverse", length) for length in (347, 512, 1337, 8192)],
+    "long-acceptance": FIXED_ACCEPTANCE + [
+        ("diverse", length) for length in (347, 512, 1337, 4127, 8192, 8223, 12497, 16879)
     ],
     "quick": [
         ("fixed", 512),
         ("fixed", 2048),
         ("diverse", 512),
     ],
+}
+LONG_ACCEPTANCE_RATIO = 1.20
+LONG_ACCEPTANCE_TOKEN_SHA256 = {
+    "fixed": "e613216db780a72fdbe796b31c63b4afabf273199dbc67f799b5c082d18e3e30",
+    "diverse": "175f1ebe5dfb195ef7d68c26825bc0e2c157d4035b8617bbe9f7d39bc75c5e05",
 }
 
 
@@ -53,6 +53,8 @@ def parse_cases(suite: str, custom: str | None) -> list[tuple[str, int]]:
             length = int(length_s)
             if length <= 0:
                 raise ValueError(f"case length must be positive: {item!r}")
+            if (corpus, length) in out:
+                raise ValueError(f"duplicate case {item!r}")
             out.append((corpus, length))
         if not out:
             raise ValueError("--cases produced an empty list")
@@ -60,8 +62,38 @@ def parse_cases(suite: str, custom: str | None) -> list[tuple[str, int]]:
     return list(SUITES[suite])
 
 
+def inspect_tokens(
+    cases: list[tuple[str, int]], token_files: dict[str, str], args: argparse.Namespace,
+) -> dict[str, dict[str, object]]:
+    inputs: dict[str, dict[str, object]] = {}
+    for corpus in dict.fromkeys(corpus for corpus, _ in cases):
+        path = Path(token_files[corpus])
+        if args.mode == "serve" and any(char.isspace() for char in str(path)):
+            raise ValueError(f"serve token path contains whitespace: {path}")
+        data = path.read_bytes()
+        need = max(length for name, length in cases if name == corpus)
+        if args.fixed_decode:
+            need += args.decode
+        if len(data) % 4 or len(data) < 4 * need:
+            raise ValueError(f"{corpus} token file {path} has {len(data)} bytes, need at least {4 * need} aligned bytes")
+        inputs[corpus] = {
+            "path": str(path), "tokens": len(data) // 4, "sha256": hashlib.sha256(data).hexdigest(),
+        }
+    return inputs
+
+
 def round_engine_order(round_idx: int) -> list[str]:
     return ["yuuka", "strix"] if round_idx % 2 == 0 else ["strix", "yuuka"]
+
+
+def is_long_acceptance_run(args: argparse.Namespace, token_inputs: dict[str, dict[str, object]]) -> bool:
+    return (
+        args.suite == "long-acceptance" and args.cases is None and args.rounds in (5, 7)
+        and args.chunk == 512 and args.warmup == 1 and args.reps == 3 and args.decode == 64
+        and not args.fixed_decode and not args.decode_once and not args.yuuka_flag
+        and all(token_inputs[corpus]["sha256"] == expected
+                for corpus, expected in LONG_ACCEPTANCE_TOKEN_SHA256.items())
+    )
 
 
 def decode_mode(decode: int, greedy: bool, decode_once: bool) -> str:
@@ -283,32 +315,46 @@ def prefix_match_len(a: list[int], b: list[int]) -> int:
     return n
 
 
-def summarize(cases: list[tuple[str, int]], records: list[dict[str, object]]) -> tuple[list[dict[str, object]], str]:
-    by_key: dict[tuple[str, int, str], list[dict[str, object]]] = {}
+def summarize(
+    cases: list[tuple[str, int]], records: list[dict[str, object]], args: argparse.Namespace,
+) -> tuple[list[dict[str, object]], str]:
+    by_key: dict[tuple[str, int, int, str], dict[str, object]] = {}
     for rec in records:
-        key = (str(rec["corpus"]), int(rec["length"]), str(rec["engine"]))
-        by_key.setdefault(key, []).append(rec)
+        key = (rec["corpus"], rec["length"], rec["round"], rec["engine"])
+        if key in by_key:
+            raise ValueError(f"duplicate benchmark record {key}")
+        by_key[key] = rec["result"]
 
     rows: list[dict[str, object]] = []
     lines = [
-        "| Corpus / Length | yuuka tok/s | strix tok/s | Ratio | Greedy match |",
-        "|---|---:|---:|---:|---|",
+        "| Corpus / Length | yuuka tok/s | strix tok/s | Ratio of medians | Median paired ratio | Greedy match |",
+        "|---|---:|---:|---:|---:|---|",
     ]
     for corpus, length in cases:
-        y_recs = sorted(by_key.get((corpus, length, "yuuka"), []), key=lambda r: int(r["round"]))
-        s_recs = sorted(by_key.get((corpus, length, "strix"), []), key=lambda r: int(r["round"]))
-        y_tps = [length / (statistics.median(r["result"]["samples_ns"]) / 1e9) for r in y_recs]
-        s_tps = [length / (statistics.median(r["result"]["samples_ns"]) / 1e9) for r in s_recs]
-        y_med = statistics.median(y_tps) if y_tps else 0.0
-        s_med = statistics.median(s_tps) if s_tps else 0.0
-        ratio = (y_med / s_med) if s_med > 0 else 0.0
-
+        times = {"yuuka": [], "strix": []}
         matches: list[str] = []
-        for yr, sr in zip(y_recs, s_recs):
-            y_ids = yr["result"].get("decode_ids") or []
-            s_ids = sr["result"].get("decode_ids") or []
-            if y_ids and s_ids:
-                matches.append(f"{prefix_match_len(y_ids, s_ids)}/{min(len(y_ids), len(s_ids))}")
+        for round_idx in range(args.rounds):
+            ids = {}
+            for engine in times:
+                key = (corpus, length, round_idx, engine)
+                payload = by_key.pop(key, None)
+                if payload is None:
+                    raise ValueError(f"missing benchmark record {key}")
+                samples = payload.get("samples_ns")
+                if (payload.get("prompt") != length or not isinstance(samples, list) or
+                        len(samples) != args.reps or any(type(ns) is not int or ns <= 0 for ns in samples)):
+                    raise ValueError(f"invalid prompt or prefill samples for {key}, expected {args.reps} positive timings")
+                times[engine].append(statistics.median(samples))
+                if args.decode and not args.fixed_decode:
+                    ids[engine] = payload.get("decode_ids")
+                    if not isinstance(ids[engine], list) or len(ids[engine]) != args.decode:
+                        raise ValueError(f"expected {args.decode} greedy decode IDs for {key}")
+            if ids:
+                matches.append(f"{prefix_match_len(ids['yuuka'], ids['strix'])}/{args.decode}")
+
+        y_med, s_med = (statistics.median(length / (ns / 1e9) for ns in arm) for arm in times.values())
+        ratio = y_med / s_med
+        paired_ratio = statistics.median(s / y for y, s in zip(times["yuuka"], times["strix"]))
         match_summary = ",".join(matches) if matches else "-"
         rows.append({
             "corpus": corpus,
@@ -316,11 +362,14 @@ def summarize(cases: list[tuple[str, int]], records: list[dict[str, object]]) ->
             "yuuka_tok_s": round(y_med, 2),
             "strix_tok_s": round(s_med, 2),
             "ratio": round(ratio, 4),
+            "paired_ratio": paired_ratio,
             "greedy_match": matches,
         })
         lines.append(
-            f"| {corpus} {length} | {y_med:.1f} | {s_med:.1f} | {ratio:.3f} | {match_summary} |"
+            f"| {corpus} {length} | {y_med:.1f} | {s_med:.1f} | {ratio:.3f} | {paired_ratio:.3f} | {match_summary} |"
         )
+    if by_key:
+        raise ValueError(f"unexpected benchmark record {next(iter(by_key))}")
     return rows, "\n".join(lines) + "\n"
 
 
@@ -333,7 +382,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--diverse-tokens", required=True, help="diverse corpus int32 token file")
     parser.add_argument("--output-dir", required=True, help="directory for logs, jsonl, and summary")
     parser.add_argument("--mode", choices=["serve", "cold"], default="serve",
-                        help="persistent serve (10 loads / 5 rounds) or cold single-shot (90 loads / 5 rounds)")
+                        help="one process per engine per round (serve) or per case (cold)")
     parser.add_argument("--suite", choices=sorted(SUITES), default="acceptance")
     parser.add_argument("--cases", default=None, help="comma-separated override, e.g. fixed:512,diverse:8192")
     parser.add_argument("--rounds", type=int, default=5)
@@ -352,11 +401,19 @@ def main(argv: list[str] | None = None) -> int:
                         help="extra flag forwarded to yuuka-compare (repeatable)")
     args = parser.parse_args(argv)
 
-    if args.rounds <= 0:
-        raise SystemExit("--rounds must be positive")
-    cases = parse_cases(args.suite, args.cases)
+    if args.rounds <= 0 or args.warmup < 0 or args.reps <= 0 or args.decode < 0:
+        parser.error("rounds and reps must be positive, warmup and decode must be nonnegative")
+    if args.suite == "long-acceptance" and args.kv_type != "f16":
+        parser.error("long acceptance requires F16 KV on both engines")
     token_files = {"fixed": args.fixed_tokens, "diverse": args.diverse_tokens}
     out_dir = Path(args.output_dir)
+    try:
+        cases = parse_cases(args.suite, args.cases)
+        token_inputs = inspect_tokens(cases, token_files, args)
+        if args.mode == "serve" and args.save_logits and any(c.isspace() for c in str(out_dir)):
+            raise ValueError("serve output path contains whitespace and cannot be used with --save-logits")
+    except (OSError, ValueError) as exc:
+        parser.error(str(exc))
     out_dir.mkdir(parents=True, exist_ok=True)
 
     start_wall = time.monotonic()
@@ -383,8 +440,9 @@ def main(argv: list[str] | None = None) -> int:
 
     total_wall_s = round(time.monotonic() - start_wall, 2)
     telemetry_end = read_telemetry()
-    rows, markdown = summarize(cases, records)
+    rows, markdown = summarize(cases, records, args)
     summary_payload = {
+        "suite": args.suite,
         "mode": args.mode,
         "rounds": args.rounds,
         "chunk": args.chunk,
@@ -392,11 +450,24 @@ def main(argv: list[str] | None = None) -> int:
         "reps": args.reps,
         "decode": args.decode,
         "decode_once": args.decode_once,
+        "fixed_decode": args.fixed_decode,
+        "kv_type": args.kv_type,
+        "token_inputs": token_inputs,
+        "yuuka_flags": args.yuuka_flag,
         "total_wall_s": total_wall_s,
         "telemetry_start": telemetry_start,
         "telemetry_end": telemetry_end,
         "rows": rows,
     }
+    if is_long_acceptance_run(args, token_inputs):
+        missed = [
+            {"corpus": row["corpus"], "length": row["length"]} for row in rows
+            if row["paired_ratio"] < LONG_ACCEPTANCE_RATIO
+        ]
+        summary_payload["throughput_gate"] = {
+            "paired_ratio_min": LONG_ACCEPTANCE_RATIO, "passed": not missed, "missed_cases": missed,
+        }
+        markdown += f"\nPaired ratio ≥ {LONG_ACCEPTANCE_RATIO:.2f} in {len(rows) - len(missed)}/{len(rows)} cases.\n"
     (out_dir / "summary.json").write_text(json.dumps(summary_payload, indent=2) + "\n")
     (out_dir / "summary.md").write_text(markdown)
     print(f"\nCompleted {args.mode} run in {total_wall_s}s\n")
