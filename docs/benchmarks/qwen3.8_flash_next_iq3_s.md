@@ -1175,6 +1175,19 @@ common greedy prefixes in table order were 16, 30, 5, 6, 42, 31, 43
 and 24 IDs in every round. This three-round serve screen precedes the
 five- or seven-round acceptance protocol.
 
+A separate comparison ran the branch starting runtime `1a74f26` and
+`9a43221` directly against each other. Both arms used the same GPU lock,
+three alternating pairs, one model per process, F16 KV, capacity 16943,
+chunk 512, one warmup and one timed prefill from zero. Each request
+returned its full last-token logit row, with zero decode steps. The
+hashes matched across all arms and rounds.
+
+| Corpus | Tokens | Starting runtime / retained runtime in round order | Median paired speedup | Median time saved |
+| --- | ---: | --- | ---: | ---: |
+| Fixed | 512 | 1.110, 1.096, 1.003 | 1.096 | 56 ms |
+| Diverse | 1337 | 1.092, 1.059, 0.996 | 1.059 | 102 ms |
+| Diverse | 16879 | 1.064, 1.108, 1.043 | 1.064 | 1404 ms |
+
 ### Expert weight traffic on consecutive diverse chunks
 
 Two instrumented 512-row submissions at positions 7680 and 11776 took
@@ -1287,6 +1300,56 @@ finite bitwise checks and used 16 alternating pairs after five warmups.
   0.887× at 512 rows, 1.003, 0.971 and 1.085× at 347, and
   0.945, 0.937 and 0.878× at 209. The Q8 digits, both scale fields,
   padded rows and complete FP32 outputs were checked for each shape.
+
+### Resident expert layouts and complete long requests
+
+An isolated build based on `9a43221` kept three prefill layouts alongside
+the original routed weights. The IQ2_S and IQ3_S gate/up matrices added
+10,747,904,000 and 8,781,824,000 bytes. IQ4_NL down added
+17,930,649,600 bytes. At a capacity of 16943 tokens the device allocations
+grew from 56,277,038,848 to 93,737,416,448 bytes. Both processes also
+mapped the 28,800,138,240-byte host PLE table. This experiment used ABI 23.
+The production library above uses ABI 22.
+
+Each pair restored the same diverse prefix in a single resident model and
+switched only the prefill weight layout. The median of seven alternating
+pairs after one warmup was 1.0301× at 8192+512, 1.0414× at 12288+209
+and 1.0093× at 15872+512. All 248,320 finite last-token FP32 logits
+matched the reference from position zero. With both layouts resident,
+the initial from-zero prefills on the original layout took 61.32, 79.15
+and 104.31 seconds for those three inputs.
+
+A separate whole-request trial reset the session, warmed each arm and
+timed a full 12497-token prefill using the additional layouts. It took
+77.89 seconds. At interruption the process had read 761.71 GB and accrued
+207,141 major faults since startup, including model loading and earlier
+requests. The following request-level measurements exclude model load.
+
+Each arm opened a new compare process on the same locked AI device. It
+ran the same 12497-token diverse prefix twice from zero, at capacity
+16943, chunk 512, F16 KV, with zero warmups, one timed prefill per
+request and zero decode steps. All twelve results reproduced the frozen
+last-token logit hash. Filesystem caches followed their ordinary lifecycle.
+The counters are deltas from `/proc/PID/io` and `/proc/PID/stat`
+around each complete request. Read volume is process-wide in decimal GB.
+
+| Expert weights | Host PLE gather | First / repeat prefill, s | First / repeat reads, GB | First / repeat major faults |
+| --- | --- | ---: | ---: | ---: |
+| Production | Serial | 27.00 / 16.84 | 28.704 / 0.00007 | 9,505 / 0 |
+| Additional layouts | Serial | 82.23 / 79.95 | 236.825 / 233.288 | 67,119 / 66,356 |
+| Production | Serial, random access advice | 23.42 / 16.12 | 0.547 / 0 | 128,468 / 0 |
+| Additional layouts | Serial, random access advice | 24.15 / 15.97 | 0.563 / 0 | 128,302 / 0 |
+| Production | Eight parallel spans, random access advice | 17.72 / 16.18 | 0.546 / 0 | 128,971 / 0 |
+| Additional layouts | Eight parallel spans, random access advice | 17.84 / 16.18 | 0.563 / 0 | 128,798 / 0 |
+
+The advice covered the 28,800,131,072 bytes of complete 4096-byte
+pages inside the hash-indexed PLE table. Limiting speculative reads
+there allowed the second request to reuse its pages even with both
+expert layouts resident. Concurrent gathers then overlapped first-touch
+latency. The repeats with zero major faults took 15.97–16.18 seconds
+across the four advised arms. These single-process observations measure
+first-request and repeat I/O behavior. The formal throughput gate uses
+paired engine rounds after warmup.
 
 ## Reproduction
 
