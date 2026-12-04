@@ -2713,6 +2713,7 @@ bool test_recurrent_chunk(yuuka_device * device, yuuka_stream * stream,
     const bool chunked = path == RecurrentPath::Chunkwise;
     const bool prepared = path == RecurrentPath::Prepared;
     const bool sigmoid_gate = gate_mode == YUUKA_GATE_SIGMOID;
+    const bool row_pair_case = prepared && sigmoid_gate && state == 128;
     const int rows = sigmoid_gate ? 37 : 128;
     const int groups = 16, heads = sigmoid_gate ? 48 : 32, kernel = 4;
     const int inner = heads * state, conv_dim = 2 * groups * state + inner;
@@ -2756,7 +2757,7 @@ bool test_recurrent_chunk(yuuka_device * device, yuuka_stream * stream,
               upload_vec(rsb, rec_state);
     yuuka_plan * plan = nullptr;
     if (ok) ok = check(yuuka_plan_create(device, &plan), "plan create");
-    const auto add_chunk = [&](int start, int count) {
+    const auto add_chunk = [&](yuuka_plan * target, int start, int count, uint32_t mode) {
         yuuka_op op{};
         op.code = YUUKA_OP_RECURRENT_CHUNK;
         op.buf[0] = csb.buf;
@@ -2791,10 +2792,10 @@ bool test_recurrent_chunk(yuuka_device * device, yuuka_stream * stream,
         op.n[4] = conv_dim;
         op.n[5] = inner;
         op.u[0] = kernel;
-        op.u[1] = gate_mode;
+        op.u[1] = mode;
         op.f[0] = 1e-6f;
         op.f[1] = 1.0f / std::sqrt(float(state));
-        if (prepared && start == 0) {
+        if (target == plan && prepared && start == 0) {
             yuuka_op invalid = op;
             invalid.off[13] = scratch_bytes;
             if (yuuka_plan_add(plan, &invalid) != YUUKA_ERR_INVALID_ARGUMENT) return false;
@@ -2811,18 +2812,33 @@ bool test_recurrent_chunk(yuuka_device * device, yuuka_stream * stream,
             invalid.n[1] += uint64_t(1) << 56;
             if (yuuka_plan_add(plan, &invalid) != YUUKA_ERR_INVALID_ARGUMENT) return false;
         }
-        if (sigmoid_gate && start == 0) {
+        if (target == plan && sigmoid_gate && start == 0) {
             yuuka_op invalid = op;
             invalid.u[1] = 2;
             if (yuuka_plan_add(plan, &invalid) != YUUKA_ERR_INVALID_ARGUMENT) return false;
         }
-        return check(yuuka_plan_add(plan, &op), "add recurrent chunk");
+        return check(yuuka_plan_add(target, &op), "add recurrent chunk");
+    };
+    const auto add_row_pair_chunks = [&](yuuka_plan * target, uint32_t mode) {
+        int start = 0;
+        // Start with two rows to retain one pre-existing history value. Keep
+        // the one-row fallback, the row-2 history crossing and odd endings.
+        for (int count : {2, 1, 3, 4, 5, 7, 15}) {
+            if (!add_chunk(target, start, count, mode)) return false;
+            start += count;
+        }
+        return true;
     };
     if (ok) {
-        // Two rows preserve one history slot from the initial convolution.
-        const int first_chunk = sigmoid_gate ? 2 : 57;
-        ok = prepared ? add_chunk(0, first_chunk) && add_chunk(first_chunk, rows - first_chunk)
-                      : add_chunk(0, rows);
+        if (row_pair_case) {
+            ok = add_row_pair_chunks(plan, gate_mode);
+        } else if (prepared) {
+            const int first_chunk = sigmoid_gate ? 2 : 57;
+            ok = add_chunk(plan, 0, first_chunk, gate_mode) &&
+                 add_chunk(plan, first_chunk, rows - first_chunk, gate_mode);
+        } else {
+            ok = add_chunk(plan, 0, rows, gate_mode);
+        }
     }
     if (ok) ok = execute(plan, stream, event, 0);
     std::vector<float> got(size_t(rows * inner));
@@ -2996,6 +3012,27 @@ bool test_recurrent_chunk(yuuka_device * device, yuuka_stream * stream,
             yuuka_plan_destroy(decode);
             release(decoded_out);
             release(decoded_conv);
+        }
+        if (ok && row_pair_case) {
+            // The SiLU output gate takes the original convolution path on the
+            // same prepared geometry. It runs after the convolution and
+            // recurrent state update, so those tensors must agree bitwise.
+            yuuka_plan * staged = nullptr;
+            std::vector<float> conv_ref(got_conv.size()), history_ref(got_conv_state.size());
+            std::vector<float> rec_ref(got_rec_state.size());
+            ok = check(yuuka_plan_create(device, &staged), "create original convolution plan") &&
+                add_row_pair_chunks(staged, YUUKA_GATE_SILU) &&
+                upload_vec(csb, conv_state0) && upload_vec(rsb, rec_state0) &&
+                execute(staged, stream, event, 0) && download_vec(convb, conv_ref) &&
+                download_vec(csb, history_ref) && download_vec(rsb, rec_ref);
+            const auto exact = [](const std::vector<float> & reference, const std::vector<float> & actual) {
+                return std::all_of(reference.begin(), reference.end(), [](float x) { return std::isfinite(x); }) &&
+                    std::memcmp(reference.data(), actual.data(), reference.size() * sizeof(float)) == 0;
+            };
+            ok = ok && exact(conv_ref, got_conv) && exact(history_ref, got_conv_state) &&
+                exact(rec_ref, got_rec_state);
+            if (staged != nullptr) yuuka_plan_destroy(staged);
+            if (!ok) std::fprintf(stderr, "prepared K4 row-pair convolution or carried state differs\n");
         }
         // Second execution with the original state must be bitwise identical.
         // The chunked path consumes alpha and beta in place, so restore them.

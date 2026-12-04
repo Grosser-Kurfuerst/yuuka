@@ -33,6 +33,8 @@ if(YUUKA_ENABLE_HIP)
                                     COMPILE_DEFINITIONS YUUKA_DIRECT_FP16_WMMA)
         set_source_files_properties(kernels/hip/gemm/gemm_bf16_wmma.hip PROPERTIES
                                     COMPILE_DEFINITIONS YUUKA_DIRECT_BF16_WMMA)
+        set_source_files_properties(kernels/hip/prefill/prefill.hip PROPERTIES
+                                    COMPILE_DEFINITIONS YUUKA_GDN_K4_ROW_TILE)
     endif()
     add_library(yuuka_hip SHARED
         backend/hip/bridge/bridge.cpp

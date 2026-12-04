@@ -300,6 +300,11 @@ sigmoid output gate through the standalone, token, and chunk plan operators.
   runs as a separate row kernel. Without that span the fallback chunk kernel
   computes the same recurrence, and other state sizes use the fused per-column
   kernel.
+  On gfx1151, the prepared sigmoid path with 16 Q/K groups, 48 recurrent
+  heads, 128-wide state, a 10,240-channel input and a four-tap convolution
+  uses a two-row tile from 2 through 512 rows. Each thread reuses three raw
+  inputs and four coefficients for its channel. The tile preserves the
+  FP32 tap order and the same history update kernel, including short chunks.
 - The chunkwise WY (triangular-inverse) form of the same recurrence is
   implemented and validated, but it is not the selected path.
 

@@ -984,6 +984,18 @@ preparation, scan and output normalization. The candidate gave 1.0977 at
 0.058 ms. That isolated saving did not carry over to the complete model
 suffix in the seven-pair measurement.
 
+Complete requests also toggled only the GDN convolution in one resident
+model with the direct QSA key path. With one warmup and one measured
+prefill per arm, five alternating pairs gave 1.0104 at fixed 512, 1.0100
+at diverse 347 and 1.0083 at diverse 12497. A three-pair run at diverse
+16879 gave 1.0092, 0.9848 and 0.9143. The slower third pair took 25.68 s
+on the candidate and 23.48 s on the control. A subsequent seven-pair
+run at 16879 kept the new 512-row HC input layout active on both arms.
+The ratios in round order were 0.9938, 1.0235, 1.0020, 1.0077, 1.0065,
+1.0103 and 0.9919. The median was 1.0065, saving 145 ms, with the same
+finite prefill logit bytes in every arm. The normal prepared sigmoid
+path retains the two-row convolution for this model geometry.
+
 A separate single-model comparison toggled the QSA key and GDN convolution
 changes together. Both arms used the same packed HC weights, original HC
 tail kernel, KV pages and session. Each complete prompt began at position
