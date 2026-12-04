@@ -478,7 +478,10 @@ func BenchmarkRealQwen4GPUAttribution(b *testing.B) {
 		}
 		return []int{128, defaultChunk}
 	}
-	maxProfileRow := max(defaultChunk, customRow)
+	maxProfileRow := defaultChunk
+	if customRow > 0 {
+		maxProfileRow = customRow
+	}
 	chunk := max(defaultChunk, maxProfileRow)
 	needTokens := maxPrefix + maxProfileRow
 	if int64(needTokens) > model.Config.ContextLength-64 {
