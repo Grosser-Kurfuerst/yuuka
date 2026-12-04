@@ -953,6 +953,15 @@ screen. The long prompts require about 45, 56 and 62 ms less per chunk
 on average for the 1.20× target. Across these five cases only fixed 512
 reached its corpus target in an individual round.
 
+The same HIP build served an independent request through
+`/v1/chat/completions` on the AI container. The user message included
+source and documentation excerpts followed by a question. The server ran
+at concurrency one, F16 KV, chunk 512, context capacity 32768, prefix
+caching disabled and graph off. It returned HTTP 200 with 16330 prompt
+tokens and two completion tokens. The server recorded 32.503 s prefill on
+this first request. This single cold request exercises the HTTP path and
+has a different token stream from the paired throughput cases above.
+
 The F16 direct-key path was also timed independently. A 512-row sparse
 attention replay used selected block IDs from layer 3 of the diverse
 prompt, permuted physical pages and seeded Q/K/V. Each of the 3,145,728
@@ -1016,6 +1025,14 @@ These are single-layer measurements. The merged dispatch consumes 1024
 prompt rows in one submission, above the 512-row limit for all 13 release
 cases. No merged replay contributes to the release ratios.
 
+For comparison, both production engines ran their existing 1024-row paths
+on the three long prompts. This independent serve screen used one warmup,
+one timed prefill and 64 greedy tokens, with Yuuka first. Strix set both
+its logical and physical batch sizes to 1024. At 8223, 12497 and 16879,
+Yuuka reached 795.8, 800.7 and 797.4 tok/s, while strix reached 823.2,
+790.8 and 820.4 tok/s. The paired ratios were 0.967, 1.013 and 0.972.
+The larger chunk improved Yuuka's throughput but also accelerated strix.
+
 Several alternatives stayed within the 512-row cap. Each row below compares
 the original path to the candidate on the same input in the AI container.
 
@@ -1026,11 +1043,23 @@ the original path to the candidate on the same input in the AI container.
 | Combine adjacent J32 descriptors within one expert with at least 33 assignments | Layers 2, 7 and 17 gate/up, 512 rows at position 8192 and 209 at position 12288 | 1.010–1.023 and 0.958–0.992 |
 | Reduce each 512-channel IQ4_NL down stripe immediately | Layers 2, 7 and 17, complete down, routed reduction and shared contribution, same full chunk and tail | 0.930–0.957 and 0.891–0.923 |
 | Interleave four F16 value-cache rows | Append and sparse attention with direct K on both arms, seeded Q/K/V and the real selected IDs and page table at 7680 and 15872 | 0.904, 0.888 |
+| Stage gate and up together for J16, leaving J32 alone | Layers 2, 7 and 17 mixed gate/up at 8192+512 and 12288+209, K64 then K128 | K64 0.807–0.858 and 0.759–0.799, K128 0.859–0.879 and 0.775–0.796 |
 
 Striping reduced the 512-row FP32 expert-output workspace from 50 to 10 MiB
 and reproduced the FP32 result bit for bit. The full-width path took three
 launches and the striped path took sixteen. The original layouts and
 single-chunk dispatch remain in use.
+
+Repacking IQ4_NL down into contiguous 16-channel × K32 tiles let each
+wave read compressed weights directly. At layers 2, 7 and 17 the mixed
+J16/J32 dispatch reproduced the frozen FP32 slot outputs bit for bit.
+Sixteen alternating pairs measured 1.071, 1.063 and 1.075 at 8192+512
+and 1.088, 1.089 and 1.099 at 12288+209. Each packed layer occupied
+the original 471,859,200 bytes. Keeping both layouts for the 38
+eligible layers would require 16.70 GiB more resident memory. The
+512-row IQ4_NL down projections accounted for 80.04 ms at position
+7680 and 92.59 ms at position 11776. The remaining nine routed layers
+used Q2_0. The packed IQ4_NL down layout is a replay experiment.
 
 ## Reproduction
 
