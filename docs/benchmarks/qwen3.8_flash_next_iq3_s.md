@@ -1382,6 +1382,99 @@ earlier production gaps of 571, 839 and 550 ms. The comparison keeps
 the same 34.89 GiB of extra weights resident in both arms to isolate
 the use of the layout. Production retains the original expert weights.
 
+### Host PLE gathering on the normal prefill path
+
+Runtime `4de81da` applies random access advice on its first PLE prefill
+chunk of at least 128 rows, then gathers each eligible chunk in eight
+disjoint token spans. A 12497-token request gathers 16 packed 90-byte
+rows per token, or 17,995,680 logical bytes across the request. Linux
+reads whole pages containing those rows. The request-level counters
+above also include any filesystem readahead and other process reads.
+Single-token decode and short prefill chunks gather serially.
+
+The production compare and server SHA-256 hashes were
+`9b19fde5ead10d4e76ee5a4e2ed89df6907be479e20b4cd3140b8ad9326ebfa5` and
+`c913127247561a965e94cd18f326e407ffff07651cf0feb610684a422b031008`.
+They used the same ABI 22 HIP library as `9a43221`. The two real GPU
+fixtures passed, as did the mapped-page and segment-boundary race
+tests. All 13 frozen prefill logit rows matched byte for byte.
+
+One matched serve round compared this runtime with strix `ee30b949e8bf`
+at all 13 canonical lengths. Each engine ran alone, Yuuka first, at
+capacity 16943, F16 KV, chunk 512, one warmup, two timed prefills per
+case and 64 greedy steps on the final repetition. GPU temperature was
+65 °C at the start and 68 °C at the end. The time gap is the saving
+needed at the measured strix rate for that corpus's threshold.
+
+| Corpus | Tokens | Yuuka tok/s | Strix tok/s | Paired ratio | Gap, ms | Common greedy prefix / 64 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Fixed | 73 | 362.0 | 264.8 | 1.367 | — | 64 |
+| Fixed | 128 | 555.4 | 359.0 | 1.547 | — | 64 |
+| Fixed | 512 | 838.4 | 776.5 | 1.080 | 37 | 64 |
+| Fixed | 2048 | 824.5 | 771.5 | 1.069 | 176 | 64 |
+| Fixed | 8192 | 793.9 | 702.4 | 1.130 | 177 | 64 |
+| Diverse | 347 | 694.1 | 602.1 | 1.153 | 20 | 16 |
+| Diverse | 512 | 793.0 | 720.9 | 1.100 | 54 | 30 |
+| Diverse | 1337 | 754.2 | 669.5 | 1.127 | 109 | 5 |
+| Diverse | 4127 | 737.7 | 659.3 | 1.119 | 378 | 6 |
+| Diverse | 8192 | 758.1 | 665.9 | 1.139 | 554 | 42 |
+| Diverse | 8223 | 769.7 | 648.4 | 1.187 | 116 | 31 |
+| Diverse | 12497 | 754.8 | 641.6 | 1.176 | 326 | 43 |
+| Diverse | 16879 | 744.4 | 639.7 | 1.164 | 688 | 24 |
+
+Every diverse case fell below 1.20× in this round. Fixed 73 and 128
+exceeded 1.15×. The previous runtime's complete three-round screen
+also cleared zero diverse and two fixed cases. All 13 common greedy
+prefix lengths agreed with those earlier rounds.
+
+Three pairs then compared the actual `/v1/chat/completions` path of
+`9a43221` and `4de81da`. Each arm started a fresh server, loaded the
+model, and handled the same 16330-token chat request twice, with two
+completion tokens, F16 KV, context 32768, concurrency one and prefix
+caching off. The input was reconstructed from the original source
+excerpts and checked against the archived token IDs with SHA-256
+`7e71637e2e7725d4518e0011c170edc0c9fb4c0afc6816e6786e1f25ae0047ca`.
+Server order was old/new, new/old, old/new. Every response returned
+HTTP 200 and every server log reported a prefix miss. Timings are server
+prefill after model load. The page cache was left in its ordinary state.
+
+| Request within a fresh server | Old prefill, s, in pair order | New prefill, s, in pair order | Median paired speedup | Median paired saving |
+| --- | --- | --- | ---: | ---: |
+| First | 33.129, 35.418, 34.840 | 24.500, 24.688, 23.711 | 1.435× | 10.730 s |
+| Repeat | 22.757, 22.862, 21.782 | 22.581, 22.741, 21.610 | 1.008× | 0.172 s |
+
+### GPU dispatch overlap after 8192 diverse tokens
+
+Separate rocprofv3 kernel traces recorded a 12497-token prefill in each
+engine, using one warmup, one timed request, no decode, F16 KV and chunk
+512. The Yuuka trace driver used `4de81da` and exited through libc so
+rocprofv3 could flush its CSV at process exit. On the second request,
+the PLE convolution launch provided one common boundary per full chunk.
+The table averages the seven intervals between boundaries at positions
+8192 through 11776. Each interval covers 512 tokens' worth of layer
+work across two successive chunks. Durations are device dispatch
+timestamps in milliseconds.
+
+| Mean per interval, ms | Yuuka | Strix |
+| --- | ---: | ---: |
+| Elapsed time between boundaries | 749.0 | 845.5 |
+| Sum of routed gate/up kernel times | 226.1 | 249.4 |
+| Sum of dense quantized matrix kernel times | 157.3 | 210.7 |
+| Sum of routed down kernel times | 109.1 | 207.9 |
+| Time with at least one routed down kernel active | 109.1 | 107.0 |
+| Time with two routed down kernels active | 0.0 | 100.9 |
+| Time with both routed gate/up and dense quantized kernels active | 0.0 | 29.7 |
+| Time with any two GPU kernels active | 0.0 | 188.6 |
+
+Yuuka's groups cover `moe_gemm_mmq_kernel` in its gate/up and down
+forms and the dense `gemm_mmq_kernel`. Strix's corresponding groups
+cover `mmb_routed_glu_kernel`, `mmb_routed_kernel`, and
+`mul_mat_q` plus `mmb_dense_kernel`. Strix dispatched two down
+projections on different streams. Their overlap accounts for the
+difference between the 207.9 ms sum and the 107.0 ms union of those
+intervals. The uninstrumented paired rates above measure end-to-end
+throughput.
+
 ## Reproduction
 
 Build from the commit containing this report and its benchmark runners.
