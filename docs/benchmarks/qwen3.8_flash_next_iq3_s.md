@@ -887,7 +887,7 @@ included the direct F16 QSA key read and the two-row GDN convolution.
 With the same resident weights, page table and restored prefix state,
 seven alternating pairs timed the last 31 rows of each diverse prompt.
 Each arm ran one warmup and one measured suffix per pair. The 4096-token
-prefix gave 280.54 to 211.81 ms (1.323×); the 8192-token prefix gave
+prefix gave 280.54 to 211.81 ms (1.323×). The 8192-token prefix gave
 279.80 to 211.49 ms (1.323×). Every suffix reproduced the complete
 finite FP32 logit row from an ordinary prefill from position zero.
 
@@ -943,6 +943,47 @@ In the full model, seven pairs toggled only the F16 key path and restored
 the same diverse prefix state before each arm. A 512-row continuation
 at position 8192 gave 1.0067 and a 209-row continuation at position
 12288 gave 1.0052. Every final logit row matched a full prefill from zero.
+
+### Expert weight traffic on consecutive diverse chunks
+
+Two instrumented 512-row submissions at positions 7680 and 11776 took
+201.66 and 232.86 ms in the 47 routed gate/up projections and 97.41 and
+112.03 ms in routed down. Counting each active expert's GGUF weights once
+per layer gives 15.44 and 19.97 GB for gate/up and 10.69 and 13.83 GB for
+down. These counts describe the selected weights. A DRAM traffic measurement
+would also have to account for repeated loads and cache hits.
+
+A frozen replay compared two successive 512-row submissions from positions
+7680 and 8192 with one merged expert dispatch on the same 1024 rows. Thirteen
+alternating pairs timed the GPU routing merge, both projections and the
+scatter back into the original slot order. Both paths produced identical
+Q8 activation digits, scale pairs and FP32 down outputs.
+
+| Layer | Gate/up type | Experts in both chunks | Gate/up speedup | Gate/up + down speedup | Gate/up + down saved per original chunk |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 2 | IQ2_S | 302 | 1.339 | 1.340 | 2.006 ms |
+| 7 | IQ3_XXS | 254 | 1.298 | 1.305 | 1.492 ms |
+| 17 | IQ3_S | 197 | 1.267 | 1.260 | 1.236 ms |
+
+These are single-layer measurements. The merged dispatch consumes 1024
+prompt rows in one submission, above the 512-row limit for all 13 release
+cases. No merged replay contributes to the release ratios.
+
+Several alternatives stayed within the 512-row cap. Each row below compares
+the original path to the candidate on the same input in the AI container.
+
+| Candidate | Timed operation and input | Median paired speedup |
+| --- | --- | ---: |
+| Cooperative raw IQ3_XXS loads | Layer 7 gate/up, 347 and 512 rows at position 0 and 512 at position 8192 | 0.951, 0.947, 0.948 |
+| Load each IQ2_S K256 superblock once for J16 | Layer 2 gate/up, 512 rows at position 8192 and 209 rows at position 12288 | 0.916, 0.873 |
+| Combine adjacent J32 descriptors within one expert with at least 33 assignments | Layers 2, 7 and 17 gate/up, 512 rows at position 8192 and 209 at position 12288 | 1.010–1.023 and 0.958–0.992 |
+| Reduce each 512-channel IQ4_NL down stripe immediately | Layers 2, 7 and 17, complete down, routed reduction and shared contribution, same full chunk and tail | 0.930–0.957 and 0.891–0.923 |
+| Interleave four F16 value-cache rows | Append and sparse attention with direct K on both arms, seeded Q/K/V and the real selected IDs and page table at 7680 and 15872 | 0.904, 0.888 |
+
+Striping reduced the 512-row FP32 expert-output workspace from 50 to 10 MiB
+and reproduced the FP32 result bit for bit. The full-width path took three
+launches and the striped path took sixteen. The original layouts and
+single-chunk dispatch remain in use.
 
 ## Reproduction
 
