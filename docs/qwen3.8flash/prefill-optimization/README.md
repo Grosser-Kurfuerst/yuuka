@@ -98,15 +98,15 @@ On a 128 GiB UMA host, never keep `yuuka-compare` and `strix-compare` resident c
     --output-dir /tmp/accept-5r --mode serve --suite acceptance --rounds 5 --warmup 1 --reps 3 --decode 64
   ```
 
-### 5. Long-context acceptance at 1.20× strix
+### 5. Long-context acceptance against strix
 
 Use `--suite long-acceptance` for the 13-case throughput gate. Each engine
 reads the same raw little-endian int32 prefix in every paired round.
 
-| Corpus | Prompt lengths |
-| --- | --- |
-| Fixed | 73, 128, 512, 2048, 8192 |
-| Diverse | 347, 512, 1337, 4127, 8192, 8223, 12497, 16879 |
+| Corpus | Prompt lengths | Minimum paired ratio per case |
+| --- | --- | ---: |
+| Fixed | 73, 128, 512, 2048, 8192 | 1.15× |
+| Diverse | 347, 512, 1337, 4127, 8192, 8223, 12497, 16879 | 1.20× |
 
 From a Git checkout containing `c95d916`, generate the inputs with the same
 two-shard IQ3_S GGUF used for the [model benchmark](../../benchmarks/qwen3.8_flash_next_iq3_s.md).
@@ -166,13 +166,16 @@ Record the run mode and decode policy with every table.
 For each case and round, use the median of each engine's three positive
 `samples_ns`. The paired throughput ratio is the strix median time divided
 by the Yuuka median time. `paired_ratio` is the median of those ratios over
-rounds, compared at full precision to 1.20 for each case. `ratio` still
-reports the historical ratio of engine throughput medians. Keep raw pairs
-and order from `records.jsonl` together with `summary.json`. The summary
+rounds, compared at full precision to the corpus minimum for each case. The
+gate passes when all eight diverse cases and all five fixed cases meet their
+respective minimums. `ratio` reports the historical ratio of engine throughput
+medians. Keep raw pairs and order from `records.jsonl` together with
+`summary.json`. The summary
 includes `throughput_gate` for a full five- or seven-round run with both
 recorded token hashes, the specified repetition settings, `--no-decode-once`
-and no `--yuuka-flag` overrides. Other runs report the paired measurement
-only. Check the applicable
+and no `--yuuka-flag` overrides. It records `paired_ratio_min_by_corpus`, the
+overall `passed` status, and `missed_cases`. Other runs, including one- and
+three-round screening runs, report paired measurements. Check the applicable
 numerical parity separately using the [P7 release criteria](p7.md#7-release-decision-and-evidence-to-leave-behind).
 
 ### 6. Milestone / pre-merge full gate

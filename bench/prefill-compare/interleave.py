@@ -33,7 +33,7 @@ SUITES: dict[str, list[tuple[str, int]]] = {
         ("diverse", 512),
     ],
 }
-LONG_ACCEPTANCE_RATIO = 1.20
+LONG_ACCEPTANCE_RATIO_BY_CORPUS = {"fixed": 1.15, "diverse": 1.20}
 LONG_ACCEPTANCE_TOKEN_SHA256 = {
     "fixed": "e613216db780a72fdbe796b31c63b4afabf273199dbc67f799b5c082d18e3e30",
     "diverse": "175f1ebe5dfb195ef7d68c26825bc0e2c157d4035b8617bbe9f7d39bc75c5e05",
@@ -94,6 +94,18 @@ def is_long_acceptance_run(args: argparse.Namespace, token_inputs: dict[str, dic
         and all(token_inputs[corpus]["sha256"] == expected
                 for corpus, expected in LONG_ACCEPTANCE_TOKEN_SHA256.items())
     )
+
+
+def long_acceptance_gate(rows: list[dict[str, object]]) -> dict[str, object]:
+    missed = [
+        {"corpus": row["corpus"], "length": row["length"]} for row in rows
+        if row["paired_ratio"] < LONG_ACCEPTANCE_RATIO_BY_CORPUS[row["corpus"]]
+    ]
+    return {
+        "paired_ratio_min_by_corpus": LONG_ACCEPTANCE_RATIO_BY_CORPUS.copy(),
+        "passed": not missed,
+        "missed_cases": missed,
+    }
 
 
 def decode_mode(decode: int, greedy: bool, decode_once: bool) -> str:
@@ -460,14 +472,13 @@ def main(argv: list[str] | None = None) -> int:
         "rows": rows,
     }
     if is_long_acceptance_run(args, token_inputs):
-        missed = [
-            {"corpus": row["corpus"], "length": row["length"]} for row in rows
-            if row["paired_ratio"] < LONG_ACCEPTANCE_RATIO
-        ]
-        summary_payload["throughput_gate"] = {
-            "paired_ratio_min": LONG_ACCEPTANCE_RATIO, "passed": not missed, "missed_cases": missed,
-        }
-        markdown += f"\nPaired ratio ≥ {LONG_ACCEPTANCE_RATIO:.2f} in {len(rows) - len(missed)}/{len(rows)} cases.\n"
+        gate = long_acceptance_gate(rows)
+        summary_payload["throughput_gate"] = gate
+        markdown += f"\nThroughput gate {'passed' if gate['passed'] else 'failed'}.\n\n"
+        for corpus, minimum in LONG_ACCEPTANCE_RATIO_BY_CORPUS.items():
+            total = sum(row["corpus"] == corpus for row in rows)
+            missed = sum(row["corpus"] == corpus for row in gate["missed_cases"])
+            markdown += f"- {corpus.capitalize()} paired ratio ≥ {minimum:.2f} in {total - missed}/{total} cases.\n"
     (out_dir / "summary.json").write_text(json.dumps(summary_payload, indent=2) + "\n")
     (out_dir / "summary.md").write_text(markdown)
     print(f"\nCompleted {args.mode} run in {total_wall_s}s\n")

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 from argparse import Namespace
 from hashlib import sha256
 from pathlib import Path
@@ -173,9 +174,13 @@ class InterleaveTest(unittest.TestCase):
                 summary = json.loads((out_dir / "summary.json").read_text())
                 self.assertEqual(summary["rows"][-1]["length"], 16879)
                 if rounds == 5:
-                    self.assertEqual(summary["throughput_gate"]["paired_ratio_min"], 1.2)
+                    self.assertEqual(summary["throughput_gate"]["paired_ratio_min_by_corpus"],
+                                     {"fixed": 1.15, "diverse": 1.20})
                     self.assertFalse(summary["throughput_gate"]["passed"])
                     self.assertEqual(len(summary["throughput_gate"]["missed_cases"]), 13)
+                    markdown = (out_dir / "summary.md").read_text()
+                    self.assertIn("Fixed paired ratio ≥ 1.15 in 0/5 cases.", markdown)
+                    self.assertIn("Diverse paired ratio ≥ 1.20 in 0/8 cases.", markdown)
                 else:
                     self.assertNotIn("throughput_gate", summary)
 
@@ -186,11 +191,27 @@ class InterleaveTest(unittest.TestCase):
         inputs = {name: {"sha256": digest}
                   for name, digest in interleave.LONG_ACCEPTANCE_TOKEN_SHA256.items()}
         self.assertTrue(interleave.is_long_acceptance_run(args, inputs))
-        for override in ({"cases": "diverse:16879"}, {"decode_once": True},
+        self.assertTrue(interleave.is_long_acceptance_run(Namespace(**(vars(args) | {"rounds": 7})), inputs))
+        for override in ({"rounds": 1}, {"rounds": 3}, {"cases": "diverse:16879"}, {"decode_once": True},
                          {"yuuka_flag": ["-kv-type=q8_0"]}):
             self.assertFalse(interleave.is_long_acceptance_run(Namespace(**(vars(args) | override)), inputs))
         inputs["diverse"]["sha256"] = "wrong"
         self.assertFalse(interleave.is_long_acceptance_run(args, inputs))
+
+    def test_long_gate_enforces_each_corpus_boundary(self) -> None:
+        rows = [
+            {"corpus": corpus, "length": length, "paired_ratio": 1.15 if corpus == "fixed" else 1.20}
+            for corpus, length in interleave.parse_cases("long-acceptance", None)
+        ]
+        self.assertTrue(interleave.long_acceptance_gate(rows)["passed"])
+        for corpus, length, minimum in (("fixed", 73, 1.15), ("diverse", 16879, 1.20)):
+            with self.subTest(corpus=corpus, length=length):
+                below = [row | {"paired_ratio": math.nextafter(minimum, 0.0)}
+                         if (row["corpus"], row["length"]) == (corpus, length) else row
+                         for row in rows]
+                gate = interleave.long_acceptance_gate(below)
+                self.assertFalse(gate["passed"])
+                self.assertEqual(gate["missed_cases"], [{"corpus": corpus, "length": length}])
 
     def test_pairing_matches_round_ids_and_rejects_invalid_records(self) -> None:
         args = Namespace(rounds=3, reps=3, decode=0, fixed_decode=False)

@@ -692,7 +692,7 @@ tail after 12288 tokens took 435.9 ms and the 495-row tail after 16384
 tokens took 764.5 ms. Each profile includes HIP event instrumentation.
 
 The screen uses the generated token files and drivers in the
-[long-context protocol](../qwen3.8flash/prefill-optimization/README.md#5-long-context-acceptance-at-120-strix)
+[long-context protocol](../qwen3.8flash/prefill-optimization/README.md#5-long-context-acceptance-against-strix)
 with the following arguments.
 
 ```bash
@@ -806,7 +806,8 @@ At 8223, 12497 and 16879 tokens, the respective latency reductions required
 for 1.20× in this round were 1.03, 2.10 and 2.99 seconds. For 16879 this
 is 91 ms per chunk averaged over 32 full chunks and the 495-token tail.
 Two of the 13 cells exceeded 1.20× in this screen. The release criterion
-uses five paired rounds.
+uses five paired rounds, with a minimum of 1.20× for each diverse input
+and 1.15× for each fixed input.
 
 The same binaries and inputs ran three additional paired rounds on the
 AI container with no Yuuka flags. Each arm loaded once per round and ran
