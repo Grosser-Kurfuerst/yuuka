@@ -1632,6 +1632,88 @@ final blocks at 16384 and 32768. These measurements locate costs
 inside the prompt. The throughput table uses complete unprofiled
 requests.
 
+### QSA score strip width on long diverse requests
+
+An isolated build of `4de81da` reused the existing HIP library and
+changed the number of query rows submitted together to QSA scoring
+and top-k selection. All arms shared one loaded model, a 65600-position
+page pool, F16 KV, a 512-token chunk cap and sufficient score scratch
+for 128 rows. At a compression ratio of four the additional score
+scratch over 16 rows is 7,347,200 bytes. The ordinary throughput screen
+above used a 16-row strip.
+
+Six orders rotated the 16-, 64- and 128-row strips on the last 512
+tokens of each prompt. Each arm restored the same model state, ran one
+warmup and timed one block. The output of every replay matched the
+entire finite FP32 logit row of the unmodified strip.
+
+| Full prompt | 16-row strip, ms | 64-row strip, ms | 128-row strip, ms | Paired 16 / 64 | Paired 16 / 128 |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 16384 | 680.84 | 678.39 | 683.10 | 1.0090 | 0.9941 |
+| 32768 | 722.44 | 720.89 | 710.44 | 1.0083 | 1.0156 |
+| 65536 | 765.21 | 748.06 | 739.47 | 1.0249 | 1.0355 |
+
+A separate experiment reset the session to position zero and ran
+three alternating pairs of complete prefills. Each arm ran one warmup
+and one timed request per pair. All 48 warmup and timed requests
+matched the strip-16 logit row at their respective prompt length.
+The last column is the median of the three time differences.
+
+| Tokens | 16-row median, s | 128-row median, s | 16 / 128 in pair order | Median paired speedup | Median saving, s |
+| ---: | ---: | ---: | --- | ---: | ---: |
+| 8192 | 10.922 | 10.892 | 1.00585, 1.00344, 1.00254 | 1.00344 | 0.038 |
+| 16384 | 21.900 | 21.429 | 1.00510, 1.02149, 1.03021 | 1.02149 | 0.461 |
+| 32768 | 46.560 | 46.202 | 1.00714, 1.01745, 0.96022 | 1.00714 | 0.330 |
+| 65536 | 91.743 | 90.714 | 1.01076, 1.00125, 1.01285 | 1.01076 | 0.976 |
+
+A second replay on the last 512 rows at 65536 rotated four strip widths
+through four orders. Widths 16, 128, 256 and 512 took 767.48, 743.95,
+747.33 and 753.57 ms at the median. All arms returned the same finite
+logits. Width 128 gave a paired 1.0301× over width 16. Increasing it to
+256 or 512 gave 0.9942× and 0.9893× relative to 128.
+
+At a common 128-row strip, a separate build tested an earlier exit from
+the radix selection passes and grouped histogram updates. With synthetic
+scores, twelve paired measurements at positions 8192, 32256 and 65024
+gave 1.171×, 1.210× and 1.211× for selection alone. Seven alternating
+pairs on the full model's last 512 tokens at positions 32256 and 65024
+gave 1.0048× and 1.0055×. Both arms reproduced the same finite logit row
+on both real prefixes.
+
+### Other replays on long diverse prefixes
+
+A separate five-arm experiment measured overlap among shared and routed
+expert work, GDN gates and QSA projections. Each arm replayed the same
+final 512 tokens after restoring one resident model's recurrent state and
+page table. The schedule starting independent work earliest and overlapping
+all three groups gave median paired speedups of 1.0118×, 1.0181× and
+1.0174× over serial at prompt lengths 8192, 32768 and 65536. All five
+rotations matched the serial last-token logits at each length.
+
+Splitting the gate and up work between waves in the J16 expert kernel
+gave the following mixed J16/J32 launch times relative to production.
+The benchmark replayed the model's frozen Q8 activations, selected
+experts and GGUF weights. Both Q8 activation arrays matched. Each entry
+is the median speedup over sixteen alternating pairs.
+
+| Diverse prefix + rows | Layer 2, IQ2_S | Layer 7, IQ3_XXS | Layer 17, IQ3_S |
+| --- | ---: | ---: | ---: |
+| 8192 + 512 | 1.0304 | 1.0154 | 1.0177 |
+| 12288 + 209 | 1.0307 | 1.0151 | 1.0408 |
+
+In a separate layer-2 replay at 8192+512, sending experts with at most
+two or four assignments to a dedicated small kernel reproduced the Q8
+results. The complete launches, including partitioning, reached 0.7811×
+and 0.8817×. The original mixed launch was faster at both cutoffs.
+
+Packing the 95 BF16 HC up matrices added 622,592,000 resident bytes in
+an isolated replay with actual model weights and seeded activations.
+Three warmups preceded nine alternating pairs. With reconstructed norms
+and packed down weights on both arms, the 95-layer chain at 512 rows
+took 79.63 and 75.94 ms (1.0488× paired). At 209 rows it took 23.68
+and 21.38 ms (1.1083×). The FP32 intermediates checked by the replay
+matched at each layer. These figures cover the HC chain only.
+
 ## Reproduction
 
 Build from the commit containing this report and its benchmark runners.
