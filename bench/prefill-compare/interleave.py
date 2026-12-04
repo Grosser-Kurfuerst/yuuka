@@ -27,6 +27,10 @@ SUITES: dict[str, list[tuple[str, int]]] = {
     "long-acceptance": FIXED_ACCEPTANCE + [
         ("diverse", length) for length in (347, 512, 1337, 4127, 8192, 8223, 12497, 16879)
     ],
+    "long-context": FIXED_ACCEPTANCE + [
+        ("diverse", length)
+        for length in (347, 512, 1337, 4127, 8192, 8223, 12497, 16384, 16879, 32768, 65536)
+    ],
     "quick": [
         ("fixed", 512),
         ("fixed", 2048),
@@ -38,6 +42,14 @@ LONG_ACCEPTANCE_TOKEN_SHA256 = {
     "fixed": "e613216db780a72fdbe796b31c63b4afabf273199dbc67f799b5c082d18e3e30",
     "diverse": "175f1ebe5dfb195ef7d68c26825bc0e2c157d4035b8617bbe9f7d39bc75c5e05",
 }
+
+LONG_CONTEXT_TOKEN_SHA256 = {
+    "fixed": LONG_ACCEPTANCE_TOKEN_SHA256["fixed"],
+    "diverse": "7cef83227786f1f25354a6ba5c7caf8a48e0ea9061a41ae7bccc316c54049828",
+}
+LONG_CONTEXT_SPLIT = 8192
+LONG_CONTEXT_SHORT_THRESHOLD = 1.10
+LONG_CONTEXT_LONG_TARGET = 1.20
 
 
 def parse_cases(suite: str, custom: str | None) -> list[tuple[str, int]]:
@@ -76,9 +88,10 @@ def inspect_tokens(
             need += args.decode
         if len(data) % 4 or len(data) < 4 * need:
             raise ValueError(f"{corpus} token file {path} has {len(data)} bytes, need at least {4 * need} aligned bytes")
-        inputs[corpus] = {
-            "path": str(path), "tokens": len(data) // 4, "sha256": hashlib.sha256(data).hexdigest(),
-        }
+        digest = hashlib.sha256(data).hexdigest()
+        if getattr(args, "suite", None) == "long-context" and digest != LONG_CONTEXT_TOKEN_SHA256[corpus]:
+            raise ValueError(f"{corpus} token file {path} does not match the frozen long-context input")
+        inputs[corpus] = {"path": str(path), "tokens": len(data) // 4, "sha256": digest}
     return inputs
 
 
@@ -106,6 +119,44 @@ def long_acceptance_gate(rows: list[dict[str, object]]) -> dict[str, object]:
         "passed": not missed,
         "missed_cases": missed,
     }
+
+
+def summarize_long_context(rows: list[dict[str, object]]) -> tuple[dict[str, object], str]:
+    diverse = [row for row in rows if row["corpus"] == "diverse"]
+    short = [row for row in diverse if row["length"] < LONG_CONTEXT_SPLIT]
+    long = [row for row in diverse if row["length"] >= LONG_CONTEXT_SPLIT]
+    fixed = [row for row in rows if row["corpus"] == "fixed"]
+
+    outcomes: dict[str, object] = {"split_tokens": LONG_CONTEXT_SPLIT}
+    markdown: list[str] = []
+    for label, key, group, ratio in (
+        ("Short diverse (<8192 tokens)", "short_threshold", short, LONG_CONTEXT_SHORT_THRESHOLD),
+        ("Long diverse (8192 tokens and above)", "long_target", long, LONG_CONTEXT_LONG_TARGET),
+        ("Fixed reference", None, fixed, None),
+    ):
+        if key is not None:
+            below = [row["length"] for row in group if row["paired_ratio"] < ratio]
+            outcomes[key] = {"ratio": ratio, "cases": len(group), "below_lengths": below}
+        if not group:
+            continue
+        markdown.extend([
+            f"### {label}",
+            "",
+            "| Length | Yuuka tok/s | Strix tok/s | Median paired ratio | Greedy match |",
+            "|---:|---:|---:|---:|---|",
+        ])
+        for row in group:
+            match = ",".join(row["greedy_match"]) or "-"
+            markdown.append(
+                f"| {row['length']} | {row['yuuka_tok_s']:.1f} | {row['strix_tok_s']:.1f} | "
+                f"{row['paired_ratio']:.3f} | {match} |"
+            )
+        markdown.append("")
+        if key is not None:
+            kind = "threshold" if key == "short_threshold" else "target"
+            markdown.append(f"Paired ratio reached the {ratio:.2f} {kind} in {len(group) - len(below)}/{len(group)} cases.")
+            markdown.append("")
+    return outcomes, "\n".join(markdown)
 
 
 def decode_mode(decode: int, greedy: bool, decode_once: bool) -> str:
@@ -417,6 +468,8 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("rounds and reps must be positive, warmup and decode must be nonnegative")
     if args.suite == "long-acceptance" and args.kv_type != "f16":
         parser.error("long acceptance requires F16 KV on both engines")
+    if args.suite == "long-context" and args.kv_type != "f16":
+        parser.error("long-context requires F16 KV on both engines")
     token_files = {"fixed": args.fixed_tokens, "diverse": args.diverse_tokens}
     out_dir = Path(args.output_dir)
     try:
@@ -471,6 +524,9 @@ def main(argv: list[str] | None = None) -> int:
         "telemetry_end": telemetry_end,
         "rows": rows,
     }
+    if args.suite == "long-context":
+        outcomes, markdown = summarize_long_context(rows)
+        summary_payload["throughput_targets"] = outcomes
     if is_long_acceptance_run(args, token_inputs):
         gate = long_acceptance_gate(rows)
         summary_payload["throughput_gate"] = gate

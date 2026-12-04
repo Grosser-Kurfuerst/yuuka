@@ -20,6 +20,8 @@ const (
 	sourceRevision     = "c95d91687c15f2ebc148a707986aac26dea20c21"
 	historicalLength   = 8192
 	longLength         = 16879
+	contextLength      = 65536
+	diverse64kHash     = "7cef83227786f1f25354a6ba5c7caf8a48e0ea9061a41ae7bccc316c54049828"
 	fixedHash          = "e613216db780a72fdbe796b31c63b4afabf273199dbc67f799b5c082d18e3e30"
 	diverseHash        = "2670a440755edcf5b0a2c2cb187ac2995ff177428d416646f1d2e9397f8bb417"
 	diverseLongHash    = "175f1ebe5dfb195ef7d68c26825bc0e2c157d4035b8617bbe9f7d39bc75c5e05"
@@ -35,7 +37,9 @@ var historicalFiles = []string{
 	"AGENTS.md",
 }
 
-var extensionSections = []struct{ question, path string }{
+type corpusSection struct{ question, path string }
+
+var extensionSections = []corpusSection{
 	{"How does chunking preserve the prefill result?", "engine/gpu/qwen4_session_prefill.go"},
 	{"Where do selected key positions come from? Follow the indexer and the attention step.", "model/qwen4exp/qsa.go"},
 	{"Which part of sparse attention grows with total context, and which is bounded by the selected keys?", "docs/qwen3.8flash/prefill-optimization/p3.md"},
@@ -44,9 +48,29 @@ var extensionSections = []struct{ question, path string }{
 	{"Trace how prefill writes the final logits for the caller.", "engine/gpu/plan_qwen4exp_prefill.go"},
 }
 
+var contextSections = []corpusSection{
+	{"Which host structures and GPU buffers determine how far the context can grow?", "docs/qwen3.8flash/phase4.md"},
+	{"Trace how the GGUF reader validates and maps tensor ranges without copying model weights.", "gguf/reader.go"},
+	{"Explain how sliding-window and selected-key work differ at long positions, including the tail.", "docs/prefill-optimization/phase2/stage4-long-context-attention.md"},
+	{"Follow page allocation, sharing and copy-on-write as a prompt extends an existing prefix.", "memory/memory.go"},
+	{"Which conditions make a saved prefix usable, and when are its pages released?", "memory/prefix.go"},
+	{"How does admission balance prompt work, output work and cancellation?", "scheduler/scheduler.go"},
+	{"Separate recurrent, indexer and convolution state from paged keys in a request snapshot.", "engine/gpu/qwen4_session.go"},
+	{"Explain how the operator and KV geometry follows from the model metadata.", "model/qwen4exp/config.go"},
+	{"Trace eligibility, scoring and selection of compressed keys across the GPU indexer pipeline.", "kernels/hip/attention/qsa.hip"},
+	{"What bounds the largest prefill workspace, including KV and indexer allocations?", "engine/gpu/qwen4_prefill.go"},
+	{"Which recurrent data drives updates and which intermediate can be computed ahead?", "kernels/hip/prefill/gdn_chunk.hip"},
+	{"Walk through how the host loads and accounts for dense and expert weights.", "engine/gpu/qwen4_model.go"},
+	{"Describe the data movement between hyper-connection normalization and projection stages.", "kernels/hip/ops/hc.hip"},
+	{"Which timings isolate state snapshot overhead from the first-token critical path?", "docs/prefill-optimization/phase2/stage5ab-snapshot-critical-path.md"},
+	{"How do the prefill convolution and prepared recurrence preserve state across a boundary?", "kernels/hip/prefill/prefill.hip"},
+	{"Where do tensor shapes and dtypes get validated before execution starts?", "model/qwen4exp/load.go"},
+	{"What hardware observations qualify comparisons of different memory access patterns?", "docs/hardware.md"},
+}
+
 func main() {
 	model := flag.String("model", "", "path to the first shard of the comparison GGUF")
-	output := flag.String("output-dir", "", "directory for the three generated int32 files")
+	output := flag.String("output-dir", "", "directory for the four generated int32 files")
 	flag.Parse()
 	if *model == "" || *output == "" || flag.NArg() != 0 {
 		flag.Usage()
@@ -100,6 +124,20 @@ func generate(model, output string) (retErr error) {
 		return err
 	}
 
+	contextText, err := readSections(contextSections)
+	if err != nil {
+		return err
+	}
+	// Encode the second extension independently to preserve all 16879 IDs.
+	contextExtension, err := encodePrefix(tok, contextText, contextLength-longLength)
+	if err != nil {
+		return fmt.Errorf("encode 64k diverse extension: %w", err)
+	}
+	diverse64k := append(diverseLong, contextExtension...)
+	if err := verifyHash("64k diverse IDs", diverse64k, diverse64kHash); err != nil {
+		return err
+	}
+
 	if err := os.MkdirAll(output, 0o755); err != nil {
 		return err
 	}
@@ -110,6 +148,7 @@ func generate(model, output string) (retErr error) {
 		{"prompt.i32", fixed},
 		{"diverse.i32", diverse},
 		{"diverse-long.i32", diverseLong},
+		{"diverse-64k.i32", diverse64k},
 	} {
 		path := filepath.Join(output, file.name)
 		if err := os.WriteFile(path, file.data, 0o644); err != nil {
@@ -129,16 +168,24 @@ func readCorpora() (string, string, error) {
 		}
 		historical = append(historical, string(contents))
 	}
-	var extension strings.Builder
-	for _, section := range extensionSections {
+	extension, err := readSections(extensionSections)
+	if err != nil {
+		return "", "", err
+	}
+	return strings.Join(historical, "\n"), extension, nil
+}
+
+func readSections(sections []corpusSection) (string, error) {
+	var text strings.Builder
+	for _, section := range sections {
 		contents, err := readBlob(section.path)
 		if err != nil {
-			return "", "", err
+			return "", err
 		}
-		fmt.Fprintf(&extension, "\n\nQuestion: %s\n\nReference: %s\n\n", section.question, section.path)
-		extension.Write(contents)
+		fmt.Fprintf(&text, "\n\nQuestion: %s\n\nReference: %s\n\n", section.question, section.path)
+		text.Write(contents)
 	}
-	return strings.Join(historical, "\n"), extension.String(), nil
+	return text.String(), nil
 }
 
 func readBlob(path string) ([]byte, error) {

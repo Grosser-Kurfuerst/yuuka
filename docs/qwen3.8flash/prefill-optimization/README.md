@@ -125,6 +125,7 @@ The generator verifies these files before writing them.
 | `prompt.i32` | 8192 | `e613216db780a72fdbe796b31c63b4afabf273199dbc67f799b5c082d18e3e30` |
 | `diverse.i32` | 8192 | `2670a440755edcf5b0a2c2cb187ac2995ff177428d416646f1d2e9397f8bb417` |
 | `diverse-long.i32` | 16879 | `175f1ebe5dfb195ef7d68c26825bc0e2c157d4035b8617bbe9f7d39bc75c5e05` |
+| `diverse-64k.i32` | 65536 | `7cef83227786f1f25354a6ba5c7caf8a48e0ea9061a41ae7bccc316c54049828` |
 
 The first 8192 IDs of `diverse-long.i32` are exactly `diverse.i32`, including
 the existing 4127-token prefix. The generator reads the original six Git
@@ -178,7 +179,42 @@ overall `passed` status, and `missed_cases`. Other runs, including one- and
 three-round screening runs, report paired measurements. Check the applicable
 numerical parity separately using the [P7 release criteria](p7.md#7-release-decision-and-evidence-to-leave-behind).
 
-### 6. Milestone / pre-merge full gate
+### 6. Long-context throughput targets through 65536 tokens
+
+Use `--suite long-context` and pass `diverse-64k.i32` with the original
+`prompt.i32`. The first 16879 IDs of `diverse-64k.i32` are exactly
+`diverse-long.i32`. The generator independently encodes the second
+extension from additional questions and distinct technical source and
+documentation blobs at the same pinned revision. The runner checks both
+input hashes before measuring.
+
+| Group | Prompt lengths | Median paired ratio |
+| --- | --- | ---: |
+| Short diverse | 347, 512, 1337, 4127 | 1.10× threshold |
+| Long diverse | 8192, 8223, 12497, 16384, 16879, 32768, 65536 | 1.20× target |
+| Fixed reference | 73, 128, 512, 2048, 8192 | Reference only |
+
+Keep the same 512-token chunk cap, F16 KV, single request, graph disabled and
+paired calculation as above. The 65536-token request with 64 greedy decode
+steps needs 65600 positions. Serve mode allocates for the longest selected
+case at startup, so keep only one engine resident and record the actual
+context allocation. Use a shorter `--cases` selection for screening as needed.
+
+```bash
+python3 bench/prefill-compare/interleave.py \
+  --model "$MODEL" --yuuka-bin "$YUUKA_COMPARE" --strix-bin "$STRIX_COMPARE" \
+  --fixed-tokens "$RUN/corpora/prompt.i32" --diverse-tokens "$RUN/corpora/diverse-64k.i32" \
+  --suite long-context --mode serve --chunk 512 --kv-type f16 --rounds 5 \
+  --warmup 1 --reps 3 --decode 64 --no-decode-once --output-dir "$RUN/context-64k"
+```
+
+The long-context report records the short threshold and long target in
+`throughput_targets` with the measured case counts and lengths below each
+ratio. Fixed cases have a separate reference table. Report the observed
+settings and rounds alongside the measurements. The existing
+`long-acceptance` suite retains its original inputs and acceptance rules.
+
+### 7. Milestone / pre-merge full gate
 
 Run before phase sign-off or merging to `main`:
 

@@ -184,6 +184,60 @@ class InterleaveTest(unittest.TestCase):
                 else:
                     self.assertNotIn("throughput_gate", summary)
 
+    def test_long_context_preserves_cases_and_runs_65536(self) -> None:
+        previous = interleave.parse_cases("long-acceptance", None)
+        current = interleave.parse_cases("long-context", None)
+        self.assertEqual(set(current) - set(previous), {("diverse", n) for n in (16384, 32768, 65536)})
+        self.assertEqual([case for case in current if case in previous], previous)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            yuuka = self._make_mock(root, "mock-yuuka")
+            strix = self._make_mock(root, "mock-strix")
+            fixed = root / "prompt.i32"
+            diverse = root / "diverse-64k.i32"
+            fixed.write_bytes(bytes(range(4)) * 8192)
+            diverse_data = bytes(range(4, 8)) * 16879 + bytes(range(8, 12)) * (65536 - 16879)
+            diverse.write_bytes(diverse_data)
+            out = root / "context"
+            inputs = {"fixed": sha256(fixed.read_bytes()).hexdigest(),
+                      "diverse": sha256(diverse_data).hexdigest()}
+            with patch.dict(interleave.LONG_CONTEXT_TOKEN_SHA256, inputs):
+                self.assertEqual(interleave.main([
+                    "--yuuka-bin", yuuka, "--strix-bin", strix, "--model", "unused.gguf",
+                    "--fixed-tokens", str(fixed), "--diverse-tokens", str(diverse),
+                    "--output-dir", str(out), "--suite", "long-context", "--rounds", "1",
+                    "--warmup", "0", "--reps", "1", "--decode", "0",
+                ]), 0)
+                diverse.write_bytes(diverse_data[:-4] + bytes(4))
+                with self.assertRaisesRegex(ValueError, "frozen long-context input"):
+                    interleave.inspect_tokens(current, {"fixed": str(fixed), "diverse": str(diverse)},
+                                              Namespace(mode="serve", suite="long-context", fixed_decode=False))
+            records = [json.loads(line) for line in (out / "records.jsonl").read_text().splitlines()]
+            self.assertEqual(len(records), 32)
+            for record in records:
+                self.assertEqual(record["result"]["max_prompt_arg"], 65536)
+                if record["corpus"] == "diverse":
+                    self.assertEqual(record["result"]["prompt_hash"],
+                                     sha256(diverse_data[:4 * record["length"]]).hexdigest())
+            summary = json.loads((out / "summary.json").read_text())
+            self.assertNotIn("throughput_gate", summary)
+            self.assertEqual(summary["throughput_targets"]["short_threshold"]["cases"], 4)
+            self.assertEqual(summary["throughput_targets"]["long_target"]["cases"], 7)
+            self.assertIn("### Fixed reference", (out / "summary.md").read_text())
+
+    def test_long_context_split_and_full_precision(self) -> None:
+        rows = [
+            {"corpus": corpus, "length": length, "paired_ratio": ratio, "yuuka_tok_s": 1.0,
+             "strix_tok_s": 1.0, "greedy_match": []}
+            for corpus, length, ratio in [
+                ("fixed", 512, 0.5), ("diverse", 4127, 1.10),
+                ("diverse", 8192, math.nextafter(1.20, 0.0)), ("diverse", 65536, 1.20),
+            ]
+        ]
+        outcomes, _ = interleave.summarize_long_context(rows)
+        self.assertEqual(outcomes["short_threshold"], {"ratio": 1.10, "cases": 1, "below_lengths": []})
+        self.assertEqual(outcomes["long_target"], {"ratio": 1.20, "cases": 2, "below_lengths": [8192]})
+
     def test_long_gate_requires_frozen_inputs_and_full_protocol(self) -> None:
         args = Namespace(suite="long-acceptance", cases=None, rounds=5, chunk=512,
                          warmup=1, reps=3, decode=64, fixed_decode=False,
