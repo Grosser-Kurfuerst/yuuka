@@ -1035,6 +1035,33 @@ inputs. The comparison binary SHA-256 was
 and the matching HIP library SHA-256 was
 `834526d360bceacd653ae7cc37150eede0e5363f8a3d5df9c82e63345876a2da`.
 
+The same build ran all 13 canonical cases against strix on December 5.
+This was one serve round, Yuuka first, chunk 512, F16 KV, one warmup,
+one measured prefill, and 64 greedy decode steps. GPU temperature was
+66 °C at the beginning and 68 °C at the end. Each case had the same
+common greedy prefix with strix as in the preceding 13-case table.
+
+| Corpus | Tokens | Yuuka tok/s | Strix tok/s | Paired ratio | Time to save for corpus target |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Fixed | 73 | 359.0 | 265.0 | 1.355 | — |
+| Fixed | 128 | 559.6 | 385.3 | 1.452 | — |
+| Fixed | 512 | 845.1 | 780.8 | 1.082 | 36 ms |
+| Fixed | 2048 | 864.9 | 800.2 | 1.081 | 142 ms |
+| Fixed | 8192 | 817.9 | 730.4 | 1.120 | 263 ms |
+| Diverse | 347 | 716.6 | 610.8 | 1.173 | 11 ms |
+| Diverse | 512 | 755.5 | 744.3 | 1.015 | 104 ms |
+| Diverse | 1337 | 678.8 | 697.6 | 0.973 | 373 ms |
+| Diverse | 4127 | 722.4 | 673.8 | 1.072 | 609 ms |
+| Diverse | 8192 | 785.0 | 691.9 | 1.135 | 569 ms |
+| Diverse | 8223 | 775.9 | 682.5 | 1.137 | 558 ms |
+| Diverse | 12497 | 761.8 | 666.7 | 1.143 | 785 ms |
+| Diverse | 16879 | 759.5 | 669.6 | 1.134 | 1218 ms |
+
+On the three prompts above 8192 tokens, the remaining time to save in
+this screen averaged 33, 31 and 37 ms per chunk. Different runs of
+the two engines give different ratios. The frozen-prefix A/B above
+isolates the input-layout effect.
+
 ### Expert weight traffic on consecutive diverse chunks
 
 Two instrumented 512-row submissions at positions 7680 and 11776 took
@@ -1095,6 +1122,11 @@ eligible layers would require 16.70 GiB more resident memory. The
 512-row IQ4_NL down projections accounted for 80.04 ms at position
 7680 and 92.59 ms at position 11776. The remaining nine routed layers
 used Q2_0. The packed IQ4_NL down layout is a replay experiment.
+In a separate three-arm replay, a third kernel read the original GGUF
+blocks directly into WMMA registers. Each arm matched the frozen FP32
+outputs. Across the same layers and two suffixes, direct reads from the
+original layout gave 0.877–0.901 relative to staging. The three-arm run
+used all six orders over 18 repetitions.
 
 ## Reproduction
 
