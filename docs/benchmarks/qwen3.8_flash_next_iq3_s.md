@@ -839,6 +839,34 @@ experts and the tail to 350. Only 41% as many rows still touched 93% as
 many experts in that layer. This motivates replaying both routing
 distributions when screening a change to expert weight access.
 
+### Long-prompt candidate screens
+
+The following December 4 experiments used the same AI container, model
+shards, diverse token stream, F16 KV and 512-row chunk cap as the screen
+above. Each ratio compares the previous Yuuka path with the candidate on
+the same input. The strix acceptance ratios are reported separately above.
+
+| Candidate | Measurement | Median paired speedup |
+| --- | --- | ---: |
+| Lossless IQ3_S gate/up weight packing | Whole prefill, fixed 512, diverse 1337, 8223 and 16879 | 1.0105, 0.9909, 1.0074, 1.0082 |
+| Reconstruct the next HC norm across eligible layer boundaries | Whole prefill, fixed 512 and 2048, diverse 1337, 8223 and 16879 | 0.9791, 0.9996, 1.0071, 1.0053, 1.0147 |
+| Route IQ3_XXS descriptors with at most four assignments to cooperative integer dot products | Layer 7 gate/up, diverse 512 rows at position 8192 and 209 rows at position 12288 | 0.7590, 0.6966 |
+
+Both whole-prefill experiments used one resident model, three alternating
+pairs, one warmup and two timed repetitions per arm, with no decode. Each
+arm produced identical final prefill logit bytes. Packing IQ3_S required
+8,781,824,000 additional resident bytes. On the same private KV pages,
+seven alternating pairs replayed just the suffix after restoring recurrent,
+PLE and indexer state. IQ3_S packing gave 1.0134 at 8192+512 and 1.0011
+at 12288+209. Cross-layer HC reconstruction gave 1.0046 and 1.0109.
+Neither candidate entered the default configuration.
+
+The layer 7 experiment used the real expert weights, activations and
+assignment lists. The measured candidate included GPU descriptor
+partitioning and produced bitwise-identical Q8 digits and scale pairs.
+The original mixed WMMA schedule was faster on all four replays,
+including fixed and diverse 512-row inputs at position zero.
+
 ## Reproduction
 
 Build from the commit containing this report and its benchmark runners.
