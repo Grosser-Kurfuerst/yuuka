@@ -191,6 +191,16 @@ activation and scratch buffers. Its channel tile and split-K selection,
 accumulation order and FP32 reduction match the original native BF16 path
 with the same scratch reservation.
 
+At 512 rows, Qwen4 prefill can also write the BF16 activation in
+`[row/16][K/8][16][8]` order. The packed-weight GEMM opts in and the plan
+marks the immediately preceding HC norm only after validating their matching
+activation span and tail flags. The norm still emits fused injection and
+either the FP32 norm or the reconstruction scales. The GEMM loads both BF16
+operands directly and retains the K16 accumulation and two-split FP32
+reduction. Only this GEMM consumes the packed activation before the span is reused.
+Explicit injection and BF16 up/mix keep the row-major BF16 activation.
+Both input layouts use the same device buffers and scratch reservation.
+
 `qwen4exp` selects this route at model open when it can use BF16 HC fusion
 on a native gfx1151 build, its prefill capacity is at least 32 rows, and the
 UMA admission budget fits one packed copy of every eligible down weight plus

@@ -43,6 +43,12 @@ __device__ __forceinline__ float warp_reduce_sum(float value) {
     return value;
 }
 
+// One 16-byte span of the packed HC activation in
+// [row group of 16][K span of 8][row in group][BF16 digit] order.
+__host__ __device__ constexpr int64_t hc_packed_input_index(int64_t row, int64_t k, int64_t width) {
+    return (row / 16 * (width / 8) + k / 8) * 16 + row % 16;
+}
+
 template <int kThreads>
 __device__ __forceinline__ float block_reduce_sum(float value, float * scratch) {
     scratch[threadIdx.x] = value;

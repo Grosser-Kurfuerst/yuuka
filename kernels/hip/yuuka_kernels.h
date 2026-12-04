@@ -103,7 +103,8 @@ bool launch_gemm_bf16_wmma_direct_tilem(float * out, void * scratch, uint64_t sc
                                        uint64_t splits, hipStream_t stream);
 bool has_packed_hc_down_bf16();
 bool launch_hc_down_bf16_packed(float * out, void * scratch, uint64_t scratch_bytes,
-                               const void * x, const void * packed, uint64_t rows, hipStream_t stream);
+                               const void * x, const void * packed, uint64_t rows,
+                               hipStream_t stream, bool packed_input = false);
 void launch_cast_f32_to_bf16(void * dst, const float * src, uint64_t n, hipStream_t stream);
 void launch_cast_bf16_to_f32(float * dst, const void * src, uint64_t n, hipStream_t stream);
 
@@ -237,6 +238,9 @@ hipError_t launch_qsa_attention(const float * q, const void * keys, const void *
 
 void launch_hc_replicate(float * dst, const float * src, uint64_t hidden,
                           uint64_t streams, uint64_t rows, hipStream_t stream);
+hipError_t launch_hc_norm_packed_input(float * residual, const float * sub_out, const float * inject,
+    const float * weight, float * dst, uint16_t * bf16, const uint16_t * inject_w,
+    float * inject_out, float * scales, float eps, hipStream_t stream);
 hipError_t launch_hc_norm(float * dst, const float * src, const float * weight,
                           uint64_t hidden, uint64_t streams, uint64_t rows, float eps,
                           hipStream_t stream, uint16_t * bf16 = nullptr,

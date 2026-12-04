@@ -1000,6 +1000,41 @@ byte. Times saved are the medians of the matched time differences.
 | Diverse | 12497 | 1.0186, 0.9927, 1.0076 | 1.0076 | 130 ms |
 | Diverse | 16879 | 1.0170, 0.9767, 1.0148 | 1.0148 | 340 ms |
 
+### HC norm writes the packed input for 512-row projections
+
+The December 4–5 gfx1151 experiment kept the 95 original BF16 HC down
+matrices in the packed weight layout on both arms. At 512 rows the norm
+producer can write its BF16 activation in groups of 16 rows for the next
+WMMA projection. Both arms used the same 10 MiB activation span, 64-row
+output tile, split-K of two, FP32 accumulation and post-mix operations.
+The replay used the real down weights and deterministic synthetic residuals,
+sublayer outputs and other HC weights. After three warmups, nine alternating
+pairs timed all 95 norm, down and post-mix operations, including the cost of
+writing the new input layout. The FP32 boundary tensors matched bitwise.
+
+| Activation row group | Original chain, ms | Packed-input chain, ms | Median paired speedup |
+| ---: | ---: | ---: | ---: |
+| 16 | 103.607 | 77.520 | 1.3364 |
+| 32 | 103.665 | 87.485 | 1.1881 |
+
+The 16-row layout increased norm time from 26.26 to 29.62 ms and reduced
+the down projections from 45.19 to 17.34 ms in a separately instrumented
+pass. Only the 16-row layout entered the planner.
+
+In a single resident model with the same packed weights and F16 KV pages,
+seven alternating pairs toggled only the input layout. Each arm restored
+the same real diverse prefix and ran one warmup before timing the next
+512 tokens. At positions 8192 and 15872 the median times were 738.17 to
+722.80 ms and 729.84 to 715.77 ms. The medians of the paired ratios were
+1.02065 and 1.01947. All logits matched a full prefill from zero.
+The combined production validation included the paired-row GDN convolution.
+It passed all 20 native tests, the real GPU prefill and decode fixtures,
+and byte comparisons of all 248,320 finite FP32 logits at the 13 canonical
+inputs. The comparison binary SHA-256 was
+`b9cd5516ac45856050efbcf83cb7c46fc72fa028dfe38fb09a88073527034105`
+and the matching HIP library SHA-256 was
+`834526d360bceacd653ae7cc37150eede0e5363f8a3d5df9c82e63345876a2da`.
+
 ### Expert weight traffic on consecutive diverse chunks
 
 Two instrumented 512-row submissions at positions 7680 and 11776 took

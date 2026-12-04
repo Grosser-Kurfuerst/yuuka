@@ -720,8 +720,17 @@ yuuka_status validate_gemm_plan_op(const yuuka_op & op) {
         return fail(YUUKA_ERR_UNSUPPORTED, "packed HC BF16 GEMM requires 10240 x 320 and 32..4096 rows");
     }
     if (packed_hc && ((op.flags & YUUKA_OP_FLAG_BF16_SCRATCH) == 0 ||
-                      (op.flags & ~(YUUKA_OP_FLAG_BF16_SCRATCH | YUUKA_OP_FLAG_TAIL)) != 0)) {
+                      (op.flags & ~(YUUKA_OP_FLAG_BF16_SCRATCH | YUUKA_OP_FLAG_TAIL |
+                                    YUUKA_OP_FLAG_HC_PACKED_INPUT)) != 0)) {
         return fail(YUUKA_ERR_INVALID_ARGUMENT, "packed HC BF16 GEMM requires a declared scratch span");
+    }
+    if ((op.flags & YUUKA_OP_FLAG_HC_PACKED_INPUT) != 0) {
+        if (!packed_hc || batch != 512) {
+            return fail(YUUKA_ERR_UNSUPPORTED, "packed HC input requires packed weights and 512 rows");
+        }
+        if (op.n[3] < batch * n_out * 2 * sizeof(float)) {
+            return fail(YUUKA_ERR_INVALID_ARGUMENT, "packed HC input requires two FP32 split-K slices");
+        }
     }
     if (path == YUUKA_GEMM_PATH_MMQ) {
         if (dtype != YUUKA_DTYPE_Q4_K && dtype != YUUKA_DTYPE_Q5_K &&
@@ -811,6 +820,33 @@ yuuka_status validate_gemm_plan_op(const yuuka_op & op) {
             return validate_plan_spans(op, {{weight_bytes, 2}, {input_bytes, 8},
                 {output_bytes, 4, true}, {scale_bytes, 8}});
         }
+    }
+    return YUUKA_OK;
+}
+
+// A packed HC input is local to a pair of adjacent ops. Both must be
+// executed or skipped together and agree on the exact BF16 activation span.
+yuuka_status validate_hc_packed_input_producer(const yuuka_op & norm, const yuuka_op & gemm) {
+    const bool write = norm.code == YUUKA_OP_HC_WRITE_NORM;
+    if ((!write && norm.code != YUUKA_OP_HC_NORM) ||
+        norm.n[0] != 2560 || norm.n[1] != 4 || norm.n[2] != 512 ||
+        ((norm.flags ^ gemm.flags) & YUUKA_OP_FLAG_TAIL) != 0) {
+        return fail(YUUKA_ERR_INVALID_ARGUMENT, "packed HC input requires a matching preceding HC norm");
+    }
+    const int dst = write ? 4 : 2;
+    const int bf16 = write ? 5 : 3;
+    const int inject_w = write ? 6 : 4;
+    const int weight = write ? 3 : 1;
+    const bool scales = (norm.flags & YUUKA_OP_FLAG_HC_NORM_SCALES) != 0;
+    if (norm.buf[bf16] != gemm.buf[1] || norm.off[bf16] != gemm.off[1] ||
+        norm.buf[inject_w] == nullptr || (!scales && (norm.buf[dst] == nullptr || norm.buf[8] != nullptr))) {
+        return fail(YUUKA_ERR_INVALID_ARGUMENT, "packed HC input needs the norm BF16 span and fused FP32 mix inputs");
+    }
+    if (norm.off[0] % 16 != 0 || norm.off[weight] % 16 != 0 ||
+        (norm.buf[dst] != nullptr && norm.off[dst] % 16 != 0) ||
+        norm.off[inject_w] % 8 != 0 ||
+        (write && (norm.off[1] % 16 != 0 || norm.off[2] % 16 != 0))) {
+        return fail(YUUKA_ERR_INVALID_ARGUMENT, "packed HC norm buffer offset is misaligned");
     }
     return YUUKA_OK;
 }
@@ -3041,7 +3077,8 @@ yuuka_status launch_gemm_dispatch(yuuka_op const & op, yuuka_stream * owner) {
     const uint32_t path = op.u[1];
     if (path == YUUKA_GEMM_PATH_BF16_HC_PACKED) {
         if (!yuuka::launch_hc_down_bf16_packed(out, op_ptr<void>(op, 3), op.n[3],
-                                               op_ptr<const void>(op, 1), w, batch, stream)) {
+                                               op_ptr<const void>(op, 1), w, batch, stream,
+                                               (op.flags & YUUKA_OP_FLAG_HC_PACKED_INPUT) != 0)) {
             return fail(YUUKA_ERR_UNSUPPORTED, "packed HC BF16 GEMM requires native gfx1151 WMMA");
         }
         const hipError_t err = hipGetLastError();
@@ -3420,19 +3457,29 @@ yuuka_status execute_op(yuuka_op const & op, int32_t token, uint32_t position,
                                         op.n[0], op.n[1], op.n[2], stream);
             break;
         case YUUKA_OP_HC_NORM: {
-            const auto error = yuuka::launch_hc_norm(
-                op_ptr<float>(op, 2), op_ptr<const float>(op, 0), op_ptr<const float>(op, 1),
-                op.n[0], op.n[1], op.n[2], op.f[0], stream, op_ptr<uint16_t>(op, 3),
-                op_ptr<const uint16_t>(op, 4), op_ptr<float>(op, 5), op_ptr<float>(op, 8));
+            const auto error = (op.flags & YUUKA_OP_FLAG_HC_PACKED_INPUT) != 0
+                ? yuuka::launch_hc_norm_packed_input(op_ptr<float>(op, 0), nullptr, nullptr,
+                    op_ptr<const float>(op, 1), op_ptr<float>(op, 2), op_ptr<uint16_t>(op, 3),
+                    op_ptr<const uint16_t>(op, 4), op_ptr<float>(op, 5), op_ptr<float>(op, 8),
+                    op.f[0], stream)
+                : yuuka::launch_hc_norm(
+                    op_ptr<float>(op, 2), op_ptr<const float>(op, 0), op_ptr<const float>(op, 1),
+                    op.n[0], op.n[1], op.n[2], op.f[0], stream, op_ptr<uint16_t>(op, 3),
+                    op_ptr<const uint16_t>(op, 4), op_ptr<float>(op, 5), op_ptr<float>(op, 8));
             if (error != hipSuccess) return fail(YUUKA_ERR_DEVICE, "HC norm: %s", hip_error(error));
             break;
         }
         case YUUKA_OP_HC_WRITE_NORM: {
-            const auto error = yuuka::launch_hc_write_norm(op_ptr<float>(op, 0),
-                op_ptr<const float>(op, 1), op_ptr<const float>(op, 2), op_ptr<const float>(op, 3),
-                op_ptr<float>(op, 4), op_ptr<uint16_t>(op, 5), op.n[0], op.n[1], op.n[2],
-                op.f[0], stream, op_ptr<const uint16_t>(op, 6), op_ptr<float>(op, 7),
-                op_ptr<float>(op, 8));
+            const auto error = (op.flags & YUUKA_OP_FLAG_HC_PACKED_INPUT) != 0
+                ? yuuka::launch_hc_norm_packed_input(op_ptr<float>(op, 0),
+                    op_ptr<const float>(op, 1), op_ptr<const float>(op, 2), op_ptr<const float>(op, 3),
+                    op_ptr<float>(op, 4), op_ptr<uint16_t>(op, 5), op_ptr<const uint16_t>(op, 6),
+                    op_ptr<float>(op, 7), op_ptr<float>(op, 8), op.f[0], stream)
+                : yuuka::launch_hc_write_norm(op_ptr<float>(op, 0),
+                    op_ptr<const float>(op, 1), op_ptr<const float>(op, 2), op_ptr<const float>(op, 3),
+                    op_ptr<float>(op, 4), op_ptr<uint16_t>(op, 5), op.n[0], op.n[1], op.n[2],
+                    op.f[0], stream, op_ptr<const uint16_t>(op, 6), op_ptr<float>(op, 7),
+                    op_ptr<float>(op, 8));
             if (error != hipSuccess) return fail(YUUKA_ERR_DEVICE, "HC write/norm: %s", hip_error(error));
             break;
         }
@@ -5087,6 +5134,10 @@ YUUKA_API yuuka_status yuuka_plan_add(yuuka_plan * plan, const yuuka_op * op) {
         if (op->code < YUUKA_OP_GEMV || op->code > YUUKA_OP_HC_UP_READ_MIX) {
             return fail(YUUKA_ERR_UNSUPPORTED, "unknown op code %u", op->code);
         }
+        const bool packed_input = (op->flags & YUUKA_OP_FLAG_HC_PACKED_INPUT) != 0;
+        if (packed_input && op->code != YUUKA_OP_GEMM) {
+            return fail(YUUKA_ERR_INVALID_ARGUMENT, "only GEMM may request a packed HC input");
+        }
         yuuka_status status = YUUKA_OK;
         switch (op->code) {
             case YUUKA_OP_GEMV:
@@ -5281,7 +5332,18 @@ YUUKA_API yuuka_status yuuka_plan_add(yuuka_plan * plan, const yuuka_op * op) {
         if (status != YUUKA_OK) {
             return status;
         }
+        if (packed_input) {
+            if (plan->ops.empty()) {
+                return fail(YUUKA_ERR_INVALID_ARGUMENT, "packed HC input has no preceding norm");
+            }
+            status = validate_hc_packed_input_producer(plan->ops.back(), *op);
+            if (status != YUUKA_OK) return status;
+        }
         plan->ops.push_back(*op);
+        if (packed_input) {
+            // A rejected append never changes the producer's output layout.
+            plan->ops[plan->ops.size() - 2].flags |= YUUKA_OP_FLAG_HC_PACKED_INPUT;
+        }
         return YUUKA_OK;
     });
 }

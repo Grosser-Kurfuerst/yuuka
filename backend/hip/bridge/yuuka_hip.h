@@ -8,7 +8,7 @@
 extern "C" {
 #endif
 
-#define YUUKA_HIP_ABI_VERSION 21
+#define YUUKA_HIP_ABI_VERSION 22
 
 /* Output activation for gated RMSNorm and recurrent operators. */
 #define YUUKA_GATE_SILU 0u
@@ -200,6 +200,12 @@ typedef enum yuuka_op_code {
  * FP32 norm matrix; the mix consumer reconstructs each lane. HC up/mix reads
  * residual (buf[5]), scales (buf[6]) and the stream norm weights (buf[7]). */
 #define YUUKA_OP_FLAG_HC_NORM_SCALES 0x200u
+/* Set only on BF16_HC_PACKED GEMM at M=512. The preceding HC_NORM or
+ * HC_WRITE_NORM must write the same activation span and provide FP32 norm
+ * or reconstruction scales with fused injection. On successful append the
+ * plan marks that producer to write the group-of-16 packed BF16 layout.
+ * The activation span is reserved for this GEMM until overwritten. */
+#define YUUKA_OP_FLAG_HC_PACKED_INPUT 0x400u
 
 /* Pre-built MoE work-tile descriptor and deterministic 16-byte-aligned table
  * layout produced by MOE_ROUTE (when buf[8] is non-null) and consumed by

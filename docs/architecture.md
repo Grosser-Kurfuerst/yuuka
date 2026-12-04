@@ -244,6 +244,8 @@ Event -> Go completion -> sampling/streaming
   handles, sizes, and status values.
 - ABI 21 reports packed BF16 HC down support for the opened device and native
   build through `yuuka_device_info`.
+- ABI 22 adds the packed HC activation flag to the existing packed HC down GEMM.
+  The plan validates and marks its preceding norm when the GEMM is appended.
 
 ABI 17 lets a prefill HC norm write a packed BF16 copy alongside its FP32
 output. ABI 19 lets both HC norm forms accumulate the four-channel injection

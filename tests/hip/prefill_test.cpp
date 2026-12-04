@@ -1327,6 +1327,132 @@ bool test_bf16_cast(yuuka_device * device, yuuka_stream * stream, yuuka_event * 
     return ok;
 }
 
+#if defined(YUUKA_DIRECT_BF16_WMMA)
+bool test_hc_packed_input(yuuka_device * device, yuuka_stream * stream, yuuka_event * event,
+                          const Buffer & residual, const std::vector<float> & initial,
+                          const yuuka_op & down) {
+    constexpr size_t rows = 512, hidden = 2560, streams = 4, width = hidden * streams;
+    std::vector<float> weight(width), sub_out(rows * hidden), inject(rows * streams);
+    std::vector<uint16_t> inject_w(width * streams);
+    for (size_t i = 0; i < weight.size(); ++i) weight[i] = 0.75f + (i % 61) / 128.0f;
+    for (size_t i = 0; i < sub_out.size(); ++i) sub_out[i] = float(int(i % 79) - 39) / 256.0f;
+    for (size_t i = 0; i < inject.size(); ++i) inject[i] = float(int(i % 23) - 11) / 32.0f;
+    for (size_t i = 0; i < inject_w.size(); ++i) inject_w[i] = pack_bf16(float(int(i % 51) - 25) / 256.0f);
+    Buffer w, sub, gate, gate_w, gate_out, norm_out, scales;
+    bool ok = alloc(device, w, weight.size() * sizeof(float)) && upload_vec(w, weight) &&
+              alloc(device, sub, sub_out.size() * sizeof(float)) && upload_vec(sub, sub_out) &&
+              alloc(device, gate, inject.size() * sizeof(float)) && upload_vec(gate, inject) &&
+              alloc(device, gate_w, inject_w.size() * sizeof(uint16_t)) && upload_vec(gate_w, inject_w) &&
+              alloc(device, gate_out, inject.size() * sizeof(float)) &&
+              alloc(device, norm_out, initial.size() * sizeof(float)) &&
+              alloc(device, scales, inject.size() * sizeof(float));
+
+    const size_t output_size = rows * down.n[1];
+    std::vector<float> ref(output_size), actual(output_size);
+    std::vector<uint16_t> row_bf16(initial.size()), packed_bf16(initial.size());
+    const std::vector<float> poison(output_size, std::numeric_limits<float>::quiet_NaN());
+    const auto read = [&](std::vector<float> & data) {
+        return check(yuuka_memcpy_d2h_at(data.data(), down.buf[2], down.off[2],
+                                         data.size() * sizeof(float)), "download HC down");
+    };
+    for (bool write : {false, true}) {
+        for (bool reconstruct : {false, true}) {
+            yuuka_plan * control = nullptr;
+            yuuka_plan * packed = nullptr;
+            ok = ok && check(yuuka_plan_create(device, &control), "create HC control plan") &&
+                       check(yuuka_plan_create(device, &packed), "create HC packed input plan");
+            if (ok) {
+                yuuka_op norm{};
+                norm.code = write ? YUUKA_OP_HC_WRITE_NORM : YUUKA_OP_HC_NORM;
+                norm.n[0] = hidden;
+                norm.n[1] = streams;
+                norm.n[2] = rows;
+                norm.f[0] = 1e-6f;
+                norm.buf[0] = residual.buf;
+                norm.buf[write ? 3 : 1] = w.buf;
+                norm.buf[write ? 5 : 3] = down.buf[1];
+                norm.buf[write ? 6 : 4] = gate_w.buf;
+                norm.buf[write ? 7 : 5] = gate_out.buf;
+                if (write) {
+                    norm.buf[1] = sub.buf;
+                    norm.buf[2] = gate.buf;
+                    norm.flags = YUUKA_OP_FLAG_TAIL;
+                }
+                if (reconstruct) {
+                    norm.flags |= YUUKA_OP_FLAG_HC_NORM_SCALES;
+                    norm.buf[8] = scales.buf;
+                } else {
+                    norm.buf[write ? 4 : 2] = norm_out.buf;
+                }
+
+                auto row_major = down;
+                row_major.flags |= norm.flags & YUUKA_OP_FLAG_TAIL;
+                auto packed_down = row_major;
+                packed_down.flags |= YUUKA_OP_FLAG_HC_PACKED_INPUT;
+                auto bad_producer = norm;
+                bad_producer.flags |= YUUKA_OP_FLAG_HC_PACKED_INPUT;
+                ok = yuuka_plan_add(packed, &packed_down) == YUUKA_ERR_INVALID_ARGUMENT &&
+                     yuuka_plan_add(packed, &bad_producer) == YUUKA_ERR_INVALID_ARGUMENT &&
+                     check(yuuka_plan_add(control, &norm), "add row-major HC norm") &&
+                     check(yuuka_plan_add(packed, &norm), "add HC norm for packed down");
+
+                auto invalid = packed_down;
+                invalid.flags ^= YUUKA_OP_FLAG_TAIL;
+                ok = ok && yuuka_plan_add(control, &invalid) == YUUKA_ERR_INVALID_ARGUMENT;
+                invalid = packed_down;
+                invalid.off[1] += 16; // Aligned, but not the producer offset.
+                ok = ok && yuuka_plan_add(control, &invalid) == YUUKA_ERR_INVALID_ARGUMENT;
+                invalid = packed_down;
+                invalid.n[3] = rows * down.n[1] * sizeof(float);
+                ok = ok && yuuka_plan_add(control, &invalid) == YUUKA_ERR_INVALID_ARGUMENT;
+                invalid = packed_down;
+                invalid.n[2] -= 1;
+                ok = ok && yuuka_plan_add(control, &invalid) == YUUKA_ERR_UNSUPPORTED;
+                invalid = packed_down;
+                invalid.u[0] = YUUKA_DTYPE_F16;
+                ok = ok && yuuka_plan_add(control, &invalid) == YUUKA_ERR_UNSUPPORTED;
+
+                // An unsuccessful append must leave the control norm row-major.
+                ok = ok && check(yuuka_plan_add(control, &row_major), "add row-major HC down") &&
+                     check(yuuka_plan_add(packed, &packed_down), "add packed-input HC down") &&
+                     upload_vec(residual, initial) && execute(control, stream, event, 0) && read(ref) &&
+                     check(yuuka_memcpy_d2h(row_bf16.data(), down.buf[1], row_bf16.size() * sizeof(uint16_t)),
+                           "download row-major HC activation") &&
+                     upload_vec(residual, initial);
+                if (ok && write) {
+                    ok = check(yuuka_memcpy_h2d(down.buf[2], poison.data(),
+                                                poison.size() * sizeof(float)), "poison skipped HC output") &&
+                         check(yuuka_plan_execute(packed, stream, 0, 0, 0, event), "skip packed HC tail") &&
+                         check(yuuka_event_wait(event), "wait skipped HC tail") && read(actual) &&
+                         std::memcmp(poison.data(), actual.data(), poison.size() * sizeof(float)) == 0;
+                }
+                ok = ok && execute(packed, stream, event, 0) && read(actual) &&
+                     check(yuuka_memcpy_d2h(packed_bf16.data(), down.buf[1], packed_bf16.size() * sizeof(uint16_t)),
+                           "download packed HC activation") &&
+                     std::all_of(ref.begin(), ref.end(), [](float v) { return std::isfinite(v); }) &&
+                     std::memcmp(ref.data(), actual.data(), ref.size() * sizeof(float)) == 0;
+                size_t span = 0;
+                for (size_t first = 0; ok && first < rows; first += 16) {
+                    for (size_t k = 0; ok && k < width; k += 8) {
+                        for (size_t r = first; ok && r < first + 16; ++r) {
+                            const auto * expect = row_bf16.data() + r * width + k;
+                            ok = std::equal(expect, expect + 8, packed_bf16.data() + span);
+                            span += 8;
+                        }
+                    }
+                }
+                std::printf("Packed HC input write=%d reconstruct=%d finite bitwise and validation: %s\n",
+                            int(write), int(reconstruct), ok ? "ok" : "FAILED");
+            }
+            yuuka_plan_destroy(packed);
+            yuuka_plan_destroy(control);
+        }
+    }
+    for (auto * b : {&w, &sub, &gate, &gate_w, &gate_out, &norm_out, &scales}) release(*b);
+    return ok;
+}
+#endif
+
 bool test_gemm_blas_bf16(yuuka_device * device, yuuka_stream * stream, yuuka_event * event,
                         int64_t k, int64_t n, int64_t rows, bool check_streams = false,
                         int reserved_splits = 0) {
@@ -1346,7 +1472,7 @@ bool test_gemm_blas_bf16(yuuka_device * device, yuuka_stream * stream, yuuka_eve
     yuuka_plan * plan = nullptr;
     bool ok = alloc(device, x, input.size() * 4) && upload_vec(x, input) &&
               alloc(device, w, weights.size() * 2) && upload_vec(w, weights) &&
-              alloc(device, casted, input.size() * 2) &&
+              alloc(device, casted, input.size() * 2 + 16) &&
               alloc(device, output, out.size() * 4 + output_offset) &&
               alloc(device, temp, scratch.size() * 2) && upload_vec(temp, scratch) &&
               check(yuuka_plan_create(device, &plan), "create BF16 GEMM plan");
@@ -1452,6 +1578,9 @@ bool test_gemm_blas_bf16(yuuka_device * device, yuuka_stream * stream, yuuka_eve
                  std::memcmp(actual.data(), out.data(), out.size() * sizeof(float)) == 0;
             std::printf("Packed HC down BF16 M=%lld bitwise and validation: %s\n",
                         static_cast<long long>(rows), ok ? "ok" : "FAILED");
+            if (ok && rows == 512) {
+                ok = test_hc_packed_input(device, stream, event, x, input, packed_op);
+            }
             yuuka_plan_destroy(packed_plan);
             release(packed_buf);
         }

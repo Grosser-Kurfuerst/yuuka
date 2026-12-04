@@ -313,7 +313,13 @@ func (m *Qwen4Model) addPrefillHCMix(p *hip.Plan, prefix string, rows int64,
 	downName := prefix + "down.weight"
 	var downErr error
 	if packed := m.packedHCDown[downName]; m.opts.PackedHCDown && packed != nil {
-		downErr = p.AddPackedHCDownBF16(packed, pf.xF16, pf.yF16, pf.hcLowRank, rows)
+		// The packed input belongs only to this down projection. An unfused
+		// injection or the BF16 up/mix mode keeps the row-major norm.
+		if rows == 512 && injectReady && !m.opts.HCNormBF16 {
+			downErr = p.AddPackedHCDownBF16FromNorm(packed, pf.xF16, pf.yF16, pf.hcLowRank)
+		} else {
+			downErr = p.AddPackedHCDownBF16(packed, pf.xF16, pf.yF16, pf.hcLowRank, rows)
+		}
 	} else {
 		downErr = p.AddGemmBF16At(m.weights[downName].buf, 0, pf.xF16, pf.yF16,
 			pf.hcLowRank, 0, width, c.HCLowRank, rows)

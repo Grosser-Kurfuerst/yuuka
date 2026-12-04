@@ -165,7 +165,8 @@ __device__ __forceinline__ void store_residual_nt(float4 * dst, float4 value) {
 // stream still runs on kNormThreads threads, so the FP32 RMS reduction tree is
 // bit-identical to norm_vec4. The final loop reuses the exact normalized
 // registers for the optional four-channel injection dot product.
-template <bool WriteBF16, bool Update, bool FuseInject, bool WriteScales = false>
+template <bool WriteBF16, bool Update, bool FuseInject, bool WriteScales = false,
+          bool PackedInput = false>
 __global__ void norm_vec4_row(float4 * dst, uint2 * bf16, const float4 * src,
                               const float4 * weight, uint64_t width, uint64_t streams,
                               float eps, float4 * residual, const float4 * sub_out,
@@ -240,7 +241,14 @@ __global__ void norm_vec4_row(float4 * dst, uint2 * bf16, const float4 * src,
             dst[group * width + c] = result;
         }
         if constexpr (WriteBF16) {
-            bf16[group * width + c] = pack_bf16x4(result);
+            if constexpr (PackedInput) {
+                const uint64_t col4 = uint64_t(s) * width + c;
+                const int64_t span = hc_packed_input_index(
+                    blockIdx.x, col4 * 4, streams * width * 4);
+                bf16[2 * span + col4 % 2] = pack_bf16x4(result);
+            } else {
+                bf16[group * width + c] = pack_bf16x4(result);
+            }
         }
         if constexpr (FuseInject) {
             const uint64_t base = uint64_t(s) * width + c;
@@ -363,6 +371,30 @@ unsigned blocks(uint64_t elements) {
 } // namespace
 
 namespace yuuka {
+
+hipError_t launch_hc_norm_packed_input(float * residual, const float * sub_out, const float * inject,
+    const float * weight, float * dst, uint16_t * bf16, const uint16_t * inject_w,
+    float * inject_out, float * scales, float eps, hipStream_t stream) {
+    // The plan validates the fixed shape and adjacent consuming projection.
+    constexpr unsigned rows = 512, width = 2560 / 4;
+    const auto launch = [&](auto update, auto write_scales) {
+        norm_vec4_row<true, decltype(update)::value, true, decltype(write_scales)::value, true>
+            <<<rows, kThreads, 0, stream>>>(
+                reinterpret_cast<float4 *>(dst), reinterpret_cast<uint2 *>(bf16),
+                reinterpret_cast<const float4 *>(residual), reinterpret_cast<const float4 *>(weight),
+                width, kStreamsPerRow, eps, reinterpret_cast<float4 *>(residual),
+                reinterpret_cast<const float4 *>(sub_out), inject,
+                reinterpret_cast<const uint2 *>(inject_w), inject_out, scales);
+    };
+    if (sub_out != nullptr) {
+        if (scales != nullptr) launch(std::true_type{}, std::true_type{});
+        else launch(std::true_type{}, std::false_type{});
+    } else {
+        if (scales != nullptr) launch(std::false_type{}, std::true_type{});
+        else launch(std::false_type{}, std::false_type{});
+    }
+    return hipGetLastError();
+}
 
 void launch_hc_replicate(float * dst, const float * src, uint64_t hidden,
                           uint64_t streams, uint64_t rows, hipStream_t stream) {

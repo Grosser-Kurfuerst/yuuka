@@ -59,7 +59,7 @@ __device__ __forceinline__ void stage_tile(uint4 * tile, const uint4 * src,
 #endif
 
 template <int TileM, int TileN, bool Mix = false, bool NormBF16 = false,
-          bool Reconstruct = false, bool PackedWeight = false>
+          bool Reconstruct = false, bool PackedWeight = false, bool PackedInput = false>
 __global__ void gemm_bf16_direct(float * out, const uint4 * x, const uint4 * w,
                                  int64_t width, int64_t channels, int64_t rows,
                                  const void * normed = nullptr,
@@ -79,19 +79,22 @@ __global__ void gemm_bf16_direct(float * out, const uint4 * x, const uint4 * w,
     const int64_t k_begin = blockIdx.z * slice_width;
     const int64_t k_end = k_begin + slice_width;
 
-    __shared__ uint4 input_tile[TileM * kSpans];
+    __shared__ uint4 input_tile[PackedInput ? 1 : TileM * kSpans];
     __shared__ uint4 weight_tile[PackedWeight ? 1 : TileN * kSpans];
     static_assert(!PackedWeight || !Mix);
+    static_assert(!PackedInput || PackedWeight);
     constexpr int streams = Mix ? 4 : 1;
     Accum output[streams][kMFrags][kNFrags]{};
     for (int64_t k = k_begin; k < k_end; k += kStep) {
-        stage_tile<TileM, true>(input_tile, x, m0, rows, k, width);
+        if constexpr (!PackedInput) {
+            stage_tile<TileM, true>(input_tile, x, m0, rows, k, width);
+        }
         #pragma unroll
         for (int s = 0; s < streams; ++s) {
             if constexpr (!PackedWeight) {
                 stage_tile<TileN, false>(weight_tile, w, n0 + s * channels, channels, k, width);
             }
-            __syncthreads();
+            if constexpr (!PackedInput) __syncthreads();
             #pragma unroll
             for (int k16 = 0; k16 < kStep / 16; ++k16) {
                 Operand b[kNFrags];
@@ -107,8 +110,14 @@ __global__ void gemm_bf16_direct(float * out, const uint4 * x, const uint4 * w,
                 }
                 #pragma unroll
                 for (int i = 0; i < kMFrags; ++i) {
-                    const Operand a = load_operand<TileM>(
-                        input_tile, m_wave + i * 16 + (lane & 15), k16, half_wave);
+                    Operand a;
+                    const int row = m_wave + i * 16 + (lane & 15);
+                    if constexpr (PackedInput) {
+                        const auto * span = x + hc_packed_input_index(m0 + row, k + 16 * k16, width);
+                        a = bf16_operand(span[half_wave * 16], span[(half_wave ^ 1) * 16]);
+                    } else {
+                        a = load_operand<TileM>(input_tile, row, k16, half_wave);
+                    }
                     #pragma unroll
                     for (int j = 0; j < kNFrags; ++j) {
                         output[s][i][j] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(
@@ -116,7 +125,7 @@ __global__ void gemm_bf16_direct(float * out, const uint4 * x, const uint4 * w,
                     }
                 }
             }
-            __syncthreads();
+            if constexpr (!PackedInput) __syncthreads();
         }
     }
 
@@ -222,7 +231,7 @@ __global__ void gemm_bf16_packed(float * out, const uint16_t * x, const uint16_t
 
 namespace yuuka {
 
-template <int TileM, bool PackedWeight = false>
+template <int TileM, bool PackedWeight = false, bool PackedInput = false>
 bool launch_bf16_direct_impl(float * out, void * scratch, uint64_t scratch_bytes,
                              const void * x, const void * w, uint64_t n_in,
                              uint64_t n_out, uint64_t batch, int split_hint,
@@ -254,7 +263,7 @@ bool launch_bf16_direct_impl(float * out, void * scratch, uint64_t scratch_bytes
         reinterpret_cast<uintptr_t>(scratch) % alignof(float4) == 0;
     const int splits = can_split ? preferred_splits : 1;
     auto * partial = static_cast<float *>(scratch);
-    gemm_bf16_direct<TileM, 64, false, false, false, PackedWeight>
+    gemm_bf16_direct<TileM, 64, false, false, false, PackedWeight, PackedInput>
         <<<dim3(n_out / 64, row_tiles, splits), kThreads, 0, stream>>>(
             can_split ? partial : out, input, weights, n_in, n_out, batch);
     if (can_split && hipPeekAtLastError() == hipSuccess) {
@@ -309,7 +318,12 @@ bool has_packed_hc_down_bf16() {
 }
 
 bool launch_hc_down_bf16_packed(float * out, void * scratch, uint64_t scratch_bytes,
-                               const void * x, const void * packed, uint64_t rows, hipStream_t stream) {
+                               const void * x, const void * packed, uint64_t rows,
+                               hipStream_t stream, bool packed_input) {
+    if (packed_input) {
+        return rows == 512 && launch_bf16_direct_impl<kTileM, true, true>(
+            out, scratch, scratch_bytes, x, packed, 10240, 320, rows, 0, stream);
+    }
     return launch_bf16_direct_impl<kTileM, true>(out, scratch, scratch_bytes, x, packed,
                                                  10240, 320, rows, 0, stream);
 }
