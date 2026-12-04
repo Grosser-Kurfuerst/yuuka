@@ -1351,6 +1351,37 @@ across the four advised arms. These single-process observations measure
 first-request and repeat I/O behavior. The formal throughput gate uses
 paired engine rounds after warmup.
 
+With random access advice and serial PLE gathering, the experimental
+dual-layout build ran one matched serve round against strix
+`ee30b949e8bf`. It used F16 KV, the same 16943-position capacity and
+512-row cap, one warmup, two measured prefills and 64 greedy tokens on
+the final repetition. The paired ratios for fixed 512 and diverse
+512, 1337, 8223, 12497 and 16879 were 1.047, 1.131, 1.161, 1.321,
+1.171 and 1.167×. The common greedy prefixes were 64, 30, 5, 31, 43
+and 24 IDs. At diverse 8223, Yuuka and strix reached 792.0 and
+599.6 tok/s. Strix's three-round median at this length in the earlier
+production screen was 676.0 tok/s.
+
+A separate three-pair test isolated the expert layouts with random
+access advice active on both arms. Each arm used the same resident
+model, switched its prefill layout, reset the session, warmed once
+and timed one full prefill from position zero with zero decode steps.
+The FP32 logits matched the frozen result in all 36 timed requests.
+
+| Corpus | Tokens | Original / packed times, in pair order | Median paired speedup | Median time saved |
+| --- | ---: | --- | ---: | ---: |
+| Fixed | 512 | 1.6322, 1.0092, 1.0061 | 1.0092 | 5 ms |
+| Diverse | 512 | 1.0012, 1.0120, 1.0005 | 1.0012 | 1 ms |
+| Diverse | 1337 | 0.9784, 0.9901, 1.0072 | 0.9901 | −17 ms |
+| Diverse | 8223 | 1.0085, 1.0020, 0.9981 | 1.0020 | 21 ms |
+| Diverse | 12497 | 1.0169, 1.0091, 1.0148 | 1.0148 | 249 ms |
+| Diverse | 16879 | 1.0099, 1.0067, 1.0082 | 1.0082 | 188 ms |
+
+The three long-request savings covered 4%, 30% and 34% of the
+earlier production gaps of 571, 839 and 550 ms. The comparison keeps
+the same 34.89 GiB of extra weights resident in both arms to isolate
+the use of the layout. Production retains the original expert weights.
+
 ## Reproduction
 
 Build from the commit containing this report and its benchmark runners.
