@@ -1943,6 +1943,31 @@ library SHA-256 was
 The library with split J16 was
 `1961820c066330edcc7669d98b8f93fdcc66e29ee18a6e1175a7632db03bec5d`.
 
+To isolate the indexer, a separate run kept the production sparse
+attention and expert kernels on all three arms. A single resident model
+rotated the production indexer, four-row scoring alone, and four-row
+scoring with the early-exit ballot selector. For each diverse length,
+each arm warmed once in the first round and timed one full prefill from
+position zero in each of three rounds. The ballot selector switches
+at strip position 8192, so both experimental arms execute the same
+selection code throughout an 8192-token request. All 27 requests
+reproduced the frozen 64 greedy IDs, final argmax and FP32 logit bytes.
+
+| Tokens | Production time / four-row time | Production time / four-row + ballot time | Four-row time / four-row + ballot time |
+| ---: | ---: | ---: | ---: |
+| 8192 | 0.9955 | 0.9963 | 1.0008 |
+| 32901 | 1.0058 | 1.0020 | 1.0006 |
+| 65473 | 0.9981 | 1.0090 | 1.0108 |
+
+The entries are medians of within-round ratios. At 65473 the three
+speedups of the combined indexer over production were 1.00895, 1.00469
+and 1.00931×.
+Four-row scoring alone had mixed results across lengths. This run used
+the same chunk cap, logical capacity, F16 KV and greedy continuation as
+the two-order screen. The compare and HIP library SHA-256 digests were
+`e029f5d4143e6f7c2f78442f832be75a6b2ee481183e948b593c8b39b913b3fc` and
+`d6cf429521dddc3e0ce391d419bf05c921f7537a1e4b4e7ad78f17b443d56320`.
+
 ### Other replays on long diverse prefixes
 
 A separate five-arm experiment measured overlap among shared and routed
