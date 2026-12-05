@@ -29,6 +29,8 @@ if(YUUKA_ENABLE_HIP)
     enable_language(HIP)
     set_source_files_properties(backend/hip/bridge/bridge.cpp PROPERTIES LANGUAGE HIP)
     if(CMAKE_HIP_ARCHITECTURES STREQUAL "gfx1151")
+        set_source_files_properties(kernels/hip/moe/moe_mmq.hip PROPERTIES
+                                    COMPILE_DEFINITIONS YUUKA_MOE_J16_SPLIT_WAVES)
         set_source_files_properties(kernels/hip/attention/qsa.hip PROPERTIES
                                     COMPILE_DEFINITIONS YUUKA_QSA_WAVE_SCORES)
         set_source_files_properties(kernels/hip/gemm/wmma_gemm.hip PROPERTIES

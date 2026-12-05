@@ -1231,14 +1231,22 @@ uint16_t bf16_rne_host(float v) {
 }
 
 // check_compact_act_and_bf16_down verifies descriptor-scheduled fused K=128
-// gate/up (including IQ2_S contrasting per-16 scales and IQ3_S) against an
+// gate/up (including IQ2_S contrasting per-16 scales) against an
 // independent non-descriptor split + silu_mul_quant reference, verifies
 // YUUKA_OP_FLAG_MOE_COMPACT_ACT for both split and fused pipelines, and
 // verifies YUUKA_OP_FLAG_MOE_OUT_BF16 bit-exact BF16 rounding against FP32.
+// The slot-ordered fused result is also the exact gate/up reference for the
+// compact activation path, including small and partly filled J=16 buckets.
 int check_compact_act_and_bf16_down(context & ctx) {
     constexpr int experts = 24, used = 6, hidden = 256, ffn = 256;
-    for (int rows : {73, 347}) {
+    for (int rows : {2, 73, 347}) {
         const int slots = rows * used;
+        constexpr int scale_stride = ffn / 32 * 2;
+        constexpr int padding = 16;
+        constexpr int8_t digit_marker = -128;
+        constexpr float scale_marker = -123.0f;
+        const size_t digit_count = size_t(slots + padding) * ffn;
+        const size_t scale_count = size_t(slots + padding) * scale_stride;
         yuuka_moe_tiles_layout layout{};
         CHECK(yuuka_moe_tiles_compute_layout(uint64_t(rows), uint64_t(experts), uint64_t(used), &layout));
 
@@ -1273,6 +1281,12 @@ int check_compact_act_and_bf16_down(context & ctx) {
         }
         fill_matrix_wide(iq3s_gate, YUUKA_DTYPE_IQ3_S, ref_block(YUUKA_DTYPE_IQ3_S), experts * ffn, hidden, 19);
         fill_matrix_wide(iq3s_up, YUUKA_DTYPE_IQ3_S, ref_block(YUUKA_DTYPE_IQ3_S), experts * ffn, hidden, 23);
+        constexpr fused_format iq3xxs{YUUKA_DTYPE_IQ3_XXS, 256, 98};
+        auto iq3xxs_gate = fused_weights(iq3xxs, experts * ffn, hidden, rng);
+        auto iq3xxs_up = fused_weights(iq3xxs, experts * ffn, hidden, rng);
+        for (size_t i = 1; i < iq3xxs_gate.size(); i += iq3xxs.bytes) {
+            iq3xxs_gate[i] = iq3xxs_up[i] = 0x0c;
+        }
         std::vector<uint8_t> iq4nl_down(size_t(experts) * hidden * (ffn / 32) * 18);
         for (size_t blk = 0; blk < size_t(experts) * hidden * (ffn / 32); ++blk) {
             uint8_t * dst = iq4nl_down.data() + blk * 18;
@@ -1288,12 +1302,15 @@ int check_compact_act_and_bf16_down(context & ctx) {
         yuuka_buffer *d_ids = nullptr, *d_weights = nullptr, *d_counts = nullptr, *d_offsets = nullptr;
         yuuka_buffer *d_ar = nullptr, *d_as = nullptr, *d_aw = nullptr, *d_tiles = nullptr;
         yuuka_buffer *d_iq2s_g = nullptr, *d_iq2s_u = nullptr, *d_iq3s_g = nullptr, *d_iq3s_u = nullptr, *d_down_w = nullptr;
+        yuuka_buffer *d_iq3xxs_g = nullptr, *d_iq3xxs_u = nullptr;
         yuuka_buffer *d_g = nullptr, *d_u = nullptr, *d_q8 = nullptr, *d_ds = nullptr;
+        yuuka_buffer *d_slot_q8 = nullptr, *d_slot_ds = nullptr;
         yuuka_buffer *d_ref = nullptr, *d_cmp0 = nullptr, *d_cmp = nullptr, *d_bf16 = nullptr;
         auto free_all = [&]() {
             for (yuuka_buffer * b : {d_logits, d_norm, d_norm_q8, d_norm_ds, d_ids, d_weights, d_counts,
                                      d_offsets, d_ar, d_as, d_aw, d_tiles, d_iq2s_g, d_iq2s_u, d_iq3s_g,
-                                     d_iq3s_u, d_down_w, d_g, d_u, d_q8, d_ds, d_ref, d_cmp0, d_cmp, d_bf16}) {
+                                     d_iq3s_u, d_iq3xxs_g, d_iq3xxs_u, d_down_w, d_g, d_u, d_q8,
+                                     d_ds, d_slot_q8, d_slot_ds, d_ref, d_cmp0, d_cmp, d_bf16}) {
                 if (b != nullptr) yuuka_buffer_free(b);
             }
         };
@@ -1317,11 +1334,15 @@ int check_compact_act_and_bf16_down(context & ctx) {
             !alloc_up(d_iq2s_u, iq2s_up.data(), iq2s_up.size()) ||
             !alloc_up(d_iq3s_g, iq3s_gate.data(), iq3s_gate.size()) ||
             !alloc_up(d_iq3s_u, iq3s_up.data(), iq3s_up.size()) ||
+            !alloc_up(d_iq3xxs_g, iq3xxs_gate.data(), iq3xxs_gate.size()) ||
+            !alloc_up(d_iq3xxs_u, iq3xxs_up.data(), iq3xxs_up.size()) ||
             !alloc_up(d_down_w, iq4nl_down.data(), iq4nl_down.size()) ||
             !alloc_up(d_g, nullptr, size_t(slots) * ffn * 4) ||
             !alloc_up(d_u, nullptr, size_t(slots) * ffn * 4) ||
-            !alloc_up(d_q8, nullptr, size_t(slots) * ffn) ||
-            !alloc_up(d_ds, nullptr, size_t(slots) * (ffn / 32) * 8) ||
+            !alloc_up(d_q8, nullptr, digit_count) ||
+            !alloc_up(d_ds, nullptr, scale_count * sizeof(float)) ||
+            !alloc_up(d_slot_q8, nullptr, digit_count) ||
+            !alloc_up(d_slot_ds, nullptr, scale_count * sizeof(float)) ||
             !alloc_up(d_ref, nullptr, size_t(slots) * hidden * 4) ||
             !alloc_up(d_cmp0, nullptr, size_t(slots) * hidden * 4) ||
             !alloc_up(d_cmp, nullptr, size_t(slots) * hidden * 4) ||
@@ -1330,11 +1351,28 @@ int check_compact_act_and_bf16_down(context & ctx) {
             return 1;
         }
 
-        for (uint32_t gate_dtype : {uint32_t(YUUKA_DTYPE_IQ2_S), uint32_t(YUUKA_DTYPE_IQ3_S)}) {
-            yuuka_buffer * w_g = gate_dtype == YUUKA_DTYPE_IQ2_S ? d_iq2s_g : d_iq3s_g;
-            yuuka_buffer * w_u = gate_dtype == YUUKA_DTYPE_IQ2_S ? d_iq2s_u : d_iq3s_u;
+        struct gate_up_weights {
+            uint32_t dtype;
+            yuuka_buffer * gate;
+            yuuka_buffer * up;
+        };
+        for (const auto & weights : {gate_up_weights{YUUKA_DTYPE_IQ2_S, d_iq2s_g, d_iq2s_u},
+                                     gate_up_weights{YUUKA_DTYPE_IQ3_S, d_iq3s_g, d_iq3s_u},
+                                     gate_up_weights{YUUKA_DTYPE_IQ3_XXS, d_iq3xxs_g, d_iq3xxs_u}}) {
+            const uint32_t gate_dtype = weights.dtype;
             for (int down_tile : {16, 64}) {
                 for (bool fused : {false, true}) {
+                    const bool compare_digits = fused && down_tile == 16;
+                    std::vector<int8_t> compact_q8, slot_q8;
+                    std::vector<float> compact_ds, slot_ds;
+                    if (compare_digits) {
+                        compact_q8.assign(digit_count, digit_marker);
+                        compact_ds.assign(scale_count, scale_marker);
+                        CHECK_STATUS(yuuka_memcpy_h2d(d_q8, compact_q8.data(), digit_count));
+                        CHECK_STATUS(yuuka_memcpy_h2d(d_slot_q8, compact_q8.data(), digit_count));
+                        CHECK_STATUS(yuuka_memcpy_h2d(d_ds, compact_ds.data(), scale_count * sizeof(float)));
+                        CHECK_STATUS(yuuka_memcpy_h2d(d_slot_ds, compact_ds.data(), scale_count * sizeof(float)));
+                    }
                     yuuka_plan * plan = nullptr;
                     CHECK_STATUS(yuuka_plan_create(ctx.device, &plan));
                     yuuka_op rt{};
@@ -1353,17 +1391,20 @@ int check_compact_act_and_bf16_down(context & ctx) {
 
                     auto add_pipeline = [&](bool use_fused, yuuka_buffer * tiles_buf, uint32_t act_flag,
                                             yuuka_buffer * out_buf, uint32_t out_flag) {
+                        const bool slot_order = use_fused && act_flag == 0u;
+                        auto * q8 = slot_order ? d_slot_q8 : d_q8;
+                        auto * ds = slot_order ? d_slot_ds : d_ds;
                         yuuka_op gu{};
                         gu.code = YUUKA_OP_MOE_GATE_UP_MMQ;
                         gu.flags = act_flag;
                         gu.buf[0] = d_norm_q8; gu.buf[1] = d_norm_ds;
-                        gu.buf[2] = w_g; gu.buf[3] = w_u;
+                        gu.buf[2] = weights.gate; gu.buf[3] = weights.up;
                         gu.buf[4] = d_counts; gu.buf[5] = d_ar; gu.buf[6] = d_as;
-                        gu.buf[7] = use_fused ? d_q8 : d_g;
-                        gu.buf[8] = use_fused ? d_ds : d_u;
+                        gu.buf[7] = use_fused ? q8 : d_g;
+                        gu.buf[8] = use_fused ? ds : d_u;
                         gu.buf[9] = d_offsets; gu.buf[10] = tiles_buf;
                         gu.n[0] = hidden; gu.n[1] = ffn; gu.n[2] = rows;
-                        gu.n[3] = experts; gu.n[4] = used; gu.n[5] = 16;
+                        gu.n[3] = experts; gu.n[4] = used; gu.n[5] = rows < 128 ? 16 : 32;
                         gu.u[0] = gate_dtype;
                         gu.u[1] = use_fused ? YUUKA_MOE_GATE_UP_MMQ_SWIGLU_Q8 : YUUKA_MOE_GATE_UP_MMQ_SPLIT;
                         if (yuuka_plan_add(plan, &gu) != YUUKA_OK) return false;
@@ -1377,7 +1418,7 @@ int check_compact_act_and_bf16_down(context & ctx) {
                         yuuka_op dn{};
                         dn.code = YUUKA_OP_MOE_DOWN_MMQ;
                         dn.flags = act_flag | out_flag;
-                        dn.buf[0] = d_q8; dn.buf[1] = d_ds; dn.buf[2] = d_down_w;
+                        dn.buf[0] = q8; dn.buf[1] = ds; dn.buf[2] = d_down_w;
                         dn.buf[3] = d_counts; dn.buf[4] = d_ar; dn.buf[5] = d_as;
                         dn.buf[6] = out_buf; dn.buf[7] = d_offsets; dn.buf[8] = tiles_buf;
                         dn.n[0] = ffn; dn.n[1] = hidden; dn.n[2] = rows;
@@ -1396,6 +1437,45 @@ int check_compact_act_and_bf16_down(context & ctx) {
                     CHECK_STATUS(yuuka_plan_execute(plan, ctx.stream, 0, 0, 1, ctx.event));
                     CHECK_STATUS(yuuka_event_wait(ctx.event));
                     yuuka_plan_destroy(plan);
+
+                    if (compare_digits) {
+                        slot_q8.resize(digit_count);
+                        slot_ds.resize(scale_count);
+                        std::vector<int32_t> assign_rows(slots), assign_slots(slots);
+                        CHECK_STATUS(yuuka_memcpy_d2h(assign_rows.data(), d_ar, size_t(slots) * sizeof(int32_t)));
+                        CHECK_STATUS(yuuka_memcpy_d2h(assign_slots.data(), d_as, size_t(slots) * sizeof(int32_t)));
+                        CHECK_STATUS(yuuka_memcpy_d2h(compact_q8.data(), d_q8, digit_count));
+                        CHECK_STATUS(yuuka_memcpy_d2h(slot_q8.data(), d_slot_q8, digit_count));
+                        CHECK_STATUS(yuuka_memcpy_d2h(compact_ds.data(), d_ds, scale_count * sizeof(float)));
+                        CHECK_STATUS(yuuka_memcpy_d2h(slot_ds.data(), d_slot_ds, scale_count * sizeof(float)));
+                        for (int a = 0; a < slots; ++a) {
+                            const int row = assign_rows[a] * used + assign_slots[a];
+                            CHECK(row >= 0 && row < slots);
+                            const auto * digits = compact_q8.data() + size_t(a) * ffn;
+                            const auto * scales = compact_ds.data() + size_t(a) * scale_stride;
+                            if (std::memcmp(digits, slot_q8.data() + size_t(row) * ffn, ffn) != 0 ||
+                                std::memcmp(scales, slot_ds.data() + size_t(row) * scale_stride,
+                                            scale_stride * sizeof(float)) != 0) {
+                                std::fprintf(stderr, "compact Q8 mismatch rows=%d dtype=%u assignment=%d\n",
+                                             rows, gate_dtype, a);
+                                free_all();
+                                return 1;
+                            }
+                            for (int b = 0; b < ffn / 32; ++b) {
+                                int sum = 0;
+                                for (int i = b * 32; i < (b + 1) * 32; ++i) {
+                                    CHECK(digits[i] != digit_marker);
+                                    sum += digits[i];
+                                }
+                                CHECK(scales[2 * b] >= 0.0f && std::isfinite(scales[2 * b]));
+                                CHECK(scales[2 * b + 1] == scales[2 * b] * float(sum));
+                            }
+                        }
+                        CHECK(std::all_of(compact_q8.begin() + size_t(slots) * ffn, compact_q8.end(),
+                                          [&](int8_t v) { return v == digit_marker; }));
+                        CHECK(std::all_of(compact_ds.begin() + size_t(slots) * scale_stride, compact_ds.end(),
+                                          [&](float v) { return v == scale_marker; }));
+                    }
 
                     std::vector<float> h_ref(size_t(slots) * hidden);
                     std::vector<float> h_cmp0(size_t(slots) * hidden);
@@ -1433,7 +1513,7 @@ int check_compact_act_and_bf16_down(context & ctx) {
             }
         }
         free_all();
-        std::printf("  compact_act + fused K=128 (IQ2_S/IQ3_S) + coalesced FP32/BF16 down rows=%d: pass\n", rows);
+        std::printf("  compact fused K=128 (IQ2_S/IQ3_S/IQ3_XXS) Q8 and FP32/BF16 down rows=%d: pass\n", rows);
     }
     return 0;
 }

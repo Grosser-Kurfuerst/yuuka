@@ -362,23 +362,30 @@ or accumulate into an existing residual.
 The `qwen4exp` prefill plan uses compact binning and keeps 512-expert
 assignment storage proportional to the row count times top-k. Compact IQ2_S,
 IQ3_S, IQ3_XXS, IQ4_XS, IQ4_NL, and Q2_0 buckets with up to 512 experts can
-map each assignment tile to its own workgroup. The workgroup scans expert
-counts in its existing LDS before staging operands. Below 128 rows it uses
+map each assignment tile to its own workgroup. A work-tile descriptor gives
+the workgroup its expert and assignment range. The flattened path without
+descriptors scans the expert counts in LDS. Below 128 rows it uses
 16-token tiles. Larger batches use 16-token tiles for buckets of up to
 16 assignments and 32- or 64-token tiles for the larger buckets. Sparse
 assignments and other formats retain their existing schedules. The sweep
 is recorded in the
 [Qwen3.8-Flash-Next benchmark](benchmarks/qwen3.8_flash_next_iq3_s.md#assignment-tile).
 On 16- and 32-assignment tiles, the `qwen4exp` int8 WMMA gate/up operation
-uses a 64-value K step, stages the input once, and quantizes the SwiGLU
-product directly to Q8_1 for the down projection. Packed IQ and Q2_0
+stages the input once and quantizes the SwiGLU product directly to Q8_1
+for the down projection. Descriptor launches use 128-value K steps, and
+the other fused launches use 64. On gfx1151, IQ2_S, IQ3_XXS and IQ3_S
+small-bucket descriptors with compact activations can split the work for
+64 output channels between four gate waves and four up waves. This
+requires a complete 128-value K step and a complete channel tile. Each
+projection accumulates in FP32 and the two share the activation tile.
+Packed IQ and Q2_0
 operands can use native gfx1151 int8 WMMA for down projections. The
 descriptor-based IQ4_NL down path with FP32 output decodes the unchanged
 codebook with lane-local byte permutations and retains the existing LDS
 operand staging. Dense IQ4, IQ4_XS and the other MoE paths keep their
 existing decoders. The frozen replay can build the LDS lookup control with
 `YUUKA_BENCH_IQ4_LDS_CONTROL=ON`.
-IQ2_S and wider assignment tiles use split gate/up projections and a
+Wider planner-selected assignment tiles use split gate/up projections and a
 standalone quantization pass. Aligned multi-row expert reduction and
 shared-expert output use `float4` accesses. The gate/up opcode uses
 mode 0 for two FP32 outputs and mode 1 for the Q8_1 digits and scale pairs.

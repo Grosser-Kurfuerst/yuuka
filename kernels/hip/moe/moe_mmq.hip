@@ -146,13 +146,14 @@ __device__ __forceinline__ void stage_iq_weights(int8_t * tile_a, float * scale_
 // stage_iq_direct_weights stages the two contiguous 16-byte slices of each
 // 32-value group for the native WMMA operand layout. Keeping the task loop
 // un-unrolled keeps IQ4_NL J=16/J=32 at <= 96 VGPRs (16 waves/SIMD, 0 spills).
-template <uint32_t DType, int kTileI, int kStepK, bool kPermIQ4 = false>
+template <uint32_t DType, int kTileI, int kStepK, bool kPermIQ4 = false,
+          int kStageThreads = kThreads>
 __device__ __forceinline__ void stage_iq_direct_weights(
     int8_t * tile_a, float * scale_a, const uint8_t * w, uint64_t row_bytes,
     int64_t n0, int64_t n_out, int64_t k0, const uint8_t * iq4_lut) {
     constexpr int kPairsPerStep = kStepK / 32;
     constexpr int kTasks = kTileI * kPairsPerStep;
-    constexpr int kTasksPerThread = (kTasks + kThreads - 1) / kThreads;
+    constexpr int kTasksPerThread = (kTasks + kStageThreads - 1) / kStageThreads;
     constexpr int kBlockValues = DType == YUUKA_DTYPE_IQ4_NL ? 32 :
                                  DType == YUUKA_DTYPE_Q2_0 ? 64 : 256;
     constexpr uint64_t kBlockBytes = DType == YUUKA_DTYPE_IQ2_XXS ? 66 :
@@ -162,7 +163,8 @@ __device__ __forceinline__ void stage_iq_direct_weights(
                                      DType == YUUKA_DTYPE_IQ4_XS ? 136 : 18;
     #pragma nounroll
     for (int i = 0; i < kTasksPerThread; ++i) {
-        const int task = threadIdx.x + i * kThreads;
+        const int stage_tid = kStageThreads == kThreads ? threadIdx.x : threadIdx.x % kStageThreads;
+        const int task = stage_tid + i * kStageThreads;
         if (task >= kTasks) {
             continue;
         }
@@ -492,7 +494,7 @@ __device__ __forceinline__ void accumulate_pair(
 }
 
 // Adjacent waves own the two 16-channel halves of each Q8_1 block.
-template <typename T, int kStepK>
+template <typename T, int kStepK, bool kSplitWaves = false>
 __device__ __forceinline__ void quantize_gate_up(
     const float (&gate)[T::kTokenTiles][8],
     const float (&up)[T::kTokenTiles][8], unsigned char * smem,
@@ -503,52 +505,76 @@ __device__ __forceinline__ void quantize_gate_up(
     // Pad one word per token so different tokens' digits start in different
     // LDS banks. Each token still supports aligned 32-bit stores.
     constexpr int kDigitStride = T::kTileI + sizeof(int32_t);
-    static_assert(2 * kStatsBytes + T::kTokenHalves * kFragRows * kDigitStride <=
-                  Shared<T, kStepK>::kBytes);
+    constexpr int kDigitEnd = 2 * kStatsBytes + T::kTokenHalves * kFragRows * kDigitStride;
+    constexpr int kProjectionThreads = kThreads / 2;
+    static_assert(kDigitEnd <= Shared<T, kStepK>::kBytes);
     auto * peaks = reinterpret_cast<float *>(smem);
     auto * sums = reinterpret_cast<int32_t *>(smem + kStatsBytes);
     auto * digits = reinterpret_cast<int8_t *>(smem + 2 * kStatsBytes);
     const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
-    const int row_group = warp % T::kRowGroups, half = warp / T::kRowGroups;
+    const int row_group = warp % T::kRowGroups;
+    const int half = kSplitWaves ? 0 : warp / T::kRowGroups;
     const int row_base = row_group * kFragRows;
     const int key = lane & 15, channel_parity = lane >> 4;
     const int stat = warp * kFragRows + key, other = (warp ^ 1) * kFragRows + key;
     const int token_base = half * T::kTokensPerWarp;
+    const bool quantizes = !kSplitWaves || warp < T::kRowGroups;
+    const bool stores = !kSplitWaves || warp >= T::kRowGroups;
+    auto * paired_up = reinterpret_cast<float *>(smem + kDigitEnd);
+    if constexpr (kSplitWaves) {
+        static_assert(T::kTokenTiles == 1 && 2 * T::kRowGroups == kWarps);
+        static_assert(kDigitEnd + 8 * kProjectionThreads * sizeof(float) <= Shared<T, kStepK>::kBytes);
+        // Accumulator elements are stored separately with adjacent lanes
+        // adjacent in LDS. Upper waves publish up, then store the Q8 digits.
+        if (!quantizes) {
+            #pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                paired_up[e * kProjectionThreads + threadIdx.x % kProjectionThreads] = up[0][e];
+            }
+        }
+        __syncthreads();
+    }
     #pragma unroll
     for (int t = 0; t < T::kTokenTiles; ++t) {
         float v[8];
         float peak = 0.0f;
-        #pragma unroll
-        for (int e = 0; e < 8; ++e) {
-            v[e] = (gate[t][e] / (1.0f + expf(-gate[t][e]))) * up[t][e];
-            peak = fmaxf(peak, fabsf(v[e]));
+        if (quantizes) {
+            #pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                const float u = kSplitWaves ? paired_up[e * kProjectionThreads + threadIdx.x] : up[t][e];
+                v[e] = (gate[t][e] / (1.0f + expf(-gate[t][e]))) * u;
+                peak = fmaxf(peak, fabsf(v[e]));
+            }
+            peak = fmaxf(peak, __shfl_xor(peak, 16));
+            if (channel_parity == 0) peaks[stat] = peak;
         }
-        peak = fmaxf(peak, __shfl_xor(peak, 16));
-        if (channel_parity == 0) peaks[stat] = peak;
         __syncthreads();
-        const float amax = fmaxf(peak, peaks[other]);
-        const float d = amax / 127.0f;
-        const float inv = amax > 0.0f ? 127.0f / amax : 0.0f;
+        float d = 0.0f;
         int sum = 0;
-        auto * staged = digits + (half * kFragRows + key) * kDigitStride + row_base;
-        #pragma unroll
-        for (int e = 0; e < 8; ++e) {
-            const int q = static_cast<int>(fmaxf(-127.0f, fminf(127.0f, rintf(v[e] * inv))));
-            sum += q;
-            staged[2 * e + channel_parity] = int8_t(q);
+        if (quantizes) {
+            const float amax = fmaxf(peak, peaks[other]);
+            d = amax / 127.0f;
+            const float inv = amax > 0.0f ? 127.0f / amax : 0.0f;
+            auto * staged = digits + (half * kFragRows + key) * kDigitStride + row_base;
+            #pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                const int q = static_cast<int>(fmaxf(-127.0f, fminf(127.0f, rintf(v[e] * inv))));
+                sum += q;
+                staged[2 * e + channel_parity] = int8_t(q);
+            }
+            sum += __shfl_xor(sum, 16);
+            if (channel_parity == 0) sums[stat] = sum;
         }
-        sum += __shfl_xor(sum, 16);
-        if (channel_parity == 0) sums[stat] = sum;
         __syncthreads();
         const int tok = token_base + t * kFragRows + key;
-        if ((warp & 1) == 0 && channel_parity == 0 && tok < take) {
+        if (quantizes && (warp & 1) == 0 && channel_parity == 0 && tok < take) {
             const int64_t dst_row = compact_act
                 ? (start + tok)
                 : (int64_t(rows[start + tok]) * used + slots[start + tok]);
             act_ds[dst_row * (ffn / 32) + (n0 + row_base) / 32] =
                 make_float2(d, d * float(sum + sums[other]));
         }
-        if (lane < T::kTileI / 4) {
+        if (stores && lane < T::kTileI / 4) {
             #pragma unroll
             for (int i = 0; i < kTokensPerStoreWave; ++i) {
                 const int r = row_group * kTokensPerStoreWave + i;
@@ -1177,6 +1203,82 @@ constexpr bool supported_tile(int tile_j) {
     return tile_j == 16 || tile_j == 32 || tile_j == 64 || tile_j == 128;
 }
 
+#if defined(YUUKA_MOE_J16_SPLIT_WAVES)
+// The lower four waves compute gate and the upper four compute up for the
+// same 64 channels and 16 assignments. Each wave retains one FP32 fragment.
+struct SplitGateUpTile : Tile<16, true> {
+    static constexpr int kRowGroups = kWarps / 2;
+    static constexpr int kTileI = kRowGroups * kFragRows;
+};
+
+constexpr int kSplitGateUpStepK = 128;
+using SplitGateUpShared = Shared<SplitGateUpTile, kSplitGateUpStepK, true>;
+static_assert(SplitGateUpShared::kBytes == Shared<Tile<16, true>, kSplitGateUpStepK>::kBytes);
+
+template <uint32_t DType>
+__global__ void moe_gate_up_split_waves_j16_kernel(
+    const int8_t * xs, const float2 * xds, const uint8_t * gate_w,
+    const uint8_t * up_w, uint64_t row_bytes, const int32_t * assign_rows,
+    const int32_t * offsets, int n_in, int n_out, int8_t * act_qs,
+    float2 * act_ds, const void * tiles, uint64_t table_byte_off) {
+    using T = SplitGateUpTile;
+    using S = SplitGateUpShared;
+    constexpr int kStepK = kSplitGateUpStepK;
+    constexpr int kProjectionThreads = kThreads / 2;
+    constexpr int kPairs = kStepK / 32;
+    static_assert(is_direct_iq_codebook<DType, false, true>());
+    if (int(blockIdx.y) >= static_cast<const int32_t *>(tiles)[0]) return;
+    const auto * desc = reinterpret_cast<const yuuka_moe_work_tile *>(
+        static_cast<const uint8_t *>(tiles) + table_byte_off);
+    const yuuka_moe_work_tile work = desc[blockIdx.y];
+    const int64_t bucket = offsets[work.expert];
+    const int64_t n0 = int64_t(blockIdx.x) * T::kTileI;
+    const bool up = threadIdx.x >= kProjectionThreads;
+    const auto * weights = (up ? up_w : gate_w) + int64_t(work.expert) * n_out * row_bytes;
+
+    extern __shared__ __align__(16) unsigned char smem[];
+    auto * tile_a = reinterpret_cast<int8_t *>(smem + (up ? S::kA2Offset : 0));
+    auto * scale_a = reinterpret_cast<float *>(smem + (up ? S::kAScale2Offset : S::kAScaleOffset));
+    auto * tile_b = reinterpret_cast<int8_t *>(smem + S::kABytes);
+    auto * scale_b = reinterpret_cast<float2 *>(smem + S::kBScaleOffset);
+    const int lane = threadIdx.x % 32;
+    const int row_group = (threadIdx.x / 32) % T::kRowGroups;
+    const int operand_lane = lane % kFragRows;
+    const int a_base = row_group * kPairs * kPairBytes + operand_lane * kLaneBytes;
+    const int b_base[1] = {operand_lane * kLaneBytes};
+    float sum[1][8] = {};
+    for (int64_t k0 = 0; k0 < n_in; k0 += kStepK) {
+        stage_iq_direct_activations<T::kWidth, kStepK, false>(
+            tile_b, scale_b, xs, xds, assign_rows, nullptr, 0, bucket, work.first,
+            work.take, n_in, k0, false);
+        stage_iq_direct_weights<DType, T::kTileI, kStepK, false, kProjectionThreads>(
+            tile_a, scale_a, weights, row_bytes, n0, n_out, k0, nullptr);
+        __syncthreads();
+        #pragma nounroll
+        for (int pair = 0; pair < kPairs; ++pair) {
+            accumulate_pair<DType, T, true>(sum, tile_a, tile_b, scale_a, scale_b,
+                a_base, b_base, row_group * kFragRows, 0, lane, pair);
+        }
+        __syncthreads();
+    }
+    quantize_gate_up<T, kStepK, true>(sum, sum, smem, act_qs, act_ds, nullptr,
+        nullptr, bucket + work.first, work.take, n0, n_out, 0, true);
+}
+
+template <uint32_t DType>
+void launch_split_gate_up_j16(
+    const int8_t * xs, const float2 * xds, const uint8_t * w, uint64_t row_bytes,
+    const int32_t * assign_rows, const int32_t * offsets, int n_in, int n_out,
+    const uint8_t * up_w, int8_t * act_qs, float2 * act_ds, const void * tiles,
+    uint64_t table_byte_off, uint64_t max_tiles, hipStream_t stream) {
+    const dim3 grid(n_out / SplitGateUpTile::kTileI, static_cast<unsigned>(max_tiles));
+    moe_gate_up_split_waves_j16_kernel<DType>
+        <<<grid, kThreads, SplitGateUpShared::kBytes, stream>>>(
+            xs, xds, w, up_w, row_bytes, assign_rows, offsets, n_in, n_out,
+            act_qs, act_ds, tiles, table_byte_off);
+}
+#endif
+
 #ifndef YUUKA_MOE_DESC_LARGE_J64
 #define YUUKA_MOE_DESC_LARGE_J64 0
 #endif
@@ -1206,11 +1308,27 @@ bool launch_flat_mmq(void * out, const int8_t * xs, const float2 * xds, const ui
             const uint64_t cap_large = use_j64 ? layout.cap_large64 : layout.cap_large32;
             const uint64_t max_large = std::min(tight_large, cap_large);
             if (max_s16 <= 65535 && max_large <= 65535) {
-                constexpr int kSmallK = assignment_tile_step<16>();
-                launch_tile<DType, 16, kSmallK, BySlot, false, Fused, false, true, OutBF16>(
-                    out, xs, xds, w, row_bytes, counts, assign_rows, assign_slots, rows, experts,
-                    used, n_in, n_out, offsets, stream, up_w, act_qs, act_ds, TileBucket::Small,
-                    tiles, 0, layout.off_small16, max_s16, compact_act);
+                bool split_small = false;
+#if defined(YUUKA_MOE_J16_SPLIT_WAVES)
+                if constexpr (Fused && !BySlot && !OutBF16 &&
+                              (DType == YUUKA_DTYPE_IQ2_S || DType == YUUKA_DTYPE_IQ3_XXS ||
+                               DType == YUUKA_DTYPE_IQ3_S)) {
+                    split_small = compact_act && n_in % kSplitGateUpStepK == 0 &&
+                                  n_out % SplitGateUpTile::kTileI == 0;
+                    if (split_small) {
+                        launch_split_gate_up_j16<DType>(xs, xds, w, row_bytes, assign_rows,
+                            offsets, n_in, n_out, up_w, act_qs, act_ds, tiles,
+                            layout.off_small16, max_s16, stream);
+                    }
+                }
+#endif
+                if (!split_small) {
+                    constexpr int kSmallK = assignment_tile_step<16>();
+                    launch_tile<DType, 16, kSmallK, BySlot, false, Fused, false, true, OutBF16>(
+                        out, xs, xds, w, row_bytes, counts, assign_rows, assign_slots, rows, experts,
+                        used, n_in, n_out, offsets, stream, up_w, act_qs, act_ds, TileBucket::Small,
+                        tiles, 0, layout.off_small16, max_s16, compact_act);
+                }
                 if (max_large == 0 || hipPeekAtLastError() != hipSuccess) return true;
                 if constexpr (!Fused) {
                     if (use_j64) {
