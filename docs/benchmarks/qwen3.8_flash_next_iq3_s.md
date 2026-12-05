@@ -2002,6 +2002,38 @@ the paired medians. All eight candidate medians cleared their respective
 targets. The full suite also covers five further diverse lengths and
 the original five fixed cases.
 
+### Two complete technical chats through 85281 tokens
+
+The `long-chats` suite renders two Chinese multi-turn chats with the model's
+chat template. The user messages include repository documents and source
+files. One asks about request handling and the other asks for a prefill
+performance handoff. Each request ends at the generation prompt. The input
+definitions and frozen token hashes are in
+[the chat generator](../../bench/prefill-compare/corpus/chats.go).
+
+The adaptive-strip control at `2594b2c` and strix served both complete inputs
+with logical capacity 85345, F16 KV, chunk 512, one warmup, one measured
+prefill and 64 greedy steps. Yuuka ran first in the first round and strix
+ran first in the second. Both engines reproduced their own 64 IDs, final
+argmax and final FP32 logit bytes across the two orders.
+
+| Tokens | Yuuka prefill, s | Strix prefill, s | Yuuka / strix, paired median | Yuuka / strix, tok/s |
+| ---: | --- | --- | ---: | --- |
+| 39150 | 54.724, 54.704 | 66.254, 66.266 | 1.2110× | 715.5 / 590.9 |
+| 85281 | 119.001, 118.200 | 141.274, 141.008 | 1.1901× | 719.1 / 604.2 |
+
+The first generated tokens differed across engines on both prompts. A
+separate zero-decode pass at the same capacity compared the entire first
+248320-element FP32 logit row. The adaptive-strip and prior 16-row Yuuka
+executables produced byte-identical rows on both prompts when linked to
+the same production HIP library. Its SHA-256 was
+`834526d360bceacd653ae7cc37150eede0e5363f8a3d5df9c82e63345876a2da`.
+
+| Tokens | Yuuka top two IDs | Strix top two IDs | Yuuka / strix top-two logit margins | Cosine | Shared top 10 |
+| ---: | --- | --- | --- | ---: | ---: |
+| 39150 | 104575, 103715 | 103715, 104575 | 0.04926 / 0.11523 | 0.9977683 | 10 |
+| 85281 | 103715, 97149 | 97149, 103715 | 0.11258 / 0.06079 | 0.9964730 | 10 |
+
 ### Q6_K weight staging at full and partial chunk sizes
 
 On December 5, a gfx1151 replay assigned eight adjacent lanes to the
@@ -2254,7 +2286,10 @@ YUUKA_TEST_MODEL="$QWEN35_MODEL" YUUKA_TEST_PREFILL_NARROW_CONTROL="$HISTORICAL_
   diverse prompts up to 16879 tokens. The 65536-token section covers a
   production screen and five paired rounds with an experimental QSA strip.
   The 32901- and 65473-token supplements have two pairs each, and the
-  independent 16330-token chat prompt has three.
+  independent 16330-token chat prompt has three. Two complete technical
+  chats at 39150 and 85281 tokens have two engine orders on the adaptive-strip
+  control. The combined prefill kernel screen has three orders at eight
+  diverse lengths.
 - Release comparison uses one fixed text stream, one request, F16 main KV,
   and chunk size capped at 512. The serving TTFT result uses an exact
   512-token prefix and one active request.
