@@ -2081,6 +2081,32 @@ executable and library SHA-256 values were
 `eafb4912773e922d3fd873dc57cfb546635b6398941faa6200d722bef15c091d` and
 `2613f34b620787d19ccb6d3577da4674ed5c67de7d016bc87f456141501e42bf`.
 
+### Host CPU time while waiting for prefill
+
+A December 5 trial on the same gfx1151 AI container used the adaptive-strip
+planner and the QSA and MoE kernels from `2594b2c`. Both arms ran in one
+resident process with F16 KV, capacity 65600, chunk 512 and zero decode
+steps. For chunks of at least 128 rows, the experimental arm queried the
+completion event and slept for 500 µs between queries. On completion it
+called the same event wait as the control. Each length ran one warmup per
+arm and four measured pairs from position zero, alternating arm order.
+
+| Diverse tokens | Control / polling prefill, s | Control / polling process CPU, s | Paired speedup |
+| ---: | ---: | ---: | ---: |
+| 8192 | 10.804 / 10.801 | 10.855 / 0.130 | 0.9982× |
+| 32901 | 45.355 / 44.473 | 45.205 / 0.505 | 1.0218× |
+| 65473 | 93.541 / 91.130 | 93.485 / 1.015 | 1.0108× |
+
+The time columns give the median for each arm. Process CPU seconds cover
+all threads from request submission through the response, as measured by
+`/proc/PID/stat`. The speedup uses the median control-to-polling prefill
+time ratio within pairs. Each of the 30 requests returned the frozen
+first token for its length. All ten prefill logit rows at each length
+matched byte for byte. The comparison binary and trial library SHA-256
+digests were `e55fd110120a4a72f3ac337031c47924831fce402ed8b29ae66f14a01fd607d6`
+and `0fe146248f038d53d950014a5c1c75f977ad9d099c5ddd15bba8467922eb05a9`.
+The candidate at `ff6e5f2` uses the original event wait.
+
 ### Other replays on long diverse prefixes
 
 A separate five-arm experiment measured overlap among shared and routed
