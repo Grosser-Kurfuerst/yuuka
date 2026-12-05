@@ -1968,6 +1968,67 @@ the two-order screen. The compare and HIP library SHA-256 digests were
 `e029f5d4143e6f7c2f78442f832be75a6b2ee481183e948b593c8b39b913b3fc` and
 `d6cf429521dddc3e0ce391d419bf05c921f7537a1e4b4e7ad78f17b443d56320`.
 
+### Three engine orders at the long-context boundary
+
+Three rounds rotated the adaptive-strip production control, the combined
+four-row QSA, register-query and split-J16 candidate, and strix. Each
+engine ran first, second and third once. All three served the lengths
+below in table order at logical capacity 65600, F16 KV and chunk 512.
+Each length received one warmup, one timed prefill and 64 greedy steps.
+All 72 continuations, final argmaxes and complete FP32 logit rows matched
+the frozen result for the respective engine. The candidate and reference
+executables and libraries were the ones identified in the two-order screen.
+
+| Diverse tokens | Production / strix | Candidate / strix | Production time / candidate time |
+| ---: | ---: | ---: | ---: |
+| 8192 | 1.1417× | 1.1615× | 1.0131× |
+| 8223 | 1.1597× | 1.1810× | 1.0183× |
+| 12497 | 1.1425× | 1.1694× | 1.0294× |
+| 65536 | 1.1533× | 1.1725× | 1.0141× |
+| 347 | 1.2272× | 1.2042× | 0.9552× |
+| 512 | 1.1738× | 1.1524× | 0.9684× |
+| 1337 | 1.1552× | 1.1448× | 0.9662× |
+| 4127 | 1.1832× | 1.1157× | 0.9652× |
+
+Each column is a median of ratios computed within the same round. The
+first two compare prefill throughput. At 8192 the candidate reached
+1.1532, 1.1658 and 1.1615× strix. At 65536 it reached 1.1726, 1.1088
+and 1.1725×. The first and second 65536-token candidate prefills took
+88.956 and 93.573 seconds. Five-second device readings during their
+approximate timed windows had median clocks of 2490 and 2347 MHz at
+about 120 W in both. The short prompts all followed the longest case
+in this screen and ran slower on the candidate than on production by
+the paired medians. All eight candidate medians cleared their respective
+targets. The full suite also covers five further diverse lengths and
+the original five fixed cases.
+
+### Q6_K weight staging at full and partial chunk sizes
+
+On December 5, a gfx1151 replay assigned eight adjacent lanes to the
+packed words of each Q6_K channel. Each lane read the low and high bits
+once for four regions of a 128-value half block. Both arms used the same
+GGUF bytes, quantized activation and WMMA accumulation order. Each event
+interval covered five different real weight matrices of one shape. All
+75 matrix and row-count combinations produced identical finite FP32
+outputs for the nonuniform synthetic activation.
+
+| Rows | QKV, 2560 → 10240 | Gate, 2560 → 6144 | SSM output, 6144 → 2560 |
+| ---: | ---: | ---: | ---: |
+| 133 | 1.0454× | 1.0620× | 1.0104× |
+| 209 | 1.0681× | 1.0444× | 1.0105× |
+| 347 | 1.0537× | 1.0429× | 0.9044× |
+| 449 | 1.0673× | 1.0626× | 1.0429× |
+| 512 | 1.0515× | 1.0462× | 1.0231× |
+
+Five warmup pairs preceded 19 alternating timed pairs. Each entry is the
+median of production time divided by candidate time. At 512 rows the
+five QKV projections took 7.648 and 7.277 ms and
+the gate projections took 4.837 and 4.624 ms. The irregular lengths
+32901 and 65473 leave final chunks of 133 and 449 rows. The SSM output
+regressed at 347 rows, so the complete-request trial selects only the
+two 2560-input projections. The replay executable SHA-256 was
+`e58cf5faae35e18eba5671f33f5dec2489c740592989c16b9ba4281f8f27387b`.
+
 ### Other replays on long diverse prefixes
 
 A separate five-arm experiment measured overlap among shared and routed
