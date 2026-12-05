@@ -6,8 +6,11 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"strings"
 
 	"github.com/yuuka-ai/yuuka/backend/hip"
+	"github.com/yuuka-ai/yuuka/model/qwen4exp"
+	"github.com/yuuka-ai/yuuka/tensor"
 )
 
 type qwen4PrefillBuffers struct {
@@ -19,6 +22,52 @@ type qwen4PrefillBuffers struct {
 	moeQ8, moeDS, xQ8, xDS, xF16, yF16 *hip.Buffer
 	hcInjectAlt, hcLowRankBF16         *hip.Buffer
 	hcNormScales                       *hip.Buffer
+}
+
+const (
+	qwen4QSAFallbackStrip = 16
+	qwen4QSAMidStrip      = 64
+	qwen4QSAWideStrip     = 128
+	// Bound the model-wide scratch growth, including for shared page pools.
+	qwen4QSAExtraScoreBytes = 8 << 20
+)
+
+func qwen4QSAWideScoreShape(c *qwen4exp.Config, indexDType tensor.DType, gcnArch string) bool {
+	arch, _, _ := strings.Cut(gcnArch, ":")
+	return arch == "gfx1151" && indexDType == tensor.F16 &&
+		c.IndexerHeadCount == 4 && c.IndexerHeadDim == 128
+}
+
+func (m *Qwen4Model) qsaWideScoreShape() bool {
+	return m.device != nil && qwen4QSAWideScoreShape(m.config, m.idxType, m.DeviceArchitecture())
+}
+
+// qwen4QSAScoreStripLimit applies equally to allocation and plan creation.
+// The capacity is measured in possible input tokens before rounding to pages.
+func qwen4QSAScoreStripLimit(rows, capacity, ratio, topK int64, wideShape bool) int64 {
+	if !wideShape || capacity/ratio <= topK/ratio {
+		return min(rows, qwen4QSAFallbackStrip)
+	}
+	return min(rows, qwen4QSAWideStrip)
+}
+
+func qwen4QSAScoreAllocBytes(rows, capacity, ratio, topK int64, wideShape bool) uint64 {
+	stride := uint64(capacity/ratio) * 4
+	base := uint64(min(rows, qwen4QSAFallbackStrip)) * stride
+	limit := qwen4QSAScoreStripLimit(rows, capacity, ratio, topK, wideShape)
+	return min(uint64(limit)*stride, base+qwen4QSAExtraScoreBytes)
+}
+
+func qwen4QSAPrefillStripRows(rows, capacity, tableCapacity, ratio, topK int64, wideShape bool, scratchBytes uint64) int64 {
+	limit := qwen4QSAScoreStripLimit(rows, capacity, ratio, topK, wideShape)
+	stride := uint64(tableCapacity/ratio) * 4
+	for _, width := range [...]int64{qwen4QSAWideStrip, qwen4QSAMidStrip} {
+		strip := min(limit, width)
+		if uint64(strip)*stride <= scratchBytes {
+			return strip
+		}
+	}
+	return min(limit, qwen4QSAFallbackStrip)
 }
 
 func (m *Qwen4Model) prefillSpecs(rows int) []qwen4BufferSpec {
@@ -76,7 +125,8 @@ func (m *Qwen4Model) prefillSpecs(rows int) []qwen4BufferSpec {
 		floats(w.indexer, &p.idxQ)
 		floats(c.IndexerHeadDim, &p.idxK)
 		floats(c.IndexerTopK/minRatio, &p.idxSel)
-		add(&p.idxScores, uint64(min(rows, 16))*uint64(int64(m.blocks*m.blockSize)/minRatio)*4)
+		capacity := int64(m.blocks * m.blockSize)
+		add(&p.idxScores, qwen4QSAScoreAllocBytes(r, capacity, minRatio, c.IndexerTopK, m.qsaWideScoreShape()))
 	}
 	used, ffn := c.ExpertUsedCount, c.ExpertFFNSize
 	floats(c.ExpertCount, &p.moeLogits)

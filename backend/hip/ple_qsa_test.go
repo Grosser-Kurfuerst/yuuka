@@ -3,6 +3,7 @@
 package hip
 
 import (
+	"encoding/binary"
 	"errors"
 	"testing"
 
@@ -89,4 +90,57 @@ func TestQSAPlan(t *testing.T) {
 	mustHIP(t, stream.Synchronize())
 	checkHIPFloats(t, dev, indexPool, []float32{1.4142134, 0, 0, 0}, 1e-6)
 	checkHIPFloats(t, dev, out, []float32{1, 2, 2, 3}, 1e-6)
+}
+
+func TestQSAPrefillStripPreservesTies(t *testing.T) {
+	dev := openTestDevice(t)
+	stream, err := dev.NewStream()
+	mustHIP(t, err)
+	defer stream.Close()
+
+	const rows, heads, dim, budget, position = 129, 4, 128, 5, 64
+	const ratio, block, capacity = 4, 16, 256
+	tableData := make([]int32, capacity/block)
+	for i := range tableData {
+		tableData[i] = int32(i)
+	}
+	table := testInts(t, dev, tableData)
+	pool := testBuffer(t, dev, capacity/ratio*dim*2)
+	poolData := make([]byte, capacity/ratio*dim*2)
+	for i := 0; i < len(poolData); i += 2 {
+		binary.LittleEndian.PutUint16(poolData[i:], 0x3c00)
+	}
+	mustHIP(t, dev.Upload(pool, poolData))
+	queryData := make([]float32, rows*heads*dim)
+	for i := 0; i < len(queryData); i += dim {
+		// The FP32 accumulation loses the first 1 before cancellation.
+		copy(queryData[i:], []float32{1 << 25, 1, -(1 << 25), 1})
+	}
+	query := testFloats(t, dev, queryData)
+	for _, strip := range []uint32{16, 64, 128} {
+		selected := testBuffer(t, dev, rows*budget*4)
+		poison := make([]byte, rows*budget*4)
+		for i := range poison {
+			poison[i] = 0xff
+		}
+		mustHIP(t, dev.Upload(selected, poison))
+		scratch := testBuffer(t, dev, int(strip)*capacity/ratio*4)
+		plan, err := dev.NewPlan()
+		mustHIP(t, err)
+		defer plan.Close()
+		mustHIP(t, plan.AddQSASelect(QSASelectArgs{
+			Query: query, Pool: pool, Table: table, Selected: selected, Scratch: scratch,
+			Heads: heads, Dim: dim, Budget: budget, Rows: rows, StripRows: strip,
+			Paging: QSAPaging{BlockSize: block, Capacity: capacity, Ratio: ratio, DType: tensor.F16},
+		}))
+		mustHIP(t, plan.Execute(stream, 0, position, true, nil))
+		mustHIP(t, stream.Synchronize())
+		got := make([]byte, rows*budget*4)
+		mustHIP(t, dev.Download(got, selected))
+		for i := 0; i < rows*budget; i++ {
+			if id := binary.LittleEndian.Uint32(got[i*4:]); id != uint32(i%budget) {
+				t.Fatalf("strip %d row %d slot %d selected %d", strip, i/budget, i%budget, id)
+			}
+		}
+	}
 }

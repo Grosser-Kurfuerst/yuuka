@@ -732,3 +732,93 @@ func TestSelectQwen4PrefillPath(t *testing.T) {
 		})
 	}
 }
+func TestQwen4QSAPrefillStripRows(t *testing.T) {
+	const topK = 2048
+	for _, tc := range []struct {
+		name                  string
+		rows, capacity, table int64
+		pool, minRatio, ratio int64
+		wide                  bool
+		want                  int64
+		extra                 uint64
+	}{
+		{"measured pool", 512, 65600, 65600, 65600, 4, 4, true, 128, 7347200},
+		{"medium pool and full table", 512, 131072, 131072, 131072, 4, 4, true, 64, 8 << 20},
+		{"large pool and full table", 512, 262144, 262144, 262144, 4, 4, true, 16, 8 << 20},
+		{"large pool and shorter table", 512, 65600, 65600, 262144, 4, 4, true, 128, 8 << 20},
+		{"wide short tail", 73, 65600, 65600, 262144, 4, 4, true, 73, 8 << 20},
+		{"medium short tail", 127, 131071, 131072, 131072, 4, 4, true, 64, 8 << 20},
+		{"short tail retains its row count", 7, 65600, 65600, 65600, 4, 4, true, 7, 7347200},
+		{"dense model pool", 512, 2048, 2048, 2048, 4, 4, true, 16, 0},
+		{"dense session in larger pool", 512, 2051, 2064, 65600, 4, 4, true, 16, 7347200},
+		{"first sparse capacity", 512, 2052, 2064, 65600, 4, 4, true, 128, 7347200},
+		{"nonmeasured shape", 512, 65600, 65600, 65600, 4, 4, false, 16, 0},
+		{"mixed ratios use layer stride", 512, 131072, 131072, 262144, 2, 4, true, 128, 8 << 20},
+		{"mixed ratios retain dense layer", 512, 2052, 2064, 65600, 2, 8, true, 16, 8 << 20},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Every plan shares the model allocation for its maximum chunk.
+			scratch := qwen4QSAScoreAllocBytes(512, tc.pool, tc.minRatio, topK, tc.wide)
+			base := uint64(16 * (tc.pool / tc.minRatio) * 4)
+			if got := scratch - base; got != tc.extra {
+				t.Fatalf("extra score scratch = %d bytes, want %d", got, tc.extra)
+			}
+			got := qwen4QSAPrefillStripRows(tc.rows, tc.capacity, tc.table,
+				tc.ratio, topK, tc.wide, scratch)
+			if got != tc.want {
+				t.Fatalf("strip rows = %d, want %d", got, tc.want)
+			}
+			if needed := uint64(got * (tc.table / tc.ratio) * 4); needed > scratch {
+				t.Fatalf("planner needs %d score bytes, allocated %d", needed, scratch)
+			}
+		})
+	}
+}
+
+func TestQwen4QSAWideScoreShape(t *testing.T) {
+	cfg := &qwen4exp.Config{IndexerHeadCount: 4, IndexerHeadDim: 128}
+	if !qwen4QSAWideScoreShape(cfg, tensor.F16, "gfx1151:xnack-") {
+		t.Fatal("gfx1151 F16 scoring shape rejected")
+	}
+	if qwen4QSAWideScoreShape(cfg, tensor.F16, "gfx1100") ||
+		qwen4QSAWideScoreShape(cfg, tensor.F32, "gfx1151") {
+		t.Fatal("wide scoring selected with a different device or indexer storage")
+	}
+	cfg.IndexerHeadDim = 64
+	if qwen4QSAWideScoreShape(cfg, tensor.F16, "gfx1151") {
+		t.Fatal("wide scoring selected for a 64-wide indexer")
+	}
+}
+
+func TestQwen4QSAPrefillScoreAllocation(t *testing.T) {
+	dev, err := hip.Open(0)
+	if err != nil {
+		t.Skipf("HIP device unavailable: %v", err)
+	}
+	defer func() { qwen4OK(t, dev.Close()) }()
+	m := &Qwen4Model{
+		device: dev, idxType: tensor.F16, blocks: 4100, blockSize: 16,
+		config: &qwen4exp.Config{IndexerHeadCount: 4, IndexerHeadDim: 128,
+			IndexerTopK: 2048, CompressRatios: []int64{4}},
+	}
+	want := uint64(16 * (65600 / 4) * 4)
+	if arch, _, _ := strings.Cut(dev.Info().GCNArch, ":"); arch == "gfx1151" {
+		want = 128 * (65600 / 4) * 4
+	}
+	for _, spec := range m.prefillSpecs(512) {
+		if spec.target != &m.prefill.idxScores {
+			continue
+		}
+		if spec.bytes != want {
+			t.Fatalf("prefill allocation specifies %d B of score scratch, want %d B", spec.bytes, want)
+		}
+		buf, err := dev.Alloc(spec.bytes)
+		qwen4OK(t, err)
+		defer func() { qwen4OK(t, buf.Close()) }()
+		if buf.Bytes() != want {
+			t.Fatalf("allocated score scratch = %d B, want %d B", buf.Bytes(), want)
+		}
+		return
+	}
+	t.Fatal("prefill score scratch missing from allocation specs")
+}

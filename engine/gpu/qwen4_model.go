@@ -221,15 +221,6 @@ func OpenQwen4(reader *gguf.Reader, model *qwen4exp.Model, opts Options) (_ *Qwe
 		chunk = defaultPrefillChunk
 	}
 	chunk = min(chunk, maxPrefillChunk, m.blocks*m.blockSize)
-	prefill := m.prefillSpecs(chunk)
-	if err := add(&u.PrefillBytes, m.prefillLogitBytes(chunk)); err != nil {
-		return nil, err
-	}
-	for _, spec := range prefill {
-		if err := add(&u.PrefillBytes, spec.bytes); err != nil {
-			return nil, err
-		}
-	}
 	m.device, err = hip.Open(0)
 	if err != nil {
 		return nil, err
@@ -239,6 +230,15 @@ func OpenQwen4(reader *gguf.Reader, model *qwen4exp.Model, opts Options) (_ *Qwe
 			err = errors.Join(err, m.Close())
 		}
 	}()
+	prefill := m.prefillSpecs(chunk)
+	if err := add(&u.PrefillBytes, m.prefillLogitBytes(chunk)); err != nil {
+		return nil, err
+	}
+	for _, spec := range prefill {
+		if err := add(&u.PrefillBytes, spec.bytes); err != nil {
+			return nil, err
+		}
+	}
 	info := m.device.Info()
 	packedHCDownBytes, err = selectQwen4PackedHCDown(opts, chunk, info.PackedHCDownBF16, packedHCDownBytes)
 	if err != nil {

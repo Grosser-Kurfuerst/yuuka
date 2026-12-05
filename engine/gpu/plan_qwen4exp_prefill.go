@@ -519,6 +519,8 @@ func (m *Qwen4Model) addQwen4PrefillQSAQueries(p *hip.Plan, s *Qwen4Session, lay
 		}
 	}
 	budget := c.IndexerTopK / ratio
+	strip := qwen4QSAPrefillStripRows(rows, int64(s.capacity), int64(main.Capacity),
+		ratio, c.IndexerTopK, m.qsaWideScoreShape(), pf.idxScores.Bytes())
 	copySelection := func() error {
 		if layer >= len(s.qsaSelTrace) || s.qsaSelTrace[layer] == nil {
 			return nil
@@ -532,7 +534,7 @@ func (m *Qwen4Model) addQwen4PrefillQSAQueries(p *hip.Plan, s *Qwen4Session, lay
 		p.AddRoPEBatchOffsetAt(pf.idxQ, 0, int(rows), int(c.IndexerHeadCount), int(idxDim), int(idxDim), int(rot), base, w.indexer, offset),
 		p.AddQSASelect(hip.QSASelectArgs{
 			Query: pf.idxQ, Pool: m.poolIdx[layer], Table: s.tableBuf, Selected: pf.idxSel, Scratch: pf.idxScores,
-			Heads: c.IndexerHeadCount, Dim: idxDim, Budget: budget, Rows: rows, StripRows: uint32(min(rows, 16)), Paging: index,
+			Heads: c.IndexerHeadCount, Dim: idxDim, Budget: budget, Rows: rows, StripRows: uint32(strip), Paging: index,
 		}),
 		p.AddQSAAttention(hip.QSAAttentionArgs{
 			Query: pf.q, KeyPool: m.poolK[layer], ValuePool: m.poolV[layer], Output: pf.attn, Table: s.tableBuf,

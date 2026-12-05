@@ -406,6 +406,12 @@ pool accepts FP32 or FP16 values, while the main KV pool also accepts Q8_0.
 Aligned multi-row F16 selection at four 128-wide indexer heads stages
 compressed keys in LDS and keeps each head's FP32 dot order. Parallel
 radix histograms select the same score cutoff and ascending block IDs.
+On gfx1151 this F16 shape can use strips of up to 128 query rows when the
+session can exceed the completed-key budget. The model reserves at most 8 MiB
+beyond the ordinary 16-row score scratch. For each layer, the plan chooses the
+largest fitting limit of 128, 64, or 16 rows using the session's page table
+span and compression ratio. Other cases keep the 16-row limit. Score
+arithmetic, causal key ranges, and tie order are independent of strip size.
 
 Multi-row QSA can use the gated paged WMMA prefill kernel when the last
 query sees at most the selection budget of complete blocks. The dispatch

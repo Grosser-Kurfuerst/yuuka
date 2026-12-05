@@ -1724,6 +1724,15 @@ The real-model GPU decode, prefill and QSA first-eviction tests also
 passed with the experimental strip. The final-layer crop in the
 prefill test had a maximum logit difference of zero.
 
+The production planner selects a 16-, 64- or 128-row strip within an
+8 MiB additional score-scratch budget on gfx1151. Its compare binary
+(`6fa5e0e8beccfe4ecccfb8ff0469f4fa1dc54058837a7e2ef2db5134c2bdab7a`)
+matched the reference on 19 fixed, diverse and independent chat prompts,
+including the 32901- and 65473-token tails. All 1216 greedy continuation
+IDs and all 19 final argmaxes matched. Each final row of 248320 finite
+FP32 logits was byte-identical. The real-model decode, prefill and QSA
+first-eviction tests passed, with zero final-layer crop logit difference.
+
 A second replay on the last 512 rows at 65536 rotated four strip widths
 through four orders. Widths 16, 128, 256 and 512 took 767.48, 743.95,
 747.33 and 753.57 ms at the median. All arms returned the same finite
