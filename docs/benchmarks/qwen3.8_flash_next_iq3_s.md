@@ -1799,7 +1799,9 @@ median saving in Yuuka prefill time needed to reach 1.20× in each pair.
 | 65473 | 449 | 692.8 | 629.3 | 1.0963, 1.1058 | 1.1011 | 7.790 |
 
 The two engines shared the first 6 and 8 greedy continuation IDs at
-32901 and 65473 respectively in both rounds. These supplemental runs
+32901 and 65473 respectively in both rounds. At both lengths the 128-row
+Yuuka build matched the 16-row production build on every greedy ID,
+final argmax and byte of the finite post-decode FP32 logit row. These runs
 used a different case order, number of repetitions and capacity from
 the five-round suite. They measure the complete prompts. Isolating the
 time spent on their final chunks requires a matched prefix replay.
@@ -1828,6 +1830,34 @@ page table. The schedule starting independent work earliest and overlapping
 all three groups gave median paired speedups of 1.0118×, 1.0181× and
 1.0174× over serial at prompt lengths 8192, 32768 and 65536. All five
 rotations matched the serial last-token logits at each length.
+
+A whole-request A/B used the 16-row QSA strip in both arms and switched
+only the experimental schedule, from serial to `early-both-qsa`. Each
+arm opened a fresh process with capacity 65600 and F16 KV, then served
+the 16384- and 65536-token diverse prefixes in that order, from position
+zero. Each request ran one warmup, one timed prefill, chunk 512 and zero
+decode steps. Three pairs alternated which arm ran first. Every timed
+request reproduced its independent production FP32 logit row byte for
+byte. The experimental compare and HIP library SHA-256 digests were
+`a98307853219a8689798bed0fc5c8ac29be9d99bdcdfd9a459562656bd8ca8f1`
+and `7bbddc2f4378434f57feafa741db3e29f06b783045169cc9cc282d67bb12d62c`.
+
+| Tokens | Serial median, s | Overlap median, s | Serial / overlap in pair order | Paired median | Median saving, s |
+| ---: | ---: | ---: | --- | ---: | ---: |
+| 16384 | 21.519 | 21.779 | 1.0733, 0.9646, 0.9822 | 0.9822 | −0.387 |
+| 65536 | 93.129 | 91.659 | 1.0394, 0.9938, 1.0376 | 1.0376 | 3.451 |
+
+At 65536 tokens two of three pairs saved over three seconds. At 16384
+tokens two pairs regressed. The global schedule remains experimental.
+A separate 65536-token comparison then ran the overlap arm directly
+against strix, once in each engine order. Each engine used a fresh
+process with one warmup, one timed prefill, zero decode steps and the
+same logical capacity and KV format. Yuuka took 93.307 and 90.372 s.
+Strix took 103.289 and 103.993 s. The two paired throughput ratios were
+1.1070 and 1.1507×, with a median of 1.1288× (713.8 and 632.3 tok/s).
+The median gap to 1.20× was 5.472 s. Both engines matched their own
+independent finite FP32 prefill logits byte for byte in both pairs.
+Combining overlap with the 128-row QSA strip remains unmeasured.
 
 Splitting the gate and up work between waves in the J16 expert kernel
 gave the following mixed J16/J32 launch times relative to production.
@@ -2015,6 +2045,8 @@ YUUKA_TEST_MODEL="$QWEN35_MODEL" YUUKA_TEST_PREFILL_NARROW_CONTROL="$HISTORICAL_
   covered up to 8192 tokens. The December 5 three-round screen covered
   diverse prompts up to 16879 tokens. The 65536-token section covers a
   production screen and five paired rounds with an experimental QSA strip.
+  The 32901- and 65473-token supplements have two pairs each, and the
+  independent 16330-token chat prompt has three.
 - Release comparison uses one fixed text stream, one request, F16 main KV,
   and chunk size capped at 512. The serving TTFT result uses an exact
   512-token prefix and one active request.
