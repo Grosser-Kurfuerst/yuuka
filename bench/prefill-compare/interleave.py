@@ -32,6 +32,7 @@ SUITES: dict[str, list[tuple[str, int]]] = {
         ("diverse", length)
         for length in (347, 512, 1337, 4127, 8192, 8223, 12497, 16384, 16879, 32768, 65536, 32901, 65473)
     ],
+    "long-chats": [("chat-serving", 39150), ("chat-handoff", 85281)],
     "quick": [
         ("fixed", 512),
         ("fixed", 2048),
@@ -51,19 +52,26 @@ LONG_CONTEXT_TOKEN_SHA256 = {
 LONG_CONTEXT_SPLIT = 8192
 LONG_CONTEXT_SHORT_THRESHOLD = 1.10
 LONG_CONTEXT_LONG_TARGET = 1.15
+CHAT_TOKEN_SHA256 = {
+    "chat-serving": "7961b3541a2681e1391cd4db1cecafd88e85d85885e18a39b33d1dcf71b75f46",
+    "chat-handoff": "731c2a6b678a994c5109d93ce5644d2a904e9b9e80bf0fcf6777975e59cace93",
+}
 
 
 def parse_cases(suite: str, custom: str | None) -> list[tuple[str, int]]:
     if custom:
         out: list[tuple[str, int]] = []
+        allowed = {name for name, _ in SUITES[suite]}
         for item in custom.split(","):
             item = item.strip()
             if not item:
                 continue
             corpus, sep, length_s = item.partition(":")
-            if not sep or corpus not in ("fixed", "diverse"):
-                raise ValueError(f"invalid case {item!r}, expected fixed:<len> or diverse:<len>")
+            if not sep or corpus not in allowed:
+                raise ValueError(f"invalid case {item!r}, expected a corpus from {suite}")
             length = int(length_s)
+            if suite == "long-chats" and (corpus, length) not in SUITES[suite]:
+                raise ValueError(f"{corpus} must use the complete rendered chat length")
             if length <= 0:
                 raise ValueError(f"case length must be positive: {item!r}")
             if (corpus, length) in out:
@@ -90,8 +98,11 @@ def inspect_tokens(
         if len(data) % 4 or len(data) < 4 * need:
             raise ValueError(f"{corpus} token file {path} has {len(data)} bytes, need at least {4 * need} aligned bytes")
         digest = hashlib.sha256(data).hexdigest()
-        if getattr(args, "suite", None) == "long-context" and digest != LONG_CONTEXT_TOKEN_SHA256[corpus]:
-            raise ValueError(f"{corpus} token file {path} does not match the frozen long-context input")
+        suite = getattr(args, "suite", None)
+        if suite in ("long-context", "long-chats"):
+            expected = CHAT_TOKEN_SHA256 if suite == "long-chats" else LONG_CONTEXT_TOKEN_SHA256
+            if digest != expected[corpus]:
+                raise ValueError(f"{corpus} token file {path} does not match the frozen {suite} input")
         inputs[corpus] = {"path": str(path), "tokens": len(data) // 4, "sha256": digest}
     return inputs
 
@@ -442,8 +453,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--yuuka-bin", required=True, help="path to yuuka-compare binary")
     parser.add_argument("--strix-bin", required=True, help="path to strix-compare binary")
     parser.add_argument("--model", required=True, help="path to GGUF model")
-    parser.add_argument("--fixed-tokens", required=True, help="fixed corpus int32 token file")
-    parser.add_argument("--diverse-tokens", required=True, help="diverse corpus int32 token file")
+    parser.add_argument("--fixed-tokens", help="fixed corpus int32 token file")
+    parser.add_argument("--diverse-tokens", help="diverse corpus int32 token file")
+    parser.add_argument("--chat-dir", type=Path, help="directory produced by the corpus generator with -chats")
     parser.add_argument("--output-dir", required=True, help="directory for logs, jsonl, and summary")
     parser.add_argument("--mode", choices=["serve", "cold"], default="serve",
                         help="one process per engine per round (serve) or per case (cold)")
@@ -469,12 +481,20 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("rounds and reps must be positive, warmup and decode must be nonnegative")
     if args.suite == "long-acceptance" and args.kv_type != "f16":
         parser.error("long acceptance requires F16 KV on both engines")
-    if args.suite == "long-context" and args.kv_type != "f16":
-        parser.error("long-context requires F16 KV on both engines")
-    token_files = {"fixed": args.fixed_tokens, "diverse": args.diverse_tokens}
+    if args.suite in ("long-context", "long-chats") and args.kv_type != "f16":
+        parser.error(f"{args.suite} requires F16 KV on both engines")
+    if args.suite == "long-chats":
+        if args.chat_dir is None:
+            parser.error("long-chats requires --chat-dir")
+        token_files = {name: str(args.chat_dir / f"{name}.i32") for name in CHAT_TOKEN_SHA256}
+    else:
+        token_files = {"fixed": args.fixed_tokens, "diverse": args.diverse_tokens}
     out_dir = Path(args.output_dir)
     try:
         cases = parse_cases(args.suite, args.cases)
+        for corpus, _ in cases:
+            if not token_files[corpus]:
+                raise ValueError(f"missing --{corpus}-tokens for the selected cases")
         token_inputs = inspect_tokens(cases, token_files, args)
         if args.mode == "serve" and args.save_logits and any(c.isspace() for c in str(out_dir)):
             raise ValueError("serve output path contains whitespace and cannot be used with --save-logits")

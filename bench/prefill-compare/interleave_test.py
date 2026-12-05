@@ -228,6 +228,34 @@ class InterleaveTest(unittest.TestCase):
             self.assertEqual(summary["throughput_targets"]["long_target"]["cases"], 9)
             self.assertIn("### Fixed reference", (out / "summary.md").read_text())
 
+    def test_complete_chats_share_capacity_and_alternate_engine_order(self) -> None:
+        cases = [("chat-serving", 39150), ("chat-handoff", 85281)]
+        self.assertEqual(interleave.parse_cases("long-chats", None), cases)
+        with self.assertRaisesRegex(ValueError, "complete rendered chat length"):
+            interleave.parse_cases("long-chats", "chat-handoff:8192")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            inputs = {}
+            for i, (name, length) in enumerate(cases):
+                data = bytes([i + 1]) * (4 * length)
+                (root / f"{name}.i32").write_bytes(data)
+                inputs[name] = sha256(data).hexdigest()
+            run = ["--yuuka-bin", self._make_mock(root, "yuuka"), "--strix-bin", self._make_mock(root, "strix"),
+                   "--model", "mock.gguf", "--output-dir", str(root / "out"), "--suite", "long-chats",
+                   "--chat-dir", str(root), "--rounds", "2", "--reps", "1"]
+            with patch.dict(interleave.CHAT_TOKEN_SHA256, inputs):
+                self.assertEqual(interleave.main(run), 0)
+                records = [json.loads(line) for line in (root / "out/records.jsonl").read_text().splitlines()]
+                self.assertEqual([(r["engine"], r["corpus"], r["length"]) for r in records],
+                                 [(engine, name, n) for engine in ("yuuka", "strix", "strix", "yuuka")
+                                  for name, n in cases])
+                for r in records:
+                    self.assertEqual(r["result"]["max_prompt_arg"], 85281)
+                    self.assertEqual(r["result"]["prompt_hash"], inputs[r["corpus"]])
+            with self.assertRaisesRegex(ValueError, "frozen long-chats input"):
+                interleave.inspect_tokens(cases, {name: str(root / f"{name}.i32") for name, _ in cases},
+                                          Namespace(mode="serve", suite="long-chats", fixed_decode=False))
+
     def test_long_context_split_and_full_precision(self) -> None:
         rows = [
             {"corpus": corpus, "length": length, "paired_ratio": ratio, "yuuka_tok_s": 1.0,

@@ -234,6 +234,16 @@ go run ./bench/prefill-compare/corpus -chats -model "$MODEL" -output-dir "$RUN/c
 Run the two inputs in that order in each serve process, with a common
 maximum prompt length of 85281 and room for 64 greedy tokens. Alternate
 engine order across rounds and report each chat's paired ratios separately.
+The `long-chats` suite verifies both input hashes. For a two-round screen
+with one warmup and one timed prefill per chat, run
+
+```bash
+python3 bench/prefill-compare/interleave.py \
+  --model "$MODEL" --yuuka-bin "$YUUKA_COMPARE" --strix-bin "$STRIX_COMPARE" \
+  --suite long-chats --chat-dir "$RUN/corpora" --mode serve --kv-type f16 \
+  --rounds 2 --chunk 512 --warmup 1 --reps 1 --decode 64 --save-logits \
+  --output-dir "$RUN/chats"
+```
 
 ### 7. Milestone / pre-merge full gate
 
