@@ -1762,6 +1762,41 @@ Its disk read-byte and major-fault counters were constant across all nine
 observations. On the earlier independent 16330-token HTTP request, the
 host PLE change primarily improved the first request after model load.
 
+### Partial chunks near 32768 and 65536 tokens
+
+The same 128-row build and strix driver ran the 32901- and 65473-token
+prefixes of the frozen diverse stream. Each engine served both lengths
+from a resident model, with logical capacity 65537, F16 KV and chunk 512.
+Two rounds reversed engine order. Each case used one warmup, two measured
+prefills and 64 greedy steps after the final repetition. The gap is the
+median saving in Yuuka prefill time needed to reach 1.20× in each pair.
+
+| Tokens | Final chunk | Yuuka tok/s | Strix tok/s | Paired ratios | Paired median | Gap, s |
+| ---: | ---: | ---: | ---: | --- | ---: | ---: |
+| 32901 | 133 | 711.5 | 645.5 | 1.0909, 1.1139 | 1.1024 | 3.762 |
+| 65473 | 449 | 692.8 | 629.3 | 1.0963, 1.1058 | 1.1011 | 7.790 |
+
+The two engines shared the first 6 and 8 greedy continuation IDs at
+32901 and 65473 respectively in both rounds. These supplemental runs
+used a different case order, number of repetitions and capacity from
+the five-round suite. They measure the complete prompts. Isolating the
+time spent on their final chunks requires a matched prefix replay.
+
+### An independent 16330-token chat prompt
+
+Three alternating engine pairs fed the exact rendered IDs from the
+16330-token HTTP request above to the same two comparison executables.
+Each process used F16 KV, chunk 512, logical capacity 16394, one warmup,
+two measured prefills and 64 greedy steps after the final repetition.
+Yuuka reached 724.7 tok/s and strix reached 631.1 tok/s. The paired ratios
+were 1.1378, 1.1728 and 1.1477×, with a median of 1.1477× and a median
+gap of 0.981 s to 1.20×. The two engines produced the same 64 greedy
+IDs in every round and repeated the earlier chat continuation. Each
+engine's post-decode FP32 logits were finite and byte-identical across
+its three rounds. This measures warmed prefill through the comparison
+drivers. The HTTP table above measures the first and repeated requests
+after server startup.
+
 ### Other replays on long diverse prefixes
 
 A separate five-arm experiment measured overlap among shared and routed
