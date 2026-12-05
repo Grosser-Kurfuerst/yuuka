@@ -2002,6 +2002,51 @@ the paired medians. All eight candidate medians cleared their respective
 targets. The full suite also covers five further diverse lengths and
 the original five fixed cases.
 
+### Single Yuuka round against the historical strix baseline
+
+The retained build at `ff6e5f2` served all 18 cases in the AI LXC on
+December 5. It used one warmup, three measured repetitions, F16 KV, chunk
+512, logical capacity 65600 and a 64-token greedy continuation after every
+prefill. Its process finished in 1724.6 seconds including model loading.
+All 18 reported continuations, final argmaxes and full FP32 logit rows
+matched the corresponding frozen Yuuka outputs.
+
+For each row, divide Yuuka throughput from the median of the three prefill
+times by the historical median strix throughput at that length. The strix
+revision was `ee30b949e8bf`. Sixteen rows use the five-round baseline
+above with the same repetitions, capacity, decode policy, model and input
+IDs. The 32901- and 65473-token rows use the two-round partial-chunk
+baseline at logical capacity 65537 with two timed repetitions and decode
+on the final repetition. These cross-run figures use clocks observed at
+different times.
+
+| Corpus | Tokens | Yuuka tok/s | Historical strix tok/s | Throughput ratio |
+| --- | ---: | ---: | ---: | ---: |
+| Diverse | 8192 | 796.1 | 687.6 | 1.1579× |
+| Diverse | 8223 | 781.3 | 680.2 | 1.1485× |
+| Diverse | 12497 | 772.5 | 665.6 | 1.1605× |
+| Diverse | 16384 | 756.3 | 663.1 | 1.1406× |
+| Diverse | 16879 | 736.8 | 659.8 | 1.1166× |
+| Diverse | 32768 | 751.9 | 642.0 | 1.1712× |
+| Diverse | 32901 | 744.1 | 645.5 | 1.1527× |
+| Diverse | 65473 | 731.5 | 629.3 | 1.1625× |
+| Diverse | 65536 | 733.1 | 624.4 | 1.1741× |
+| Diverse | 347 | 736.2 | 620.1 | 1.1872× |
+| Diverse | 512 | 840.3 | 749.2 | 1.1215× |
+| Diverse | 1337 | 796.9 | 705.5 | 1.1296× |
+| Diverse | 4127 | 782.6 | 690.2 | 1.1339× |
+| Fixed | 73 | 380.8 | 287.4 | 1.3246× |
+| Fixed | 128 | 586.9 | 403.1 | 1.4559× |
+| Fixed | 512 | 868.5 | 780.9 | 1.1121× |
+| Fixed | 2048 | 872.0 | 797.4 | 1.0936× |
+| Fixed | 8192 | 834.3 | 721.2 | 1.1568× |
+
+All four short diverse cases reached 1.10×. Six of the nine long diverse
+cases reached 1.15×. Relative to that target, Yuuka needed to save 13 ms at
+8223, 177 ms at 16384 and 665 ms at 16879. The two same-round strix
+timings retained before the run stopped were 664.2 tok/s at 12497 and
+662.5 tok/s at 16384, giving 1.1630× and 1.1416× respectively.
+
 ### Two complete technical chats through 85281 tokens
 
 The `long-chats` suite renders two Chinese multi-turn chats with the model's
