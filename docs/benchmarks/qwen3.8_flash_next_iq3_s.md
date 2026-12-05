@@ -9,6 +9,14 @@ attributions use the runners shipped with this report and the same runtime.
 The assignment table records the calibration run that selected the dispatch
 used in the release run.
 
+In the [December 5 full prefill run](#single-yuuka-round-against-the-historical-strix-baseline),
+`ff6e5f2` reached 1.10× historical strix throughput on all four diverse
+prompts below 8192 tokens and 1.15× on six of nine at or above 8192.
+The median ratio across the nine long prompts was 1.1579×. All four
+lengths from 32768 through 65536 cleared 1.15×, including both partial
+chunks. A [three-length experimental retest](#experimental-prefill-wait-on-the-three-long-prompts-below-target)
+cleared two of the three remaining lengths.
+
 ## Environment and protocol
 
 | Field | Value |
@@ -2047,6 +2055,30 @@ cases reached 1.15×. Relative to that target, Yuuka needed to save 13 ms at
 timings retained before the run stopped were 664.2 tok/s at 12497 and
 662.5 tok/s at 16384, giving 1.1630× and 1.1416× respectively.
 
+### Experimental prefill wait on the three long prompts below target
+
+On December 5, a separate gfx1151 build used the retained QSA and MoE
+kernels with the [experimental prefill event wait](#host-cpu-time-while-waiting-for-prefill).
+It ran the three diverse lengths below 1.15× in the full run. Each length
+had one warmup, three timed prefills and a 64-token greedy continuation
+after each prefill, with F16 KV and chunk 512. The comparison uses the
+same five-round historical strix throughput at each length as the full run.
+The measured Yuuka time is the median of the three prefills.
+
+| Diverse tokens | Yuuka prefill, s | Yuuka tok/s | Historical strix tok/s | Retained / strix | Trial / strix |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 8223 | 10.376 | 792.5 | 680.2 | 1.1485× | 1.1651× |
+| 16384 | 21.604 | 758.4 | 663.1 | 1.1406× | 1.1437× |
+| 16879 | 22.010 | 766.9 | 659.8 | 1.1166× | 1.1622× |
+
+At 16384 tokens the trial needed to save another 119 ms to reach 1.15×.
+All three continuations, final argmaxes and full FP32 logit rows matched
+the retained Yuuka results. Coverage of this build is limited to these
+three lengths. The comparison driver SHA-256 was
+`e55fd110120a4a72f3ac337031c47924831fce402ed8b29ae66f14a01fd607d6`
+and the trial HIP library SHA-256 was
+`e7a1e4d6ee20213a75e9e821e72cb3454d3e383e0396b9ee2b05b0fc686e170f`.
+
 ### Two complete technical chats through 85281 tokens
 
 The `long-chats` suite renders two Chinese multi-turn chats with the model's
@@ -2066,6 +2098,11 @@ argmax and final FP32 logit bytes across the two orders.
 | ---: | --- | --- | ---: | --- |
 | 39150 | 54.724, 54.704 | 66.254, 66.266 | 1.2110× | 715.5 / 590.9 |
 | 85281 | 119.001, 118.200 | 141.274, 141.008 | 1.1901× | 719.1 / 604.2 |
+
+The retained build at `ff6e5f2` also completed these two inputs. With
+one warmup and one measured prefill per chat, it took 55.046 s
+(711.2 tok/s) at 39150 tokens and 117.413 s (726.3 tok/s) at 85281.
+The paired strix ratios above apply to the earlier `2594b2c` run.
 
 The first generated tokens differed across engines on both prompts. A
 separate zero-decode pass at the same capacity compared the entire first
