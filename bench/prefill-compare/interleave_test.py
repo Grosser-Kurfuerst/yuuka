@@ -184,11 +184,11 @@ class InterleaveTest(unittest.TestCase):
                 else:
                     self.assertNotIn("throughput_gate", summary)
 
-    def test_long_context_preserves_cases_and_runs_65536(self) -> None:
+    def test_long_context_preserves_cases_and_runs_tail_lengths(self) -> None:
         previous = interleave.parse_cases("long-acceptance", None)
         current = interleave.parse_cases("long-context", None)
-        self.assertEqual(set(current) - set(previous), {("diverse", n) for n in (16384, 32768, 65536)})
-        self.assertEqual([case for case in current if case in previous], previous)
+        existing = previous[:-1] + [("diverse", 16384), previous[-1], ("diverse", 32768), ("diverse", 65536)]
+        self.assertEqual(current, existing + [("diverse", 32901), ("diverse", 65473)])
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             yuuka = self._make_mock(root, "mock-yuuka")
@@ -213,7 +213,10 @@ class InterleaveTest(unittest.TestCase):
                     interleave.inspect_tokens(current, {"fixed": str(fixed), "diverse": str(diverse)},
                                               Namespace(mode="serve", suite="long-context", fixed_decode=False))
             records = [json.loads(line) for line in (out / "records.jsonl").read_text().splitlines()]
-            self.assertEqual(len(records), 32)
+            self.assertEqual(
+                [(record["engine"], record["corpus"], record["length"]) for record in records],
+                [(engine, corpus, length) for engine in ("yuuka", "strix") for corpus, length in current],
+            )
             for record in records:
                 self.assertEqual(record["result"]["max_prompt_arg"], 65536)
                 if record["corpus"] == "diverse":
@@ -222,7 +225,7 @@ class InterleaveTest(unittest.TestCase):
             summary = json.loads((out / "summary.json").read_text())
             self.assertNotIn("throughput_gate", summary)
             self.assertEqual(summary["throughput_targets"]["short_threshold"]["cases"], 4)
-            self.assertEqual(summary["throughput_targets"]["long_target"]["cases"], 7)
+            self.assertEqual(summary["throughput_targets"]["long_target"]["cases"], 9)
             self.assertIn("### Fixed reference", (out / "summary.md").read_text())
 
     def test_long_context_split_and_full_precision(self) -> None:

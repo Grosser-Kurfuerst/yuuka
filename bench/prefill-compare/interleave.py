@@ -27,9 +27,10 @@ SUITES: dict[str, list[tuple[str, int]]] = {
     "long-acceptance": FIXED_ACCEPTANCE + [
         ("diverse", length) for length in (347, 512, 1337, 4127, 8192, 8223, 12497, 16879)
     ],
+    # Keep the two extra tail cases last to preserve the existing round order.
     "long-context": FIXED_ACCEPTANCE + [
         ("diverse", length)
-        for length in (347, 512, 1337, 4127, 8192, 8223, 12497, 16384, 16879, 32768, 65536)
+        for length in (347, 512, 1337, 4127, 8192, 8223, 12497, 16384, 16879, 32768, 65536, 32901, 65473)
     ],
     "quick": [
         ("fixed", 512),

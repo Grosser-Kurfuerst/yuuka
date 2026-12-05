@@ -1711,7 +1711,8 @@ on both real prefixes.
 ### Five matched rounds through 65536 tokens
 
 The experimental 128-row QSA executable above and strix `ee30b949e8bf`
-ran the full `long-context` suite in the AI LXC on December 5. The strix
+ran the 16-case `long-context` suite from `022dfc1` in the AI LXC on
+December 5. The strix
 driver SHA-256 was
 `2adef84e003ae9ea29e35347d862804893c4f7be4baa680426272b6005e71055`.
 Each round alternated which engine went first. One engine and one request

@@ -191,7 +191,7 @@ input hashes before measuring.
 | Group | Prompt lengths | Median paired ratio |
 | --- | --- | ---: |
 | Short diverse | 347, 512, 1337, 4127 | 1.10× threshold |
-| Long diverse | 8192, 8223, 12497, 16384, 16879, 32768, 65536 | 1.20× target |
+| Long diverse | 8192, 8223, 12497, 16384, 16879, 32768, 65536, 32901, 65473 | 1.20× target |
 | Fixed reference | 73, 128, 512, 2048, 8192 | Reference only |
 
 Keep the same 512-token chunk cap, F16 KV, single request, graph disabled and
@@ -199,6 +199,8 @@ paired calculation as above. The 65536-token request with 64 greedy decode
 steps needs 65600 positions. Serve mode allocates for the longest selected
 case at startup, so keep only one engine resident and record the actual
 context allocation. Use a shorter `--cases` selection for screening as needed.
+At 32901 and 65473 tokens the final chunks contain 133 and 449 tokens,
+respectively. Both use prefixes of the same frozen 65536-token stream.
 
 ```bash
 python3 bench/prefill-compare/interleave.py \
