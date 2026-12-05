@@ -1867,6 +1867,47 @@ The independent 16330-token chat reached 1.1477× in three pairs, a
 Diverse 4127 reached 1.0827×, an 87 ms gap. The five fixed references
 retain the results and conditions in the five-round table.
 
+### Sparse QSA and routed gate/up on the adaptive strip build
+
+Three rounds on the same AI container rotated the adaptive-strip control
+(`2594b2c`), split gate/up waves on J16, and register-resident queries
+in F16 sparse attention. Every arm used a fresh process for the two complete
+diverse prompts in order, with a 65600-position logical capacity, chunk 512,
+F16 KV, one warmup, one timed prefill and a 64-token greedy continuation.
+All 18 requests reproduced their frozen Yuuka continuation, final argmax and
+248320 finite FP32 logits byte for byte. The ratios below divide control
+time by candidate time within each round.
+
+| Tokens | J16 split waves, three paired ratios | Median | Register queries, three paired ratios | Median |
+| ---: | --- | ---: | --- | ---: |
+| 8192 | 0.9936, 1.0150, 0.9621 | 0.9936 | 0.9981, 0.9376, 0.9571 | 0.9571 |
+| 32901 | 0.9928, 1.0161, 1.0095 | 1.0095 | 0.9517, 0.9705, 1.0072 | 0.9705 |
+
+In isolated append-plus-attention replays, register queries reached
+1.1772×, 1.1666× and 1.1703× on 512 rows at positions 3584, 7680 and
+15872. These used captured selections and physical page tables with
+seeded Q/K/V. The 133- and 449-row tails at 32768 and 65024 used
+deterministic selections and shuffled pages, reaching 1.3434× and
+1.2110×. All outputs matched bitwise. The complete requests above
+show the cost of enabling this kernel across the model.
+
+An independent score-and-select replay used 512 rows in 128-row
+strips, synthetic inputs and the same F16, four-head, 128-dimension
+indexer. Assigning each wave four query rows and 32 key lanes gave
+1.1775×, 1.3516× and 1.4288× at positions 7680, 32256 and 65024.
+The candidate matched scalar scores, selected IDs and padding in the
+boundary checks. Separately, an early-exit radix selector with
+wave-ballot output reached 1.1564×, 1.1892× and 1.1727× for selection
+alone at 8192, 32256 and 65024. Its CPU oracle and reversed-page-table
+checks passed.
+
+For the router, FP32 SGEMM with pre-expanded real BF16 weights selected
+the frozen top-ten expert IDs at layers 2, 7 and 17. Maximum absolute
+logit error against the native kernel was 0.0000372. On the 512-row
+activation at position 8192 the paired speedups were 0.457–0.461×,
+and on the 209-row tail at 12288 they were 0.975–0.978×. These
+figures exclude the one-time weight expansion.
+
 ### Other replays on long diverse prefixes
 
 A separate five-arm experiment measured overlap among shared and routed
