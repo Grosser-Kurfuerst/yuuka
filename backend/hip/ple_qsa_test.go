@@ -3,6 +3,7 @@
 package hip
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"testing"
@@ -141,6 +142,73 @@ func TestQSAPrefillStripPreservesTies(t *testing.T) {
 			if id := binary.LittleEndian.Uint32(got[i*4:]); id != uint32(i%budget) {
 				t.Fatalf("strip %d row %d slot %d selected %d", strip, i/budget, i%budget, id)
 			}
+		}
+	}
+}
+
+func TestQSAScoreWaveMatchesSingleRows(t *testing.T) {
+	dev := openTestDevice(t)
+	stream, err := dev.NewStream()
+	mustHIP(t, err)
+	defer stream.Close()
+	const rows, heads, dim, ratio = 39, 4, 128, 4
+	const budget, block, capacity = 512, 16, 8192
+	const stride = capacity / ratio
+	pages := make([]int32, capacity/block)
+	for i := range pages {
+		pages[i] = int32(len(pages) - 1 - i)
+	}
+	table := testInts(t, dev, pages)
+	keys := make([]byte, stride*dim*2)
+	for i := 0; i < len(keys)/2; i++ {
+		value := float32((73*i+i/17)%251-125) / 64
+		binary.LittleEndian.PutUint16(keys[2*i:], tensor.Float32ToFloat16(value))
+	}
+	pool := testBuffer(t, dev, len(keys))
+	mustHIP(t, dev.Upload(pool, keys))
+	q := make([]float32, rows*heads*dim)
+	for i := range q {
+		if i/(heads*dim)%7 != 0 {
+			q[i] = float32((37*i+i/19)%211-105) / 53
+		}
+	}
+	query := testFloats(t, dev, q)
+	for _, pos := range []uint32{2030, 7680} {
+		run := func(batch int) []byte {
+			t.Helper()
+			scoreInit := bytes.Repeat([]byte{0xff}, rows*stride*4)
+			idInit := bytes.Repeat([]byte{0xff}, rows*budget*4)
+			scores := testBuffer(t, dev, len(scoreInit))
+			ids := testBuffer(t, dev, len(idInit))
+			mustHIP(t, dev.Upload(scores, scoreInit))
+			mustHIP(t, dev.Upload(ids, idInit))
+			plan, err := dev.NewPlan()
+			mustHIP(t, err)
+			defer plan.Close()
+			for first := 0; first < rows; first += batch {
+				mustHIP(t, plan.AddQSASelect(QSASelectArgs{
+					Query: query, Pool: pool, Table: table, Selected: ids, Scratch: scores,
+					Heads: heads, Dim: dim, Budget: budget, Rows: int64(batch), StripRows: uint32(batch),
+					QueryOff: uint64(first * heads * dim * 4), SelectedOff: uint64(first * budget * 4),
+					ScratchOff: uint64(first * stride * 4),
+					Paging: QSAPaging{BlockSize: block, Capacity: capacity, Ratio: ratio,
+						DType: tensor.F16, PositionOffset: uint32(first)},
+				}))
+			}
+			mustHIP(t, plan.Execute(stream, 0, pos, true, nil))
+			mustHIP(t, stream.Synchronize())
+			mustHIP(t, dev.Download(scoreInit, scores))
+			mustHIP(t, dev.Download(idInit, ids))
+			// A zero query ties every visible block and picks the lowest IDs.
+			for id := range min(budget, int(pos+1)/ratio) {
+				if got := binary.LittleEndian.Uint32(idInit[4*id:]); got != uint32(id) {
+					t.Fatalf("position %d batch %d tied slot %d got %d", pos, batch, id, got)
+				}
+			}
+			return append(scoreInit, idInit...)
+		}
+		if !bytes.Equal(run(1), run(rows)) {
+			t.Fatalf("position %d: batched scores, selected IDs or padding differ from single rows", pos)
 		}
 	}
 }

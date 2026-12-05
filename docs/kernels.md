@@ -404,7 +404,10 @@ scores by lowest block ID. Attention consumes those selected blocks and the
 open tail, uses online softmax, and applies the sigmoid output gate. The indexer
 pool accepts FP32 or FP16 values, while the main KV pool also accepts Q8_0.
 Aligned multi-row F16 selection at four 128-wide indexer heads stages
-compressed keys in LDS and keeps each head's FP32 dot order. Parallel
+compressed keys in LDS and keeps each head's FP32 dot order. On gfx1151,
+four-token compression groups and strips of at least 32 rows use each
+wave's 32 lanes for 32 keys. The wave reuses those keys across four
+query rows and masks each row at its own causal boundary. Parallel
 radix histograms select the same score cutoff and ascending block IDs.
 On gfx1151 this F16 shape can use strips of up to 128 query rows when the
 session can exceed the completed-key budget. The model reserves at most 8 MiB
@@ -422,11 +425,12 @@ A chunk reaching 2052 visible tokens runs sparse QSA throughout.
 With four-token groups, 12 query heads per KV head, width 256, and at least
 64 rows, the aligned F16, F32, and Q8_0 sparse paths process 16 keys at a
 time across the 12 query heads. gfx1151 uses native FP16 WMMA with FP32
-accumulators, XOR-swizzled queries, and paired-key V staging in LDS.
-Its F16 path loads packed K operands directly from the resolved physical KV
-rows in the same half-wave order as the staged operands. Masked key lanes
-supply zero operands without reading the KV pool. The LDS Q/K path for
-F32 and Q8_0 and the rocWMMA paths on other supported targets still stage K.
+accumulators and paired-key V staging in LDS. Its F16 path loads packed
+K from the resolved physical KV rows. Each wave converts its four FP32
+query fragments to FP16 once and keeps them in registers across key tiles.
+Masked key and query lanes supply zero operands. The F32 and Q8_0 paths
+on gfx1151 stage XOR-swizzled queries and keys in LDS. Other supported
+targets use the staged rocWMMA path.
 A chunk whose last row is the first to evict uses scalar sparse QSA.
 Other small or misaligned shapes use the scalar route as well.
 

@@ -16,6 +16,8 @@
 namespace yuuka {
 
 // Linked only into this test target.
+hipError_t qsa_sparse_f16_lds_for_test(size_t & direct, size_t & staged);
+
 hipError_t launch_qsa_sparse_f16_staged_for_test(
     const float * q, const void * keys, const void * values, float * out,
     const int32_t * table, const int32_t * selected, int heads, int kv_heads,
@@ -124,12 +126,21 @@ int main() {
         return 77;
     }
 
+    size_t direct_lds = 0, staged_lds = 0;
+    HIP_CHECK(yuuka::qsa_sparse_f16_lds_for_test(direct_lds, staged_lds));
+    constexpr size_t kQueryLDS = 16 * kDim * sizeof(uint16_t);
+    if (direct_lds + kQueryLDS != staged_lds) {
+        std::fprintf(stderr, "F16 QSA static LDS: direct=%zu staged=%zu expected reduction=%zu\n",
+                     direct_lds, staged_lds, kQueryLDS);
+        return 1;
+    }
+
     std::mt19937 rng(2831);
     std::vector<int32_t> pages(kCapacity / kPage);
     std::iota(pages.begin(), pages.end(), 0);
     std::shuffle(pages.begin(), pages.end(), rng);
     std::vector<float> queries(kRows * kHeads * 2 * kDim);
-    for (float & x : queries) x = (int(rng() % 2049) - 1024) / 4096.0f;
+    for (float & x : queries) x = (int(rng() % 32769) - 16384) / 65536.0f;
     std::vector<uint16_t> keys(size_t(kCapacity) * kKVHeads * kDim), values(keys.size());
     const auto half_bits = [&]() {
         const uint32_t bits = rng();

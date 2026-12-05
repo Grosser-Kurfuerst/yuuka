@@ -124,14 +124,11 @@ constexpr int kScoreTileKeys = 32;
 constexpr int kScoreTileRows = 16;
 constexpr int kScoreWidth = 128;
 
-__global__ void indexer_scores_tiled_f16(const float4 * queries, const uint4 * pool,
-    const int32_t * table, float * scores, int budget, int first_row, int strip,
-    int full, QSAWindow window) {
+__device__ __forceinline__ void stage_score_keys_f16(float (&keys)[kScoreWidth][kScoreTileKeys],
+    const uint4 * pool, const int32_t * table, int first_key, int full, QSAWindow window) {
     // Consecutive key lanes read consecutive LDS banks. Convert each
     // packed key once, before the shared dot products.
-    __shared__ float keys[kScoreWidth][kScoreTileKeys];
     constexpr int kVectorsPerKey = kScoreWidth / 8;
-    const int first_key = blockIdx.x * kScoreTileKeys;
     #pragma unroll
     for (int i = threadIdx.x; i < kScoreTileKeys * kVectorsPerKey; i += kThreads) {
         const int key = i / kVectorsPerKey;
@@ -149,6 +146,14 @@ __global__ void indexer_scores_tiled_f16(const float4 * queries, const uint4 * p
             keys[8 * span + 2 * d + 1][key] = pair.y;
         }
     }
+}
+
+__global__ void indexer_scores_tiled_f16(const float4 * queries, const uint4 * pool,
+    const int32_t * table, float * scores, int budget, int first_row, int strip,
+    int full, QSAWindow window) {
+    __shared__ float keys[kScoreWidth][kScoreTileKeys];
+    const int first_key = blockIdx.x * kScoreTileKeys;
+    stage_score_keys_f16(keys, pool, table, first_key, full, window);
     __syncthreads();
     const int r = blockIdx.y * kScoreTileRows + threadIdx.x / (kScoreTileKeys / 2);
     if (r >= strip) return;
@@ -193,6 +198,74 @@ __global__ void indexer_scores_tiled_f16(const float4 * queries, const uint4 * p
     out[0] = total[0];
     if (second) out[kScoreTileKeys / 2] = total[1];
 }
+
+#if defined(YUUKA_QSA_WAVE_SCORES)
+constexpr int kScoreRowsPerWave = 4;
+constexpr int kWaveScoreRows = kWavesPerBlock * kScoreRowsPerWave;
+
+// One wave shares each query operand while its 32 lanes own different keys.
+// Reuse one quartet of LDS key loads across all rows and heads in the wave.
+__global__ void indexer_scores_full_wave_f16(const float4 * queries, const uint4 * pool,
+    const int32_t * table, float * scores, int budget, int first_row, int strip,
+    int full, QSAWindow window) {
+    static_assert(kScoreTileKeys == kWave);
+    constexpr int kHeads = 4, kQueryVectors = kScoreWidth / 4;
+    __shared__ float keys[kScoreWidth][kScoreTileKeys];
+    const int first_key = blockIdx.x * kScoreTileKeys;
+    stage_score_keys_f16(keys, pool, table, first_key, full, window);
+    __syncthreads();
+
+    const int key_lane = threadIdx.x % kWave;
+#if defined(__gfx1151__)
+    const int wave = __builtin_amdgcn_readfirstlane(threadIdx.x / kWave);
+#else
+    const int wave = threadIdx.x / kWave;
+#endif
+    const int r0 = int(blockIdx.y) * kWaveScoreRows + wave * kScoreRowsPerWave;
+    const int64_t position = start_position(window) + first_row + r0;
+    int visible[kScoreRowsPerWave];
+    bool needs_score[kScoreRowsPerWave];
+    bool active = false;
+    #pragma unroll
+    for (int j = 0; j < kScoreRowsPerWave; ++j) {
+        visible[j] = int((position + j + 1) / window.ratio);
+        needs_score[j] = r0 + j < strip && visible[j] > budget && first_key < visible[j];
+        active |= needs_score[j];
+    }
+    if (!active) return;
+    const float4 * q = queries + int64_t(first_row + r0) * kHeads * kQueryVectors;
+    float sums[kScoreRowsPerWave][kHeads]{};
+    #pragma unroll 2
+    for (int d = 0; d < kQueryVectors; ++d) {
+        const float4 v = make_float4(keys[4 * d][key_lane], keys[4 * d + 1][key_lane],
+                                     keys[4 * d + 2][key_lane], keys[4 * d + 3][key_lane]);
+        #pragma unroll
+        for (int j = 0; j < kScoreRowsPerWave; ++j) {
+            if (!needs_score[j]) continue;
+            #pragma unroll
+            for (int h = 0; h < kHeads; ++h) {
+                const float4 x = q[(j * kHeads + h) * kQueryVectors + d];
+                float dot = sums[j][h];
+                dot = __fadd_rn(dot, __fmul_rn(x.x, v.x));
+                dot = __fadd_rn(dot, __fmul_rn(x.y, v.y));
+                dot = __fadd_rn(dot, __fmul_rn(x.z, v.z));
+                sums[j][h] = __fadd_rn(dot, __fmul_rn(x.w, v.w));
+            }
+        }
+    }
+    const int key = first_key + key_lane;
+    #pragma unroll
+    for (int j = 0; j < kScoreRowsPerWave; ++j) {
+        if (!needs_score[j] || key >= visible[j]) continue;
+        float total = 0.0f;
+        #pragma unroll
+        for (int h = 0; h < kHeads; ++h) {
+            total += sums[j][h] > 0.0f ? sums[j][h] : 0.0f;
+        }
+        scores[int64_t(r0 + j) * (window.capacity / window.ratio) + key] = total;
+    }
+}
+#endif
 
 // Inclusive integer scan and total for one 256-thread block.
 __device__ int prefix_count(int value, int * wave_counts, int & total) {
@@ -362,6 +435,12 @@ __device__ __forceinline__ void pack_half4(__half * dst, float4 v) {
     pairs[1] = __floats2half2_rn(v.z, v.w);
 }
 
+__device__ __forceinline__ uint2 pack_half4_words(float4 value) {
+    const __half2 a = __floats2half2_rn(value.x, value.y);
+    const __half2 b = __floats2half2_rn(value.z, value.w);
+    return make_uint2(__builtin_bit_cast(uint32_t, a), __builtin_bit_cast(uint32_t, b));
+}
+
 __device__ __forceinline__ int sparse_key_col(int row, int col) {
 #if defined(__gfx1151__)
     return col ^ ((row & 7) * 8);
@@ -389,9 +468,7 @@ __device__ __forceinline__ uint2 sparse_packed4(const void * pool, int64_t row,
             value = make_float4(scale * int8_t(lo), scale * int8_t(lo >> 8),
                                 scale * int8_t(hi), scale * int8_t(hi >> 8));
         }
-        const __half2 a = __floats2half2_rn(value.x, value.y);
-        const __half2 b = __floats2half2_rn(value.z, value.w);
-        return make_uint2(__builtin_bit_cast(uint32_t, a), __builtin_bit_cast(uint32_t, b));
+        return pack_half4_words(value);
     }
 }
 
@@ -424,6 +501,12 @@ __device__ __forceinline__ SparseOperand sparse_qk_operand(const SparseTile & ti
     const auto * vectors = reinterpret_cast<const uint4 *>(tile[row]);
     return sparse_operand(vectors[sparse_key_col(row, col + half_wave * 8) / 8],
                           vectors[sparse_key_col(row, col + (half_wave ^ 1) * 8) / 8]);
+}
+
+__device__ __forceinline__ uint4 sparse_query_half(const float4 * q) {
+    const auto a = pack_half4_words(q[0]);
+    const auto b = pack_half4_words(q[1]);
+    return make_uint4(a.x, a.y, b.x, b.y);
 }
 
 __device__ __forceinline__ int sparse_value_offset(int pair, int col) {
@@ -491,21 +574,42 @@ __global__ void attention_sparse_wmma(const float * q, const void * keys, const 
     const int64_t kv_dim = int64_t(kv_heads) * kHeadTile;
     const int64_t kv_column = int64_t(kv_head) * kHeadTile;
 
-    __shared__ __align__(16) SparseTile qh, tile;
+    __shared__ __align__(16) SparseTile tile;
     __shared__ int64_t physical[kSparseKeys];
     __shared__ float partial[4][kHeadsPerBlock][kSparseKeys];
     __shared__ __align__(16) __half prob[16][kSparseKeys];
     __shared__ float rescale[kHeadsPerBlock];
 
-    for (int i = threadIdx.x; i < 16 * kHeadTile / 4; i += kSparseThreads) {
-        const int h = i / (kHeadTile / 4);
-        const int d = i % (kHeadTile / 4) * 4;
-        float4 value{};
-        if (h < kHeadsPerBlock) {
-            value = reinterpret_cast<const float4 *>(q)[(2 * h * kHeadTile + d) / 4];
+    SparseTile * qh = nullptr;
+    if constexpr (!kReadKDirectly) {
+        __shared__ __align__(16) SparseTile staged_q;
+        qh = &staged_q;
+        for (int i = threadIdx.x; i < 16 * kHeadTile / 4; i += kSparseThreads) {
+            const int h = i / (kHeadTile / 4);
+            const int d = i % (kHeadTile / 4) * 4;
+            float4 value{};
+            if (h < kHeadsPerBlock) {
+                value = reinterpret_cast<const float4 *>(q)[(2 * h * kHeadTile + d) / 4];
+            }
+            pack_half4(staged_q[h] + sparse_key_col(h, d), value);
         }
-        pack_half4(qh[h] + sparse_key_col(h, d), value);
     }
+#if defined(__gfx1151__)
+    SparseOperand query[4]{};
+    if constexpr (kReadKDirectly) {
+        // Each wave keeps its four query fragments for all key tiles. The
+        // inactive head lanes supply zeros without loading query or gate data.
+        if (low_lane < kHeadsPerBlock) {
+            const auto * q_row = reinterpret_cast<const float4 *>(q + 2 * low_lane * kHeadTile);
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const auto * fragment = q_row + (warp * 64 + k * 16) / 4;
+                query[k] = sparse_operand(sparse_query_half(fragment + 2 * half_wave),
+                                          sparse_query_half(fragment + 2 * (half_wave ^ 1)));
+            }
+        }
+    }
+#endif
     if (threadIdx.x < (16 - kHeadsPerBlock) * kSparseKeys) {
         prob[kHeadsPerBlock + threadIdx.x / kSparseKeys][threadIdx.x % kSparseKeys] = __float2half(0.0f);
     }
@@ -542,7 +646,7 @@ __global__ void attention_sparse_wmma(const float * q, const void * keys, const 
         for (int k = 0; k < 4; ++k) {
             const int d = warp * 64 + k * 16;
 #if defined(__gfx1151__)
-            SparseOperand a;
+            SparseOperand a, b;
             if constexpr (kReadKDirectly) {
                 // The two vectors have the same half-wave order as the
                 // staged tile. Masked key rows supply all-zero operands.
@@ -552,16 +656,17 @@ __global__ void attention_sparse_wmma(const float * q, const void * keys, const 
                     other_half = key_row[d / 8 + (half_wave ^ 1)];
                 }
                 a = sparse_operand(first_half, other_half);
+                b = query[k];
             } else {
                 a = sparse_qk_operand(tile, low_lane, d, half_wave);
+                b = sparse_qk_operand(*qh, low_lane, d, half_wave);
             }
-            const auto b = sparse_qk_operand(qh, low_lane, d, half_wave);
             score = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, score);
 #else
             FragA a;
             FragBCol b;
             rocwmma::load_matrix_sync(a, &tile[0][d], kHalfStride);
-            rocwmma::load_matrix_sync(b, &qh[0][d], kHalfStride);
+            rocwmma::load_matrix_sync(b, &(*qh)[0][d], kHalfStride);
             rocwmma::mma_sync(score, a, b, score);
 #endif
         }
@@ -834,10 +939,21 @@ hipError_t launch_qsa_select(const float * queries, const void * pool, const int
                 (reinterpret_cast<uintptr_t>(pool) | reinterpret_cast<uintptr_t>(queries)) % 16 == 0;
         if (full > budget) {
             if (tiled) {
-                const dim3 grid((full - 1) / kScoreTileKeys + 1, (strip - 1) / kScoreTileRows + 1);
-                indexer_scores_tiled_f16<<<grid, kThreads, 0, stream>>>(
-                    reinterpret_cast<const float4 *>(queries), reinterpret_cast<const uint4 *>(pool),
-                    table, scratch, budget, row, strip, full, window);
+                const unsigned key_tiles = (full - 1) / kScoreTileKeys + 1;
+                const auto * q = reinterpret_cast<const float4 *>(queries);
+                const auto * keys = reinterpret_cast<const uint4 *>(pool);
+#if defined(YUUKA_QSA_WAVE_SCORES)
+                if (strip >= kWaveScoreRows && window.ratio == 4) {
+                    const dim3 grid(key_tiles, (strip - 1) / kWaveScoreRows + 1);
+                    indexer_scores_full_wave_f16<<<grid, kThreads, 0, stream>>>(
+                        q, keys, table, scratch, budget, row, strip, full, window);
+                } else
+#endif
+                {
+                    const dim3 grid(key_tiles, (strip - 1) / kScoreTileRows + 1);
+                    indexer_scores_tiled_f16<<<grid, kThreads, 0, stream>>>(
+                        q, keys, table, scratch, budget, row, strip, full, window);
+                }
             } else {
                 const unsigned chunks = std::min(256, (full - 1) / kThreads + 1);
                 indexer_scores<<<dim3(chunks, strip), kThreads, 0, stream>>>(
@@ -922,6 +1038,19 @@ hipError_t launch_qsa_attention(const float * q, const void * keys, const void *
 }
 
 #if defined(YUUKA_TEST_QSA_SPARSE_F16)
+hipError_t qsa_sparse_f16_lds_for_test(size_t & direct, size_t & staged) {
+    hipFuncAttributes attr{};
+    const auto * direct_kernel = reinterpret_cast<const void *>(attention_sparse_wmma<YUUKA_DTYPE_F16, true>);
+    hipError_t error = hipFuncGetAttributes(&attr, direct_kernel);
+    if (error != hipSuccess) return error;
+    direct = attr.sharedSizeBytes;
+    const auto * staged_kernel = reinterpret_cast<const void *>(attention_sparse_wmma<YUUKA_DTYPE_F16>);
+    error = hipFuncGetAttributes(&attr, staged_kernel);
+    if (error != hipSuccess) return error;
+    staged = attr.sharedSizeBytes;
+    return hipSuccess;
+}
+
 hipError_t launch_qsa_sparse_f16_staged_for_test(
     const float * q, const void * keys, const void * values, float * out,
     const int32_t * table, const int32_t * selected, int heads, int kv_heads,
