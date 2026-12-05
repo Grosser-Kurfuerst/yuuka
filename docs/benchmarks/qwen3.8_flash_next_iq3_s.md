@@ -1708,6 +1708,59 @@ pairs on the full model's last 512 tokens at positions 32256 and 65024
 gave 1.0048× and 1.0055×. Both arms reproduced the same finite logit row
 on both real prefixes.
 
+### Five matched rounds through 65536 tokens
+
+The experimental 128-row QSA executable above and strix `ee30b949e8bf`
+ran the full `long-context` suite in the AI LXC on December 5. The strix
+driver SHA-256 was
+`2adef84e003ae9ea29e35347d862804893c4f7be4baa680426272b6005e71055`.
+Each round alternated which engine went first. One engine and one request
+ran at a time, with logical capacity 65600, F16 KV, chunk 512 and graph
+replay off in Yuuka. Every case ran one warmup and three timed prefills
+from a reset session. Each repetition also ran a 64-token greedy
+continuation. Only prefill time enters throughput. The series took
+12,437 s. GPU endpoint temperatures were 64 and 68 °C.
+
+The two throughput columns each summarize that engine's five round
+medians. Each ratio divides strix time by Yuuka time within one round.
+The final column is the median of Yuuka time minus strix time divided by
+the applicable ratio target, in seconds. The targets are 1.20× at 8192
+tokens and above, 1.10× for shorter diverse inputs and 1.15× for the
+separately reported fixed reference.
+
+| Corpus | Tokens | Yuuka tok/s | Strix tok/s | Paired median | Ratios in round order | Median gap, s |
+| --- | ---: | ---: | ---: | ---: | --- | ---: |
+| Diverse | 8192 | 756.4 | 687.6 | 1.1010 | 1.0835, 1.0947, 1.2000, 1.1402, 1.1010 | +0.893 |
+| Diverse | 8223 | 774.0 | 680.2 | 1.1379 | 1.0859, 1.1379, 1.2140, 1.1383, 1.1371 | +0.550 |
+| Diverse | 12497 | 766.1 | 665.6 | 1.1497 | 1.1125, 1.1534, 1.2230, 1.1497, 1.1015 | +0.683 |
+| Diverse | 16384 | 768.4 | 663.1 | 1.1517 | 1.1082, 1.1523, 1.2206, 1.1517, 1.0908 | +0.857 |
+| Diverse | 16879 | 765.1 | 659.8 | 1.1552 | 1.0981, 1.1502, 1.1619, 1.1649, 1.1552 | +0.822 |
+| Diverse | 32768 | 711.1 | 642.0 | 1.1509 | 1.1033, 1.1509, 1.1593, 1.0937, 1.1559 | +1.796 |
+| Diverse | 65536 | 695.2 | 624.4 | 1.1426 | 1.1232, 1.1426, 1.1585, 1.1027, 1.1464 | +4.330 |
+| Diverse | 347 | 731.3 | 620.1 | 1.1720 | 1.1189, 1.1720, 1.2132, 1.2269, 1.1249 | -0.031 |
+| Diverse | 512 | 836.2 | 749.2 | 1.1122 | 1.0671, 1.1122, 1.1759, 1.1248, 1.0789 | -0.007 |
+| Diverse | 1337 | 795.6 | 705.5 | 1.1200 | 1.0675, 1.1200, 1.1887, 1.1256, 1.0855 | -0.031 |
+| Diverse | 4127 | 746.0 | 690.2 | 1.0827 | 1.0827, 1.0734, 1.1776, 1.1319, 1.0670 | +0.087 |
+| Fixed | 73 | 371.2 | 287.4 | 1.2659 | 1.2539, 1.2659, 1.3109, 1.3276, 1.2603 | -0.020 |
+| Fixed | 128 | 587.2 | 403.1 | 1.4110 | 1.3265, 1.4110, 1.4675, 1.4565, 1.3758 | -0.049 |
+| Fixed | 512 | 885.3 | 780.9 | 1.1042 | 1.0467, 1.1042, 1.1376, 1.1512, 1.0834 | +0.023 |
+| Fixed | 2048 | 874.5 | 797.4 | 1.1046 | 1.0376, 1.1046, 1.1409, 1.1350, 1.0477 | +0.092 |
+| Fixed | 8192 | 830.7 | 721.2 | 1.1458 | 1.1093, 1.1458, 1.1877, 1.1839, 1.1291 | +0.036 |
+
+Three of four short diverse lengths met 1.10×. All seven long diverse
+medians fell below 1.20×. In the third round alone the 8223-, 12497- and
+16384-token pairs exceeded 1.20×. The 8192-token pair in that round
+was 1.19999725× before rounding. Two of the five fixed medians cleared
+1.15×. All 160 reported greedy continuations and all 160 post-decode
+FP32 logit files matched the corresponding engine and input from the
+single-round screen.
+
+A read-only process sample during the second round covered 241 s
+inside Yuuka's three timed 65536-token repetitions and their continuations.
+Its disk read-byte and major-fault counters were constant across all nine
+observations. On the earlier independent 16330-token HTTP request, the
+host PLE change primarily improved the first request after model load.
+
 ### Other replays on long diverse prefixes
 
 A separate five-arm experiment measured overlap among shared and routed
@@ -1902,8 +1955,8 @@ YUUKA_TEST_MODEL="$QWEN35_MODEL" YUUKA_TEST_PREFILL_NARROW_CONTROL="$HISTORICAL_
 
 - One model quantization and one gfx1151 device. The P7 release comparison
   covered up to 8192 tokens. The December 5 three-round screen covered
-  diverse prompts up to 16879 tokens. The 65536-token comparison above
-  is a separate single-round screen.
+  diverse prompts up to 16879 tokens. The 65536-token section covers a
+  production screen and five paired rounds with an experimental QSA strip.
 - Release comparison uses one fixed text stream, one request, F16 main KV,
   and chunk size capped at 512. The serving TTFT result uses an exact
   512-token prefix and one active request.
