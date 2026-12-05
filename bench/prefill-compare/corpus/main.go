@@ -70,27 +70,20 @@ var contextSections = []corpusSection{
 
 func main() {
 	model := flag.String("model", "", "path to the first shard of the comparison GGUF")
-	output := flag.String("output-dir", "", "directory for the four generated int32 files")
+	output := flag.String("output-dir", "", "directory for the generated int32 token files")
+	chats := flag.Bool("chats", false, "generate the two complete long chat inputs")
 	flag.Parse()
 	if *model == "" || *output == "" || flag.NArg() != 0 {
 		flag.Usage()
 		os.Exit(2)
 	}
-	if err := generate(*model, *output); err != nil {
+	if err := generate(*model, *output, *chats); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
 }
 
-func generate(model, output string) (retErr error) {
-	historicalText, extensionText, err := readCorpora()
-	if err != nil {
-		return err
-	}
-	if err := verifyHash("historical text", []byte(historicalText), historicalTextHash); err != nil {
-		return err
-	}
-
+func generate(model, output string, chats bool) (retErr error) {
 	reader, err := gguf.Open(model)
 	if err != nil {
 		return err
@@ -98,6 +91,16 @@ func generate(model, output string) (retErr error) {
 	defer func() { retErr = errors.Join(retErr, reader.Close()) }()
 	tok, err := tokenizer.NewFromGGUF(reader)
 	if err != nil {
+		return err
+	}
+	if chats {
+		return generateChats(tok, output)
+	}
+	historicalText, extensionText, err := readCorpora()
+	if err != nil {
+		return err
+	}
+	if err := verifyHash("historical text", []byte(historicalText), historicalTextHash); err != nil {
 		return err
 	}
 	fixed, err := encodePrefix(tok, strings.Repeat("The quick brown fox jumps over the lazy dog. ", historicalLength), historicalLength)
@@ -162,7 +165,7 @@ func generate(model, output string) (retErr error) {
 func readCorpora() (string, string, error) {
 	historical := make([]string, 0, len(historicalFiles))
 	for _, path := range historicalFiles {
-		contents, err := readBlob(path)
+		contents, err := readBlob(sourceRevision, path)
 		if err != nil {
 			return "", "", err
 		}
@@ -178,7 +181,7 @@ func readCorpora() (string, string, error) {
 func readSections(sections []corpusSection) (string, error) {
 	var text strings.Builder
 	for _, section := range sections {
-		contents, err := readBlob(section.path)
+		contents, err := readBlob(sourceRevision, section.path)
 		if err != nil {
 			return "", err
 		}
@@ -188,8 +191,8 @@ func readSections(sections []corpusSection) (string, error) {
 	return text.String(), nil
 }
 
-func readBlob(path string) ([]byte, error) {
-	name := sourceRevision + ":" + path
+func readBlob(revision, path string) ([]byte, error) {
+	name := revision + ":" + path
 	cmd := exec.Command("git", "cat-file", "blob", name)
 	cmd.Stderr = os.Stderr
 	contents, err := cmd.Output()

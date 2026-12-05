@@ -216,6 +216,25 @@ ratio. Fixed cases have a separate reference table. Report the observed
 settings and rounds alongside the measurements. The existing
 `long-acceptance` suite retains its original inputs and acceptance rules.
 
+For an independent long-chat comparison, generate two complete chats from
+the project Git checkout with the same model tokenizer. Each contains two
+Chinese user messages with full source documents and one assistant reply.
+The generator renders the chat template with a generation prompt, encodes
+all messages together, and verifies the exact token count and SHA-256.
+
+```bash
+go run ./bench/prefill-compare/corpus -chats -model "$MODEL" -output-dir "$RUN/corpora"
+```
+
+| Input | Tokens | Final chunk at 512 | SHA-256 of little-endian token IDs |
+| --- | ---: | ---: | --- |
+| `chat-serving.i32` (request cancellation) | 39150 | 238 | `7961b3541a2681e1391cd4db1cecafd88e85d85885e18a39b33d1dcf71b75f46` |
+| `chat-handoff.i32` (prefill performance handoff) | 85281 | 289 | `731c2a6b678a994c5109d93ce5644d2a904e9b9e80bf0fcf6777975e59cace93` |
+
+Run the two inputs in that order in each serve process, with a common
+maximum prompt length of 85281 and room for 64 greedy tokens. Alternate
+engine order across rounds and report each chat's paired ratios separately.
+
 ### 7. Milestone / pre-merge full gate
 
 Run before phase sign-off or merging to `main`:
