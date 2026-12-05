@@ -2061,6 +2061,26 @@ regressed at 347 rows, so the complete-request trial selects only the
 two 2560-input projections. The replay executable SHA-256 was
 `e58cf5faae35e18eba5671f33f5dec2489c740592989c16b9ba4281f8f27387b`.
 
+A single resident model then switched weight staging only on those two
+projections for 128–512 rows. Each arm warmed once per length. Three
+pairs timed a complete diverse prefill from position zero at capacity
+65600 with F16 KV, chunk 512 and a 64-step greedy continuation. All
+18 results reproduced the frozen token IDs, final argmax and FP32 logit
+bytes.
+
+| Tokens | Production time / grouped time, three pairs | Paired median | Median time saved |
+| ---: | --- | ---: | ---: |
+| 8192 | 0.9961, 1.0078, 1.0087 | 1.0078× | 80 ms |
+| 32901 | 0.9986, 0.9972, 0.9981 | 0.9981× | −83 ms |
+| 65473 | 1.0001, 0.9579, 1.0053 | 1.0001× | 7 ms |
+
+The 32901-token request slowed in all three pairs and the 65473-token
+median saved 7 ms over roughly 90 seconds.
+Production keeps the original Q6_K staging. The experimental comparison
+executable and library SHA-256 values were
+`eafb4912773e922d3fd873dc57cfb546635b6398941faa6200d722bef15c091d` and
+`2613f34b620787d19ccb6d3577da4674ed5c67de7d016bc87f456141501e42bf`.
+
 ### Other replays on long diverse prefixes
 
 A separate five-arm experiment measured overlap among shared and routed
