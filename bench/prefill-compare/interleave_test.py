@@ -234,12 +234,12 @@ class InterleaveTest(unittest.TestCase):
              "strix_tok_s": 1.0, "greedy_match": []}
             for corpus, length, ratio in [
                 ("fixed", 512, 0.5), ("diverse", 4127, 1.10),
-                ("diverse", 8192, math.nextafter(1.20, 0.0)), ("diverse", 65536, 1.20),
+                ("diverse", 8192, math.nextafter(1.15, 0.0)), ("diverse", 65536, 1.15),
             ]
         ]
         outcomes, _ = interleave.summarize_long_context(rows)
         self.assertEqual(outcomes["short_threshold"], {"ratio": 1.10, "cases": 1, "below_lengths": []})
-        self.assertEqual(outcomes["long_target"], {"ratio": 1.20, "cases": 2, "below_lengths": [8192]})
+        self.assertEqual(outcomes["long_target"], {"ratio": 1.15, "cases": 2, "below_lengths": [8192]})
 
     def test_long_gate_requires_frozen_inputs_and_full_protocol(self) -> None:
         args = Namespace(suite="long-acceptance", cases=None, rounds=5, chunk=512,

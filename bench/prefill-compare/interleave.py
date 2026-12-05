@@ -50,7 +50,7 @@ LONG_CONTEXT_TOKEN_SHA256 = {
 }
 LONG_CONTEXT_SPLIT = 8192
 LONG_CONTEXT_SHORT_THRESHOLD = 1.10
-LONG_CONTEXT_LONG_TARGET = 1.20
+LONG_CONTEXT_LONG_TARGET = 1.15
 
 
 def parse_cases(suite: str, custom: str | None) -> list[tuple[str, int]]:

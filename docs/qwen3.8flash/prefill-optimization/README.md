@@ -191,7 +191,7 @@ input hashes before measuring.
 | Group | Prompt lengths | Median paired ratio |
 | --- | --- | ---: |
 | Short diverse | 347, 512, 1337, 4127 | 1.10× threshold |
-| Long diverse | 8192, 8223, 12497, 16384, 16879, 32768, 65536, 32901, 65473 | 1.20× target |
+| Long diverse | 8192, 8223, 12497, 16384, 16879, 32768, 65536, 32901, 65473 | 1.15× target |
 | Fixed reference | 73, 128, 512, 2048, 8192 | Reference only |
 
 Keep the same 512-token chunk cap, F16 KV, single request, graph disabled and
