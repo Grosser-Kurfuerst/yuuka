@@ -1584,6 +1584,14 @@ the same warmup and repetition settings and sized capacity per request.
 The 8192 and 16384 pairs gave 1.199× and 1.144× there. These screens
 leave the multi-round comparison open.
 
+One additional direct pair compared the branch start (`1a74f26`) with
+the retained runtime (`4de81da`) on the diverse 8192-token prefix.
+Each ran in its own process at capacity 65600, with F16 KV, chunk 512,
+one warmup, one timed prefill and zero decode steps. In start/retained
+order, prefill took 11.197 and 10.289 s (1.0882×, saving 0.908 s).
+Both reproduced the full frozen start logit row. This pair compares
+the two Yuuka revisions and has no reversed-order repetition.
+
 ### Long-context logits and GPU time at matching positions
 
 Each engine returned the complete 248,320-element FP32 logit row after
