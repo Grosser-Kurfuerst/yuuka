@@ -1908,6 +1908,41 @@ activation at position 8192 the paired speedups were 0.457–0.461×,
 and on the 209-row tail at 12288 they were 0.975–0.978×. These
 figures exclude the one-time weight expansion.
 
+### Two engine orders with four-row QSA scoring
+
+Both experimental libraries used four query rows per wave for indexer
+scoring and kept the sparse attention query fragments in registers. One
+also split J16 routed gate/up across waves. They ran with the adaptive
+strip planner and the same compare executable as the control above.
+Each engine served the diverse prefixes in the order 8192, 32901,
+65473 and 4127. The first round ran QSA, QSA with split J16, then strix.
+The second round reversed the three engines. Both used F16 KV, chunk
+512, logical capacity 65600, one warmup, one timed prefill per prompt
+and 64 greedy steps. Strix reported 65792 physical positions.
+
+| Tokens | QSA / strix, rounds 1 and 2 | Median | QSA with split J16 / strix, rounds 1 and 2 | Median |
+| ---: | --- | ---: | --- | ---: |
+| 8192 | 1.1475, 1.1535 | 1.1505 | 1.1744, 1.1444 | 1.1594 |
+| 32901 | 1.2312, 1.1882 | 1.2097 | 1.2352, 1.1766 | 1.2059 |
+| 65473 | 1.2304, 1.1710 | 1.2007 | 1.2305, 1.1660 | 1.1983 |
+| 4127 | 1.2291, 1.1470 | 1.1880 | 1.2077, 1.1457 | 1.1767 |
+
+Each entry divides strix prefill time by the candidate's time in the
+same round. At 8192, strix took 12.367 and 12.332 s and each candidate
+fell below 1.15× in one order. At 65473, strix took 109.577 and
+109.474 s. The earlier two-pair supplement measured 629.3 tok/s for
+strix at this length, versus 597.8 tok/s here. The four-case medians
+meet the revised thresholds. Measuring the gain over production requires
+running the production Yuuka path in the same rounds.
+
+All 24 continuations, final argmaxes and 248320-element FP32 logit rows
+matched their respective engine's frozen outputs. Both libraries passed
+the batched-versus-single-row score and selected-ID check. The QSA
+library SHA-256 was
+`1f14acec62b0725ee90a9e760617767be3231b586feea45418e8a3a1e7dc5fb3`.
+The library with split J16 was
+`1961820c066330edcc7669d98b8f93fdcc66e29ee18a6e1175a7632db03bec5d`.
+
 ### Other replays on long diverse prefixes
 
 A separate five-arm experiment measured overlap among shared and routed
