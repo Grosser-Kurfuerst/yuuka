@@ -1829,6 +1829,35 @@ its three rounds. This measures warmed prefill through the comparison
 drivers. The HTTP table above measures the first and repeated requests
 after server startup.
 
+### December 5 comparison against the revised diverse-prompt targets
+
+The revised target is 1.15× strix from 8192 tokens and 1.10× below
+8192. The following figures use the existing 128-row QSA measurements
+above. Each pair divides strix prefill time by Yuuka prefill time in the
+same round. The last column gives the median of
+`yuuka_seconds - strix_seconds / target` across those pairs. A positive
+value is the additional saving needed in Yuuka. All thresholds use the
+unrounded ratios.
+
+| Diverse tokens | Pairs | Median ratio | Gap, s |
+| ---: | ---: | ---: | ---: |
+| 8192 | 5 | 1.1010 | +0.461 |
+| 8223 | 5 | 1.1379 | +0.112 |
+| 12497 | 5 | 1.1497 | +0.004 |
+| 16384 | 5 | 1.1517 | −0.032 |
+| 16879 | 5 | 1.1552 | −0.099 |
+| 32768 | 5 | 1.1509 | −0.035 |
+| 32901 | 2 | 1.1024 | +1.916 |
+| 65473 | 2 | 1.1011 | +4.020 |
+| 65536 | 5 | 1.1426 | +0.584 |
+
+Three of the seven long lengths in the five-round run reached 1.15×.
+The two partial-chunk supplements each missed in both engine orders.
+The independent 16330-token chat reached 1.1477× in three pairs, a
+44 ms gap. Below 8192, diverse 347, 512 and 1337 cleared 1.10×.
+Diverse 4127 reached 1.0827×, an 87 ms gap. The five fixed references
+retain the results and conditions in the five-round table.
+
 ### Other replays on long diverse prefixes
 
 A separate five-arm experiment measured overlap among shared and routed
