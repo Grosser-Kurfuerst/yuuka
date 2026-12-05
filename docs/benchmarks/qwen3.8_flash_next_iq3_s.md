@@ -1650,6 +1650,28 @@ request gap. At 8192 it accounts for about 6%. The dispatch sums
 measure work in each engine's trace. Only a complete unprofiled pair
 measures how much of that difference a change recovers.
 
+The same trace also identifies work that scales with every 512-token
+chunk. The routed gate/up, routed down and dense quantized matrix kernels
+occupied the following cumulative device time. The combined columns
+count time covered by at least one of these kernels once, including when
+two strix kernels run concurrently. The spans use the same first PLE
+marker and end boundaries as the indexer table.
+
+| Tokens covered | Yuuka gate/up, s | Yuuka down, s | Yuuka dense quantized, s | Yuuka combined / span, s | Strix combined / span, s |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 8192 | 3.252 | 1.584 | 2.527 | 7.363 / 11.201 | 7.617 / 12.234 |
+| 16384 | 6.845 | 3.325 | 5.062 | 15.231 / 23.184 | 15.810 / 25.371 |
+| 32768 | 14.231 | 6.921 | 10.137 | 31.289 / 48.242 | 32.730 / 52.366 |
+| 65536 | 28.534 | 13.952 | 19.832 | 62.317 / 97.074 | 66.982 / 107.157 |
+
+These kernels occupied 64–66% of the profiled Yuuka spans. At 65536
+tokens the largest Yuuka weight type in each family was IQ2_S gate/up
+(12.853 s), IQ4_NL down (11.525 s) and Q6_K dense (11.744 s). At the
+same length the three strix dispatch sums totaled 81.248 s, with 66.982 s
+of combined coverage. Comparing the sums alone overstates the time
+strix spent on this work. The unprofiled paired runs below determine
+the actual request throughput.
+
 ### QSA score strip width on long diverse requests
 
 An isolated build of `4de81da` reused the existing HIP library and
