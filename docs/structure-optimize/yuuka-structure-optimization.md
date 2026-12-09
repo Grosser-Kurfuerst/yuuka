@@ -1,8 +1,7 @@
 # yuuka structural optimization — index and shared reference
 
-Status: **Phases 1-5 complete; phase 6 S28 and S29 landed, S30 deferred by
-decision. S29's remaining variant families are recorded for a follow-up
-slice.** Revision 4,
+Status: **Phases 1-5 complete; phase 6 S28, S29 and S31 landed, S30 deferred by
+decision.** Revision 4,
 split from the single-file revision 3 plan on 2026-12-08. Phase 1 landed on
 2026-12-08 in commits `7d5585f`..`4976261`; phase 2 landed on 2026-12-08 in
 commits `a485c6d`..`3d15db7`; phase 3 landed on 2026-12-09 in commits
@@ -12,7 +11,8 @@ without `-fgpu-rdc`; `float_to_half` had three variants, not two); phase 4 S25,
 S26, S27 landed on 2026-12-09 (S27 item 3 documents the launcher convention and
 declines the return-type normalization, see the phase file); phase 5 S22 landed
 on 2026-12-09 in `fdbb513`; phase 5 S23 landed on 2026-12-09 in `dbcb800`; phase 6 S29 landed on
-2026-12-09 and bumps the ABI to 33.
+2026-12-09 and bumps the ABI to 33; phase 6 S31, the S29 follow-up slice, landed
+on 2026-12-09 and bumps the ABI to 34.
 Scope: repository structure only — layering, abstraction boundaries, file and
 document organization, build and CI gates, and cross-language duplication.
 Target tree: this repository at `7189871`.
@@ -39,10 +39,11 @@ without changing behavior beyond its stated scope, stop and re-plan that step.
 | 3 | `yuuka-structure-p3-native-plan-path.md` | S16-S18 | Plan-path guards, opcode descriptor table, direct ABI entry points | Required | ~4-6 days | none |
 | 4 | `yuuka-structure-p4-native-hygiene.md` | S19-S21, S24-S27 | Header hygiene, warnings, host reference, prefill split, file splits, CMake, small fixes | Required | ~6-9 days | P3 (S17/S18 before S25's `bridge.cpp` split); S21 before S24 |
 | 5 | `yuuka-structure-p5-kernel-policy.md` | S22-S23 | Kernel ownership table and moves; measured-shape policy relocation | Required | ~3 days | P4 S25 preferred; do not overlap with P2 S14 |
-| 6 | `yuuka-structure-p6-gates-optional.md` | S28-S30 | Gate single-sourcing, route enums (ABI), `engine/gpu` sub-packages | Required | ~1 week+ | P1 S2 for S28; P2 S8 for S30 |
+| 6 | `yuuka-structure-p6-gates-optional.md` | S28-S31 | Gate single-sourcing, route enums (ABI), `engine/gpu` sub-packages | Required | ~1 week+ | P1 S2 for S28; P2 S8 for S30 |
 
 All 30 steps of revision 3 are preserved, one per phase, in the distribution
-above (7 + 8 + 3 + 7 + 2 + 3 = 30).
+above (7 + 8 + 3 + 7 + 2 + 3 = 30). S31 is an additional follow-up step added to
+phase 6 when S29 landed; it is not one of the revision 3 steps.
 
 ## 2. Dependency graph
 
@@ -248,7 +249,7 @@ pair, `runtime.go` ↔ `qwen4_runtime.go`, the `kv_pool.go` pair, the four
 | --- | --- | --- |
 | 1 | Does any external consumer import `github.com/yuuka-ai/yuuka/backend`? The plan assumes no. **Resolved 2026-12-08: no external consumer; the package was deleted in S3.** | P1 S3 |
 | 2 | Is turning 26 silently-ignored `Options` fields into hard errors acceptable? It will break callers that set a qwen4exp-only option on the qwen35 path or pass options through `newRuntime`. **Resolved 2026-12-08: yes; take the full split with compile-time rejection.** | P2 S8 |
-| 3 | Is an ABI bump acceptable? **Resolved 2026-12-09: yes; ABI 33 landed in S29.** | P6 S29 |
+| 3 | Is an ABI bump acceptable? **Resolved 2026-12-09: yes; ABI 33 landed in S29 and ABI 34 in S31.** | P6 S29, S31 |
 | 4 | Which package owns the YQ4S format: `model/qwen4exp` or `memory`? **Resolved 2026-12-08: `model/qwen4exp`; the GPU path already imports that package and the format encodes its state.** | P2 S10 |
 | 5 | Should the CPU reference runtime live in `backend/cpu` (matching AGENTS.md section 7) or in a new `engine/cpu`? **Resolved 2026-12-08: `engine/cpu`. A direct placement in `backend/cpu` would import the model packages while `model/qwen35` and `model/qwen4exp` already import `backend/cpu`, forming an import cycle.** | P2 S12 |
 | 6 | Build tag (`profile`, proposed) or move the profiling harnesses to `bench/`? `bench/` cannot see `engine/gpu`'s unexported internals, so a tag is the only option that preserves them. **Resolved 2026-12-08: `profile` build tag, landed in S5.** | P1 S5 |

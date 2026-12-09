@@ -507,3 +507,25 @@ yuuka_status validate_embedding_batch(const yuuka_op * op, bool gfx1151) {
                     return status;
 }
 
+
+// Route selector on ATTENTION_PREFILL: the dense form reads the contiguous KV
+// cache and the paged form goes through the block table.
+yuuka_status validate_attention_prefill_route(const yuuka_op * op, bool gfx1151) {
+    switch (op->route) {
+        case YUUKA_ROUTE_DEFAULT: return validate_attention_prefill(op, gfx1151);
+        case YUUKA_ROUTE_ATTENTION_PREFILL_PAGED:
+            return validate_attention_prefill_paged(op, gfx1151);
+        default:
+            return fail(YUUKA_ERR_UNSUPPORTED, "unknown ATTENTION_PREFILL route %u", op->route);
+    }
+}
+
+yuuka_status dispatch_attention_prefill_route(const yuuka_op & op, const OpContext & ctx) {
+    switch (op.route) {
+        case YUUKA_ROUTE_DEFAULT: return dispatch_attention_prefill(op, ctx);
+        case YUUKA_ROUTE_ATTENTION_PREFILL_PAGED:
+            return dispatch_attention_prefill_paged(op, ctx);
+        default:
+            return fail(YUUKA_ERR_UNSUPPORTED, "unknown ATTENTION_PREFILL route %u", op.route);
+    }
+}

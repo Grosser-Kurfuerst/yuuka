@@ -163,7 +163,7 @@ const decodeAttentionPerLayerGate = 0.05
 func checkDecodeAttentionGate(t *testing.T, r *decodeReport, context int) {
 	t.Helper()
 	for _, row := range r.codes {
-		if row.code != hip.OpAttentionPaged || row.ops == 0 {
+		if row.code != hip.OpAttention || row.route != hip.RouteAttentionPaged || row.ops == 0 {
 			continue
 		}
 		perLayer := row.ms / float64(row.ops)
@@ -230,8 +230,7 @@ func (s decodeSample) shapeText() string {
 		return fmt.Sprintf("%d g x %d h x %d", s.info.N[0], s.info.N[1], s.info.N[2])
 	case s.info.Code == hip.OpConvL2Norm:
 		return fmt.Sprintf("%d ch k%d", s.info.N[0], s.info.N[1])
-	case s.info.Code == hip.OpAttentionPaged || s.info.Code == hip.OpAttentionPrefillPaged ||
-		s.info.Code == hip.OpAttention || s.info.Code == hip.OpAttentionPrefill:
+	case s.info.Code == hip.OpAttention || s.info.Code == hip.OpAttentionPrefill:
 		return fmt.Sprintf("%d kv x %d h x %d d", s.info.N[0], s.info.N[1], s.info.N[2])
 	default:
 		return fmt.Sprintf("%d", s.nIn)
@@ -256,7 +255,7 @@ func decodeSamples(shadow []hip.OpInfo, times []hip.OpTime, names map[uintptr]st
 			s.stateful = true
 		}
 		switch info.Code {
-		case hip.OpGemv, hip.OpGemvBatch, hip.OpGemm, hip.OpLMHead, hip.OpGemvQ8_1,
+		case hip.OpGemv, hip.OpGemm, hip.OpLMHead, hip.OpGemvQ8_1,
 			hip.OpGemmSwiglu, hip.OpQuantQ8_1, hip.OpGemvResidual, hip.OpGemvPair,
 			hip.OpMoEGateUpSelected, hip.OpMoEDownSelected, hip.OpMoEGateUpQ8,
 			hip.OpMoEDownQ8, hip.OpMoEGateUpMMQ, hip.OpMoEDownMMQ:
@@ -325,6 +324,9 @@ func operationTraffic(info hip.OpInfo) (moved uint64, matmul bool, rows int64) {
 		if err != nil {
 			return 0, false, 0
 		}
+		if info.Code == hip.OpGemv && info.Route == hip.RouteGemvBatch {
+			return uint64(rowBytes) * uint64(info.N[1]), true, batch
+		}
 		return uint64(rowBytes) * uint64(info.N[1]), true, 1
 	case hip.OpGemvPair:
 		// Two packed matrices read by one launch; they may differ in dtype and
@@ -335,13 +337,6 @@ func operationTraffic(info hip.OpInfo) (moved uint64, matmul bool, rows int64) {
 			return 0, false, 0
 		}
 		return uint64(rowA)*uint64(info.N[1]) + uint64(rowB)*uint64(info.N[2]), true, 1
-	case hip.OpGemvBatch:
-		dtype := tensor.DType(info.U[0])
-		rowBytes, err := dtype.RowBytes(info.N[0])
-		if err != nil {
-			return 0, false, 0
-		}
-		return uint64(rowBytes) * uint64(info.N[1]), true, batch
 	case hip.OpGemm:
 		dtype := tensor.DType(info.U[0])
 		rowBytes, err := dtype.RowBytes(info.N[0])
@@ -375,8 +370,8 @@ func operationTraffic(info hip.OpInfo) (moved uint64, matmul bool, rows int64) {
 		qk := uint64(info.N[2])
 		return 2*channels*(kernel-1)*4 + channels*kernel*4 + channels*4 + channels*4 +
 			2*qk*4, false, 1
-	case hip.OpEmbedding, hip.OpEmbeddingBatch:
-		// One packed weight row per token, read by the gather.
+	case hip.OpEmbedding:
+		// One packed weight row per token, read by the gather (both routes).
 		return uint64(info.N[1]) * uint64(batch), false, batch
 	default:
 		// The remaining operations move activation-sized buffers, which the
@@ -406,12 +401,19 @@ type decodeDTypeRow struct {
 	rows  int64
 }
 
-// decodeCodeRow aggregates by operation code, which is the per-operation table
-// of docs/benchmarks/qwen3.5_4b.md.
+// decodeCodeRow aggregates by operation code and route, which is the
+// per-operation table of docs/benchmarks/qwen3.5_4b.md.
 type decodeCodeRow struct {
-	code uint32
-	ops  int
-	ms   float64
+	code  uint32
+	route uint32
+	ops   int
+	ms    float64
+}
+
+// decodeCodeKey separates the generic form of a unified opcode from its routes.
+type decodeCodeKey struct {
+	code  uint32
+	route uint32
 }
 
 type decodeReport struct {
@@ -425,22 +427,23 @@ type decodeReport struct {
 
 func newDecodeReport(samples []decodeSample) *decodeReport {
 	r := &decodeReport{samples: samples}
-	codes := map[uint32]*decodeCodeRow{}
+	codes := map[decodeCodeKey]*decodeCodeRow{}
 	tensors := map[string]*decodeTensorRow{}
 	dtypes := map[tensor.DType]*decodeDTypeRow{}
 	for _, s := range samples {
 		r.total += s.ms
 		if s.info.Code == hip.OpGemv || s.info.Code == hip.OpLMHead ||
-			s.info.Code == hip.OpGemvBatch || s.info.Code == hip.OpGemm ||
+			s.info.Code == hip.OpGemm ||
 			s.info.Code == hip.OpGemvQ8_1 || s.info.Code == hip.OpGemvResidual ||
 			s.info.Code == hip.OpGemvPair {
 			r.matmul += s.ms
 		}
-		if row, ok := codes[s.info.Code]; ok {
+		codeKey := decodeCodeKey{s.info.Code, s.info.Route}
+		if row, ok := codes[codeKey]; ok {
 			row.ops++
 			row.ms += s.ms
 		} else {
-			codes[s.info.Code] = &decodeCodeRow{code: s.info.Code, ops: 1, ms: s.ms}
+			codes[codeKey] = &decodeCodeRow{code: s.info.Code, route: s.info.Route, ops: 1, ms: s.ms}
 		}
 		key := fmt.Sprintf("%s|%s|%d|%d", s.tensor, s.dtype, s.nIn, s.nOut)
 		if row, ok := tensors[key]; ok {
@@ -498,7 +501,7 @@ func printDecodeReport(t *testing.T, rt *Runtime, r *decodeReport) {
 	t.Logf("by operation code:")
 	t.Logf("%-20s %5s %10s %7s", "operation", "ops", "ms", "share")
 	for _, row := range r.codes {
-		t.Logf("%-20s %5d %10.3f %6.1f%%", hip.OpName(row.code), row.ops, row.ms,
+		t.Logf("%-20s %5d %10.3f %6.1f%%", hip.OpRouteName(row.code, row.route), row.ops, row.ms,
 			100*row.ms/r.total)
 	}
 

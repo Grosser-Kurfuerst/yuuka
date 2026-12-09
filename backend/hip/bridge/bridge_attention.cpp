@@ -620,7 +620,8 @@ yuuka_status dispatch_kv_write(const yuuka_op & op, const OpContext & ctx) {
     return YUUKA_OK;
 }
 
-yuuka_status dispatch_kv_write_paged(const yuuka_op & op, const OpContext & ctx) {
+static yuuka_status dispatch_kv_write_paged_rows(const yuuka_op & op, const OpContext & ctx,
+                                                 uint64_t rows) {
     const hipStream_t stream = ctx.owner->stream;
     yuuka_stream * owner = ctx.owner;
     const int32_t token = ctx.token;
@@ -632,7 +633,6 @@ yuuka_status dispatch_kv_write_paged(const yuuka_op & op, const OpContext & ctx)
     (void)position;
     (void)dynamic;
     (void)op;
-    const uint64_t rows = op.code == YUUKA_OP_KV_WRITE_PAGED ? 1 : op.n[1];
     const uint64_t capacity = op.u[1];
     if (uint64_t(position) + rows > capacity) {
         return fail(YUUKA_ERR_INVALID_ARGUMENT,
@@ -654,6 +654,13 @@ yuuka_status dispatch_kv_write_paged(const yuuka_op & op, const OpContext & ctx)
             int(op.u[0]), int(position), op.u[2], stream);
     }
     return YUUKA_OK;
+}
+
+yuuka_status dispatch_kv_write_paged(const yuuka_op & op, const OpContext & ctx) {
+    // The deprecated single-row and batch opcodes differ only in whether n[1]
+    // carries a row count.
+    return dispatch_kv_write_paged_rows(
+        op, ctx, op.code == YUUKA_OP_KV_WRITE_PAGED ? 1 : op.n[1]);
 }
 
 yuuka_status dispatch_attention_paged(const yuuka_op & op, const OpContext & ctx) {
@@ -835,3 +842,46 @@ yuuka_status validate_kv_write(const yuuka_op * op, bool gfx1151) {
                     return status;
 }
 
+
+// Route selectors on KV_WRITE and ATTENTION: the dense forms address the cache
+// linearly and the paged forms go through the block table in buf4/buf5.
+yuuka_status validate_kv_write_route(const yuuka_op * op, bool gfx1151) {
+    switch (op->route) {
+        case YUUKA_ROUTE_DEFAULT: return validate_kv_write(op, gfx1151);
+        case YUUKA_ROUTE_KV_WRITE_BATCH: return validate_kv_write_batch(op, gfx1151);
+        case YUUKA_ROUTE_KV_WRITE_PAGED: return validate_kv_write_paged(op, gfx1151);
+        case YUUKA_ROUTE_KV_WRITE_PAGED_BATCH: return validate_kv_write_batch_paged(op, gfx1151);
+        default:
+            return fail(YUUKA_ERR_UNSUPPORTED, "unknown KV_WRITE route %u", op->route);
+    }
+}
+
+yuuka_status dispatch_kv_write_route(const yuuka_op & op, const OpContext & ctx) {
+    switch (op.route) {
+        case YUUKA_ROUTE_DEFAULT: return dispatch_kv_write(op, ctx);
+        case YUUKA_ROUTE_KV_WRITE_BATCH: return dispatch_kv_write_batch(op, ctx);
+        case YUUKA_ROUTE_KV_WRITE_PAGED: return dispatch_kv_write_paged_rows(op, ctx, 1);
+        case YUUKA_ROUTE_KV_WRITE_PAGED_BATCH:
+            return dispatch_kv_write_paged_rows(op, ctx, op.n[1]);
+        default:
+            return fail(YUUKA_ERR_UNSUPPORTED, "unknown KV_WRITE route %u", op.route);
+    }
+}
+
+yuuka_status validate_attention_route(const yuuka_op * op, bool gfx1151) {
+    switch (op->route) {
+        case YUUKA_ROUTE_DEFAULT: return validate_attention(op, gfx1151);
+        case YUUKA_ROUTE_ATTENTION_PAGED: return validate_attention_paged(op, gfx1151);
+        default:
+            return fail(YUUKA_ERR_UNSUPPORTED, "unknown ATTENTION route %u", op->route);
+    }
+}
+
+yuuka_status dispatch_attention_route(const yuuka_op & op, const OpContext & ctx) {
+    switch (op.route) {
+        case YUUKA_ROUTE_DEFAULT: return dispatch_attention(op, ctx);
+        case YUUKA_ROUTE_ATTENTION_PAGED: return dispatch_attention_paged(op, ctx);
+        default:
+            return fail(YUUKA_ERR_UNSUPPORTED, "unknown ATTENTION route %u", op.route);
+    }
+}

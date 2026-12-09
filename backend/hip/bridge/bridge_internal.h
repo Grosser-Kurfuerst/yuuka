@@ -84,7 +84,7 @@ struct OpContext {
     const int32_t * dynamic;
 };
 
-enum class CapturePolicy { Replay, Never, QSARow1 };
+enum class CapturePolicy { Replay, Never, QSARow1, Route };
 
 struct OpDesc {
     yuuka_status (*validate)(const yuuka_op *, bool gfx1151);
@@ -150,6 +150,26 @@ yuuka_status validate_moe_gate_up_route(const yuuka_op * op, bool gfx1151);
 yuuka_status dispatch_moe_gate_up_route(const yuuka_op & op, const OpContext & ctx);
 yuuka_status validate_moe_down_route(const yuuka_op * op, bool gfx1151);
 yuuka_status dispatch_moe_down_route(const yuuka_op & op, const OpContext & ctx);
+// Route switches for the opcodes whose variant forms are deprecated in ABI 34.
+// Each case calls the same validator and launcher the deprecated opcode used.
+yuuka_status validate_gemv_route(const yuuka_op * op, bool gfx1151);
+yuuka_status dispatch_gemv_route(const yuuka_op & op, const OpContext & ctx);
+yuuka_status validate_rmsnorm_route(const yuuka_op * op, bool gfx1151);
+yuuka_status dispatch_rmsnorm_route(const yuuka_op & op, const OpContext & ctx);
+yuuka_status validate_rmsnorm_heads_route(const yuuka_op * op, bool gfx1151);
+yuuka_status dispatch_rmsnorm_heads_route(const yuuka_op & op, const OpContext & ctx);
+yuuka_status validate_rope_route(const yuuka_op * op, bool gfx1151);
+yuuka_status dispatch_rope_route(const yuuka_op & op, const OpContext & ctx);
+yuuka_status validate_embedding_route(const yuuka_op * op, bool gfx1151);
+yuuka_status dispatch_embedding_route(const yuuka_op & op, const OpContext & ctx);
+yuuka_status validate_kv_write_route(const yuuka_op * op, bool gfx1151);
+yuuka_status dispatch_kv_write_route(const yuuka_op & op, const OpContext & ctx);
+yuuka_status validate_attention_route(const yuuka_op * op, bool gfx1151);
+yuuka_status dispatch_attention_route(const yuuka_op & op, const OpContext & ctx);
+yuuka_status validate_attention_prefill_route(const yuuka_op * op, bool gfx1151);
+yuuka_status dispatch_attention_prefill_route(const yuuka_op & op, const OpContext & ctx);
+yuuka_status validate_moe_route_route(const yuuka_op * op, bool gfx1151);
+yuuka_status dispatch_moe_route_route(const yuuka_op & op, const OpContext & ctx);
 yuuka_status dispatch_gemv_batch(const yuuka_op & op, const OpContext & ctx);
 yuuka_status dispatch_gemv_pair(const yuuka_op & op, const OpContext & ctx);
 yuuka_status dispatch_gemv_q8_1(const yuuka_op & op, const OpContext & ctx);

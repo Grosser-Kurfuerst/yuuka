@@ -26,19 +26,19 @@ const (
 	OpKVWrite               uint32 = uint32(C.YUUKA_OP_KV_WRITE)
 	OpRMSNormHeads          uint32 = uint32(C.YUUKA_OP_RMSNORM_HEADS)
 	OpGemm                  uint32 = uint32(C.YUUKA_OP_GEMM)
-	OpGemvBatch             uint32 = uint32(C.YUUKA_OP_GEMV_BATCH)
-	OpRMSNormBatch          uint32 = uint32(C.YUUKA_OP_RMSNORM_BATCH)
-	OpRMSNormHeadsBatch     uint32 = uint32(C.YUUKA_OP_RMSNORM_HEADS_BATCH)
-	OpRoPEBatch             uint32 = uint32(C.YUUKA_OP_ROPE_BATCH)
-	OpKVWriteBatch          uint32 = uint32(C.YUUKA_OP_KV_WRITE_BATCH)
+	OpGemvBatch             uint32 = uint32(C.YUUKA_OP_GEMV_BATCH)          // deprecated in ABI 34: OpGemv + RouteGemvBatch
+	OpRMSNormBatch          uint32 = uint32(C.YUUKA_OP_RMSNORM_BATCH)       // deprecated in ABI 34: OpRMSNorm + RouteRMSNormBatch
+	OpRMSNormHeadsBatch     uint32 = uint32(C.YUUKA_OP_RMSNORM_HEADS_BATCH) // deprecated in ABI 34: OpRMSNormHeads + RouteRMSNormHeadsBatch
+	OpRoPEBatch             uint32 = uint32(C.YUUKA_OP_ROPE_BATCH)          // deprecated in ABI 34: OpRoPE + RouteRoPEBatch
+	OpKVWriteBatch          uint32 = uint32(C.YUUKA_OP_KV_WRITE_BATCH)      // deprecated in ABI 34: OpKVWrite + RouteKVWriteBatch
 	OpAttentionPrefill      uint32 = uint32(C.YUUKA_OP_ATTENTION_PREFILL)
 	OpRecurrentChunk        uint32 = uint32(C.YUUKA_OP_RECURRENT_CHUNK)
-	OpEmbeddingBatch        uint32 = uint32(C.YUUKA_OP_EMBEDDING_BATCH)
+	OpEmbeddingBatch        uint32 = uint32(C.YUUKA_OP_EMBEDDING_BATCH) // deprecated in ABI 34: OpEmbedding + RouteEmbeddingBatch
 	OpCastF16               uint32 = uint32(C.YUUKA_OP_CAST_F16)
-	OpKVWritePaged          uint32 = uint32(C.YUUKA_OP_KV_WRITE_PAGED)
-	OpAttentionPaged        uint32 = uint32(C.YUUKA_OP_ATTENTION_PAGED)
-	OpKVWriteBatchPaged     uint32 = uint32(C.YUUKA_OP_KV_WRITE_BATCH_PAGED)
-	OpAttentionPrefillPaged uint32 = uint32(C.YUUKA_OP_ATTENTION_PREFILL_PAGED)
+	OpKVWritePaged          uint32 = uint32(C.YUUKA_OP_KV_WRITE_PAGED)          // deprecated in ABI 34: OpKVWrite + RouteKVWritePaged
+	OpAttentionPaged        uint32 = uint32(C.YUUKA_OP_ATTENTION_PAGED)         // deprecated in ABI 34: OpAttention + RouteAttentionPaged
+	OpKVWriteBatchPaged     uint32 = uint32(C.YUUKA_OP_KV_WRITE_BATCH_PAGED)    // deprecated in ABI 34: OpKVWrite + RouteKVWritePagedBatch
+	OpAttentionPrefillPaged uint32 = uint32(C.YUUKA_OP_ATTENTION_PREFILL_PAGED) // deprecated in ABI 34: OpAttentionPrefill + RouteAttentionPrefillPaged
 	OpMoERoute              uint32 = uint32(C.YUUKA_OP_MOE_ROUTE)
 	OpMoEGateUp             uint32 = uint32(C.YUUKA_OP_MOE_GATE_UP)
 	OpMoEDown               uint32 = uint32(C.YUUKA_OP_MOE_DOWN)
@@ -60,7 +60,7 @@ const (
 	OpMoEDownQ8             uint32 = uint32(C.YUUKA_OP_MOE_DOWN_Q8)
 	OpMoEGateUpMMQ          uint32 = uint32(C.YUUKA_OP_MOE_GATE_UP_MMQ)
 	OpMoEDownMMQ            uint32 = uint32(C.YUUKA_OP_MOE_DOWN_MMQ)
-	OpMoERouteSelected      uint32 = uint32(C.YUUKA_OP_MOE_ROUTE_SELECTED)
+	OpMoERouteSelected      uint32 = uint32(C.YUUKA_OP_MOE_ROUTE_SELECTED) // deprecated in ABI 34: OpMoERoute + RouteMoERouteSelected
 	OpPrefillQ8Pair         uint32 = uint32(C.YUUKA_OP_PREFILL_Q8_0_PAIR)
 	OpHCReplicate           uint32 = uint32(C.YUUKA_OP_HC_REPLICATE)
 	OpHCNorm                uint32 = uint32(C.YUUKA_OP_HC_NORM)
@@ -105,6 +105,18 @@ const (
 	RouteMoEF16       uint32 = 4
 	RouteMoESelected  uint32 = 5
 	RouteLMHeadWide   uint32 = 1
+
+	RouteGemvBatch             uint32 = 1
+	RouteRMSNormBatch          uint32 = 1
+	RouteRMSNormHeadsBatch     uint32 = 1
+	RouteRoPEBatch             uint32 = 1
+	RouteEmbeddingBatch        uint32 = 1
+	RouteKVWriteBatch          uint32 = 1
+	RouteKVWritePaged          uint32 = 2
+	RouteKVWritePagedBatch     uint32 = 3
+	RouteAttentionPaged        uint32 = 1
+	RouteAttentionPrefillPaged uint32 = 1
+	RouteMoERouteSelected      uint32 = 1
 )
 
 // OpRole names what a plan operation holds in one of its buffer slots. The role
@@ -168,16 +180,70 @@ type OpInfo struct {
 	Roles [3]OpRole
 }
 
-// Name returns the ABI name of the operation code.
-func (o OpInfo) Name() string { return OpName(o.Code) }
+// Name returns the ABI name of the operation, including the variant name of a
+// non-default route.
+func (o OpInfo) Name() string { return OpRouteName(o.Code, o.Route) }
 
 // Tail reports whether the operation belongs to the output tail, which an
 // Execute call can skip.
 func (o OpInfo) Tail() bool { return o.Flags&opFlagTail != 0 }
 
-// OpName returns the short ABI name of an op code. The names match the columns
-// of the attribution tables in docs/benchmarks/qwen3.5_4b.md.
-func OpName(code uint32) string {
+// OpName returns the short ABI name of an op code without a route. The names
+// match the columns of the attribution tables in docs/benchmarks/qwen3.5_4b.md.
+func OpName(code uint32) string { return OpRouteName(code, 0) }
+
+// OpRouteName returns the short ABI name of an op code under a route. A
+// non-default route keeps the name the variant opcode had before ABI 34 folded
+// it into the base opcode, so the attribution tables stay stable.
+func OpRouteName(code, route uint32) string {
+	switch code {
+	case OpGemv:
+		if route == RouteGemvBatch {
+			return "gemv_batch"
+		}
+	case OpRMSNorm:
+		if route == RouteRMSNormBatch {
+			return "rmsnorm_batch"
+		}
+	case OpRMSNormHeads:
+		if route == RouteRMSNormHeadsBatch {
+			return "rmsnorm_heads_batch"
+		}
+	case OpRoPE:
+		if route == RouteRoPEBatch {
+			return "rope_batch"
+		}
+	case OpEmbedding:
+		if route == RouteEmbeddingBatch {
+			return "embedding_batch"
+		}
+	case OpKVWrite:
+		switch route {
+		case RouteKVWriteBatch:
+			return "kv_write_batch"
+		case RouteKVWritePaged:
+			return "kv_write_paged"
+		case RouteKVWritePagedBatch:
+			return "kv_write_batch_paged"
+		}
+	case OpAttention:
+		if route == RouteAttentionPaged {
+			return "attention_paged"
+		}
+	case OpAttentionPrefill:
+		if route == RouteAttentionPrefillPaged {
+			return "attention_prefill_paged"
+		}
+	case OpMoERoute:
+		if route == RouteMoERouteSelected {
+			return "moe_route_selected"
+		}
+	}
+	return baseOpName(code)
+}
+
+// baseOpName returns the short ABI name of an op code without a route.
+func baseOpName(code uint32) string {
 	switch code {
 	case OpGemv:
 		return "gemv"
@@ -334,9 +400,11 @@ func OpName(code uint32) string {
 	}
 }
 
-// opRoles returns the buffer roles of an op code. The order follows the buffer
-// indices each launcher reads in backend/hip/bridge/bridge.cpp.
-func opRoles(code uint32) [3]OpRole {
+// opRoles returns the buffer roles of an op code under a route. The order
+// follows the buffer indices each launcher reads in backend/hip/bridge/*.cpp.
+// The deprecated variant codes keep their own entries, so a native caller that
+// still submits one gets the same roles as its base+route replacement.
+func opRoles(code, route uint32) [3]OpRole {
 	switch code {
 	case OpGemv, OpGemvBatch, OpLMHead, OpLMHeadWS, OpGemvResidual:
 		return [3]OpRole{RoleWeight, RoleActivation, RoleOutput}
@@ -356,6 +424,10 @@ func opRoles(code uint32) [3]OpRole {
 	case OpRoPE, OpRoPEBatch, OpScale:
 		return [3]OpRole{RoleAccumulator, RoleUnused, RoleUnused}
 	case OpAttention:
+		if route == RouteAttentionPaged {
+			// q, k pool, v pool, out, scores, table.
+			return [3]OpRole{RoleActivation, RolePool, RolePool}
+		}
 		// q, k, v, out, scores: the first three slots are all activation rows
 		// and the scores buffer is scratch.
 		return [3]OpRole{RoleActivation, RoleActivation, RoleActivation}
@@ -377,6 +449,10 @@ func opRoles(code uint32) [3]OpRole {
 	case OpCopy:
 		return [3]OpRole{RoleOutput, RoleActivation, RoleUnused}
 	case OpEmbedding:
+		if route == RouteEmbeddingBatch {
+			// weight table, out, token ids.
+			return [3]OpRole{RoleWeight, RoleOutput, RoleTable}
+		}
 		return [3]OpRole{RoleWeight, RoleOutput, RoleUnused}
 	case OpKVWrite, OpKVWriteBatch:
 		// k, v, k cache, v cache.
@@ -400,7 +476,14 @@ func opRoles(code uint32) [3]OpRole {
 	case OpAttentionPaged, OpAttentionPrefillPaged:
 		// q, k pool, v pool, out, scores, table.
 		return [3]OpRole{RoleActivation, RolePool, RolePool}
-	case OpMoERoute, OpMoEGateUp, OpMoEGateUpGroupedWS:
+	case OpMoERoute:
+		if route == RouteMoERouteSelected {
+			// logits, then the selected ids and normalized weights.
+			return [3]OpRole{RoleActivation, RoleControl, RoleOutput}
+		}
+		// activation first, then the expert weights.
+		return [3]OpRole{RoleActivation, RoleWeight, RoleWeight}
+	case OpMoEGateUp, OpMoEGateUpGroupedWS:
 		// activation first, then the expert weights.
 		return [3]OpRole{RoleActivation, RoleWeight, RoleWeight}
 	case OpPLEDequant:

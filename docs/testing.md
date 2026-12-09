@@ -125,6 +125,11 @@ never read a dtype field are listed explicitly in the test and their
 out-of-range probe is accepted, so an opcode that starts reading the field
 fails the test until the list is updated.
 
+The route selector has its own native gate: `tests/hip/route_test.cpp` runs
+each deprecated variant opcode and its base+route form on identical inputs and
+requires byte-identical output, and rejects an unknown route and a nonzero
+reserved word at plan-add.
+
 Each stage compares against an independent implementation and records its
 tolerance in the test.
 

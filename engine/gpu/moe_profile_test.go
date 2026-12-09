@@ -275,29 +275,35 @@ func logMoEPrefillLong(t *testing.T, n int, wall time.Duration,
 		nOut   int64
 		rows   int64
 	}
-	totals := make(map[uint32]uint64)
-	counts := make(map[uint32]int)
+	type opKey struct {
+		code  uint32
+		route uint32
+	}
+	totals := make(map[opKey]uint64)
+	counts := make(map[opKey]int)
 	var total uint64
 	for _, sample := range samples {
-		totals[sample.info.Code] += uint64(sample.ms * 1e6)
-		counts[sample.info.Code]++
+		key := opKey{sample.info.Code, sample.info.Route}
+		totals[key] += uint64(sample.ms * 1e6)
+		counts[key]++
 		total += uint64(sample.ms * 1e6)
 	}
 	type row struct {
-		code  uint32
+		key   opKey
 		ns    uint64
 		count int
 	}
 	rowsOut := make([]row, 0, len(totals))
-	for code, ns := range totals {
-		rowsOut = append(rowsOut, row{code, ns, counts[code]})
+	for key, ns := range totals {
+		rowsOut = append(rowsOut, row{key, ns, counts[key]})
 	}
 	sort.Slice(rowsOut, func(i, j int) bool { return rowsOut[i].ns > rowsOut[j].ns })
 	t.Logf("prefill N=%d wall=%.3f ms profiled=%.3f ms ops=%d chunks=%d",
 		n, float64(wall.Microseconds())/1000, float64(total)/1e6, len(samples),
 		(len(shadow)+n-1)/n)
 	for _, item := range rowsOut {
-		t.Logf("  %-24s n=%4d %9.3f ms %5.1f%%", hip.OpName(item.code), item.count,
+		t.Logf("  %-24s n=%4d %9.3f ms %5.1f%%",
+			hip.OpRouteName(item.key.code, item.key.route), item.count,
 			float64(item.ns)/1e6, 100*float64(item.ns)/float64(total))
 	}
 	gemms := make(map[gemmKey]struct {
@@ -472,10 +478,12 @@ func TestGPUProfileMoEDecodeContexts(t *testing.T) {
 	}
 }
 
-// moeDecodeGroupKey keeps the op code, weight identity, dtype, and shape in the
-// aggregation so two projections that share an op code remain distinguishable.
+// moeDecodeGroupKey keeps the op code, route, weight identity, dtype, and shape
+// in the aggregation so two projections that share an op code remain
+// distinguishable.
 type moeDecodeGroupKey struct {
 	code   uint32
+	route  uint32
 	tensor string
 	dtype  tensor.DType
 	shape  string
@@ -487,7 +495,7 @@ type moeDecodeGroupKey struct {
 // residual accumulation.
 func moeDecodeCategory(s decodeSample) string {
 	switch s.info.Code {
-	case hip.OpMoERoute, hip.OpMoERouteSelected:
+	case hip.OpMoERoute:
 		return "router_topk"
 	case hip.OpMoEGateUpSelected, hip.OpMoEGateUpQ8, hip.OpMoEGateUpMMQ:
 		return "selected_gate_up"
@@ -499,11 +507,14 @@ func moeDecodeCategory(s decodeSample) string {
 		return "shared_add"
 	case hip.OpGDN, hip.OpRecurrentToken, hip.OpConv1D, hip.OpConvL2Norm:
 		return "recurrent"
-	case hip.OpAttentionPaged:
-		return "paged_attention"
+	case hip.OpAttention:
+		if s.info.Route == hip.RouteAttentionPaged {
+			return "paged_attention"
+		}
+		return "other"
 	case hip.OpAdd:
 		return "residual_add"
-	case hip.OpGemv, hip.OpGemvBatch, hip.OpGemvResidual, hip.OpGemvPair,
+	case hip.OpGemv, hip.OpGemvResidual, hip.OpGemvPair,
 		hip.OpGemvQ8_1, hip.OpLMHead:
 		switch s.tensor {
 		case "ffn_gate_inp.weight":
@@ -536,8 +547,8 @@ func logMoEDecodeContexts(t *testing.T, prompt, planOps int, samples []decodeSam
 	for _, sample := range samples {
 		ns := uint64(sample.ms * 1e6)
 		total += ns
-		key := moeDecodeGroupKey{sample.info.Code, sample.tensor, sample.dtype,
-			sample.shapeText()}
+		key := moeDecodeGroupKey{sample.info.Code, sample.info.Route, sample.tensor,
+			sample.dtype, sample.shapeText()}
 		groups[key] += ns
 		categories[moeDecodeCategory(sample)] += ns
 	}
@@ -570,7 +581,8 @@ func logMoEDecodeContexts(t *testing.T, prompt, planOps int, samples []decodeSam
 	}
 	for _, item := range rowsOut {
 		t.Logf("  op %-24s %-28s %-4v %-16s %9.3f ms %8.3f ms/step",
-			hip.OpName(item.key.code), item.key.tensor, item.key.dtype,
-			item.key.shape, float64(item.ns)/1e6, float64(item.ns)/1e6/float64(steps))
+			hip.OpRouteName(item.key.code, item.key.route), item.key.tensor,
+			item.key.dtype, item.key.shape, float64(item.ns)/1e6,
+			float64(item.ns)/1e6/float64(steps))
 	}
 }

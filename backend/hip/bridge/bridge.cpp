@@ -46,28 +46,28 @@ yuuka_status guard(Fn && fn) {
 
 static const OpDesc kOpDesc[YUUKA_OP_MOE_REDUCE_HC_COMBINE_Q8 + 1] = {
     {nullptr, nullptr, CapturePolicy::Replay},
-    {validate_gemv, dispatch_gemv, CapturePolicy::Replay}, // 1 GEMV
-    {validate_rmsnorm, dispatch_rmsnorm, CapturePolicy::Replay}, // 2 RMSNORM
+    {validate_gemv_route, dispatch_gemv_route, CapturePolicy::Replay}, // 1 GEMV
+    {validate_rmsnorm_route, dispatch_rmsnorm_route, CapturePolicy::Replay}, // 2 RMSNORM
     {validate_l2norm, dispatch_l2norm, CapturePolicy::Replay}, // 3 L2NORM
     {validate_gated_rmsnorm, dispatch_gated_rmsnorm, CapturePolicy::Replay}, // 4 GATED_RMSNORM
-    {validate_rope, dispatch_rope, CapturePolicy::Replay}, // 5 ROPE
-    {validate_attention, dispatch_attention, CapturePolicy::Never}, // 6 ATTENTION
+    {validate_rope_route, dispatch_rope_route, CapturePolicy::Route}, // 5 ROPE
+    {validate_attention_route, dispatch_attention_route, CapturePolicy::Route}, // 6 ATTENTION
     {validate_conv1d, dispatch_conv1d, CapturePolicy::Replay}, // 7 CONV1D
     {validate_gdn, dispatch_gdn, CapturePolicy::Replay}, // 8 GDN
     {validate_silu_mul, dispatch_silu_mul, CapturePolicy::Replay}, // 9 SILU_MUL
     {validate_add, dispatch_add, CapturePolicy::Replay}, // 10 ADD
     {validate_add, dispatch_copy, CapturePolicy::Replay}, // 11 COPY
     {validate_scale, dispatch_scale, CapturePolicy::Replay}, // 12 SCALE
-    {validate_embedding, dispatch_embedding, CapturePolicy::Replay}, // 13 EMBEDDING
-    {validate_kv_write, dispatch_kv_write, CapturePolicy::Never}, // 14 KV_WRITE
-    {validate_rmsnorm_heads, dispatch_rmsnorm_heads, CapturePolicy::Replay}, // 15 RMSNORM_HEADS
+    {validate_embedding_route, dispatch_embedding_route, CapturePolicy::Replay}, // 13 EMBEDDING
+    {validate_kv_write_route, dispatch_kv_write_route, CapturePolicy::Route}, // 14 KV_WRITE
+    {validate_rmsnorm_heads_route, dispatch_rmsnorm_heads_route, CapturePolicy::Replay}, // 15 RMSNORM_HEADS
     {validate_gemm, dispatch_gemm, CapturePolicy::Replay}, // 16 GEMM
     {validate_gemv_batch, dispatch_gemv_batch, CapturePolicy::Replay}, // 17 GEMV_BATCH
     {validate_rmsnorm_batch, dispatch_rmsnorm_batch, CapturePolicy::Replay}, // 18 RMSNORM_BATCH
     {validate_rmsnorm_heads_batch, dispatch_rmsnorm_heads_batch, CapturePolicy::Replay}, // 19 RMSNORM_HEADS_BATCH
     {validate_rope_batch, dispatch_rope_batch, CapturePolicy::Never}, // 20 ROPE_BATCH
     {validate_kv_write_batch, dispatch_kv_write_batch, CapturePolicy::Never}, // 21 KV_WRITE_BATCH
-    {validate_attention_prefill, dispatch_attention_prefill, CapturePolicy::Never}, // 22 ATTENTION_PREFILL
+    {validate_attention_prefill_route, dispatch_attention_prefill_route, CapturePolicy::Never}, // 22 ATTENTION_PREFILL
     {validate_recurrent_chunk, dispatch_recurrent_chunk, CapturePolicy::Replay}, // 23 RECURRENT_CHUNK
     {validate_embedding_batch, dispatch_embedding_batch, CapturePolicy::Replay}, // 24 EMBEDDING_BATCH
     {validate_cast_f16, dispatch_cast_f16, CapturePolicy::Replay}, // 25 CAST_F16
@@ -75,7 +75,7 @@ static const OpDesc kOpDesc[YUUKA_OP_MOE_REDUCE_HC_COMBINE_Q8 + 1] = {
     {validate_attention_paged, dispatch_attention_paged, CapturePolicy::Replay}, // 27 ATTENTION_PAGED
     {validate_kv_write_batch_paged, dispatch_kv_write_paged, CapturePolicy::Replay}, // 28 KV_WRITE_BATCH_PAGED
     {validate_attention_prefill_paged, dispatch_attention_prefill_paged, CapturePolicy::Never}, // 29 ATTENTION_PREFILL_PAGED
-    {validate_moe_route, dispatch_moe_route, CapturePolicy::Replay}, // 30 MOE_ROUTE
+    {validate_moe_route_route, dispatch_moe_route_route, CapturePolicy::Replay}, // 30 MOE_ROUTE
     {validate_moe_gate_up_route, dispatch_moe_gate_up_route, CapturePolicy::Replay}, // 31 MOE_GATE_UP
     {validate_moe_down_route, dispatch_moe_down_route, CapturePolicy::Replay}, // 32 MOE_DOWN
     {validate_moe_reduce_add, dispatch_moe_reduce_add, CapturePolicy::Replay}, // 33 MOE_REDUCE_ADD
@@ -128,6 +128,23 @@ static_assert(sizeof(kOpDesc) / sizeof(kOpDesc[0]) == YUUKA_OP_MOE_REDUCE_HC_COM
 // op_is_graph_capturable consults the per-opcode capture policy. Ops whose
 // kernel reads the position from device parameters can be replayed; the rest
 // either never capture or, for QSA, capture only the single-row kernel.
+// Route-aware ops can differ by form: a paged op reads the position from the
+// dynamic device parameter and replays, while its dense form bakes the position
+// into the launch.
+static bool route_is_graph_capturable(const yuuka_op & op) {
+    switch (op.code) {
+        case YUUKA_OP_ATTENTION:
+            return op.route == YUUKA_ROUTE_ATTENTION_PAGED;
+        case YUUKA_OP_ROPE:
+            return op.route == YUUKA_ROUTE_DEFAULT;
+        case YUUKA_OP_KV_WRITE:
+            return op.route == YUUKA_ROUTE_KV_WRITE_PAGED ||
+                   op.route == YUUKA_ROUTE_KV_WRITE_PAGED_BATCH;
+        default:
+            return false;
+    }
+}
+
 bool op_is_graph_capturable(const yuuka_op & op) {
     if (op.code < YUUKA_OP_GEMV || op.code > YUUKA_OP_MOE_REDUCE_HC_COMBINE_Q8) {
         return false;
@@ -137,6 +154,8 @@ bool op_is_graph_capturable(const yuuka_op & op) {
             return false;
         case CapturePolicy::QSARow1:
             return qsa_dimensions(op).rows == 1;
+        case CapturePolicy::Route:
+            return route_is_graph_capturable(op);
         default:
             return true;
     }
@@ -1056,6 +1075,9 @@ YUUKA_API yuuka_status yuuka_plan_add(yuuka_plan * plan, const yuuka_op * op) {
         }
         if (op->code < YUUKA_OP_GEMV || op->code > YUUKA_OP_MOE_REDUCE_HC_COMBINE_Q8) {
             return fail(YUUKA_ERR_UNSUPPORTED, "unknown op code %u", op->code);
+        }
+        if (op->reserved != 0) {
+            return fail(YUUKA_ERR_INVALID_ARGUMENT, "reserved field must be zero");
         }
         const bool packed_input = (op->flags & YUUKA_OP_FLAG_HC_PACKED_INPUT) != 0;
         if (packed_input && op->code != YUUKA_OP_GEMM) {

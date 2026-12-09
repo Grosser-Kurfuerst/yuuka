@@ -654,3 +654,77 @@ yuuka_status validate_argmax(const yuuka_op * op, bool gfx1151) {
                     return status;
 }
 
+
+// Route selectors on RMSNORM, RMSNORM_HEADS, ROPE, and EMBEDDING: each generic
+// form handles one token and its batch route handles a chunk of rows.
+yuuka_status validate_rmsnorm_route(const yuuka_op * op, bool gfx1151) {
+    switch (op->route) {
+        case YUUKA_ROUTE_DEFAULT: return validate_rmsnorm(op, gfx1151);
+        case YUUKA_ROUTE_RMSNORM_BATCH: return validate_rmsnorm_batch(op, gfx1151);
+        default:
+            return fail(YUUKA_ERR_UNSUPPORTED, "unknown RMSNORM route %u", op->route);
+    }
+}
+
+yuuka_status dispatch_rmsnorm_route(const yuuka_op & op, const OpContext & ctx) {
+    switch (op.route) {
+        case YUUKA_ROUTE_DEFAULT: return dispatch_rmsnorm(op, ctx);
+        case YUUKA_ROUTE_RMSNORM_BATCH: return dispatch_rmsnorm_batch(op, ctx);
+        default:
+            return fail(YUUKA_ERR_UNSUPPORTED, "unknown RMSNORM route %u", op.route);
+    }
+}
+
+yuuka_status validate_rmsnorm_heads_route(const yuuka_op * op, bool gfx1151) {
+    switch (op->route) {
+        case YUUKA_ROUTE_DEFAULT: return validate_rmsnorm_heads(op, gfx1151);
+        case YUUKA_ROUTE_RMSNORM_HEADS_BATCH: return validate_rmsnorm_heads_batch(op, gfx1151);
+        default:
+            return fail(YUUKA_ERR_UNSUPPORTED, "unknown RMSNORM_HEADS route %u", op->route);
+    }
+}
+
+yuuka_status dispatch_rmsnorm_heads_route(const yuuka_op & op, const OpContext & ctx) {
+    switch (op.route) {
+        case YUUKA_ROUTE_DEFAULT: return dispatch_rmsnorm_heads(op, ctx);
+        case YUUKA_ROUTE_RMSNORM_HEADS_BATCH: return dispatch_rmsnorm_heads_batch(op, ctx);
+        default:
+            return fail(YUUKA_ERR_UNSUPPORTED, "unknown RMSNORM_HEADS route %u", op.route);
+    }
+}
+
+yuuka_status validate_rope_route(const yuuka_op * op, bool gfx1151) {
+    switch (op->route) {
+        case YUUKA_ROUTE_DEFAULT: return validate_rope(op, gfx1151);
+        case YUUKA_ROUTE_ROPE_BATCH: return validate_rope_batch(op, gfx1151);
+        default:
+            return fail(YUUKA_ERR_UNSUPPORTED, "unknown ROPE route %u", op->route);
+    }
+}
+
+yuuka_status dispatch_rope_route(const yuuka_op & op, const OpContext & ctx) {
+    switch (op.route) {
+        case YUUKA_ROUTE_DEFAULT: return dispatch_rope(op, ctx);
+        case YUUKA_ROUTE_ROPE_BATCH: return dispatch_rope_batch(op, ctx);
+        default:
+            return fail(YUUKA_ERR_UNSUPPORTED, "unknown ROPE route %u", op.route);
+    }
+}
+
+yuuka_status validate_embedding_route(const yuuka_op * op, bool gfx1151) {
+    switch (op->route) {
+        case YUUKA_ROUTE_DEFAULT: return validate_embedding(op, gfx1151);
+        case YUUKA_ROUTE_EMBEDDING_BATCH: return validate_embedding_batch(op, gfx1151);
+        default:
+            return fail(YUUKA_ERR_UNSUPPORTED, "unknown EMBEDDING route %u", op->route);
+    }
+}
+
+yuuka_status dispatch_embedding_route(const yuuka_op & op, const OpContext & ctx) {
+    switch (op.route) {
+        case YUUKA_ROUTE_DEFAULT: return dispatch_embedding(op, ctx);
+        case YUUKA_ROUTE_EMBEDDING_BATCH: return dispatch_embedding_batch(op, ctx);
+        default:
+            return fail(YUUKA_ERR_UNSUPPORTED, "unknown EMBEDDING route %u", op.route);
+    }
+}

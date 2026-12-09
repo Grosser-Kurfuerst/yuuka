@@ -1617,3 +1617,24 @@ yuuka_status dispatch_moe_down_route(const yuuka_op & op, const OpContext & ctx)
             return fail(YUUKA_ERR_UNSUPPORTED, "unknown MOE_DOWN route %u", op.route);
     }
 }
+
+// Route selector on MOE_ROUTE: the generic route bins every assignment for the
+// grouped experts; the selected route serves the one-row decode kernels and
+// skips the counts and bins.
+yuuka_status validate_moe_route_route(const yuuka_op * op, bool gfx1151) {
+    switch (op->route) {
+        case YUUKA_ROUTE_DEFAULT: return validate_moe_route(op, gfx1151);
+        case YUUKA_ROUTE_MOE_ROUTE_SELECTED: return validate_moe_route_selected(op, gfx1151);
+        default:
+            return fail(YUUKA_ERR_UNSUPPORTED, "unknown MOE_ROUTE route %u", op->route);
+    }
+}
+
+yuuka_status dispatch_moe_route_route(const yuuka_op & op, const OpContext & ctx) {
+    switch (op.route) {
+        case YUUKA_ROUTE_DEFAULT: return dispatch_moe_route(op, ctx);
+        case YUUKA_ROUTE_MOE_ROUTE_SELECTED: return dispatch_moe_route_selected(op, ctx);
+        default:
+            return fail(YUUKA_ERR_UNSUPPORTED, "unknown MOE_ROUTE route %u", op.route);
+    }
+}

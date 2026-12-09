@@ -15,26 +15,36 @@ import (
 // entry must carry a reason and must not be bound by backend/hip/hip.go; the
 // reason is documented in docs/kernels.md.
 var nativeOnly = map[string]string{
-	"YUUKA_OP_DEQUANT_F16":    "native-only device decoder for operator tests and benchmark fixtures; the Go runtime has no consumer",
-	"YUUKA_OP_KV_WRITE":       "dense KV write exercised by native tests; the Go runtime writes paged caches",
-	"YUUKA_OP_KV_WRITE_BATCH": "dense batch KV write exercised by native tests; the Go runtime writes paged caches",
+	"YUUKA_OP_DEQUANT_F16": "native-only device decoder for operator tests and benchmark fixtures; the Go runtime has no consumer",
 }
 
-// deprecated lists opcodes that ABI 33 keeps for the compatibility window but
-// no longer expects to be constructed by the Go bridge: each is replaced by its
-// base opcode plus a route selector. A later ABI bump removes them.
+// deprecated lists opcodes that ABI 33 and ABI 34 keep for the compatibility
+// window but no longer expect to be constructed by the Go bridge: each is
+// replaced by its base opcode plus a route selector. A later ABI bump removes
+// them.
 var deprecated = map[string]string{
-	"YUUKA_OP_MOE_GATE_UP_SELECTED":   "YUUKA_OP_MOE_GATE_UP route YUUKA_ROUTE_MOE_SELECTED",
-	"YUUKA_OP_MOE_DOWN_SELECTED":      "YUUKA_OP_MOE_DOWN route YUUKA_ROUTE_MOE_SELECTED",
-	"YUUKA_OP_MOE_GATE_UP_Q8":         "YUUKA_OP_MOE_GATE_UP route YUUKA_ROUTE_MOE_Q8",
-	"YUUKA_OP_MOE_DOWN_Q8":            "YUUKA_OP_MOE_DOWN route YUUKA_ROUTE_MOE_Q8",
-	"YUUKA_OP_MOE_GATE_UP_MMQ":        "YUUKA_OP_MOE_GATE_UP route YUUKA_ROUTE_MOE_MMQ",
-	"YUUKA_OP_MOE_DOWN_MMQ":           "YUUKA_OP_MOE_DOWN route YUUKA_ROUTE_MOE_MMQ",
-	"YUUKA_OP_MOE_GATE_UP_GROUPED_WS": "YUUKA_OP_MOE_GATE_UP route YUUKA_ROUTE_MOE_GROUPED_WS",
-	"YUUKA_OP_MOE_DOWN_GROUPED_WS":    "YUUKA_OP_MOE_DOWN route YUUKA_ROUTE_MOE_GROUPED_WS",
-	"YUUKA_OP_MOE_GATE_UP_F16":        "YUUKA_OP_MOE_GATE_UP route YUUKA_ROUTE_MOE_F16",
-	"YUUKA_OP_MOE_DOWN_F16":           "YUUKA_OP_MOE_DOWN route YUUKA_ROUTE_MOE_F16",
-	"YUUKA_OP_LM_HEAD_WS":             "YUUKA_OP_LM_HEAD route YUUKA_ROUTE_LM_HEAD_WIDE",
+	"YUUKA_OP_MOE_GATE_UP_SELECTED":    "YUUKA_OP_MOE_GATE_UP route YUUKA_ROUTE_MOE_SELECTED",
+	"YUUKA_OP_MOE_DOWN_SELECTED":       "YUUKA_OP_MOE_DOWN route YUUKA_ROUTE_MOE_SELECTED",
+	"YUUKA_OP_MOE_GATE_UP_Q8":          "YUUKA_OP_MOE_GATE_UP route YUUKA_ROUTE_MOE_Q8",
+	"YUUKA_OP_MOE_DOWN_Q8":             "YUUKA_OP_MOE_DOWN route YUUKA_ROUTE_MOE_Q8",
+	"YUUKA_OP_MOE_GATE_UP_MMQ":         "YUUKA_OP_MOE_GATE_UP route YUUKA_ROUTE_MOE_MMQ",
+	"YUUKA_OP_MOE_DOWN_MMQ":            "YUUKA_OP_MOE_DOWN route YUUKA_ROUTE_MOE_MMQ",
+	"YUUKA_OP_MOE_GATE_UP_GROUPED_WS":  "YUUKA_OP_MOE_GATE_UP route YUUKA_ROUTE_MOE_GROUPED_WS",
+	"YUUKA_OP_MOE_DOWN_GROUPED_WS":     "YUUKA_OP_MOE_DOWN route YUUKA_ROUTE_MOE_GROUPED_WS",
+	"YUUKA_OP_MOE_GATE_UP_F16":         "YUUKA_OP_MOE_GATE_UP route YUUKA_ROUTE_MOE_F16",
+	"YUUKA_OP_MOE_DOWN_F16":            "YUUKA_OP_MOE_DOWN route YUUKA_ROUTE_MOE_F16",
+	"YUUKA_OP_LM_HEAD_WS":              "YUUKA_OP_LM_HEAD route YUUKA_ROUTE_LM_HEAD_WIDE",
+	"YUUKA_OP_GEMV_BATCH":              "YUUKA_OP_GEMV route YUUKA_ROUTE_GEMV_BATCH",
+	"YUUKA_OP_RMSNORM_BATCH":           "YUUKA_OP_RMSNORM route YUUKA_ROUTE_RMSNORM_BATCH",
+	"YUUKA_OP_RMSNORM_HEADS_BATCH":     "YUUKA_OP_RMSNORM_HEADS route YUUKA_ROUTE_RMSNORM_HEADS_BATCH",
+	"YUUKA_OP_ROPE_BATCH":              "YUUKA_OP_ROPE route YUUKA_ROUTE_ROPE_BATCH",
+	"YUUKA_OP_KV_WRITE_BATCH":          "YUUKA_OP_KV_WRITE route YUUKA_ROUTE_KV_WRITE_BATCH",
+	"YUUKA_OP_EMBEDDING_BATCH":         "YUUKA_OP_EMBEDDING route YUUKA_ROUTE_EMBEDDING_BATCH",
+	"YUUKA_OP_KV_WRITE_PAGED":          "YUUKA_OP_KV_WRITE route YUUKA_ROUTE_KV_WRITE_PAGED",
+	"YUUKA_OP_ATTENTION_PAGED":         "YUUKA_OP_ATTENTION route YUUKA_ROUTE_ATTENTION_PAGED",
+	"YUUKA_OP_KV_WRITE_BATCH_PAGED":    "YUUKA_OP_KV_WRITE route YUUKA_ROUTE_KV_WRITE_PAGED_BATCH",
+	"YUUKA_OP_ATTENTION_PREFILL_PAGED": "YUUKA_OP_ATTENTION_PREFILL route YUUKA_ROUTE_ATTENTION_PREFILL_PAGED",
+	"YUUKA_OP_MOE_ROUTE_SELECTED":      "YUUKA_OP_MOE_ROUTE route YUUKA_ROUTE_MOE_ROUTE_SELECTED",
 }
 
 var opcodeRE = regexp.MustCompile(`(?m)^\s*(YUUKA_OP_[A-Z0-9_]+)\s*=`)

@@ -12,7 +12,7 @@
 extern "C" {
 #endif
 
-#define YUUKA_HIP_ABI_VERSION 33
+#define YUUKA_HIP_ABI_VERSION 34
 
 #if defined(_WIN32)
 #define YUUKA_API __declspec(dllexport)
@@ -115,18 +115,38 @@ typedef enum yuuka_op_code {
     YUUKA_OP_KV_WRITE = 14,
     YUUKA_OP_RMSNORM_HEADS = 15,
     YUUKA_OP_GEMM = 16,
+    /* Deprecated in ABI 34: use GEMV route YUUKA_ROUTE_GEMV_BATCH. Kept for the ABI 34
+     * compatibility window; a later bump removes it. */
     YUUKA_OP_GEMV_BATCH = 17,
+    /* Deprecated in ABI 34: use RMSNORM route YUUKA_ROUTE_RMSNORM_BATCH. Kept for the ABI 34
+     * compatibility window; a later bump removes it. */
     YUUKA_OP_RMSNORM_BATCH = 18,
+    /* Deprecated in ABI 34: use RMSNORM_HEADS route YUUKA_ROUTE_RMSNORM_HEADS_BATCH. Kept for the
+     * ABI 34 compatibility window; a later bump removes it. */
     YUUKA_OP_RMSNORM_HEADS_BATCH = 19,
+    /* Deprecated in ABI 34: use ROPE route YUUKA_ROUTE_ROPE_BATCH. Kept for the ABI 34
+     * compatibility window; a later bump removes it. */
     YUUKA_OP_ROPE_BATCH = 20,
+    /* Deprecated in ABI 34: use KV_WRITE route YUUKA_ROUTE_KV_WRITE_BATCH. Kept for the ABI 34
+     * compatibility window; a later bump removes it. */
     YUUKA_OP_KV_WRITE_BATCH = 21,
     YUUKA_OP_ATTENTION_PREFILL = 22,
     YUUKA_OP_RECURRENT_CHUNK = 23,
+    /* Deprecated in ABI 34: use EMBEDDING route YUUKA_ROUTE_EMBEDDING_BATCH. Kept for the ABI 34
+     * compatibility window; a later bump removes it. */
     YUUKA_OP_EMBEDDING_BATCH = 24,
     YUUKA_OP_CAST_F16 = 25,
+    /* Deprecated in ABI 34: use KV_WRITE route YUUKA_ROUTE_KV_WRITE_PAGED. Kept for the ABI 34
+     * compatibility window; a later bump removes it. */
     YUUKA_OP_KV_WRITE_PAGED = 26,
+    /* Deprecated in ABI 34: use ATTENTION route YUUKA_ROUTE_ATTENTION_PAGED. Kept for the ABI 34
+     * compatibility window; a later bump removes it. */
     YUUKA_OP_ATTENTION_PAGED = 27,
+    /* Deprecated in ABI 34: use KV_WRITE route YUUKA_ROUTE_KV_WRITE_PAGED_BATCH. Kept for the ABI
+     * 34 compatibility window; a later bump removes it. */
     YUUKA_OP_KV_WRITE_BATCH_PAGED = 28,
+    /* Deprecated in ABI 34: use ATTENTION_PREFILL route YUUKA_ROUTE_ATTENTION_PREFILL_PAGED. Kept
+     * for the ABI 34 compatibility window; a later bump removes it. */
     YUUKA_OP_ATTENTION_PREFILL_PAGED = 29,
     YUUKA_OP_MOE_ROUTE = 30,
     YUUKA_OP_MOE_GATE_UP = 31,
@@ -161,6 +181,8 @@ typedef enum yuuka_op_code {
     /* Deprecated in ABI 33: use MOE_DOWN route YUUKA_ROUTE_MOE_MMQ. Kept for the ABI 33
      * compatibility window; a later bump removes it. */
     YUUKA_OP_MOE_DOWN_MMQ = 50,
+    /* Deprecated in ABI 34: use MOE_ROUTE route YUUKA_ROUTE_MOE_ROUTE_SELECTED. Kept for the ABI
+     * 34 compatibility window; a later bump removes it. */
     YUUKA_OP_MOE_ROUTE_SELECTED = 51,
     YUUKA_OP_PREFILL_Q8_0_PAIR = 52,
     YUUKA_OP_HC_REPLICATE = 53,
@@ -199,11 +221,30 @@ typedef enum yuuka_op_code {
 } yuuka_op_code;
 
 /* Route selector for opcodes whose math is shared and only the launch strategy
- * differs. Zero is the opcode's generic route. Each unified opcode documents the
- * routes it accepts; an unknown route is rejected at plan-add time. */
+ * or the address layout differs. Zero is the opcode's generic route. Each
+ * unified opcode documents the routes it accepts; an unknown route is rejected
+ * at plan-add time. A route value is only meaningful on the opcode that names
+ * it, so the same number may label different forms of different opcodes. */
 typedef enum yuuka_route {
-    /* MOE_GATE_UP and MOE_DOWN expert routes. */
+    /* The generic form: one row, one token, or a dense cache. */
     YUUKA_ROUTE_DEFAULT = 0,
+    /* Chunked row forms of the prefill operators. */
+    YUUKA_ROUTE_GEMV_BATCH = 1,
+    YUUKA_ROUTE_RMSNORM_BATCH = 1,
+    YUUKA_ROUTE_RMSNORM_HEADS_BATCH = 1,
+    YUUKA_ROUTE_ROPE_BATCH = 1,
+    YUUKA_ROUTE_EMBEDDING_BATCH = 1,
+    /* KV_WRITE addressing and row forms: one dense row (default), dense rows,
+     * one paged row, or paged rows. */
+    YUUKA_ROUTE_KV_WRITE_BATCH = 1,
+    YUUKA_ROUTE_KV_WRITE_PAGED = 2,
+    YUUKA_ROUTE_KV_WRITE_PAGED_BATCH = 3,
+    /* Paged forms of the attention operators. */
+    YUUKA_ROUTE_ATTENTION_PAGED = 1,
+    YUUKA_ROUTE_ATTENTION_PREFILL_PAGED = 1,
+    /* The one-row MoE router that skips the assignment bins. */
+    YUUKA_ROUTE_MOE_ROUTE_SELECTED = 1,
+    /* MOE_GATE_UP and MOE_DOWN expert routes. */
     YUUKA_ROUTE_MOE_GROUPED = 0,
     YUUKA_ROUTE_MOE_GROUPED_WS = 1,
     YUUKA_ROUTE_MOE_Q8 = 2,
@@ -555,37 +596,49 @@ YUUKA_API yuuka_status yuuka_gemv_batch(yuuka_stream * stream, yuuka_buffer * ou
 
 /* Plans batch generic device operations into one submission.
  *
- * GEMV, GEMM, GEMM_SWIGLU, GEMV_BATCH, LM_HEAD, the legacy single-token family (RMSNORM, L2NORM,
- * GATED_RMSNORM, RMSNORM_HEADS, ROPE, ATTENTION, CONV1D, GDN, SILU_MUL, ADD,
- * COPY, SCALE, and KV_WRITE), the fused delta-net pair (CONV_L2NORM and
- * RECURRENT_TOKEN), the fused decode matvec pair (GEMV_RESIDUAL and
- * GEMV_PAIR), and the chunked prefill family are validated when
- * added: RMSNORM_BATCH, RMSNORM_HEADS_BATCH, ROPE_BATCH, KV_WRITE_BATCH,
- * ATTENTION_PREFILL, RECURRENT_CHUNK, EMBEDDING_BATCH, CAST_F16, CAST_BF16,
- * DEQUANT_F16, QUANT_Q8_1, and SILU_MUL_QUANT_Q8_1. Unsupported
- * dtypes and widths that violate the quantization block layout fail with
- * YUUKA_ERR_UNSUPPORTED; invalid dimensions, batch sizes, and undersized
+ * GEMV, GEMM, GEMM_SWIGLU, LM_HEAD, the generic single-token family (RMSNORM,
+ * L2NORM, GATED_RMSNORM, RMSNORM_HEADS, ROPE, ATTENTION, CONV1D, GDN, SILU_MUL,
+ * ADD, COPY, SCALE, EMBEDDING, and KV_WRITE), the fused delta-net pair
+ * (CONV_L2NORM and RECURRENT_TOKEN), the fused decode matvec pair
+ * (GEMV_RESIDUAL and GEMV_PAIR), the chunked prefill family (ATTENTION_PREFILL,
+ * RECURRENT_CHUNK, CAST_F16, CAST_BF16, DEQUANT_F16, QUANT_Q8_1, and
+ * SILU_MUL_QUANT_Q8_1), and the MoE family are validated when added. The batch,
+ * paged, and selected forms are routes on their base opcode:
+ *   GEMV              route YUUKA_ROUTE_GEMV_BATCH
+ *   RMSNORM           route YUUKA_ROUTE_RMSNORM_BATCH
+ *   RMSNORM_HEADS     route YUUKA_ROUTE_RMSNORM_HEADS_BATCH
+ *   ROPE              route YUUKA_ROUTE_ROPE_BATCH
+ *   EMBEDDING         route YUUKA_ROUTE_EMBEDDING_BATCH
+ *   KV_WRITE          routes YUUKA_ROUTE_KV_WRITE_{BATCH,PAGED,PAGED_BATCH}
+ *   ATTENTION         route YUUKA_ROUTE_ATTENTION_PAGED
+ *   ATTENTION_PREFILL route YUUKA_ROUTE_ATTENTION_PREFILL_PAGED
+ *   MOE_ROUTE         route YUUKA_ROUTE_MOE_ROUTE_SELECTED
+ * Unsupported dtypes and widths that violate the quantization block layout fail
+ * with YUUKA_ERR_UNSUPPORTED; invalid dimensions, batch sizes, and undersized
  * buffers fail with YUUKA_ERR_INVALID_ARGUMENT. A rejected operation is not
  * appended, so execution cannot silently skip it.
  *
- * Dynamic positions: ROPE_BATCH, KV_WRITE_BATCH, ATTENTION_PREFILL, and the
- * legacy single-token operators consume the position passed to
- * yuuka_plan_execute. Prefill plans pass the chunk start. ROPE_BATCH and
- * ATTENTION_PREFILL_PAGED add their descriptor's token displacement.
- * Attention and KV write batches reject ranges beyond their capacity.
+ * Dynamic positions: ROPE (route BATCH), KV_WRITE (route BATCH),
+ * ATTENTION_PREFILL, and the generic single-token operators consume the position
+ * passed to yuuka_plan_execute. Prefill plans pass the chunk start. ROPE route
+ * BATCH and ATTENTION_PREFILL route PAGED add their descriptor's token
+ * displacement. Attention and KV write batches reject ranges beyond their
+ * capacity.
  *
  * Buffer layouts for the prefill family:
- *   RMSNORM_BATCH:       buf0 src, buf1 weight, buf2 dst; n={cols,rows,
- *                        src_stride,dst_stride}
- *   RMSNORM_HEADS_BATCH: buf0 src, buf1 weight, buf2 dst; n={size,heads,
- *                        stride,rows}; rows are contiguous [rows,heads,stride]
- *   ROPE_BATCH:          buf0 data; n={heads,stride,head_dim,rot_dim,rows,
- *                        row_stride}; u[0]=token displacement
- *   KV_WRITE_BATCH:      buf0 k, buf1 v, buf2 k_cache, buf3 v_cache;
- *                        n={kv_dim,rows}; u[0]=capacity
- *   ATTENTION_PREFILL:   buf0 q, buf1 k_cache, buf2 v_cache, buf3 out;
- *                        n={kv_heads,heads,head_dim,kv_dim,rows}; u[0]=capacity;
- *                        u[3] must be zero (gated query layout only)
+ *   RMSNORM route BATCH:       buf0 src, buf1 weight, buf2 dst; n={cols,rows,
+ *                              src_stride,dst_stride}
+ *   RMSNORM_HEADS route BATCH: buf0 src, buf1 weight, buf2 dst; n={size,heads,
+ *                              stride,rows}; rows are contiguous
+ *                              [rows,heads,stride]
+ *   ROPE route BATCH:          buf0 data; n={heads,stride,head_dim,rot_dim,rows,
+ *                              row_stride}; u[0]=token displacement
+ *   KV_WRITE route BATCH:      buf0 k, buf1 v, buf2 k_cache, buf3 v_cache;
+ *                              n={kv_dim,rows}; u[0]=capacity
+ *   ATTENTION_PREFILL:         buf0 q, buf1 k_cache, buf2 v_cache, buf3 out;
+ *                              n={kv_heads,heads,head_dim,kv_dim,rows};
+ *                              u[0]=capacity; u[3] must be zero (gated query
+ *                              layout only)
  * Gated RMSNorm and recurrent output activation is SiLU by default.
  * Set u[0] for GATED_RMSNORM or RECURRENT_TOKEN, and u[1] for RECURRENT_CHUNK,
  * to YUUKA_GATE_SIGMOID to use sigmoid.
@@ -601,7 +654,7 @@ YUUKA_API yuuka_status yuuka_gemv_batch(yuuka_stream * stream, yuuka_buffer * ou
  *                        projection's raw boundary rows and buf11 its convolved
  *                        rows; the op patches the first three rows of each
  *                        32-token tile instead of running the convolution.
- *   EMBEDDING_BATCH:     buf0 weight table, buf1 out, buf2 int32 tokens;
+ *   EMBEDDING route BATCH: buf0 weight table, buf1 out, buf2 int32 tokens;
  *                        n={cols,rows,row_bytes,vocab}; u[0]=dtype
  *   CAST_F16:            buf0 FP32 src, buf1 FP16 dst; n[0]=elements
  *   CAST_BF16:           buf0 FP32 src, buf1 BF16 dst; n[0]=elements
@@ -626,12 +679,13 @@ YUUKA_API yuuka_status yuuka_gemv_batch(yuuka_stream * stream, yuuka_buffer * ou
  *                        weights share dtype and shape; out holds
  *                        silu(W_gate*x) * (W_up*x) in FP32.
  *   LM_HEAD:             buf0 packed weights, buf1 FP32 x, buf2 FP32 out;
- *                        n={n_in,n_out,rows}; u[0]=dtype. See yuuka_lm_head
- *                        for input alignment and supported row counts.
- *   LM_HEAD_WS:          buf0 packed weights, buf1 FP32 x, buf2 FP32 out;
- *                        n={n_in,n_out,rows}; u[0]=dtype. See yuuka_lm_head_ws
- *                        for input alignment and supported row counts.
- *   MOE_GATE_UP_GROUPED_WS / MOE_DOWN_GROUPED_WS: the weight-staged grouped
+ *                        n={n_in,n_out,rows}; u[0]=dtype. The generic route is
+ *                        the streaming form of yuuka_lm_head; route
+ *                        YUUKA_ROUTE_LM_HEAD_WIDE selects the wide streaming
+ *                        form of yuuka_lm_head_ws. See those entry points for
+ *                        input alignment and supported row counts.
+ *   MOE_GATE_UP route YUUKA_ROUTE_MOE_GROUPED_WS and MOE_DOWN route
+ *                        YUUKA_ROUTE_MOE_GROUPED_WS: the weight-staged grouped
  *                        expert forms; same buffers and dimensions as
  *                        MOE_GATE_UP and MOE_DOWN.
  *   RECURRENT_TOKEN:     buf0 state, buf1 q, buf2 k, buf3 v, buf4 alpha,
@@ -674,18 +728,18 @@ YUUKA_API yuuka_status yuuka_gemv_batch(yuuka_stream * stream, yuuka_buffer * ou
  * ceil(capacity/block_size)*block_size rows of kv_dim values in u[2] format
  * (F32, F16, or Q8_0). u[2] defaults to zero (F32). Q8_0 rows use one FP16
  * scale and 32 int8 values per 32-column group, with a padded trailing group.
- *   KV_WRITE_PAGED:         buf0 k, buf1 v, buf2 k_pool, buf3 v_pool,
+ *   KV_WRITE route PAGED:   buf0 k, buf1 v, buf2 k_pool, buf3 v_pool,
  *                           buf4 block table; n[0]=kv_dim; u[0]=block_size;
  *                           u[1]=capacity; u[2]=pool dtype
- *   KV_WRITE_BATCH_PAGED:   same buffers; n={kv_dim,rows};
+ *   KV_WRITE route PAGED_BATCH: same buffers; n={kv_dim,rows};
  *                           u[0]=block_size; u[1]=capacity; u[2]=pool dtype
- *   ATTENTION_PAGED:        buf0 q, buf1 k_pool, buf2 v_pool, buf3 out,
+ *   ATTENTION route PAGED:  buf0 q, buf1 k_pool, buf2 v_pool, buf3 out,
  *                           buf4 scores, buf5 block table;
  *                           n={kv_heads,heads,head_dim,kv_dim,score_stride};
  *                           u[0]=block_size; u[1]=capacity; u[2]=pool dtype;
  *                           u[3]=1 selects the dense query layout (no output
  *                           gate), u[3]=0 selects the gated Qwen3.5 layout
- *   ATTENTION_PREFILL_PAGED: buf0 q, buf1 k_pool, buf2 v_pool, buf3 out,
+ *   ATTENTION_PREFILL route PAGED: buf0 q, buf1 k_pool, buf2 v_pool, buf3 out,
  *                           buf4 block table; flags bit 1 enables experimental
  *                           BLAS F16 KV path with buf5 FP16 scratch;
  *                           optional buf6 holds split-key FP32 scratch
@@ -715,12 +769,13 @@ YUUKA_API yuuka_status yuuka_gemv_batch(yuuka_stream * stream, yuuka_buffer * ou
  *                   buf3 counts, buf4 assign_rows, buf5 assign_slots,
  *                   buf6 assign_weights, optional buf7 offsets, optional buf8
  *                   work-tile descriptors (requires buf7); n={rows,experts,used}
- *   MOE_ROUTE_SELECTED: buf0 logits [1,experts], buf1 ids int32[used],
- *                   buf2 weights F32[used]; n={1,experts,used}; offsets are zero.
- *                   One wave computes the same top-k ids and normalized weights
- *                   as MOE_ROUTE without the count memset or assignment bins.
- *                   It serves one-row decode; a prefill tail that consumes the
- *                   bins keeps MOE_ROUTE.
+ *   MOE_ROUTE route YUUKA_ROUTE_MOE_ROUTE_SELECTED: buf0 logits [1,experts],
+ *                   buf1 ids int32[used], buf2 weights F32[used];
+ *                   n={1,experts,used}; offsets are zero. One wave computes the
+ *                   same top-k ids and normalized weights as the generic route
+ *                   without the count memset or assignment bins. It serves
+ *                   one-row decode; a prefill tail that consumes the bins keeps
+ *                   the generic route.
  *   MOE_GATE_UP:    buf0 norm, buf1 gate_exps, buf2 up_exps, buf3 counts,
  *                   buf4 assign_rows, buf5 assign_slots, buf6 gate_out,
  *                   buf7 up_out, optional buf8 offsets; n={hidden,ffn,rows,experts,used}; u[0]=dtype

@@ -191,7 +191,7 @@ func checkKVDType(dtype tensor.DType, kvDim int64) error {
 
 // AddKVWritePagedFormatAt appends one K/V row write with an explicit pool dtype.
 func (p *Plan) AddKVWritePagedFormatAt(k, v, kPool, vPool, table *Buffer, kvDim, capacity int64, blockSize int, dtype tensor.DType) error {
-	return p.addKVWritePaged(k, v, kPool, vPool, table, kvDim, 1, capacity, blockSize, dtype, C.YUUKA_OP_KV_WRITE_PAGED)
+	return p.addKVWritePaged(k, v, kPool, vPool, table, kvDim, 1, capacity, blockSize, dtype, RouteKVWritePaged)
 }
 
 // AddKVWriteBatchPagedFormatAt appends rows K/V writes with an explicit pool
@@ -200,10 +200,10 @@ func (p *Plan) AddKVWriteBatchPagedFormatAt(k *Buffer, kOff uint64, v *Buffer, v
 	if kOff != 0 || vOff != 0 {
 		return errors.New("hip: paged batch KV write does not take source offsets")
 	}
-	return p.addKVWritePaged(k, v, kPool, vPool, table, kvDim, rows, capacity, blockSize, dtype, C.YUUKA_OP_KV_WRITE_BATCH_PAGED)
+	return p.addKVWritePaged(k, v, kPool, vPool, table, kvDim, rows, capacity, blockSize, dtype, RouteKVWritePagedBatch)
 }
 
-func (p *Plan) addKVWritePaged(k, v, kPool, vPool, table *Buffer, kvDim, rows, capacity int64, blockSize int, dtype tensor.DType, code C.uint32_t) error {
+func (p *Plan) addKVWritePaged(k, v, kPool, vPool, table *Buffer, kvDim, rows, capacity int64, blockSize int, dtype tensor.DType, route uint32) error {
 	if kvDim <= 0 || rows <= 0 || capacity < rows || blockSize <= 0 {
 		return errors.New("hip: invalid paged KV write dimensions")
 	}
@@ -216,14 +216,14 @@ func (p *Plan) addKVWritePaged(k, v, kPool, vPool, table *Buffer, kvDim, rows, c
 	if err := p.check(k, v, kPool, vPool, table); err != nil {
 		return err
 	}
-	op := C.yuuka_op{code: code}
+	op := C.yuuka_op{code: C.YUUKA_OP_KV_WRITE, route: C.uint32_t(route)}
 	op.buf[0] = k.ptr
 	op.buf[1] = v.ptr
 	op.buf[2] = kPool.ptr
 	op.buf[3] = vPool.ptr
 	op.buf[4] = table.ptr
 	op.n[0] = C.uint64_t(kvDim)
-	if code == C.YUUKA_OP_KV_WRITE_BATCH_PAGED {
+	if route == RouteKVWritePagedBatch {
 		op.n[1] = C.uint64_t(rows)
 	}
 	op.u[0] = C.uint32_t(blockSize)
@@ -264,7 +264,7 @@ func (p *Plan) addAttentionPaged(q, kPool, vPool, out, scores, table *Buffer, kv
 	if err := p.check(q, kPool, vPool, out, scores, table); err != nil {
 		return err
 	}
-	op := C.yuuka_op{code: C.YUUKA_OP_ATTENTION_PAGED}
+	op := C.yuuka_op{code: C.YUUKA_OP_ATTENTION, route: C.uint32_t(RouteAttentionPaged)}
 	op.buf[0] = q.ptr
 	op.buf[1] = kPool.ptr
 	op.buf[2] = vPool.ptr
@@ -310,7 +310,7 @@ func (p *Plan) AddAttentionPrefillPagedBlasOffsetFormatAt(q *Buffer, qOff uint64
 	if scratch.bytes < want {
 		return fmt.Errorf("hip: BLAS attention scratch %d < %d", scratch.bytes, want)
 	}
-	op := C.yuuka_op{code: C.YUUKA_OP_ATTENTION_PREFILL_PAGED, flags: C.YUUKA_OP_FLAG_PREFILL_BLAS}
+	op := C.yuuka_op{code: C.YUUKA_OP_ATTENTION_PREFILL, route: C.uint32_t(RouteAttentionPrefillPaged), flags: C.YUUKA_OP_FLAG_PREFILL_BLAS}
 	op.buf[0], op.buf[1], op.buf[2], op.buf[3], op.buf[4], op.buf[5] =
 		q.ptr, kPool.ptr, vPool.ptr, out.ptr, table.ptr, scratch.ptr
 	op.off[0], op.off[3] = C.uint64_t(qOff), C.uint64_t(outOff)
@@ -368,7 +368,7 @@ func (p *Plan) addAttentionPrefillPagedFlag(q *Buffer, qOff uint64, kPool, vPool
 	if err := p.check(q, kPool, vPool, out, table); err != nil {
 		return err
 	}
-	op := C.yuuka_op{code: C.YUUKA_OP_ATTENTION_PREFILL_PAGED}
+	op := C.yuuka_op{code: C.YUUKA_OP_ATTENTION_PREFILL, route: C.uint32_t(RouteAttentionPrefillPaged)}
 	op.buf[0] = q.ptr
 	op.buf[1] = kPool.ptr
 	op.buf[2] = vPool.ptr

@@ -876,3 +876,23 @@ yuuka_status dispatch_lm_head_route(const yuuka_op & op, const OpContext & ctx) 
             return fail(YUUKA_ERR_UNSUPPORTED, "unknown LM_HEAD route %u", op.route);
     }
 }
+
+// Route selector on GEMV: the one-row matvec and the up-to-16-row form share the
+// opcode, the validator, and the packed weight layout.
+yuuka_status validate_gemv_route(const yuuka_op * op, bool gfx1151) {
+    switch (op->route) {
+        case YUUKA_ROUTE_DEFAULT: return validate_gemv(op, gfx1151);
+        case YUUKA_ROUTE_GEMV_BATCH: return validate_gemv_batch(op, gfx1151);
+        default:
+            return fail(YUUKA_ERR_UNSUPPORTED, "unknown GEMV route %u", op->route);
+    }
+}
+
+yuuka_status dispatch_gemv_route(const yuuka_op & op, const OpContext & ctx) {
+    switch (op.route) {
+        case YUUKA_ROUTE_DEFAULT: return dispatch_gemv(op, ctx);
+        case YUUKA_ROUTE_GEMV_BATCH: return dispatch_gemv_batch(op, ctx);
+        default:
+            return fail(YUUKA_ERR_UNSUPPORTED, "unknown GEMV route %u", op.route);
+    }
+}

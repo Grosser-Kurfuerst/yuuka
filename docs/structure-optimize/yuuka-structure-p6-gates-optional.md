@@ -1,8 +1,10 @@
-# Phase 6 — verification gate and optional contract-level changes (S28-S30)
+# Phase 6 — verification gate and optional contract-level changes (S28-S31)
 
 Status: **S28 landed; S29 landed (ABI 33 route selector, variant opcodes
-deprecated); S30 deferred by decision.** Split from
-`yuuka-structure-optimization.md` (revision 4) on 2026-12-08.
+deprecated); S31 landed (ABI 34, the remaining variant families routed); S30
+deferred by decision.** Split from
+`yuuka-structure-optimization.md` (revision 4) on 2026-12-08; S31 is the
+follow-up slice S29's outcome recorded.
 Target tree: this repository at `7189871`.
 
 Read the index file first for the execution protocol (section 3), the canonical
@@ -13,16 +15,17 @@ self-contained for the steps it owns.
 
 | Item | Value |
 | --- | --- |
-| Steps | S28, S29, S30 |
-| GPU | **Required** — S28 validates the HIP tier, S29 and S30 need the full HIP suite. |
-| Runtime behavior change | S28: none (gate plumbing). **S29: ABI change.** S30: none (package boundary, no ABI impact). |
+| Steps | S28, S29, S30, S31 |
+| GPU | **Required** — S28 validates the HIP tier, S29, S30 and S31 need the full HIP suite. |
+| Runtime behavior change | S28: none (gate plumbing). **S29 and S31: ABI changes.** S30: none (package boundary, no ABI impact). |
 | Rough effort | ~1 week+ |
 | Prerequisites | P1 S2 for S28 (the new vet step should already be proven). **P2 S8 for S30** (the option seam must be explicit before the package split). |
-| Blocking questions | Q3 (S29) — see index section 8. |
+| Blocking questions | Q3 (S29, S31) — see index section 8. |
 
 S28 can land as soon as P1 S2 has. S29 and S30 are optional and should each be
 started only after an explicit decision; they are the two largest changes in the
-whole plan.
+whole plan. S31 is the follow-up slice S29's outcome records, so it needs the
+same ABI decision as S29 (Q3) and no new one.
 
 ## 2. Guardrails for this phase
 
@@ -170,14 +173,67 @@ Decisions and limitations recorded:
   **Effort:** 2-3 days. **GPU:** yes.
 - **Commit subject:** `gpu: split the qwen35 and qwen4exp runtimes into sub-packages`
 
+### S31 — Route the remaining variant opcode families (ABI change)
+
+- **Goal:** finish the S29 route mechanism: express the remaining "same math,
+  different shape or addressing route" opcodes as routes on their base opcodes
+  instead of one opcode per form.
+- **Why:** S29's outcome records the families that still add an opcode per form:
+  `GEMV_BATCH`, `RMSNORM_BATCH`, `RMSNORM_HEADS_BATCH`, `ROPE_BATCH`,
+  `KV_WRITE_BATCH`, `EMBEDDING_BATCH`, `KV_WRITE_PAGED`, `KV_WRITE_BATCH_PAGED`,
+  `ATTENTION_PAGED`, `ATTENTION_PREFILL_PAGED`, and `MOE_ROUTE_SELECTED`.
+- **Changes:**
+  - Add the route values and route switches on `GEMV`, `RMSNORM`,
+    `RMSNORM_HEADS`, `ROPE`, `KV_WRITE`, `EMBEDDING`, `ATTENTION`,
+    `ATTENTION_PREFILL`, and `MOE_ROUTE`; bump `YUUKA_HIP_ABI_VERSION` to 34
+    and reject a nonzero `reserved` word at plan-add.
+  - Deprecate the eleven variant opcodes for the ABI 34 compatibility window.
+  - Make the graph-capture policy route-aware for the opcodes whose dense and
+    paged forms differ (`ATTENTION`, `ROPE`, `KV_WRITE`). The paged forms defer
+    the position to the dynamic device parameter and can replay; the dense and
+    batch forms bake it into the launch.
+  - Make the Go shadow route-aware: `opRoles` takes the route, and
+    `OpRouteName` keeps the historical diagnostic name of every folded variant.
+  - Update the Go planner, `opbindings`, the profile attribution, the native
+    route-equivalence test, and the C and Markdown documentation.
+- **Acceptance:** each deprecated opcode and its base+route form produce
+  bit-identical output on the gfx1151 host; an unknown route and a nonzero
+  reserved word are rejected at plan-add; `ctest`, the HIP Go tests, and the
+  CPU tier pass; no default route, tolerance, or measured value changes.
+- **Risk:** medium-high — ABI-adjacent and wide, but mechanical.
+  **Effort:** ~1 day. **GPU:** yes.
+- **Commit subject:** `bridge: express the remaining variant opcodes as routes`
+
+**Outcome (2026-12-09):** landed as `bridge: express the remaining variant
+opcodes as routes` with ABI 34.
+
+- The nine base opcodes now select their form through `yuuka_op.route`; the
+  bridge route switches call the same validators and launchers the variant
+  opcodes used, so the deprecated values dispatch unchanged for the ABI 34
+  compatibility window. The Go planner emits `GEMV`, `RMSNORM`,
+  `RMSNORM_HEADS`, `ROPE`, `KV_WRITE`, `EMBEDDING`, `ATTENTION`,
+  `ATTENTION_PREFILL`, and `MOE_ROUTE` plus the matching route.
+- `tests/hip/route_test.cpp` runs every deprecated variant and its base+route
+  form on identical inputs and compares the outputs bit for bit; it also pins
+  the unknown-route and nonzero-reserved rejection.
+- `docs/kernels.md` documents the route families and the ABI 34 deprecations;
+  `docs/architecture.md` records ABI 34 in the changelog.
+- Verified: `gofmt -l` (empty), `go vet ./...`, `go build ./...`,
+  `go test -race -count=1 ./...`, `go vet -tags hip ./...`,
+  `go build -tags hip ./...`, `go vet -tags 'hip profile' ./engine/gpu/`,
+  `go test -race -short -count=1 -tags hip ./...`, `cmake -S . -B build
+  -DCMAKE_BUILD_TYPE=Release`, `cmake --build build -j"$(nproc)"`,
+  `ctest --test-dir build -j4 --output-on-failure` (30/30, including the new
+  `hip_route_correctness`), and `go test ./tests/opbindings/`.
+
 ## 5. Phase verification
 
 ```bash
 # S28: run the script itself, both tiers.
 scripts/check_clean_build.sh
-scripts/check_clean_build.sh --hip        # GPU host, with YUUKA_TEST_MODEL set
+scripts/check_clean_build.sh --hip        # GPU host, with YUUKA_TEST_QWEN4_MODEL set
 
-# S29 and S30: full native + HIP tier.
+# S29, S30 and S31: full native + HIP tier.
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j"$(nproc)"
 ctest --test-dir build -j4 --output-on-failure
@@ -185,15 +241,15 @@ go build -tags hip ./...
 go vet -tags hip ./...
 go test -race -short -tags hip ./...
 
-# S29 additionally: confirm the Go startup ABI check (hip.go:50-57) matches the
-# bumped YUUKA_HIP_ABI_VERSION, and that docs/architecture.md's ABI changelog
-# lists the new version in order.
+# S29 and S31 additionally: confirm the Go startup ABI check (hip.go:50-57)
+# matches the bumped YUUKA_HIP_ABI_VERSION, and that docs/architecture.md's ABI
+# changelog lists the new version in order.
 ```
 
 ## 6. Phase definition of done
 
-- [ ] S28, S29 and S30 each landed as its own commit with an English imperative
-      subject.
+- [ ] S28, S29, S30 and S31 each landed as its own commit with an English
+      imperative subject.
 - [ ] `docs/testing.md`, the two workflows and `scripts/check_clean_build.sh`
       contain the same command set; the HIP tier runs `-race -short` over
       `./...`.
@@ -204,5 +260,8 @@ go test -race -short -tags hip ./...
 - [ ] S30: `engine/gpu` is a facade over two sub-packages; no exported symbol
       disappeared; no model-architecture branch entered a shared layer.
       **Or** S30 was explicitly declined and the decision is recorded.
+- [ ] S31: the eleven remaining variant opcodes are routes on their base
+      opcodes, the ABI version and startup check are bumped together, and the
+      variant and route forms are bit-identical on the gfx1151 host.
 - [ ] No test was deleted, weakened, or re-pinned; no kernel, route, tolerance or
       measured value changed.

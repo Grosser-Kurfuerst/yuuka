@@ -108,7 +108,7 @@ func (p *Plan) AddMoERouteSelected(logits, ids, weights *Buffer, experts, used i
 	if err := p.check(logits, ids, weights); err != nil {
 		return err
 	}
-	op := C.yuuka_op{code: C.YUUKA_OP_MOE_ROUTE_SELECTED}
+	op := C.yuuka_op{code: C.YUUKA_OP_MOE_ROUTE, route: C.uint32_t(RouteMoERouteSelected)}
 	setOpFields(&op, []uint64{1, uint64(experts), uint64(used)}, nil, nil, nil,
 		logits, ids, weights)
 	return p.add(op)

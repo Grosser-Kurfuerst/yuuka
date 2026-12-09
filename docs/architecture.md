@@ -361,6 +361,18 @@ Event -> Go completion -> sampling/streaming
   dispatch through the same validators for the compatibility window; the Go
   planner emits the base opcode plus the route, so a new route no longer adds
   an opcode. A later bump removes the deprecated values.
+- ABI 34 routes the remaining variant families: `GEMV`, `RMSNORM`,
+  `RMSNORM_HEADS`, `ROPE`, and `EMBEDDING` take their `*_BATCH` route,
+  `KV_WRITE` takes `YUUKA_ROUTE_KV_WRITE_{BATCH,PAGED,PAGED_BATCH}`,
+  `ATTENTION` and `ATTENTION_PREFILL` take their `PAGED` route, and
+  `MOE_ROUTE` takes `YUUKA_ROUTE_MOE_ROUTE_SELECTED`. The eleven variant
+  opcodes they replace (`GEMV_BATCH`, `RMSNORM_BATCH`, `RMSNORM_HEADS_BATCH`,
+  `ROPE_BATCH`, `KV_WRITE_BATCH`, `EMBEDDING_BATCH`, `KV_WRITE_PAGED`,
+  `KV_WRITE_BATCH_PAGED`, `ATTENTION_PAGED`, `ATTENTION_PREFILL_PAGED`,
+  `MOE_ROUTE_SELECTED`) stay declared and dispatch unchanged for the ABI 34
+  compatibility window. Plan-add also rejects a nonzero reserved word, which
+  ABI 33 documented as required. The graph-capture policy is per route for the
+  three opcodes whose dense and paged forms differ.
 
 ABI 17 lets a prefill HC norm write a packed BF16 copy alongside its FP32
 output. ABI 19 lets both HC norm forms accumulate the four-channel injection

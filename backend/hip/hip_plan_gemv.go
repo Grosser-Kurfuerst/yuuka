@@ -79,7 +79,7 @@ func (p *Plan) AddGemvBatchAt(w *Buffer, wOff uint64, x *Buffer, xOff uint64, ou
 	if err := p.check(w, x, out); err != nil {
 		return err
 	}
-	op := C.yuuka_op{code: C.YUUKA_OP_GEMV_BATCH}
+	op := C.yuuka_op{code: C.YUUKA_OP_GEMV, route: C.uint32_t(RouteGemvBatch)}
 	op.off[0] = C.uint64_t(wOff)
 	op.off[1] = C.uint64_t(xOff)
 	op.off[2] = C.uint64_t(outOff)

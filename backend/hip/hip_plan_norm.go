@@ -233,7 +233,7 @@ func (p *Plan) AddRMSNormBatchAt(src *Buffer, srcOff uint64, weight *Buffer, dst
 	if err := p.check(src, weight, dst); err != nil {
 		return err
 	}
-	op := C.yuuka_op{code: C.YUUKA_OP_RMSNORM_BATCH}
+	op := C.yuuka_op{code: C.YUUKA_OP_RMSNORM, route: C.uint32_t(RouteRMSNormBatch)}
 	op.buf[0] = src.ptr
 	op.buf[1] = weight.ptr
 	op.buf[2] = dst.ptr
@@ -256,7 +256,7 @@ func (p *Plan) AddRMSNormHeadsBatchAt(src *Buffer, srcOff uint64, weight *Buffer
 	if err := p.check(src, weight, dst); err != nil {
 		return err
 	}
-	op := C.yuuka_op{code: C.YUUKA_OP_RMSNORM_HEADS_BATCH}
+	op := C.yuuka_op{code: C.YUUKA_OP_RMSNORM_HEADS, route: C.uint32_t(RouteRMSNormHeadsBatch)}
 	op.buf[0] = src.ptr
 	op.buf[1] = weight.ptr
 	op.buf[2] = dst.ptr
@@ -285,7 +285,7 @@ func (p *Plan) AddRoPEBatchOffsetAt(data *Buffer, dataOff uint64, rows, heads, s
 	if err := p.check(data); err != nil {
 		return err
 	}
-	op := C.yuuka_op{code: C.YUUKA_OP_ROPE_BATCH}
+	op := C.yuuka_op{code: C.YUUKA_OP_ROPE, route: C.uint32_t(RouteRoPEBatch)}
 	op.buf[0] = data.ptr
 	op.off[0] = C.uint64_t(dataOff)
 	op.n[0] = C.uint64_t(heads)
@@ -313,7 +313,7 @@ func (p *Plan) AddEmbeddingBatchAt(weights, out, tokens *Buffer, outOff uint64, 
 	if err := p.check(weights, out, tokens); err != nil {
 		return err
 	}
-	op := C.yuuka_op{code: C.YUUKA_OP_EMBEDDING_BATCH}
+	op := C.yuuka_op{code: C.YUUKA_OP_EMBEDDING, route: C.uint32_t(RouteEmbeddingBatch)}
 	op.buf[0] = weights.ptr
 	op.buf[1] = out.ptr
 	op.buf[2] = tokens.ptr

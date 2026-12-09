@@ -71,12 +71,13 @@ expert-only types `IQ2_XXS`, `IQ2_S`, `IQ3_S`, `IQ3_XXS`, and `Q2_0`.
 The int8 WMMA expert path accepts input widths divisible by 128 for
 `IQ4_NL` and `Q2_0`, and by 256 for the other supported types.
 
-Three plan opcodes are intentionally native-only and have no Go binding:
+One plan opcode is intentionally native-only and has no Go binding:
 `YUUKA_OP_DEQUANT_F16`, the device decoder used by operator tests and benchmark
-fixtures; and the dense `YUUKA_OP_KV_WRITE` and `YUUKA_OP_KV_WRITE_BATCH`
-writes, which the native tests exercise while the Go runtime writes only paged
-caches. `tests/opbindings` fails when any other opcode loses its Go binding or
-when one of these entries is stale.
+fixtures. The dense `YUUKA_OP_KV_WRITE` opcode is bound because the Go planner
+writes its paged routes through it, while the deprecated
+`YUUKA_OP_KV_WRITE_BATCH` value stays for the ABI 34 compatibility window and is
+exercised by the native tests. `tests/opbindings` fails when any other opcode
+loses its Go binding or when the entry is stale.
 
 `Q4_1`, `Q5_1`, `Q2_K`, `Q3_K`, `Q8_K`, `IQ1_S`, and `IQ2_XS` have no device kernel.
 
@@ -194,10 +195,32 @@ header:
 - `bool` launchers are availability queries and perform no device work.
 
 A plan operation also carries a `route` selector (`YUUKA_ROUTE_*`). It is
-meaningful only on the opcode whose documentation names its routes: the MoE
-gate/up and down expert forms and the LM head streaming forms select their
-launcher through it. An unknown route is rejected at plan-add time; `0` is
-always the opcode's generic route.
+meaningful only on the opcode whose documentation names its routes; `0` is
+always the opcode's generic route and an unknown route is rejected at plan-add
+time. The selector covers the expert, LM head, batch, paged, and selected
+families (the MoE expert and LM head families since ABI 33, the rest since
+ABI 34):
+
+- `MOE_GATE_UP` / `MOE_DOWN`: `YUUKA_ROUTE_MOE_{GROUPED,GROUPED_WS,Q8,MMQ,F16,
+  SELECTED}` choose the expert form.
+- `LM_HEAD`: `YUUKA_ROUTE_LM_HEAD_{STREAMING,WIDE}`.
+- `GEMV`, `RMSNORM`, `RMSNORM_HEADS`, `ROPE`, `EMBEDDING`: the `*_BATCH` route
+  is the chunked row form of the one-token opcode.
+- `KV_WRITE`: `YUUKA_ROUTE_KV_WRITE_{BATCH,PAGED,PAGED_BATCH}` covers the dense
+  row block and both paged forms.
+- `ATTENTION` and `ATTENTION_PREFILL`: the `PAGED` route addresses the pool
+  through the block table.
+- `MOE_ROUTE`: the `SELECTED` route is the one-row router that skips the
+  assignment bins.
+
+The variant opcodes those routes replace (`GEMV_BATCH`, `RMSNORM_BATCH`,
+`RMSNORM_HEADS_BATCH`, `ROPE_BATCH`, `KV_WRITE_BATCH`, `EMBEDDING_BATCH`,
+`KV_WRITE_PAGED`, `KV_WRITE_BATCH_PAGED`, `ATTENTION_PAGED`,
+`ATTENTION_PREFILL_PAGED`, `MOE_ROUTE_SELECTED`, and the ABI 33 MoE expert and
+LM head variants) stay declared for their compatibility windows and dispatch
+through the same validators and launchers. The Go planner emits only the base
+opcode plus the route, and `tests/hip/route_test.cpp` pins the bit-identical
+equivalence of each pair.
 
 ## 5. Selection rules
 
@@ -700,8 +723,11 @@ faster on F16 rows and the flag moves the fast-route cosine. The op requires
 four streams, `hidden % 4 == 0`, `(hidden * streams) % 128 == 0`, and a row that
 fits the 56 KiB LDS stage.
 
-ABI 32 is the current version. It removes the benchmark-only
-`yuuka_gemm_mmq_packed` entry point; the opcode set is unchanged. The changes
+ABI 34 is the current version. It routes the remaining batch, paged, and
+selected variant opcodes (see the route selector list above) and keeps ABI 33's
+MoE expert and LM head variants as deprecated opcodes. It also rejects a nonzero
+reserved word at plan-add. ABI 32 removed the benchmark-only
+`yuuka_gemm_mmq_packed` entry point; the opcode set was unchanged. The changes
 between ABI 25 and ABI 31 — the chunk-policy raise, the router partial-block
 tile, the hyper-connection block scheduling, the two routed-expert flags of ABI
 27, and the fused-convolution flags below — are plan-level selections or flags

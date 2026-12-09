@@ -26,7 +26,7 @@ func TestOpNameAndRolesCoverABI(t *testing.T) {
 			t.Errorf("op codes %d and %d share the name %q", other, code, name)
 		}
 		names[name] = code
-		if roles := opRoles(code); roles[0] == RoleUnused {
+		if roles := opRoles(code, 0); roles[0] == RoleUnused {
 			t.Errorf("op code %d (%s) has no recorded first-slot role", code, name)
 		}
 	}

@@ -418,7 +418,8 @@ func TestQwen4FusedMTPPrefillMatchesCPU(t *testing.T) {
 			t.Fatalf("%d-row plan exceeds the prefill cap", rows)
 		}
 		for _, op := range plan.Ops() {
-			if op.Code == hip.OpGemvBatch && op.N[1] == model.Config.HCCount {
+			if op.Code == hip.OpGemv && op.Route == hip.RouteGemvBatch &&
+				op.N[1] == model.Config.HCCount {
 				planned++
 			}
 		}

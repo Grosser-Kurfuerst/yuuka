@@ -20,7 +20,7 @@ func wantOp(code, route uint32, n [6]int64, u [4]uint32, flags uint32, bufs [16]
 		Route: route,
 		N:     n,
 		U:     u,
-		Roles: opRoles(code),
+		Roles: opRoles(code, route),
 	}
 	for i, buf := range bufs {
 		if buf == nil {

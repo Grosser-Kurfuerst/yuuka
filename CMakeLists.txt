@@ -306,5 +306,7 @@ if(YUUKA_ENABLE_HIP)
         yuuka_add_hip_test(yuuka_hip_host_ref_test hip_host_ref tests/hip/host_ref_test.cpp)
 
         yuuka_add_hip_test(yuuka_hip_plan_validation_test hip_plan_validation tests/hip/plan_validation_test.cpp)
+
+        yuuka_add_hip_test(yuuka_hip_route_test hip_route_correctness tests/hip/route_test.cpp)
     endif()
 endif()
