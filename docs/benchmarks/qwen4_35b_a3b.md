@@ -2,10 +2,12 @@
 
 Single-request prefill and decode of the `Qwen4-35B-A3B-UD-Q4_K_M` checkpoint
 (shards `-00001-of-00002` and `-00002-of-00002`) against `../llama.cpp` on
-gfx1151. Every cell below was measured on 2026-12-08 on the yuuka tree at
-`581db94e132318fc3fc02d9d917352a35bc30c4c`; this record replaces the earlier
-step-by-step measurement history, and no cell is carried over from an older
-tree or an older reference build.
+gfx1151. Every cell of the matched tables below was measured on 2026-12-08 on
+the yuuka tree at `581db94e132318fc3fc02d9d917352a35bc30c4c`; this record
+replaces the earlier step-by-step measurement history, and no cell is carried
+over from an older tree or an older reference build. The
+[2026-12-09 re-measurement](#re-measurement-on-2026-12-09-abi-34-tree) repeats
+the matched cells on the ABI 34 structural-optimization tree.
 
 ## Summary
 
@@ -257,6 +259,89 @@ The fast-numerics cells are 0.9902-0.9971 (cosine) at 128 rows and
 0.9879-0.9972 at 512 rows; the 73-token cell is 1.000000 because it is below
 the fast-route row floor of 128.
 
+## Re-measurement on 2026-12-09 (ABI 34 tree)
+
+The matched protocol was repeated on the ABI 34 structural-optimization tree
+(`a25b7876d8d38127cae240bc13571296c08d4efd`, plus the profile-attribution fix
+`9ef6520` for the attribution rows) to confirm that the route and package
+restructuring did not move a timed cell. The model shard SHA-256 values and the
+token-stream SHA-256 were re-verified and match the table above; the reference
+is the same `../llama.cpp` commit `1579b025`, and the host, ROCm 10.1.0-3, F16
+KV, chunk policy, 3 warmups, and 5 timed repetitions are unchanged (the
+8192-token decode cell keeps its 2 warmups and 3 repetitions). The machine
+was idle; clocks were not pinned and `rocm-smi` sampled up to 2,900 MHz.
+
+Matched prefill (median; the 512, 2048, and 8192 cells include the repeat pass
+the original record also used):
+
+| Prompt | Chunk | yuuka ms (repeat) | yuuka tok/s | llama.cpp ms | yuuka / llama | 2026-12-08 yuuka ms | delta |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 128 | 512 | 114.81 | 1114.9 | 139.24 | **0.825x** | 114.60 | +0.2% |
+| 512 | 512 | 256.38 (251.32) | 1997.0 | 378.25 | **0.678x** (0.664x) | 250.26 | +2.4% (+0.4%) |
+| 2048 | 2048 | 916.28 (929.01) | 2235.1 | 1494.87 | **0.613x** (0.622x) | 916.81 | -0.1% (+1.3%) |
+| 4096 | 2048 | 1896.21 | 2160.1 | 3024.06 | **0.627x** | 1898.12 | -0.1% |
+| 8192 | 2048 | 4025.05 (3945.70) | 2035.3 | 6228.46 | **0.646x** (0.633x) | 3920.80 | +2.7% (+0.6%) |
+
+The first-pass 512 and 8192 medians were inflated by a clock ramp
+(spreads 247.75-257.42 ms and 3945.44-4038.19 ms); the repeat pass after the GPU
+was warm measured 251.32 and 3945.70 ms, +0.4% and +0.6% against the record.
+The other cells are within 0.2%. Every prefill cell returned the same top-1 as
+the reference, and the final-logit cosine was 0.9869-0.9969, inside the
+fast-route band above.
+
+Matched decode (speed ratio = yuuka tok/s / llama.cpp tok/s):
+
+| Context | gen | yuuka tok/s | yuuka ms/token | llama.cpp tok/s | llama.cpp ms/token | yuuka / llama | 2026-12-08 yuuka tok/s | delta |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 128 | 128 | 43.85 | 22.806 | 42.16 | 23.717 | **1.040x** | 43.91 | -0.1% |
+| 512 | 128 | 43.47 | 23.006 | 41.92 | 23.858 | **1.037x** | 43.46 | +0.0% |
+| 2048 | 128 | 40.91 | 24.446 | 41.37 | 24.172 | **0.989x** | 40.94 | -0.1% |
+| 4096 | 128 | 40.87 | 24.470 | 40.53 | 24.674 | **1.008x** | 40.86 | +0.0% |
+| 8192 | 128 | 40.08 | 24.949 | 39.26 | 25.471 | **1.021x** | 40.15 | -0.2% |
+| 128 + 256 gen | 256 | 43.80 | 22.831 | 42.03 | 23.794 | **1.042x** | 43.84 | -0.1% |
+
+The final-row top-1 matched in every decode cell, and the 8192-token greedy
+cell produced the identical 128-token continuation in both engines.
+
+Attribution with the same grouping and event instrumentation as above (new
+column from the fixed per-route diagnostic):
+
+| Class | 512 recorded | 512 new | 2048 recorded | 2048 new |
+| --- | ---: | ---: | ---: | ---: |
+| Dense GEMM | 86.52 | 85.70 | 293.75 | 289.92 |
+| Routed experts, F16 WMMA | 69.75 | 69.12 | 179.95 | 179.91 |
+| Routed experts, int8 MMQ | 22.92 | 22.81 | 71.70 | 69.72 |
+| Gated delta-net recurrence | 19.91 | 19.61 | 86.15 | 85.76 |
+| Hyper-connection up + read-mix | 17.95 | 17.95 | 69.18 | 68.96 |
+| Fused MoE reduce + HC combine | 13.30 | 13.23 | 62.42 | 62.59 |
+| QSA attention, select, indexer | 6.27 | 6.24 | 44.62 | 44.68 |
+| Hyper-connection write-combine | 4.63 | 4.58 | 27.70 | 27.50 |
+| Paired Q8_0 beta/alpha | 3.62 | 3.30 | 12.89 | 13.93 |
+| Hyper-connection norm/quant/inject | 2.99 | 2.89 | 12.25 | 12.17 |
+| Activation casts | 2.02 | 2.06 | 20.74 | 21.20 |
+| Output LM head | 2.30 | 2.30 | 2.32 | 2.33 |
+| PLE, norms, RoPE, routing, quantize, embedding, rest | 8.24 | 8.26 | 34.88 | 34.51 |
+| Event sum | 260.42 | 258.04 | 918.57 | 913.17 |
+| Timed wall (same run) | 265.43 | 262.43 | 926.99 | 922.23 |
+
+The per-route split is unchanged: the F16 routed experts are 69.12 ms at 512
+rows and 179.91 ms at 2048, and the eight int8 IQ4_XS layers 22.81 and 69.72 ms
+against 69.75/179.95 and 22.92/71.70. No dispatch or route default changed in
+the structural work; this pass verifies the record rather than replacing it.
+
+Gates on the re-measured tree: the canonical gate
+(`scripts/check_clean_build.sh --hip`) passed at `a25b787` with `ctest` 30/30
+and the CPU and HIP Go tiers (the real-model step is opt-in and was run
+separately). `TestRealQwen4ExpGPUPrefill` passed in 80.5 s with the greedy
+tokens identical across chunks 1/17/128/256/512/1024/2048 and a final-layer
+crop logit max delta of 3.34e-6. `TestRealQwen4ExpGPUDecode` passed with 16/16
+CPU-oracle greedy tokens, max logit abs 1.055e-4, logit relative RMS 1.203e-5,
+bitwise graph replay, 40.53 tok/s direct and 40.25 tok/s graph, and peak VmHWM
+22.63 GiB. The fast-numerics gate kept top-10 10/10, identical greedy
+continuations, and teacher-forced PPL 1.763875 with 0.0000% drift on every
+cell; its cosine was 0.9921-0.9972 and it therefore exited nonzero on the 0.999
+criterion, exactly the recorded, unmet gate.
+
 ## Known limits
 
 - The fast-route logit cosine is 0.9879-0.9972 against the 0.999 criterion, so
@@ -327,8 +412,9 @@ done
 "$OUT/yuuka-compare" -model "$M35" -tokens "$OUT/tokens.i32" -prompt 128 -chunk 512 -decode 256 -warmup 3 -reps 5
 "$OUT/llama-compare" "$M35" "$OUT/tokens.i32" 128 512 3 5 "$OUT/dec-128-256.f32" 256
 
-# Attribution at both row counts (one directory for the diagnostics).
-go test -c -tags hip -o "$OUT/yuuka-gpu.test" ./engine/gpu
+# Attribution at both row counts (one directory for the diagnostics). The
+# profiling harnesses are behind the opt-in `profile` build tag.
+go test -c -tags 'hip profile' -o "$OUT/yuuka-gpu.test" ./engine/gpu
 for rows in 512 2048; do
   LD_LIBRARY_PATH=$PWD/build YUUKA_TEST_QWEN4_MODEL="$M35" \
     YUUKA_QWEN4_FAST_NUMERICS=1 YUUKA_QWEN4_PROFILE_TOKENS="$OUT/tokens.i32" \
