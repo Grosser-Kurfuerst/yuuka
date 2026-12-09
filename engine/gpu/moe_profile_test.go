@@ -497,9 +497,9 @@ func moeDecodeCategory(s decodeSample) string {
 	switch s.info.Code {
 	case hip.OpMoERoute:
 		return "router_topk"
-	case hip.OpMoEGateUpSelected, hip.OpMoEGateUpQ8, hip.OpMoEGateUpMMQ:
+	case hip.OpMoEGateUp:
 		return "selected_gate_up"
-	case hip.OpMoEDownSelected, hip.OpMoEDownQ8, hip.OpMoEDownMMQ:
+	case hip.OpMoEDown:
 		return "selected_down"
 	case hip.OpMoEReduceAdd:
 		return "routed_reduce"

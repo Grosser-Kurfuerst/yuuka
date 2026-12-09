@@ -238,6 +238,36 @@ func OpRouteName(code, route uint32) string {
 		if route == RouteMoERouteSelected {
 			return "moe_route_selected"
 		}
+	case OpMoEGateUp:
+		switch route {
+		case RouteMoEGroupedWS:
+			return "moe_gate_up_grouped_ws"
+		case RouteMoEQ8:
+			return "moe_gate_up_q8"
+		case RouteMoEMMQ:
+			return "moe_gate_up_mmq"
+		case RouteMoEF16:
+			return "moe_gate_up_f16"
+		case RouteMoESelected:
+			return "moe_gate_up_selected"
+		}
+	case OpMoEDown:
+		switch route {
+		case RouteMoEGroupedWS:
+			return "moe_down_grouped_ws"
+		case RouteMoEQ8:
+			return "moe_down_q8"
+		case RouteMoEMMQ:
+			return "moe_down_mmq"
+		case RouteMoEF16:
+			return "moe_down_f16"
+		case RouteMoESelected:
+			return "moe_down_selected"
+		}
+	case OpLMHead:
+		if route == RouteLMHeadWide {
+			return "lm_head_ws"
+		}
 	}
 	return baseOpName(code)
 }

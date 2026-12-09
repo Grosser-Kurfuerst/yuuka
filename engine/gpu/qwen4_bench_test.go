@@ -703,7 +703,8 @@ func BenchmarkRealQwen4GPUAttribution(b *testing.B) {
 		layers := make([]moeLayerDiag, len(model.Config.CompressRatios))
 		lastGateLayer := -1
 		for i, op := range ops {
-			name := hip.OpName(op.Code)
+			route := info[i].Route
+			name := hip.OpRouteName(op.Code, route)
 			switch {
 			case strings.HasPrefix(name, "hc_") && !strings.HasPrefix(name, "hc_up_read_mix"):
 				if !hcDetail {
@@ -732,7 +733,10 @@ func BenchmarkRealQwen4GPUAttribution(b *testing.B) {
 			}
 			if moeDiag {
 				switch op.Code {
-				case hip.OpMoEGateUpMMQ, hip.OpMoEGateUpF16:
+				case hip.OpMoEGateUp:
+					if route != hip.RouteMoEMMQ && route != hip.RouteMoEF16 {
+						break
+					}
 					if tensorName := weightNames[info[i].Bufs[2]]; strings.HasPrefix(tensorName, "blk.") {
 						numStr, _, _ := strings.Cut(strings.TrimPrefix(tensorName, "blk."), ".")
 						if idx, err := strconv.Atoi(numStr); err == nil && idx >= 0 && idx < len(layers) {
@@ -742,7 +746,7 @@ func BenchmarkRealQwen4GPUAttribution(b *testing.B) {
 							layers[idx].upDType = r.model.weights[pfx+"ffn_up_exps.weight"].dtype.String()
 							layers[idx].fused = info[i].U[1] != 0
 							layers[idx].gateTile = info[i].N[5]
-							if op.Code == hip.OpMoEGateUpF16 {
+							if route == hip.RouteMoEF16 {
 								layers[idx].gateTile = hip.MoEF16Tile
 							}
 							layers[idx].gateUpNanos += op.Nanos
@@ -753,9 +757,12 @@ func BenchmarkRealQwen4GPUAttribution(b *testing.B) {
 					if lastGateLayer >= 0 && lastGateLayer < len(layers) {
 						layers[lastGateLayer].siluNanos += op.Nanos
 					}
-				case hip.OpMoEDownMMQ, hip.OpMoEDownF16:
+				case hip.OpMoEDown:
+					if route != hip.RouteMoEMMQ && route != hip.RouteMoEF16 {
+						break
+					}
 					downBuf := info[i].Bufs[2]
-					if op.Code == hip.OpMoEDownF16 {
+					if route == hip.RouteMoEF16 {
 						downBuf = info[i].Bufs[1]
 					}
 					if tensorName := weightNames[downBuf]; strings.HasPrefix(tensorName, "blk.") {
@@ -765,7 +772,7 @@ func BenchmarkRealQwen4GPUAttribution(b *testing.B) {
 							layers[idx].seen = true
 							layers[idx].downDType = r.model.weights[pfx+"ffn_down_exps.weight"].dtype.String()
 							layers[idx].downTile = info[i].N[5]
-							if op.Code == hip.OpMoEDownF16 {
+							if route == hip.RouteMoEF16 {
 								layers[idx].downTile = hip.MoEF16Tile
 							}
 							layers[idx].downNanos += op.Nanos
