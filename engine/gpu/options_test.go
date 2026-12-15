@@ -36,7 +36,7 @@ func TestModelOptionPartition(t *testing.T) {
 		"NoPairFusion", "NoResidualFusion", "PackedHCDown", "PrefillChunk",
 		"PrefillDenseThreads", "PrefillDenseTile", "PrefillExpertRoute",
 		"PrefillFastNumerics", "PrefillMoEOutF16", "PrefillRowLimit",
-		"PrequantizedInt8", "TraceQSASelection",
+		"PrequantizedInt8", "ReencodePrefillQ8", "TraceQSASelection",
 	}
 	sort.Strings(want)
 	got := append(optionFieldNames(Options{}),

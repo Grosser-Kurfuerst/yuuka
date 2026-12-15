@@ -1483,7 +1483,7 @@ __device__ __forceinline__ float4 unpack_f16x4(uint2 packed) {
 // moe_reduce_hc_combine_q8 fuses the three passes that follow the routed expert
 // down projection into one: the weighted sum of the routed expert rows plus the
 // gated shared expert, the hyper-connection residual update, and the next
-// mixer's norm, Q8_1 quantization, and Q8_0 injection dots.
+// mixer's norm, Q8_1 quantization, and Q8_0/K-quant injection dots.
 //
 // The arithmetic of each stage is the arithmetic of the split route it replaces:
 //   - the reduce keeps moe_reduce_add_vec4_kernel's ascending-slot FP32 sum and
@@ -1494,13 +1494,14 @@ __device__ __forceinline__ float4 unpack_f16x4(uint2 packed) {
 // Only the memory round trips between the stages are removed. The updated
 // residual row is staged in LDS, so the norm pass never re-reads it from global
 // memory, and the sublayer output is never materialized.
-template <bool kExpertF16, bool kStageRow>
+template <bool kExpertF16, bool kStageRow, uint32_t kInjectDType>
 __global__ void moe_reduce_hc_combine_q8(
     float * residual, const void * expert_out, const float * weights,
     const float * shared_out, const void * shared_gate, const float * shared_norm,
     const float * inject, const float * norm_w, const uint8_t * inject_w,
     float * inject_out, float * scales, int8_t * qs, float2 * ds,
-    int used, int hidden, int streams, float eps, uint32_t gate_dtype) {
+    int used, int hidden, int streams, float eps, uint32_t gate_dtype,
+    uint64_t inject_row_bytes) {
     extern __shared__ float4 stage[];
     __shared__ float gate_scratch[kThreads];
     __shared__ float4 scratch[kStreamsPerRow][kNormThreads];
@@ -1607,11 +1608,10 @@ __global__ void moe_reduce_hc_combine_q8(
         scales[row * streams + s] = scale[s];
     }
 
-    // Q8_1 digits, block scales, and the four Q8_0 injection dots.
+    // Q8_1 digits, block scales, and the four Q8_0/K-quant injection dots.
     const int warp = threadIdx.x / kWave;
     const int lane = threadIdx.x % kWave;
     const uint64_t warps_per_row = width / 128;
-    const uint64_t inject_row_bytes = (width / 32) * 34;
     float inject_dot[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     for (uint64_t chunk = static_cast<uint64_t>(warp); chunk < warps_per_row;
          chunk += kThreads / kWave) {
@@ -1625,20 +1625,10 @@ __global__ void moe_reduce_hc_combine_q8(
         const float4 w = *reinterpret_cast<const float4 *>(norm_w + st * hidden + c0);
         const float4 value = make_float4(v.x * chunk_scale * w.x, v.y * chunk_scale * w.y,
                                          v.z * chunk_scale * w.z, v.w * chunk_scale * w.w);
-        const uint64_t block = col0 / 32;
-        const uint64_t within = col0 % 32;
         #pragma unroll
         for (int out = 0; out < 4; ++out) {
-            const uint8_t * isrc = inject_w + static_cast<uint64_t>(out) * inject_row_bytes +
-                                   block * 34;
-            const float iscale = load_f16_device(isrc);
-            uint32_t packed = 0;
-            __builtin_memcpy(&packed, isrc + 2 + within, 4);
-            const int8_t * digit = reinterpret_cast<const int8_t *>(&packed);
-            inject_dot[out] = fmaf(value.x, iscale * float(digit[0]), inject_dot[out]);
-            inject_dot[out] = fmaf(value.y, iscale * float(digit[1]), inject_dot[out]);
-            inject_dot[out] = fmaf(value.z, iscale * float(digit[2]), inject_dot[out]);
-            inject_dot[out] = fmaf(value.w, iscale * float(digit[3]), inject_dot[out]);
+            const uint8_t * irow = inject_w + static_cast<uint64_t>(out) * inject_row_bytes;
+            hc_inject4<kInjectDType>(irow, col0, value, inject_dot[out]);
         }
 
         float amax = fmaxf(fmaxf(fabsf(value.x), fabsf(value.y)),
@@ -2472,7 +2462,12 @@ hipError_t launch_moe_reduce_hc_combine_q8(
     float * inject_out, float * scales, void * qs, void * ds,
     uint64_t hidden, uint64_t streams, uint64_t rows, uint64_t used, float eps,
     hipStream_t stream, bool expert_f16, uint32_t shared_gate_dtype,
-    bool stage_row) {
+    uint32_t inject_dtype, bool stage_row) {
+    const uint64_t width = hidden * streams;
+    const bool inject_is_q8 = inject_dtype == YUUKA_DTYPE_Q8_0;
+    const bool inject_is_kquant = inject_dtype == YUUKA_DTYPE_Q4_K ||
+                                  inject_dtype == YUUKA_DTYPE_Q5_K ||
+                                  inject_dtype == YUUKA_DTYPE_Q6_K;
     const size_t stage_bytes = stage_row
         ? static_cast<size_t>(streams) * (hidden / 4) * sizeof(float4) : 0;
     if (residual == nullptr || expert_out == nullptr || weights == nullptr ||
@@ -2481,7 +2476,10 @@ hipError_t launch_moe_reduce_hc_combine_q8(
         inject_out == nullptr || scales == nullptr || qs == nullptr || ds == nullptr ||
         streams != kStreamsPerRow || hidden == 0 || hidden % 4 != 0 || rows == 0 ||
         used == 0 || rows > UINT32_MAX || hidden > INT32_MAX || used > INT32_MAX ||
-        (hidden * streams) % 128 != 0 || stage_bytes > kMaxCombineStageBytes ||
+        width % 128 != 0 || width > UINT64_MAX / 4 ||
+        (!inject_is_q8 && !inject_is_kquant) ||
+        (inject_is_kquant && width % 256 != 0) ||
+        stage_bytes > kMaxCombineStageBytes ||
         !aligned16(residual) || !aligned16(shared_out) || !aligned16(shared_norm) ||
         !aligned16(norm_w) ||
         reinterpret_cast<uintptr_t>(expert_out) % (expert_f16 ? alignof(uint2)
@@ -2493,21 +2491,45 @@ hipError_t launch_moe_reduce_hc_combine_q8(
         reinterpret_cast<uintptr_t>(ds) % alignof(float2) != 0) {
         return hipErrorInvalidValue;
     }
-    const auto launch = [&](auto f16_tag, auto stage_tag) {
-        moe_reduce_hc_combine_q8<decltype(f16_tag)::value, decltype(stage_tag)::value>
-            <<<static_cast<unsigned>(rows), kThreads, stage_bytes, stream>>>(
-            residual, expert_out, weights, shared_out, shared_gate, shared_norm,
-            inject, norm_w, static_cast<const uint8_t *>(inject_w), inject_out, scales,
-            static_cast<int8_t *>(qs), static_cast<float2 *>(ds),
-            static_cast<int>(used), static_cast<int>(hidden), static_cast<int>(streams),
-            eps, shared_gate_dtype);
+    const uint64_t inject_row_bytes = yuuka_packed_row_bytes(inject_dtype, width);
+    if (inject_row_bytes == 0) {
+        return hipErrorNotSupported;
+    }
+    const auto launch_dtype = [&](auto dtype_tag) {
+        constexpr uint32_t kInjectDType = decltype(dtype_tag)::value;
+        const auto launch = [&](auto f16_tag, auto stage_tag) {
+            moe_reduce_hc_combine_q8<decltype(f16_tag)::value, decltype(stage_tag)::value,
+                                     kInjectDType>
+                <<<static_cast<unsigned>(rows), kThreads, stage_bytes, stream>>>(
+                residual, expert_out, weights, shared_out, shared_gate, shared_norm,
+                inject, norm_w, static_cast<const uint8_t *>(inject_w), inject_out,
+                scales, static_cast<int8_t *>(qs), static_cast<float2 *>(ds),
+                static_cast<int>(used), static_cast<int>(hidden),
+                static_cast<int>(streams), eps, shared_gate_dtype, inject_row_bytes);
+        };
+        if (expert_f16) {
+            if (stage_row) launch(std::true_type{}, std::true_type{});
+            else launch(std::true_type{}, std::false_type{});
+        } else {
+            if (stage_row) launch(std::false_type{}, std::true_type{});
+            else launch(std::false_type{}, std::false_type{});
+        }
     };
-    if (expert_f16) {
-        if (stage_row) launch(std::true_type{}, std::true_type{});
-        else launch(std::true_type{}, std::false_type{});
-    } else {
-        if (stage_row) launch(std::false_type{}, std::true_type{});
-        else launch(std::false_type{}, std::false_type{});
+    switch (inject_dtype) {
+        case YUUKA_DTYPE_Q8_0:
+            launch_dtype(std::integral_constant<uint32_t, YUUKA_DTYPE_Q8_0>{});
+            break;
+        case YUUKA_DTYPE_Q4_K:
+            launch_dtype(std::integral_constant<uint32_t, YUUKA_DTYPE_Q4_K>{});
+            break;
+        case YUUKA_DTYPE_Q5_K:
+            launch_dtype(std::integral_constant<uint32_t, YUUKA_DTYPE_Q5_K>{});
+            break;
+        case YUUKA_DTYPE_Q6_K:
+            launch_dtype(std::integral_constant<uint32_t, YUUKA_DTYPE_Q6_K>{});
+            break;
+        default:
+            return hipErrorNotSupported;
     }
     return hipGetLastError();
 }

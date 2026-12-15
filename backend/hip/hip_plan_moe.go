@@ -652,11 +652,14 @@ func (p *Plan) AddMoEDownSelected(act, ids, downExps, out *Buffer, ffn, hidden, 
 }
 
 // AddMoEReduceHCCombineQ8Mode is AddMoEReduceHCCombineQ8At with the norm operand
-// selected: stageRow keeps the updated residual row in LDS for the norm pass,
-// and without it the pass re-reads the row the same workgroup just wrote.
+// and injection dtype selected: stageRow keeps the updated residual row in LDS
+// for the norm pass, and without it the pass re-reads the row the same
+// workgroup just wrote. injectDType selects Q8_0 or the K-quant layout of the
+// next mixer's injection weights.
 func (p *Plan) AddMoEReduceHCCombineQ8Mode(residual, expertOut, weights, sharedOut, sharedGate, sharedNorm,
 	inject, normWeight, injectW, injectOut, scales, qs, ds *Buffer, offsets [13]uint64,
-	hidden, streams, rows, used int64, eps float32, sharedGateDType tensor.DType, expertF16, stageRow bool) error {
+	hidden, streams, rows, used int64, eps float32, sharedGateDType, injectDType tensor.DType,
+	expertF16, stageRow bool) error {
 	if hidden <= 0 || streams != 4 || rows <= 0 || used <= 0 {
 		return errors.New("hip: invalid fused MoE reduce + hyper-connection dimensions")
 	}
@@ -664,6 +667,11 @@ func (p *Plan) AddMoEReduceHCCombineQ8Mode(residual, expertOut, weights, sharedO
 	case tensor.F32, tensor.BF16:
 	default:
 		return fmt.Errorf("hip: fused MoE reduce + hyper-connection does not support a %s shared gate", sharedGateDType)
+	}
+	switch injectDType {
+	case tensor.Q8_0, tensor.Q4_K, tensor.Q5_K, tensor.Q6_K:
+	default:
+		return fmt.Errorf("hip: fused MoE reduce + hyper-connection does not support a %s injection weight", injectDType)
 	}
 	if err := p.check(residual, expertOut, weights, sharedOut, sharedGate, sharedNorm,
 		inject, normWeight, injectW, injectOut, scales, qs, ds); err != nil {
@@ -678,7 +686,7 @@ func (p *Plan) AddMoEReduceHCCombineQ8Mode(residual, expertOut, weights, sharedO
 		stage = 1
 	}
 	setOpFields(&op, []uint64{uint64(hidden), uint64(streams), uint64(rows), uint64(used)},
-		[]uint32{uint32(sharedGateDType), stage}, []float32{eps}, offsets[:],
+		[]uint32{uint32(sharedGateDType), stage, uint32(injectDType)}, []float32{eps}, offsets[:],
 		residual, expertOut, weights, sharedOut, sharedGate, sharedNorm, inject,
 		normWeight, injectW, injectOut, scales, qs, ds)
 	return p.add(op)

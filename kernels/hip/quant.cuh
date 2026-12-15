@@ -297,6 +297,33 @@ __device__ __forceinline__ void decode_span4(const uint8_t * row, int64_t k,
     }
 }
 
+// hc_inject4 accumulates one four-value span of the injection weights against
+// the normalized value. Q8_0 keeps the direct digit decode; the K-quants use
+// decode_span4, which restates the same per-value arithmetic as the split
+// projection.
+template <uint32_t InjectDType>
+__device__ __forceinline__ void hc_inject4(const uint8_t * row, uint64_t col,
+                                           const float4 & value, float & acc) {
+    if constexpr (InjectDType == YUUKA_DTYPE_Q8_0) {
+        const uint8_t * isrc = row + (col / 32) * 34;
+        const float iscale = load_f16_device(isrc);
+        uint32_t packed = 0;
+        __builtin_memcpy(&packed, isrc + 2 + (col % 32), 4);
+        const int8_t * digit = reinterpret_cast<const int8_t *>(&packed);
+        acc = fmaf(value.x, iscale * float(digit[0]), acc);
+        acc = fmaf(value.y, iscale * float(digit[1]), acc);
+        acc = fmaf(value.z, iscale * float(digit[2]), acc);
+        acc = fmaf(value.w, iscale * float(digit[3]), acc);
+    } else {
+        float weights[4];
+        decode_span4<InjectDType>(row, static_cast<int64_t>(col), weights);
+        acc = fmaf(value.x, weights[0], acc);
+        acc = fmaf(value.y, weights[1], acc);
+        acc = fmaf(value.z, weights[2], acc);
+        acc = fmaf(value.w, weights[3], acc);
+    }
+}
+
 // packed_value decodes element index of one packed GGUF weight row. The caller
 // selects dtype at runtime; the switch mirrors the host capability checks.
 __device__ __forceinline__ float packed_value(uint32_t dtype, const uint8_t * row,
@@ -477,6 +504,13 @@ __host__ __device__ inline uint64_t yuuka_packed_row_bytes(uint32_t dtype, uint6
         case YUUKA_DTYPE_Q4_K: return (n_in / 256) * 144;
         case YUUKA_DTYPE_Q5_K: return (n_in / 256) * 176;
         case YUUKA_DTYPE_Q6_K: return (n_in / 256) * 210;
+        case YUUKA_DTYPE_IQ2_XXS: return (n_in / 256) * 66;
+        case YUUKA_DTYPE_IQ2_XS: return (n_in / 256) * 74;
+        case YUUKA_DTYPE_IQ2_S: return (n_in / 256) * 82;
+        case YUUKA_DTYPE_IQ3_S: return (n_in / 256) * 110;
+        case YUUKA_DTYPE_IQ3_XXS: return (n_in / 256) * 98;
+        case YUUKA_DTYPE_IQ1_M: return (n_in / 256) * 56;
+        case YUUKA_DTYPE_Q2_0: return (n_in / 64) * 18;
         default: return 0;
     }
 }

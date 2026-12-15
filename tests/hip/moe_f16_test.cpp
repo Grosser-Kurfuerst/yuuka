@@ -13,6 +13,7 @@
 #include "yuuka_hip.h"
 #include "test_harness.h"
 #include "host_ref.h"
+#include "iq_moe_fixture.h"
 
 #include <algorithm>
 #include <cmath>
@@ -428,6 +429,119 @@ int check_case(context & ctx, uint32_t gate_dtype, uint32_t down_dtype, int rows
     return 0;
 }
 
+// check_iq_case runs the IQ codebook route against the device F16 decode over
+// the same packed bytes. The decode is pinned against the Qwen4 GSQ reference
+// blocks by iq_moe_test, so a span, scale, or F16 rounding error in the expert
+// route shows up as a host-reference mismatch.
+int check_iq_case(context & ctx, uint32_t gate_dtype, uint32_t down_dtype, int rows,
+                  int experts, int used, int hidden, int ffn) {
+    const int64_t gate_row = (uint64_t(hidden) / block_values(gate_dtype)) *
+                             block_bytes(gate_dtype);
+    const int64_t down_row = (uint64_t(ffn) / block_values(down_dtype)) *
+                             block_bytes(down_dtype);
+    std::vector<uint8_t> gate_packed, up_packed, down_packed;
+    fill_packed_iq(gate_packed, gate_dtype, hidden, experts * ffn, 11);
+    fill_packed_iq(up_packed, gate_dtype, hidden, experts * ffn, 37);
+    fill_packed_iq(down_packed, down_dtype, ffn, experts * hidden, 53);
+    (void)gate_row;
+    (void)down_row;
+    const std::vector<float> gate_host =
+        dequant_f16_matrix(ctx, gate_packed, hidden, uint64_t(experts) * ffn, gate_dtype);
+    const std::vector<float> up_host =
+        dequant_f16_matrix(ctx, up_packed, hidden, uint64_t(experts) * ffn, gate_dtype);
+    const std::vector<float> down_host =
+        dequant_f16_matrix(ctx, down_packed, ffn, uint64_t(experts) * hidden, down_dtype);
+    if (gate_host.empty() || up_host.empty() || down_host.empty()) {
+        return 1;
+    }
+    std::mt19937 rng(0x77u + uint32_t(rows) * 17u + gate_dtype * 5u);
+    std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
+    std::vector<float> norm_f32(size_t(rows) * hidden);
+    for (float & v : norm_f32) v = dist(rng);
+    std::vector<uint16_t> norm(size_t(rows) * hidden);
+    for (size_t i = 0; i < norm.size(); ++i) norm[i] = float_to_half(norm_f32[i]);
+
+    const routing r = build_routing(rows, experts, used);
+    buffers b;
+    if (!alloc_buffers(ctx, b, rows, used, hidden, ffn, norm, gate_packed,
+                       up_packed, down_packed, r)) {
+        free_buffers(b);
+        return 1;
+    }
+    std::vector<uint16_t> act;
+    std::vector<float> out;
+    const int rc = run_once(ctx, b, hidden, ffn, rows, experts, used, gate_dtype,
+                            down_dtype, act, out);
+    if (rc != 0) {
+        free_buffers(b);
+        return rc;
+    }
+    const int slots = rows * used;
+    std::vector<float> want_act(size_t(slots) * ffn);
+    std::vector<int> owner_of(static_cast<size_t>(slots));
+    for (int j = 0; j < slots; ++j) {
+        int owner = 0;
+        for (int e = 0; e < experts; ++e) {
+            if (r.offsets[e] <= j) owner = e;
+        }
+        owner_of[j] = owner;
+        const int row = r.assign_rows[j];
+        for (int c = 0; c < ffn; ++c) {
+            const float * gate_row = gate_host.data() +
+                (size_t(owner) * ffn + c) * hidden;
+            const float * up_row = up_host.data() +
+                (size_t(owner) * ffn + c) * hidden;
+            float g = 0.0f;
+            float u = 0.0f;
+            for (int i = 0; i < hidden; ++i) {
+                const float x = half_to_float(norm[size_t(row) * hidden + i]);
+                g += x * gate_row[i];
+                u += x * up_row[i];
+            }
+            want_act[size_t(j) * ffn + c] = half_to_float(float_to_half(silu(g) * u));
+        }
+    }
+    std::vector<float> got_act(size_t(slots) * ffn);
+    for (size_t i = 0; i < act.size(); ++i) got_act[i] = half_to_float(act[i]);
+    const float act_rms = relative_rms(got_act, want_act);
+    const float act_cos = cosine(got_act, want_act);
+    std::vector<float> want_out(size_t(slots) * hidden);
+    for (int j = 0; j < slots; ++j) {
+        const int owner = owner_of[j];
+        for (int c = 0; c < hidden; ++c) {
+            const float * down_row = down_host.data() +
+                (size_t(owner) * hidden + c) * ffn;
+            float value = 0.0f;
+            for (int i = 0; i < ffn; ++i) {
+                value += half_to_float(act[size_t(j) * ffn + i]) * down_row[i];
+            }
+            want_out[(size_t(r.assign_rows[j]) * used + r.assign_slots[j]) * hidden + c] = value;
+        }
+    }
+    const float down_rms = relative_rms(out, want_out);
+    const float down_cos = cosine(out, want_out);
+    std::vector<uint16_t> act2;
+    std::vector<float> out2;
+    if (run_once(ctx, b, hidden, ffn, rows, experts, used, gate_dtype, down_dtype,
+                 act2, out2) != 0) {
+        free_buffers(b);
+        return 1;
+    }
+    const bool bitwise = act2 == act &&
+        std::memcmp(out2.data(), out.data(), out.size() * sizeof(float)) == 0;
+    free_buffers(b);
+    std::printf("f16 iq moe rows=%d gate=%u down=%u act_rms=%.3e act_cos=%.8f "
+                "down_rms=%.3e down_cos=%.8f det=%d\n",
+                rows, gate_dtype, down_dtype, act_rms, act_cos, down_rms, down_cos,
+                int(bitwise));
+    CHECK(bitwise);
+    CHECK(act_rms < 2e-3f);
+    CHECK(act_cos > 0.9999f);
+    CHECK(down_rms < 5e-4f);
+    CHECK(down_cos > 0.9999f);
+    return 0;
+}
+
 } // namespace
 
 int main() {
@@ -440,6 +554,30 @@ int main() {
     for (uint32_t dtype : {YUUKA_DTYPE_Q4_K, YUUKA_DTYPE_Q5_K, YUUKA_DTYPE_Q6_K,
                            YUUKA_DTYPE_Q8_0}) {
         if (status == 0) status = check_pattern(ctx, dtype);
+    }
+    // Every IQ codebook the F16 route instantiates, over the release expert
+    // shape and a partial bucket.
+    const struct {
+        uint32_t gate;
+        uint32_t down;
+    } iq_cases[] = {
+        {YUUKA_DTYPE_IQ2_XXS, YUUKA_DTYPE_IQ3_S},
+        {YUUKA_DTYPE_IQ2_XS, YUUKA_DTYPE_IQ2_S},
+        {YUUKA_DTYPE_IQ2_S, YUUKA_DTYPE_IQ3_S},
+        {YUUKA_DTYPE_IQ3_S, YUUKA_DTYPE_IQ3_S},
+        {YUUKA_DTYPE_IQ3_XXS, YUUKA_DTYPE_IQ3_S},
+        {YUUKA_DTYPE_IQ4_XS, YUUKA_DTYPE_IQ3_S},
+        {YUUKA_DTYPE_IQ4_NL, YUUKA_DTYPE_IQ4_NL},
+        {YUUKA_DTYPE_IQ1_M, YUUKA_DTYPE_IQ2_XXS},
+        {YUUKA_DTYPE_Q2_0, YUUKA_DTYPE_Q2_0},
+    };
+    for (const auto & c : iq_cases) {
+        if (status == 0) {
+            status = check_iq_case(ctx, c.gate, c.down, 128, 4, 2, 2048, 512);
+        }
+        if (status == 0) {
+            status = check_iq_case(ctx, c.gate, c.down, 17, 2, 2, 512, 256);
+        }
     }
 
     // The qwen4exp shape: Q4_K gate/up and Q5_K down over 2048 -> 512.

@@ -91,12 +91,12 @@ func SelectPrefillPath(dtype tensor.DType, rows, nIn, nOut int64) PrefillPath {
 		}
 		return PrefillWMMA
 	}
-	switch dtype {
-	case tensor.Q4_K, tensor.Q5_K, tensor.Q6_K:
+	switch {
+	case traitOf(dtype).Int8Digits && traitOf(dtype).Decode == tensor.DecodeKQuant:
 		if SelectLMHeadPath(dtype, rows, nIn, nOut) {
 			return PrefillStreaming
 		}
-		if nIn%256 == 0 && nOut >= 64 && rows >= 64 {
+		if nIn%traitOf(dtype).MMQKAlign == 0 && nOut >= 64 && rows >= 64 {
 			return PrefillMMQ
 		}
 	}
@@ -178,14 +178,13 @@ func SelectMoEPrefillPath(dtype tensor.DType, rows, used, experts, nIn, nOut int
 	if rows < MoEPrefillMinRows {
 		return MoEPrefillF32Grouped, 0
 	}
-	if !forceQ8 && MoEMMQDType(dtype) && nIn%MoEMMQMinK(dtype) == 0 && nOut%128 == 0 {
+	if !forceQ8 && MoEMMQDType(dtype) && nIn%MoEMMQMinK(dtype) == 0 &&
+		nOut%traitOf(dtype).MoEMMQNAlign == 0 {
 		return MoEPrefillMMQ, moeAssignmentTile(rows, experts, used)
 	}
-	switch dtype {
-	case tensor.IQ2XXS, tensor.IQ2XS, tensor.IQ2S, tensor.IQ3S:
-		if nIn%256 == 0 && nOut%256 == 0 {
-			return MoEPrefillQ8, 0
-		}
+	if trait := traitOf(dtype); trait.MoEDP4A &&
+		nIn%trait.MoEDP4AKAlign == 0 && nOut%trait.MoEDP4ANAlign == 0 {
+		return MoEPrefillQ8, 0
 	}
 	return MoEPrefillF32Grouped, 0
 }
@@ -259,19 +258,19 @@ func SelectMoEPrefillPathForced(route MoEPrefillRoute, dtype tensor.DType,
 		if !MoEMMQDType(dtype) {
 			return 0, 0, fmt.Errorf("route mmq does not decode dtype %v", dtype)
 		}
-		if nIn%MoEMMQMinK(dtype) != 0 || nOut%128 != 0 {
-			return 0, 0, fmt.Errorf("route mmq needs K%%%d and N%%128 == 0, got %d->%d",
-				MoEMMQMinK(dtype), nIn, nOut)
+		if nIn%MoEMMQMinK(dtype) != 0 || nOut%traitOf(dtype).MoEMMQNAlign != 0 {
+			return 0, 0, fmt.Errorf("route mmq needs K%%%d and N%%%d == 0, got %d->%d",
+				MoEMMQMinK(dtype), traitOf(dtype).MoEMMQNAlign, nIn, nOut)
 		}
 		return MoEPrefillMMQ, moeAssignmentTile(rows, experts, used), nil
 	case MoEPrefillRouteQ8:
-		switch dtype {
-		case tensor.IQ2XXS, tensor.IQ2XS, tensor.IQ2S, tensor.IQ3S:
-		default:
+		trait := traitOf(dtype)
+		if !trait.MoEDP4A {
 			return 0, 0, fmt.Errorf("route q8 does not decode dtype %v", dtype)
 		}
-		if nIn%256 != 0 || nOut%256 != 0 {
-			return 0, 0, fmt.Errorf("route q8 needs K%%256 and N%%256 == 0, got %d->%d", nIn, nOut)
+		if nIn%trait.MoEDP4AKAlign != 0 || nOut%trait.MoEDP4ANAlign != 0 {
+			return 0, 0, fmt.Errorf("route q8 needs K%%%d and N%%%d == 0, got %d->%d",
+				trait.MoEDP4AKAlign, trait.MoEDP4ANAlign, nIn, nOut)
 		}
 		return MoEPrefillQ8, 0, nil
 	case MoEPrefillRouteF16:
@@ -282,9 +281,10 @@ func SelectMoEPrefillPathForced(route MoEPrefillRoute, dtype tensor.DType,
 			return 0, 0, fmt.Errorf("route f16 needs at least %d rows, got %d",
 				MoEF16MinRows, rows)
 		}
-		if nIn%MoEF16MinK() != 0 || nOut%128 != 0 {
-			return 0, 0, fmt.Errorf("route f16 needs K%%%d and N%%128 == 0, got %d->%d",
-				MoEF16MinK(), nIn, nOut)
+		trait := traitOf(dtype)
+		if nIn%trait.MoEF16KAlign != 0 || nOut%trait.MoEF16NAlign != 0 {
+			return 0, 0, fmt.Errorf("route f16 needs K%%%d and N%%%d == 0, got %d->%d",
+				trait.MoEF16KAlign, trait.MoEF16NAlign, nIn, nOut)
 		}
 		return MoEPrefillF16, MoEF16Tile, nil
 	default:
@@ -308,18 +308,13 @@ func MoEF16MinK() int64 { return 256 }
 
 // MoEF16DType reports whether the F16 expert route decodes a weight dtype.
 func MoEF16DType(dtype tensor.DType) bool {
-	switch dtype {
-	case tensor.Q4_K, tensor.Q5_K, tensor.Q6_K, tensor.Q8_0:
-		return true
-	default:
-		return false
-	}
+	return traitOf(dtype).F16Expert
 }
 
 // MoEMMQMinK returns the input alignment for a supported int8 WMMA expert dtype.
 func MoEMMQMinK(dtype tensor.DType) int64 {
-	if dtype == tensor.IQ4NL || dtype == tensor.Q2_0 {
-		return 128
+	if trait := traitOf(dtype); trait.MoEMMQKAlign > 0 {
+		return trait.MoEMMQKAlign
 	}
 	return 256
 }
@@ -329,14 +324,7 @@ func MoEMMQMinK(dtype tensor.DType) int64 {
 // through its IQ span decoder. The shape rules are separate; see
 // SelectMoEPrefillPath.
 func MoEMMQDType(dtype tensor.DType) bool {
-	switch dtype {
-	case tensor.Q4_K, tensor.Q5_K, tensor.Q6_K,
-		tensor.IQ2XXS, tensor.IQ2XS, tensor.IQ2S, tensor.IQ3S, tensor.IQ3XXS,
-		tensor.IQ4NL, tensor.IQ4XS, tensor.Q2_0:
-		return true
-	default:
-		return false
-	}
+	return traitOf(dtype).MoEInt8Digits
 }
 
 // MoEPrefillMinRows is the smallest chunk either quantized expert route serves.
@@ -423,8 +411,8 @@ func SelectLMHeadWSPath(dtype tensor.DType, rows, nIn, nOut int64) bool {
 }
 
 func streamWidthAlignment(dtype tensor.DType) int64 {
-	if dtype == tensor.BF16 || dtype == tensor.IQ4NL {
-		return 32
+	if align := traitOf(dtype).StreamKAlign; align > 0 {
+		return align
 	}
 	return 256
 }
@@ -439,12 +427,10 @@ func streamWidthAlignment(dtype tensor.DType) int64 {
 // decodeMinOutputs and SelectDecodeGemvPath. Sweeps: build/yuuka_prefill_sweep
 // (LMHEAD cells) and build/yuuka_gemv_decode_sweep --threshold.
 func lmHeadMinOutputsFor(dtype tensor.DType) int64 {
-	switch dtype {
-	case tensor.Q4_K, tensor.Q5_K, tensor.Q6_K:
-		return 512
-	default:
-		return 1024
+	if outputs := traitOf(dtype).LMHeadMinOutputs; outputs > 0 {
+		return outputs
 	}
+	return 1024
 }
 
 // DecodeGemvPath is the selected decode matvec implementation.
@@ -477,12 +463,7 @@ const (
 // scale: the K-quants and Q8_0. F32, F16, Q4_0, and Q5_0 keep the FP32
 // streaming kernel.
 func IsInt8DecodeDType(dtype tensor.DType) bool {
-	switch dtype {
-	case tensor.Q4_K, tensor.Q5_K, tensor.Q6_K, tensor.Q8_0:
-		return true
-	default:
-		return false
-	}
+	return traitOf(dtype).Int8Matvec
 }
 
 // String returns the diagnostic name of a decode matvec path.

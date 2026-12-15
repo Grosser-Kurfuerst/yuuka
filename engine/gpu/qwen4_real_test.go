@@ -622,6 +622,90 @@ func TestRealQwen4ExpGPUPrefillMultiRowParity(t *testing.T) {
 	}
 }
 
+// TestRealQwen4ExpGSQCPUPrefill is the opt-in mixed-quantization gate for a
+// checkpoint whose PLE table lives in a separate shard. It compares tier-1 GPU
+// logits and greedy continuations against the pure-Go CPU reference on several
+// short prompts, which exercises the IQ codebook expert decode and the BF16
+// recurrent projections at small row counts.
+func TestRealQwen4ExpGSQCPUPrefill(t *testing.T) {
+	path := os.Getenv("YUUKA_TEST_QWEN4_MODEL")
+	if path == "" || os.Getenv("YUUKA_TEST_QWEN4_SHARD") == "" {
+		t.Skip("set YUUKA_TEST_QWEN4_MODEL and YUUKA_TEST_QWEN4_SHARD for the GSQ mixed-quantization gate")
+	}
+	if testing.Short() {
+		t.Skip("skipping GSQ mixed-quantization gate in -short mode")
+	}
+	const capacity = 128
+	reader, model, r, reused, release := acquireSharedQwen4Runtime(t, path, capacity, 16, false, 128)
+	defer release()
+	t.Logf("HIP model open (reused=%t)", reused)
+	tok, err := tokenizer.NewFromGGUF(reader)
+	qwen4OK(t, err)
+	prompts := []string{
+		"The capital of France is",
+		"Paris is the capital of France.",
+		"The quick brown fox jumps over the lazy dog.",
+	}
+	var maxLogit, maxRMS, maxLayer float64
+	for index, text := range prompts {
+		ids, err := tok.Encode(text)
+		qwen4OK(t, err)
+		if len(ids) > 12 {
+			ids = ids[:12]
+		}
+		if len(ids) < 3 {
+			t.Fatalf("prompt %q tokenized to %d tokens", text, len(ids))
+		}
+		cpu, err := qwen4exp.NewStateWithFormat(model.Config, capacity, memory.KVF16)
+		qwen4OK(t, err)
+		cpuLogits, cpuLayers := qwen4CPUTrace(t, model, cpu, ids)
+		qwen4OK(t, r.session.Reset())
+		gotLogits, gotLayers, err := r.ForwardTrace(ids)
+		qwen4OK(t, err)
+		if qwen4Argmax(gotLogits) != qwen4Argmax(cpuLogits) {
+			t.Fatalf("prompt %d (%d tokens): GPU top-1 %d, CPU %d",
+				index, len(ids), qwen4Argmax(gotLogits), qwen4Argmax(cpuLogits))
+		}
+		var layerWorst float64
+		for i := range gotLayers {
+			layerWorst = max(layerWorst, qwen4RelativeRMS(t, gotLayers[i], cpuLayers[i]))
+		}
+		rms := qwen4RelativeRMS(t, gotLogits, cpuLogits)
+		diff := qwen4Compare(t, gotLogits, cpuLogits, 1e-2)
+		maxLogit = max(maxLogit, diff)
+		maxRMS = max(maxRMS, rms)
+		maxLayer = max(maxLayer, layerWorst)
+		// Multi-prompt greedy continuation against the CPU reference.
+		gpuTokens := make([]int32, 6)
+		cpuTokens := make([]int32, 6)
+		gpuStep, cpuStep := gotLogits, cpuLogits
+		for step := range gpuTokens {
+			gpuTokens[step] = qwen4Argmax(gpuStep)
+			cpuTokens[step] = qwen4Argmax(cpuStep)
+			if gpuTokens[step] != cpuTokens[step] {
+				t.Fatalf("prompt %d step %d: GPU greedy %d, CPU greedy %d",
+					index, step, gpuTokens[step], cpuTokens[step])
+			}
+			if step+1 == len(gpuTokens) {
+				break
+			}
+			gpuStep, err = r.Step(gpuTokens[step])
+			qwen4OK(t, err)
+			cpuStep, err = model.Step(cpuTokens[step], cpu)
+			qwen4OK(t, err)
+			qwen4Compare(t, gpuStep, cpuStep, 1e-2)
+		}
+		t.Logf("prompt=%d tokens=%d logits max=%.6g relRMS=%.6g layerRMS=%.6g greedy=%v",
+			index, len(ids), diff, rms, layerWorst, gpuTokens)
+	}
+	t.Logf("GSQ small-prompt CPU parity maxima: max logit abs %.6g, rel RMS %.6g, layer RMS %.6g",
+		maxLogit, maxRMS, maxLayer)
+	if maxLayer > 3e-4 || maxRMS > 1e-4 {
+		t.Fatalf("GSQ CPU parity exceeds the documented anchor: logitRMS %.6g, layerRMS %.6g",
+			maxRMS, maxLayer)
+	}
+}
+
 // TestRealQwen4ExpGPUPrefillFastNumerics gates the fast prefill route, which is
 // the production default above qwen4FastPrefillMinRows. It is skipped unless
 // YUUKA_TEST_QWEN4_FAST_NUMERICS=1. Each arm is compared against the tier-1

@@ -22,6 +22,7 @@ import (
 type Qwen4MemoryUsage struct {
 	BackboneDeviceBytes, PLEHostMmapBytes uint64
 	PackedHCDownBytes                     uint64
+	PrefillReencodeBytes                  uint64
 	KVPoolBytes, IndexerPoolBytes         uint64
 	ActivationBytes, PrefillBytes         uint64
 	TotalDeviceBytes                      uint64
@@ -97,15 +98,16 @@ type Qwen4Model struct {
 	poolK, poolV      []*hip.Buffer
 	poolIdx           []*hip.Buffer
 
-	weights       map[string]weight
-	packedHCDown  map[string]*hip.Buffer
-	outputName    string
-	all           []*hip.Buffer
-	act           qwen4Activations
-	pleTable      tensor.Matrix
-	pleRowBytes   uint64
-	pleReadAdvice *gguf.Tensor
-	opts          qwen4ModelOptions
+	weights        map[string]weight
+	prefillWeights map[string]weight
+	packedHCDown   map[string]*hip.Buffer
+	outputName     string
+	all            []*hip.Buffer
+	act            qwen4Activations
+	pleTable       tensor.Matrix
+	pleRowBytes    uint64
+	pleReadAdvice  *gguf.Tensor
+	opts           qwen4ModelOptions
 
 	prefill              qwen4PrefillBuffers
 	prefillBufs          []*hip.Buffer
@@ -164,6 +166,24 @@ func OpenQwen4(reader *gguf.Reader, model *qwen4exp.Model, opts Options, q4 Qwen
 	weights, err := qwen4Weights(reader, model, opts.BlockSize)
 	if err != nil {
 		return nil, err
+	}
+	var reencodeBytes uint64
+	if q4.ReencodePrefillQ8 {
+		for i := range weights {
+			if !qwen4ReencodeEligible(weights[i]) {
+				continue
+			}
+			size, _, _, err := weights[i].q8ReencodeGeometry()
+			if err != nil {
+				return nil, err
+			}
+			if math.MaxUint64-reencodeBytes < size {
+				return nil, fmt.Errorf("gpu: qwen4exp prefill re-encode budget overflows")
+			}
+			weights[i].reencode = true
+			weights[i].reencodeBytes = size
+			reencodeBytes += size
+		}
 	}
 	m := &Qwen4Model{
 		config: model.Config, blocks: opts.Blocks, blockSize: opts.BlockSize, opts: qwen4ModelOptions{Options: opts, Qwen4ExpOptions: q4},
@@ -227,10 +247,13 @@ func OpenQwen4(reader *gguf.Reader, model *qwen4exp.Model, opts Options, q4 Qwen
 		u.TotalDeviceBytes += bytes
 		return nil
 	}
-	var largestPacked int
+	var largestPacked, largestReencoded int
 	var packedHCDownBytes uint64
 	for _, w := range weights {
 		largestPacked = max(largestPacked, len(w.packed))
+		if w.reencode {
+			largestReencoded = max(largestReencoded, int(w.reencodeBytes))
+		}
 		if (w.dtype == tensor.F16 || w.dtype == tensor.BF16) && w.prefillMatrix {
 			m.prefillBLAS = true
 		}
@@ -300,15 +323,21 @@ func OpenQwen4(reader *gguf.Reader, model *qwen4exp.Model, opts Options, q4 Qwen
 	if err != nil {
 		return nil, err
 	}
+	largestUpload := max(largestPacked, largestReencoded)
 	var uploadBytes uint64
-	if largestPacked > qwen4UploadChunk {
+	if largestUpload > qwen4UploadChunk {
 		uploadBytes = qwen4UploadChunk
 	}
-	m.usage, err = admitQwen4Load(u, packedHCDownBytes, uploadBytes, available, info.TotalMemory, q4.PackedHCDown)
+	m.usage, err = admitQwen4Load(u, packedHCDownBytes, reencodeBytes, uploadBytes, available,
+		info.TotalMemory, q4.PackedHCDown, q4.ReencodePrefillQ8)
 	if err != nil {
 		return nil, err
 	}
 	m.opts.PackedHCDown = m.usage.PackedHCDownBytes != 0
+	if q4.ReencodePrefillQ8 && m.usage.PrefillReencodeBytes != reencodeBytes {
+		return nil, fmt.Errorf("gpu: qwen4exp prefill re-encode admission lost %d of %d bytes",
+			m.usage.PrefillReencodeBytes, reencodeBytes)
+	}
 	m.alloc, err = memory.NewAllocator(m.blocks, m.blockSize)
 	if err != nil {
 		return nil, err
@@ -326,7 +355,7 @@ func OpenQwen4(reader *gguf.Reader, model *qwen4exp.Model, opts Options, q4 Qwen
 			return nil, err
 		}
 	}
-	if err := m.uploadWeights(weights, largestPacked); err != nil {
+	if err := m.uploadWeights(weights, largestUpload); err != nil {
 		return nil, err
 	}
 	for _, spec := range acts {
@@ -351,10 +380,12 @@ func OpenQwen4(reader *gguf.Reader, model *qwen4exp.Model, opts Options, q4 Qwen
 // uploadWeights copies packed bytes through bounded, reusable staging. Large
 // file-backed hipMemcpy inputs can spend minutes pinning mapped pages on UMA.
 // The synchronous host copy transfers only the reusable host chunk to HIP.
-func (m *Qwen4Model) uploadWeights(weights []qwen4WeightSpec, largestPacked int) (err error) {
-	host := make([]byte, min(largestPacked, qwen4UploadChunk))
+// When ReencodePrefillQ8 is enabled it also uploads the Q8_0 prefill copies
+// and keeps the original packed weights resident for decode.
+func (m *Qwen4Model) uploadWeights(weights []qwen4WeightSpec, largestUpload int) (err error) {
+	host := make([]byte, min(largestUpload, qwen4UploadChunk))
 	var stage *hip.Buffer
-	if largestPacked > qwen4UploadChunk {
+	if largestUpload > qwen4UploadChunk {
 		stage, err = m.device.Alloc(qwen4UploadChunk)
 		if err != nil {
 			return fmt.Errorf("gpu: allocate qwen4exp upload staging: %w", err)
@@ -401,6 +432,19 @@ func (m *Qwen4Model) uploadWeights(weights []qwen4WeightSpec, largestPacked int)
 			m.packedHCDown[w.name] = buf
 		}
 	}
+	if m.opts.ReencodePrefillQ8 {
+		m.prefillWeights = make(map[string]weight)
+		for _, w := range weights {
+			if !w.reencode {
+				continue
+			}
+			buf, err := m.uploadReencodedQ8(w, stage, host)
+			if err != nil {
+				return fmt.Errorf("gpu: re-encode %s: %w", w.name, err)
+			}
+			m.prefillWeights[w.name] = weight{buf: buf, dtype: tensor.Q8_0}
+		}
+	}
 	return nil
 }
 
@@ -439,6 +483,83 @@ func (m *Qwen4Model) uploadPackedChunks(dst, stage *hip.Buffer, host, packed []b
 		off += n
 	}
 	return nil
+}
+
+// uploadReencodedQ8 converts one packed matrix row by row through the CPU
+// reference decoder and quantizer into a resident Q8_0 device buffer. Rows are
+// bounded by the reusable upload host chunk so large tensors never create a
+// second host copy of the whole matrix.
+func (m *Qwen4Model) uploadReencodedQ8(w qwen4WeightSpec, stage *hip.Buffer, host []byte) (*hip.Buffer, error) {
+	totalBytes, q8RowBytes, rows, err := w.q8ReencodeGeometry()
+	if err != nil {
+		return nil, err
+	}
+	srcRowBytes, err := w.dtype.RowBytes(w.cols)
+	if err != nil {
+		return nil, err
+	}
+	if uint64(len(w.packed)) != srcRowBytes*uint64(rows) {
+		return nil, fmt.Errorf("packed bytes %d do not match %d rows of %d bytes",
+			len(w.packed), rows, srcRowBytes)
+	}
+	buf, err := m.device.Alloc(totalBytes)
+	if err != nil {
+		return nil, err
+	}
+	m.all = append(m.all, buf)
+	rowF32 := make([]float32, w.cols)
+	chunkRows := len(host) / int(q8RowBytes)
+	if chunkRows <= 0 {
+		return nil, fmt.Errorf("upload staging of %d bytes cannot hold one %d-byte Q8_0 row",
+			len(host), q8RowBytes)
+	}
+	if int64(chunkRows) > rows {
+		chunkRows = int(rows)
+	}
+	for row := int64(0); row < rows; {
+		n := min(int64(chunkRows), rows-row)
+		dst := host[:int(n)*int(q8RowBytes)]
+		for i := int64(0); i < n; i++ {
+			srcOff := uint64(row+i) * srcRowBytes
+			if err := tensor.DequantizeRow(rowF32, w.dtype, w.packed[srcOff:srcOff+srcRowBytes]); err != nil {
+				return nil, fmt.Errorf("row %d: %w", row+i, err)
+			}
+			rowDst := dst[int(i)*int(q8RowBytes) : int(i+1)*int(q8RowBytes)]
+			if err := tensor.QuantizeQ8_0Row(rowDst, rowF32); err != nil {
+				return nil, fmt.Errorf("row %d: %w", row+i, err)
+			}
+		}
+		if totalBytes <= uint64(len(host)) {
+			if err := m.device.Upload(buf, dst); err != nil {
+				return nil, err
+			}
+		} else {
+			if stage == nil {
+				return nil, errors.New("upload staging buffer is missing")
+			}
+			if err := m.device.Upload(stage, dst); err != nil {
+				return nil, fmt.Errorf("stage row %d: %w", row, err)
+			}
+			off := uint64(row) * q8RowBytes
+			if err := m.device.CopyBuffer(m.stream, buf, off, stage, 0, uint64(len(dst)), nil); err != nil {
+				return nil, fmt.Errorf("copy row %d: %w", row, errors.Join(err, m.stream.Synchronize()))
+			}
+			if err := m.stream.Synchronize(); err != nil {
+				return nil, fmt.Errorf("complete copy row %d: %w", row, err)
+			}
+		}
+		row += n
+	}
+	return buf, nil
+}
+
+// prefillWeight returns the resident Q8_0 re-encoded weight for prefill when
+// ReencodePrefillQ8 produced one, and the original weight otherwise.
+func (m *Qwen4Model) prefillWeight(name string) weight {
+	if w, ok := m.prefillWeights[name]; ok {
+		return w
+	}
+	return m.weights[name]
 }
 
 func qwen4MemAvailable() (uint64, error) {
@@ -482,40 +603,71 @@ func selectQwen4PackedHCDown(opts Qwen4ExpOptions, chunk int, native bool, packe
 }
 
 // admitQwen4Load selects the resident footprint before any device allocations.
-// The upload span contributes to admission and is released before model open returns.
-func admitQwen4Load(u Qwen4MemoryUsage, packedBytes, uploadBytes, available, deviceTotal uint64, requirePacked bool) (Qwen4MemoryUsage, error) {
+// The upload span contributes to admission and is released before model open
+// returns. The packed HC-down copy is optional unless required; the prefill
+// re-encode copy is required when requested so an opted-in model never opens
+// without its declared prefill layout.
+func admitQwen4Load(u Qwen4MemoryUsage, packedBytes, reencodeBytes, uploadBytes, available, deviceTotal uint64,
+	requirePacked, requireReencode bool) (Qwen4MemoryUsage, error) {
 	if uploadBytes > math.MaxUint64-u.TotalDeviceBytes {
 		return Qwen4MemoryUsage{}, fmt.Errorf("gpu: qwen4exp upload memory budget overflows")
 	}
 	admission := u
 	admission.TotalDeviceBytes += uploadBytes
 	admission.ActivationBytes += uploadBytes
-	if packedBytes > math.MaxUint64-admission.TotalDeviceBytes {
-		if requirePacked {
-			return Qwen4MemoryUsage{}, fmt.Errorf("gpu: qwen4exp packed HC down memory budget overflows")
+	budget := func(usePacked, useReencode bool) (Qwen4MemoryUsage, error) {
+		candidate := admission
+		if usePacked {
+			if packedBytes > math.MaxUint64-candidate.TotalDeviceBytes {
+				return Qwen4MemoryUsage{}, fmt.Errorf("gpu: qwen4exp packed HC down memory budget overflows")
+			}
+			candidate.PackedHCDownBytes = packedBytes
+			candidate.TotalDeviceBytes += packedBytes
 		}
-	} else if packedBytes != 0 {
-		packed := admission
-		packed.PackedHCDownBytes = packedBytes
-		packed.TotalDeviceBytes += packedBytes
-		err := admitQwen4Memory(packed, available, deviceTotal)
-		if err == nil {
-			u.PackedHCDownBytes = packedBytes
-			u.TotalDeviceBytes += packedBytes
-			return u, nil
+		if useReencode {
+			if reencodeBytes > math.MaxUint64-candidate.TotalDeviceBytes {
+				return Qwen4MemoryUsage{}, fmt.Errorf("gpu: qwen4exp prefill re-encode memory budget overflows")
+			}
+			candidate.PrefillReencodeBytes = reencodeBytes
+			candidate.TotalDeviceBytes += reencodeBytes
 		}
-		if requirePacked {
+		if err := admitQwen4Memory(candidate, available, deviceTotal); err != nil {
 			return Qwen4MemoryUsage{}, err
 		}
+		return candidate, nil
 	}
-	return u, admitQwen4Memory(admission, available, deviceTotal)
+	accept := func(candidate Qwen4MemoryUsage) (Qwen4MemoryUsage, error) {
+		u.PackedHCDownBytes = candidate.PackedHCDownBytes
+		u.PrefillReencodeBytes = candidate.PrefillReencodeBytes
+		u.TotalDeviceBytes += candidate.PackedHCDownBytes + candidate.PrefillReencodeBytes
+		return u, nil
+	}
+	usePacked := packedBytes != 0
+	useReencode := reencodeBytes != 0
+	candidate, err := budget(usePacked, useReencode)
+	if err == nil {
+		return accept(candidate)
+	}
+	if useReencode && !requireReencode {
+		useReencode = false
+		if candidate, err = budget(usePacked, useReencode); err == nil {
+			return accept(candidate)
+		}
+	}
+	if usePacked && !requirePacked {
+		usePacked = false
+		if candidate, err = budget(usePacked, useReencode); err == nil {
+			return accept(candidate)
+		}
+	}
+	return Qwen4MemoryUsage{}, err
 }
 
 func admitQwen4Memory(u Qwen4MemoryUsage, available, deviceTotal uint64) error {
 	reserve := min(uint64(2<<30), available/10)
 	if u.TotalDeviceBytes > deviceTotal || u.TotalDeviceBytes > available-reserve {
-		return fmt.Errorf("gpu: qwen4exp UMA admission denied: backbone=%d packed_hc_down=%d kv=%d indexer=%d act=%d prefill=%d total=%d available=%d reserve=%d device_total=%d bytes",
-			u.BackboneDeviceBytes, u.PackedHCDownBytes, u.KVPoolBytes, u.IndexerPoolBytes, u.ActivationBytes,
+		return fmt.Errorf("gpu: qwen4exp UMA admission denied: backbone=%d packed_hc_down=%d prefill_reencode=%d kv=%d indexer=%d act=%d prefill=%d total=%d available=%d reserve=%d device_total=%d bytes",
+			u.BackboneDeviceBytes, u.PackedHCDownBytes, u.PrefillReencodeBytes, u.KVPoolBytes, u.IndexerPoolBytes, u.ActivationBytes,
 			u.PrefillBytes, u.TotalDeviceBytes, available, reserve, deviceTotal)
 	}
 	return nil

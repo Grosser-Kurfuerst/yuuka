@@ -50,11 +50,13 @@ const PackedFormat * find_format(std::string_view name) {
         {"q6_k", YUUKA_DTYPE_Q6_K, 256, 210},
         {"q8_0", YUUKA_DTYPE_Q8_0, 32, 34},
         {"iq2xxs", YUUKA_DTYPE_IQ2_XXS, 256, 66},
+        {"iq2xs", YUUKA_DTYPE_IQ2_XS, 256, 74},
         {"iq2s", YUUKA_DTYPE_IQ2_S, 256, 82},
         {"iq3s", YUUKA_DTYPE_IQ3_S, 256, 110},
         {"iq3xxs", YUUKA_DTYPE_IQ3_XXS, 256, 98},
         {"iq4xs", YUUKA_DTYPE_IQ4_XS, 256, 136},
         {"iq4nl", YUUKA_DTYPE_IQ4_NL, 32, 18},
+        {"iq1m", YUUKA_DTYPE_IQ1_M, 256, 56},
         {"q2_0", YUUKA_DTYPE_Q2_0, 64, 18},
     };
     for (const auto & format : formats) {
@@ -275,7 +277,7 @@ int main(int argc, char ** argv) {
         } else {
             std::fprintf(stderr,
                          "usage: %s [--route fp32|q8|mmq|f16] [--f16-reference] [--dtype q4_k|q5_k|q6_k|"
-                         "iq2xxs|iq2s|iq3s|iq3xxs|iq4xs|iq4nl|q2_0] [--down-dtype DTYPE] "
+                         "q8_0|iq2xxs|iq2xs|iq2s|iq3s|iq3xxs|iq4xs|iq4nl|iq1m|q2_0] [--down-dtype DTYPE] "
                          "[--compact] [--fused] [--typed] [--diverse-skew] [--counts PATH] "
                          "[--tile-j 16|32|64|128] "
                          "[--rows 16,32,64] [--experts 256] [--used 8] "
@@ -305,7 +307,12 @@ int main(int argc, char ** argv) {
     if (f16) {
         const auto f16_dtype = [](const PackedFormat & format) {
             return format.dtype == YUUKA_DTYPE_Q4_K || format.dtype == YUUKA_DTYPE_Q5_K ||
-                   format.dtype == YUUKA_DTYPE_Q6_K || format.dtype == YUUKA_DTYPE_Q8_0;
+                   format.dtype == YUUKA_DTYPE_Q6_K || format.dtype == YUUKA_DTYPE_Q8_0 ||
+                   format.dtype == YUUKA_DTYPE_IQ2_XXS || format.dtype == YUUKA_DTYPE_IQ2_XS ||
+                   format.dtype == YUUKA_DTYPE_IQ2_S || format.dtype == YUUKA_DTYPE_IQ3_S ||
+                   format.dtype == YUUKA_DTYPE_IQ3_XXS || format.dtype == YUUKA_DTYPE_IQ4_NL ||
+                   format.dtype == YUUKA_DTYPE_IQ4_XS || format.dtype == YUUKA_DTYPE_IQ1_M ||
+                   format.dtype == YUUKA_DTYPE_Q2_0;
         };
         if (!gate_format || !down_format) {
             std::fprintf(stderr, "the f16 route needs a known dtype pair\n");
@@ -313,7 +320,7 @@ int main(int argc, char ** argv) {
         }
         if (!f16_dtype(*gate_format) || !f16_dtype(*down_format) ||
             hidden % 256 != 0 || ffn % 256 != 0) {
-            std::fprintf(stderr, "the f16 route needs q4_k/q5_k/q6_k/q8_0 and 256-aligned widths\n");
+            std::fprintf(stderr, "the f16 route needs Q4_K/Q5_K/Q6_K/Q8_0 or an IQ codebook and 256-aligned widths\n");
             return 2;
         }
     }

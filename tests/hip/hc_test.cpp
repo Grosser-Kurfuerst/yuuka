@@ -328,6 +328,49 @@ float inject_tolerance(bool inject_q8, const std::vector<float> & values) {
     return 1e-3f * peak;
 }
 
+std::vector<uint8_t> kquant_weights(uint32_t dtype, size_t rows, size_t width,
+                                    uint32_t seed) {
+    const int64_t block_values = dtype == YUUKA_DTYPE_Q4_K || dtype == YUUKA_DTYPE_Q5_K ||
+                                 dtype == YUUKA_DTYPE_Q6_K ? 256 : 0;
+    const size_t block_bytes = dtype == YUUKA_DTYPE_Q4_K ? 144 :
+                               dtype == YUUKA_DTYPE_Q5_K ? 176 :
+                               dtype == YUUKA_DTYPE_Q6_K ? 210 : 0;
+    if (block_values == 0 || width % size_t(block_values) != 0) {
+        return {};
+    }
+    const size_t blocks = width / size_t(block_values);
+    std::vector<uint8_t> packed(rows * blocks * block_bytes);
+    auto put_half_bits = [](uint8_t * dst, uint16_t bits) {
+        dst[0] = uint8_t(bits & 0xff);
+        dst[1] = uint8_t(bits >> 8);
+    };
+    for (size_t r = 0; r < rows; ++r) {
+        for (size_t b = 0; b < blocks; ++b) {
+            uint8_t * blk = packed.data() + (r * blocks + b) * block_bytes;
+            if (dtype == YUUKA_DTYPE_Q6_K) {
+                for (size_t i = 0; i < 192; ++i) {
+                    blk[i] = uint8_t((r * 13 + b * 7 + i * 3 + seed) & 0xff);
+                }
+                for (size_t i = 0; i < 16; ++i) {
+                    blk[192 + i] = uint8_t(int8_t(int((r + b + i) % 9) - 4));
+                }
+                put_half_bits(blk + 208, uint16_t(0x2000 + (r + b) % 4 * 0x0800));
+            } else {
+                put_half_bits(blk, uint16_t(0x2000 + (r + b) % 4 * 0x0800));
+                put_half_bits(blk + 2, uint16_t(0x1800 + (r + 2 * b) % 3 * 0x0400));
+                for (size_t i = 0; i < 12; ++i) {
+                    blk[4 + i] = uint8_t((r * 5 + b * 3 + i * 7 + seed) & 0x3f);
+                }
+                const size_t payload = dtype == YUUKA_DTYPE_Q4_K ? 128 : 160;
+                for (size_t i = 0; i < payload; ++i) {
+                    blk[16 + i] = uint8_t((r * 11 + b * 5 + i * 13 + seed) & 0xff);
+                }
+            }
+        }
+    }
+    return packed;
+}
+
 std::vector<uint8_t> q8_weights(size_t rows, size_t width) {
     const size_t blocks = width / 32;
     std::vector<uint8_t> packed(rows * blocks * 34);
@@ -348,7 +391,8 @@ std::vector<uint8_t> q8_weights(size_t rows, size_t width) {
     return packed;
 }
 
-void check_up_mix_q8(yuuka_test::Fixture & f, int rows, int hidden, int rank) {
+void check_up_mix_q8(yuuka_test::Fixture & f, int rows, int hidden, int rank,
+                     uint32_t weight_dtype = YUUKA_DTYPE_Q8_0) {
     using yuuka_test::check;
     using yuuka_test::compare;
     constexpr int streams = 4;
@@ -359,7 +403,9 @@ void check_up_mix_q8(yuuka_test::Fixture & f, int rows, int hidden, int rank) {
     for (size_t i = 0; i < input.size(); ++i) {
         input[i] = float(int(i % 71) - 35) * 0.013f;
     }
-    const auto packed_weights = q8_weights(size_t(cols), size_t(rank));
+    const auto packed_weights = weight_dtype == YUUKA_DTYPE_Q8_0
+        ? q8_weights(size_t(cols), size_t(rank))
+        : kquant_weights(weight_dtype, size_t(cols), size_t(rank), 17);
     std::vector<float> residual(size), scales(size_t(rows) * streams);
     std::vector<float> norm_weights(size_t(streams) * hidden);
     for (size_t i = 0; i < residual.size(); ++i) {
@@ -381,11 +427,11 @@ void check_up_mix_q8(yuuka_test::Fixture & f, int rows, int hidden, int rank) {
     auto * expected = f.alloc(size_t(rows) * hidden * sizeof(float));
     auto * actual = f.alloc(size_t(rows) * hidden * sizeof(float));
 
-    // The split reference runs the trusted Q8_0 WMMA projection and the
-    // standalone read-mix over the reconstructed norm on the device.
-    check(yuuka_gemm_wmma(f.stream, gate, x, w, rank, cols, rows, YUUKA_DTYPE_Q8_0,
-                          f.event), "reference HC up/mix Q8 projection");
-    check(yuuka_event_wait(f.event), "wait for reference HC up/mix Q8 projection");
+    // The split reference runs the trusted WMMA projection and the standalone
+    // read-mix over the reconstructed norm on the device.
+    check(yuuka_gemm_wmma(f.stream, gate, x, w, rank, cols, rows, weight_dtype,
+                          f.event), "reference HC up/mix projection");
+    check(yuuka_event_wait(f.event), "wait for reference HC up/mix projection");
     std::vector<float> normalized(size);
     for (int row = 0; row < rows; ++row) {
         for (int s = 0; s < streams; ++s) {
@@ -411,8 +457,8 @@ void check_up_mix_q8(yuuka_test::Fixture & f, int rows, int hidden, int rank) {
     op.buf[0] = actual; op.buf[1] = x; op.buf[2] = w;
     op.buf[3] = residual_buf; op.buf[4] = scales_buf; op.buf[5] = norm_buf;
     op.n[0] = rank; op.n[1] = hidden; op.n[2] = streams; op.n[3] = rows;
-    op.u[0] = YUUKA_DTYPE_Q8_0;
-    check(yuuka_plan_add(fused, &op), "add fused HC up/mix Q8");
+    op.u[0] = weight_dtype;
+    check(yuuka_plan_add(fused, &op), "add fused HC up/mix");
     // Unsupported shapes must fail plan validation rather than silently run.
     auto bad = op;
     bad.n[2] = 2;
@@ -428,7 +474,8 @@ void check_up_mix_q8(yuuka_test::Fixture & f, int rows, int hidden, int rank) {
     compare("HC up/mix Q8", got, want, 5e-3f * peak);
 }
 
-void check_norm_quant_q8(yuuka_test::Fixture & f, int rows, int hidden) {
+void check_norm_quant_q8(yuuka_test::Fixture & f, int rows, int hidden,
+                         uint32_t inject_dtype = YUUKA_DTYPE_Q8_0) {
     using yuuka_test::check;
     constexpr int streams = 4;
     const int width = streams * hidden;
@@ -436,7 +483,9 @@ void check_norm_quant_q8(yuuka_test::Fixture & f, int rows, int hidden) {
     std::vector<float> residual(size), normw(size_t(streams) * hidden);
     for (size_t i = 0; i < residual.size(); ++i) residual[i] = float(int(i % 67) - 33) * 0.019f;
     for (size_t i = 0; i < normw.size(); ++i) normw[i] = 0.7f + (i % 31) * 0.09f;
-    const auto inject_q8 = q8_weights(4, size_t(width));
+    const auto inject_q8 = inject_dtype == YUUKA_DTYPE_Q8_0
+        ? q8_weights(4, size_t(width))
+        : kquant_weights(inject_dtype, 4, size_t(width), 29);
 
     auto * residual_buf = f.upload(residual);
     auto * normw_buf = f.upload(normw);
@@ -457,8 +506,10 @@ void check_norm_quant_q8(yuuka_test::Fixture & f, int rows, int hidden) {
     yuuka_op norm{};
     norm.code = YUUKA_OP_HC_NORM;
     norm.buf[0] = residual_buf; norm.buf[1] = normw_buf; norm.buf[2] = norm_buf;
-    norm.buf[4] = inject_w_buf; norm.buf[5] = split_inject;
-    norm.flags = YUUKA_OP_FLAG_HC_INJECT_Q8;
+    if (inject_dtype == YUUKA_DTYPE_Q8_0) {
+        norm.buf[4] = inject_w_buf; norm.buf[5] = split_inject;
+        norm.flags = YUUKA_OP_FLAG_HC_INJECT_Q8;
+    }
     norm.n[0] = hidden; norm.n[1] = streams; norm.n[2] = rows; norm.f[0] = 1e-6f;
     check(yuuka_plan_add(split, &norm), "add split HC norm for norm/quant Q8");
     yuuka_op quant{};
@@ -467,6 +518,11 @@ void check_norm_quant_q8(yuuka_test::Fixture & f, int rows, int hidden) {
     quant.n[0] = width; quant.n[1] = rows;
     check(yuuka_plan_add(split, &quant), "add split Q8_1 quantize for norm/quant Q8");
     f.execute(split);
+    if (inject_dtype != YUUKA_DTYPE_Q8_0) {
+        check(yuuka_gemm_wmma(f.stream, split_inject, norm_buf, inject_w_buf, width, 4,
+                              rows, inject_dtype, f.event), "reference HC norm/quant inject");
+        check(yuuka_event_wait(f.event), "wait for reference HC norm/quant inject");
+    }
 
     auto * fused = f.plan();
     yuuka_op op{};
@@ -474,6 +530,7 @@ void check_norm_quant_q8(yuuka_test::Fixture & f, int rows, int hidden) {
     op.buf[0] = residual_buf; op.buf[1] = normw_buf; op.buf[2] = inject_w_buf;
     op.buf[3] = actual_inject; op.buf[4] = actual_scales; op.buf[5] = actual_qs;
     op.buf[6] = actual_ds;
+    op.u[0] = inject_dtype;
     op.n[0] = hidden; op.n[1] = streams; op.n[2] = rows; op.f[0] = 1e-6f;
     check(yuuka_plan_add(fused, &op), "add fused HC norm/quant Q8");
     auto bad = op;
@@ -525,7 +582,7 @@ uint16_t f16_pattern(size_t index) {
 // the planner drop the intermediate passes without moving the numerics.
 void check_reduce_combine_quant_q8(yuuka_test::Fixture & f, int rows, int hidden, int used,
                                    bool expert_f16 = false, bool gate_bf16 = false,
-                                   int row0 = 0) {
+                                   int row0 = 0, uint32_t inject_dtype = YUUKA_DTYPE_Q8_0) {
     using yuuka_test::check;
     using yuuka_test::compare;
     constexpr int streams = 4;
@@ -555,7 +612,9 @@ void check_reduce_combine_quant_q8(yuuka_test::Fixture & f, int rows, int hidden
     for (size_t i = 0; i < weights.size(); ++i) weights[i] = 0.05f + (i % 7) * 0.03f;
     for (size_t i = 0; i < inject.size(); ++i) inject[i] = float(int(i % 17) - 8) * 0.25f;
     for (size_t i = 0; i < normw.size(); ++i) normw[i] = 0.7f + (i % 31) * 0.09f;
-    const auto inject_q8 = q8_weights(4, size_t(width));
+    const auto inject_weights = inject_dtype == YUUKA_DTYPE_Q8_0
+        ? q8_weights(4, size_t(width))
+        : kquant_weights(inject_dtype, 4, size_t(width), 43);
 
     // Expert rows are stored as F16 when the op is asked to read them, so the
     // FP32 arm widens the very same halfs.
@@ -584,7 +643,7 @@ void check_reduce_combine_quant_q8(yuuka_test::Fixture & f, int rows, int hidden
     auto * gate_buf = gate_bf16 ? f.upload(gate_bits) : f.upload(gate);
     auto * inject_buf = f.upload(inject);
     auto * normw_buf = f.upload(normw);
-    auto * inject_w_buf = f.upload(inject_q8);
+    auto * inject_w_buf = f.upload(inject_weights);
     auto * sub_out = f.alloc(total_rows * hidden * sizeof(float));
     auto * split_inject = f.alloc(total_rows * streams * sizeof(float));
     auto * split_scales = f.alloc(total_rows * streams * sizeof(float));
@@ -621,6 +680,7 @@ void check_reduce_combine_quant_q8(yuuka_test::Fixture & f, int rows, int hidden
     quant.off[0] = res_off; quant.off[3] = stream_off; quant.off[4] = stream_off;
     quant.off[5] = qs_off; quant.off[6] = ds_off;
     quant.n[0] = hidden; quant.n[1] = streams; quant.n[2] = rows; quant.f[0] = 1e-6f;
+    quant.u[0] = inject_dtype;
     check(yuuka_plan_add(split, &quant), "add split HC norm/quant Q8");
     f.execute(split);
 
@@ -639,12 +699,18 @@ void check_reduce_combine_quant_q8(yuuka_test::Fixture & f, int rows, int hidden
     op.n[0] = hidden; op.n[1] = streams; op.n[2] = rows; op.n[3] = used;
     op.f[0] = 1e-6f;
     op.u[0] = gate_dtype;
+    op.u[2] = inject_dtype;
     if (expert_f16) op.flags = YUUKA_OP_FLAG_MOE_OUT_F16;
     check(yuuka_plan_add(fused, &op), "add fused MoE reduce + HC combine");
     auto bad = op;
     bad.n[1] = 2;
     if (yuuka_plan_add(fused, &bad) != YUUKA_ERR_INVALID_ARGUMENT) {
         throw std::runtime_error("fused MoE reduce + HC combine accepted a non-four-stream shape");
+    }
+    auto bad_inject = op;
+    bad_inject.u[2] = YUUKA_DTYPE_F16;
+    if (yuuka_plan_add(fused, &bad_inject) != YUUKA_ERR_INVALID_ARGUMENT) {
+        throw std::runtime_error("fused MoE reduce + HC combine accepted an unsupported injection dtype");
     }
     f.execute(fused);
 
@@ -962,11 +1028,21 @@ int main() {
     for (int rows : {128, 130, 512}) {
         check_up_mix_q8(fixture, rows, 2048, 256);
     }
+    for (int rows : {128, 512}) {
+        check_up_mix_q8(fixture, rows, 2048, 256, YUUKA_DTYPE_Q4_K);
+        check_up_mix_q8(fixture, rows, 2048, 256, YUUKA_DTYPE_Q5_K);
+        check_up_mix_q8(fixture, rows, 2048, 256, YUUKA_DTYPE_Q6_K);
+    }
     check_up_mix_q8(fixture, 128, 2560, 320);
     for (int rows : {64, 128, 512}) {
         check_norm_quant_q8(fixture, rows, 2048);
     }
     check_norm_quant_q8(fixture, 73, 2560);
+    for (int rows : {128, 512}) {
+        check_norm_quant_q8(fixture, rows, 2048, YUUKA_DTYPE_Q4_K);
+        check_norm_quant_q8(fixture, rows, 2048, YUUKA_DTYPE_Q5_K);
+        check_norm_quant_q8(fixture, rows, 2048, YUUKA_DTYPE_Q6_K);
+    }
     // The fused reduce + combine + norm/quant pass must reproduce the three
     // split ops bit for bit, including the F16 expert rows and the BF16 gate.
     for (int rows : {1, 7, 64, 129, 512}) {
@@ -981,6 +1057,14 @@ int main() {
     check_reduce_combine_quant_q8(fixture, 512, 2048, 8, false, false, 512);
     check_reduce_combine_quant_q8(fixture, 512, 2048, 8, true, true, 1024);
     check_reduce_combine_quant_q8(fixture, 129, 2048, 8, false, false, 7);
+    // The mixed checkpoint's K-quant hyper-connection injection keeps the same
+    // fused reduce/combine route as Q8_0.
+    for (uint32_t dtype : {uint32_t(YUUKA_DTYPE_Q4_K), uint32_t(YUUKA_DTYPE_Q5_K),
+                           uint32_t(YUUKA_DTYPE_Q6_K)}) {
+        check_reduce_combine_quant_q8(fixture, 64, 2048, 8, false, false, 0, dtype);
+        check_reduce_combine_quant_q8(fixture, 129, 2048, 8, true, false, 0, dtype);
+    }
+    check_reduce_combine_quant_q8(fixture, 64, 2048, 8, false, false, 7, YUUKA_DTYPE_Q4_K);
     } catch (const std::exception & error) {
         std::fprintf(stderr, "%s\n", error.what());
         return 1;

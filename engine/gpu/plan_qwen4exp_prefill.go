@@ -39,8 +39,12 @@ func (m *Qwen4Model) fastPrefill(rows int64) bool {
 }
 
 // qwen4MoEPrefillTile returns the routed-expert assignment tile for one
-// qwen4exp chunk. The fast route submits at most 2048 rows, so every full
-// chunk uses the 64-assignment tile; a shorter tail steps down.
+// qwen4exp chunk. The fast route submits at most 2048 rows, so every chunk of
+// at least 512 rows uses the 64-assignment tile; the 256-row sweep cell keeps
+// 32 and shorter tails keep 16. The GSQ codebook sweep measured the same
+// ordering for the IQ codebooks at 128, 256, 512, and 2048 rows; IQ pairs with
+// an int8 alternative select the F16 WMMA route from 512 rows (see
+// hip.MoEF16AutoEligible).
 func qwen4MoEPrefillTile(rows int64) int64 {
 	switch {
 	case rows >= 512:
@@ -76,80 +80,37 @@ func (m *Qwen4Model) selectQwen4PrefillPath(dtype tensor.DType, rows, nIn, nOut 
 	if m.qwen4DenseF16Eligible(dtype, rows, nIn, nOut) {
 		return hip.PrefillF16
 	}
-	switch dtype {
-	case tensor.BF16:
+	// The dtype sub-table lives in the shared quantization descriptor; the
+	// qwen4 fast selector adds the model-specific shape rule on top.
+	trait := hip.DTypeTraits(dtype)
+	switch {
+	case dtype == tensor.BF16:
 		if nOut < 64 {
 			return hip.PrefillTile
 		}
 		if rows >= 32 {
 			return hip.PrefillBLAS
 		}
-	case tensor.IQ4NL:
-		if nIn%128 == 0 && nOut >= 64 && rows >= 64 {
+	case trait.Int8Digits && trait.Decode == tensor.DecodeIQ4:
+		if nIn%trait.MMQKAlign == 0 && nOut >= 64 && rows >= 64 {
 			return hip.PrefillMMQ
 		}
-	case tensor.IQ4XS:
-		if nIn%256 == 0 && nOut >= 64 && rows >= 64 {
-			return hip.PrefillMMQ
-		}
-	case tensor.Q8_0:
+	case trait.Int8Digits && trait.Decode == tensor.DecodeQ8:
 		// The Q8_0 int8 tile fills a 128-channel block and the direct layout
 		// serves every 128-aligned shape from 64 rows. Narrower outputs keep the
 		// FP16 WMMA route, which is the only other Q8_0 form.
-		if rows >= 64 && nIn%128 == 0 && nOut%128 == 0 {
+		if rows >= 64 && nIn%trait.MMQKAlign == 0 && nOut%trait.MMQNAlign == 0 {
 			return hip.PrefillMMQ
 		}
 	}
 	return hip.SelectPrefillPath(dtype, rows, nIn, nOut)
 }
 
-// qwen4DenseF16ShapeEligible is the measured shape table of the wide F16 dense
-// route. The 256-channel tile with a cached F16 activation is the measured
-// winner on the wide Q8_0 projection classes, the BF16 PLE/indexer
-// projections, and the mixed-quantization checkpoint's K-quant and IQ4_XS
-// attention/recurrent projections; the Qwen4 report owns the Q8_0/BF16 cells
-// and docs/benchmarks/qwen4_35b_a3b_gsq_rco_iq3_xxs.md records the mixed
-// checkpoint's K-quant/IQ4_XS cells at 128, 512, and 2048 rows. Narrow outputs keep the int8 MMQ, rocBLAS, or 128-channel F16
-// reference route. The 4096 -> 2048 cells are selected from 256 rows up on the
-// projection group's total, because the int8 route needs its own Q8_1 quantize
-// pass even where its GEMM is slightly faster.
+// qwen4DenseF16ShapeEligible delegates the measured wide F16 dense shape table
+// to the shared route policy. The table is keyed by device, dtype, shape, and
+// row bucket; an unmeasured cell falls back to the portable prefill selector.
 func qwen4DenseF16ShapeEligible(dtype tensor.DType, rows, nIn, nOut int64) bool {
-	if rows < 128 || nIn%64 != 0 || nOut%128 != 0 || nOut <= 256 {
-		return false
-	}
-	switch dtype {
-	case tensor.BF16:
-		// The indexer query projection and the PLE key/value projections.
-		return nOut >= 512
-	case tensor.Q4_K, tensor.Q5_K, tensor.Q6_K:
-		// Mixed-quantization qwen4exp attention and recurrent projections.
-		return rows <= 2048 && (nIn == 2048 && (nOut == 512 || nOut == 4096 || nOut == 8192) ||
-			(nIn == 4096 && nOut == 2048) || (nIn == 512 && nOut == 2048))
-	case tensor.IQ4XS:
-		return rows <= 2048 && (nIn == 2048 && (nOut == 4096 || nOut == 8192) ||
-			(nIn == 4096 && nOut == 2048))
-	case tensor.Q8_0:
-		switch {
-		case nIn == 256 && nOut >= 4096:
-			// The hyper-connection up projection (256 -> 8192).
-			return true
-		case nIn == 4096 && nOut >= 2048:
-			// The SSM output and attention output projections (4096 -> 2048).
-			// At 128 rows the int8 direct tile is clearly faster (3.9 vs
-			// 6.5 ms for ssm_out). From 256 rows up the F16 tile wins on the
-			// projection group's total: the int8 route also needs its own Q8_1
-			// quantize pass, which costs more than the 1.2 ms the GEMM saves at
-			// 2048 rows (2026-12-08).
-			return rows >= 256
-		case nIn == 2048 && nOut >= 4096:
-			// The GDN and attention query projections (2048 -> 4096/8192).
-			return true
-		default:
-			return false
-		}
-	default:
-		return false
-	}
+	return hip.DenseF16ShapeEligible("gfx1151", dtype, rows, nIn, nOut)
 }
 
 // qwen4DenseF16Available reports whether this model may select the wide F16
@@ -210,7 +171,7 @@ func (m *Qwen4Model) addQwen4ProjectionsQ8(p *hip.Plan, x *hip.Buffer, off uint6
 			}
 			continue
 		}
-		w := m.weights[proj.name]
+		w := m.prefillWeight(proj.name)
 		nOut := proj.width
 		path := m.selectQwen4PrefillPath(w.dtype, rows, nIn, nOut)
 		if proj.ssmConv != nil && path != hip.PrefillF16 {
@@ -290,7 +251,7 @@ func (m *Qwen4Model) addQwen4ProjectionsQ8(p *hip.Plan, x *hip.Buffer, off uint6
 // is not bitwise equal to the row-blocked route.
 func (m *Qwen4Model) addQwen4ProjectionsBlocked(p *hip.Plan, x *hip.Buffer, off uint64, nIn, rows, limit int64, projections ...qwen4Projection) error {
 	for _, proj := range projections {
-		w := m.weights[proj.name]
+		w := m.prefillWeight(proj.name)
 		nOut := proj.width
 		for i := int64(0); i < rows; i += limit {
 			n := min(limit, rows-i)
@@ -313,7 +274,7 @@ func (m *Qwen4Model) addQwen4ProjectionsBlocked(p *hip.Plan, x *hip.Buffer, off 
 // 16-row blocks of a projection and the row-blocked route for the remainder, so
 // every row block keeps the arithmetic of the 16-row submission.
 func (m *Qwen4Model) addQwen4ProjectionWS(p *hip.Plan, proj qwen4Projection, x *hip.Buffer, off uint64, nIn, rows int64) error {
-	w := m.weights[proj.name]
+	w := m.prefillWeight(proj.name)
 	nOut := proj.width
 	blocks := rows - rows%hip.MaxLMHeadRows
 	err := p.AddLMHeadWSAt(w.buf, 0, x, off, proj.out, 0, nIn, nOut, blocks, w.dtype)
@@ -516,18 +477,24 @@ func (m *Qwen4Model) qwen4PrefillSSMConvEligible(rows int64, dtype tensor.DType,
 
 func (m *Qwen4Model) addQwen4PrefillGDN(p *hip.Plan, s *Qwen4Session, layer int, prefix string, rows int64) error {
 	pf, c, w := &m.prefill, m.config, m.width
-	weight := func(name string) *hip.Buffer { return m.weights[prefix+name].buf }
-	betaW, alphaW := m.weights[prefix+"ssm_beta.weight"], m.weights[prefix+"ssm_alpha.weight"]
+	weight := func(name string) *hip.Buffer { return m.prefillWeight(prefix + name).buf }
+	betaW, alphaW := m.prefillWeight(prefix+"ssm_beta.weight"), m.prefillWeight(prefix+"ssm_alpha.weight")
 	arch, _, _ := strings.Cut(m.DeviceArchitecture(), ":")
-	// The paired narrow kernel runs both 32-output Q8_0 projections in one
-	// launch over the shared activation tile. It is measured faster than the
-	// two separate WMMA projections at the fast-route chunk sizes.
+	// The paired narrow kernel runs both 32-output projections in one launch
+	// over the shared activation tile. It is measured faster than the two
+	// separate WMMA projections at the fast-route chunk sizes for the mixed
+	// checkpoint's BF16 and K-quant recurrent weights as well as Q8_0.
+	pairTrait := hip.DTypeTraits(betaW.dtype)
 	pair := m.fastPrefill(rows) && !m.opts.NoPairFusion && rows >= 128 && arch == "gfx1151" &&
-		betaW.dtype == tensor.Q8_0 && alphaW.dtype == tensor.Q8_0 &&
-		c.HiddenSize%128 == 0 && c.SSMTimeStepRank%16 == 0
+		betaW.dtype == alphaW.dtype &&
+		(betaW.dtype == tensor.Q8_0 || betaW.dtype == tensor.BF16 ||
+			betaW.dtype == tensor.Q4_K || betaW.dtype == tensor.Q5_K ||
+			betaW.dtype == tensor.Q6_K || betaW.dtype == tensor.IQ4XS) &&
+		c.HiddenSize%32 == 0 && c.HiddenSize%pairTrait.DenseKAlign == 0 &&
+		c.SSMTimeStepRank%16 == 0
 	qkvProj := qwen4Projection{name: prefix + "attn_qkv.weight", out: pf.qkv, width: w.conv}
 	var fusedConv bool
-	if m.qwen4PrefillSSMConvEligible(rows, m.weights[prefix+"attn_qkv.weight"].dtype, c.HiddenSize, w.conv) {
+	if m.qwen4PrefillSSMConvEligible(rows, m.prefillWeight(prefix+"attn_qkv.weight").dtype, c.HiddenSize, w.conv) {
 		// The fused epilogue writes the convolved rows to pf.conv and leaves the
 		// raw rows of every 32-token tile boundary in pf.qkv for the boundary
 		// pass and the carry state.
@@ -548,8 +515,8 @@ func (m *Qwen4Model) addQwen4PrefillGDN(p *hip.Plan, s *Qwen4Session, layer int,
 		return err
 	}
 	if pair {
-		if err := p.AddPrefillQ8Pair(betaW.buf, alphaW.buf, pf.subIn, pf.beta, pf.alpha,
-			c.HiddenSize, c.SSMTimeStepRank, rows); err != nil {
+		if err := p.AddPrefillNarrowPairAt(betaW.buf, 0, alphaW.buf, 0, pf.subIn, 0,
+			pf.beta, 0, pf.alpha, 0, c.HiddenSize, c.SSMTimeStepRank, rows, betaW.dtype); err != nil {
 			return fmt.Errorf("gpu: %s beta/alpha pair: %w", prefix, err)
 		}
 	}

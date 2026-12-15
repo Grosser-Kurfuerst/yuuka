@@ -1,10 +1,12 @@
 // Measured-shape table for the int8 MMQ prefill route.
 //
-// The route shapes below were measured on gfx1151 (Radeon 8060S) with ROCm
+// The route cells below were measured on gfx1151 (Radeon 8060S) with ROCm
 // 10.1.0 / HIP 7.16.26385. docs/benchmarks.md holds the per-cell results and
 // docs/kernels.md section 5.2 states the selection contract. A change here is a
 // dispatch change and must carry a fresh measurement with the environment
-// recorded; the kernel TU must not grow a shape branch.
+// recorded; the kernel TU keeps only the generic tile selection. Every shape
+// outside the measured cells falls back to the portable generic tile with an
+// explicit reason from mmq_direct_reason().
 #include "mmq_policy.h"
 
 #include "yuuka_types.h"
@@ -17,12 +19,63 @@ constexpr int64_t kStepK = 128;        // K values staged per step
 constexpr int64_t kDirectTileI = 128;  // output channels of the direct layout
 constexpr int64_t kDirectTileJ = 64;   // tokens of the direct layout
 
+// One measured (device, op class, dtype, shape, rows) cell. Zero max_rows is
+// unbounded. The direct Q8_0 layout is a portable shape rule rather than a
+// measured cell, so it stays in the fallback selector below.
+struct MmqDirectCell {
+    uint32_t dtype;
+    int64_t n_in;
+    int64_t n_out;
+    int64_t min_rows;
+    int64_t max_rows;
+};
+
+constexpr MmqDirectCell kDirectCells[] = {
+    // Qwen4 attention and GDN projections at 64..1024 rows. All three K-quant
+    // types fill the channel tiles.
+    {YUUKA_DTYPE_Q4_K, 2560, 6144, 64, 1024},
+    {YUUKA_DTYPE_Q4_K, 2560, 10240, 64, 1024},
+    {YUUKA_DTYPE_Q4_K, 2560, 12288, 64, 1024},
+    {YUUKA_DTYPE_Q4_K, 6144, 2560, 64, 1024},
+    {YUUKA_DTYPE_Q5_K, 2560, 6144, 64, 1024},
+    {YUUKA_DTYPE_Q5_K, 2560, 10240, 64, 1024},
+    {YUUKA_DTYPE_Q5_K, 2560, 12288, 64, 1024},
+    {YUUKA_DTYPE_Q5_K, 6144, 2560, 64, 1024},
+    {YUUKA_DTYPE_Q6_K, 2560, 6144, 64, 1024},
+    {YUUKA_DTYPE_Q6_K, 2560, 10240, 64, 1024},
+    {YUUKA_DTYPE_Q6_K, 2560, 12288, 64, 1024},
+    {YUUKA_DTYPE_Q6_K, 6144, 2560, 64, 1024},
+    // Q4_K measured Qwen4 projections.
+    {YUUKA_DTYPE_Q4_K, 2560, 1024, 64, 0},
+    {YUUKA_DTYPE_Q4_K, 2560, 4096, 64, 0},
+    {YUUKA_DTYPE_Q4_K, 2560, 8192, 64, 0},
+    {YUUKA_DTYPE_Q4_K, 2560, 9216, 64, 0},
+    {YUUKA_DTYPE_Q4_K, 4096, 2560, 64, 0},
+    {YUUKA_DTYPE_Q4_K, 9216, 2560, 64, 0},
+    // Q6_K measured Qwen4 projections.
+    {YUUKA_DTYPE_Q6_K, 9216, 2560, 64, 0},
+    {YUUKA_DTYPE_Q6_K, 2560, 1024, 64, 0},
+    // Q5_K prompt GEMMs at the release chunk size.
+    {YUUKA_DTYPE_Q5_K, 2048, 8192, 512, 512},
+    {YUUKA_DTYPE_Q5_K, 2048, 4096, 512, 512},
+    {YUUKA_DTYPE_Q5_K, 2048, 512, 512, 512},
+    {YUUKA_DTYPE_Q5_K, 4096, 2048, 512, 512},
+    {YUUKA_DTYPE_Q5_K, 2560, 8192, 64, 0},
+    {YUUKA_DTYPE_Q5_K, 4096, 2560, 64, 0},
+    // Dense Qwen4 FFN projections.
+    {YUUKA_DTYPE_IQ4_NL, 640, 2560, 64, 0},
+    {YUUKA_DTYPE_IQ4_XS, 2560, 640, 64, 0},
+    {YUUKA_DTYPE_IQ4_XS, 2560, 6144, 64, 0},
+    {YUUKA_DTYPE_IQ4_XS, 2560, 10240, 64, 0},
+    {YUUKA_DTYPE_IQ4_XS, 2560, 12288, 64, 0},
+};
+
 } // namespace
 
 namespace yuuka {
 
-// The vectorized direct path was measured for these model projections on
-// gfx1151. All cells fill the channel tile; partial token tiles are masked.
+// The vectorized direct path is delegated to the measured cells above or, for
+// Q8_0, the portable direct layout. Every other shape keeps the generic tile.
 bool mmq_measured_direct_shape(uint32_t dtype, int64_t n_in, int64_t n_out, int64_t rows) {
     if (rows < 64) {
         return false;
@@ -33,47 +86,26 @@ bool mmq_measured_direct_shape(uint32_t dtype, int64_t n_in, int64_t n_out, int6
     if (dtype == YUUKA_DTYPE_Q8_0) {
         return n_in % kStepK == 0 && n_out % kDirectTileI == 0;
     }
-    // Qwen4 attention and GDN projections screened at 128, 347, 512, and
-    // 1024 rows on gfx1151. All three K-quant types fill the channel tiles.
-    if (rows <= 1024 &&
-        (dtype == YUUKA_DTYPE_Q4_K || dtype == YUUKA_DTYPE_Q5_K || dtype == YUUKA_DTYPE_Q6_K) &&
-        ((n_in == 2560 && (n_out == 6144 || n_out == 10240 || n_out == 12288)) ||
-         (n_in == 6144 && n_out == 2560))) {
+    for (const MmqDirectCell & cell : kDirectCells) {
+        if (cell.dtype != dtype || cell.n_in != n_in || cell.n_out != n_out) {
+            continue;
+        }
+        if (rows < cell.min_rows || (cell.max_rows != 0 && rows > cell.max_rows)) {
+            continue;
+        }
         return true;
     }
-    if (dtype == YUUKA_DTYPE_Q4_K) {
-        if (n_in == 2560) {
-            return n_out == 1024 || n_out == 4096 || n_out == 8192 || n_out == 9216;
-        }
-        return n_out == 2560 && (n_in == 4096 || n_in == 9216);
-    }
-    if (dtype == YUUKA_DTYPE_Q6_K) {
-        return (n_in == 9216 && n_out == 2560) || (n_in == 2560 && n_out == 1024);
-    }
-    if (dtype == YUUKA_DTYPE_Q5_K) {
-        // The qwen35moe prompt GEMMs, screened at the release chunk size:
-        // Q/QKV and the recurrent gate, K/V plus the shared expert gate/up,
-        // and the attention output. Other row counts keep the generic tile.
-        if (rows == 512) {
-            if (n_in == 2048 && (n_out == 8192 || n_out == 4096 || n_out == 512)) {
-                return true;
-            }
-            if (n_in == 4096 && n_out == 2048) {
-                return true;
-            }
-        }
-        return (n_in == 2560 && n_out == 8192) || (n_in == 4096 && n_out == 2560);
-    }
-    // Dense Qwen4 FFN projections screened at the release chunk sizes. IQ4_NL
-    // stages one 32-value group per thread and IQ4_XS one 256-value group.
-    if (dtype == YUUKA_DTYPE_IQ4_NL) {
-        return n_in == 640 && n_out == 2560;
-    }
-    if (dtype == YUUKA_DTYPE_IQ4_XS) {
-        return n_in == 2560 &&
-               (n_out == 640 || n_out == 6144 || n_out == 10240 || n_out == 12288);
-    }
     return false;
+}
+
+// mmq_direct_reason reports which tier of the route policy selected the direct
+// tile: a measured cell, the portable Q8_0 direct rule, or the generic tile
+// fallback. It exists for diagnostics and tests so a fallback is explicit.
+const char * mmq_direct_reason(uint32_t dtype, int64_t n_in, int64_t n_out, int64_t rows) {
+    if (mmq_measured_direct_shape(dtype, n_in, n_out, rows)) {
+        return dtype == YUUKA_DTYPE_Q8_0 ? "portable-q8-direct" : "measured-direct";
+    }
+    return rows < 64 ? "fallback-generic-rows" : "fallback-generic-shape";
 }
 
 // direct_q8_tile_j selects the token tile of a direct Q8_0 GEMM. The measured

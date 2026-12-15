@@ -460,6 +460,52 @@ func TestBFloat16ToFloat32(t *testing.T) {
 	}
 }
 
+func TestQuantizeQ8_0Row(t *testing.T) {
+	row := make([]float32, 64)
+	for i := range row {
+		row[i] = float32(int(i%17)-8) / 4
+	}
+	for i := 32; i < 64; i++ {
+		row[i] = float32(int(i%5)-2) / 4
+	}
+	row[0] = 2
+	row[33] = -1
+	dst := make([]byte, len(row)/32*34)
+	if err := QuantizeQ8_0Row(dst, row); err != nil {
+		t.Fatal(err)
+	}
+	// The first block stores the FP16 scale 2/127 and the clipped digits of
+	// 2, -2, ...; the second stores -1/127 with its own scale.
+	if scale := binary.LittleEndian.Uint16(dst[:2]); scale != Float32ToFloat16(2.0/127.0) {
+		t.Fatalf("block 0 scale = %#04x, want %#04x", scale, Float32ToFloat16(2.0/127.0))
+	}
+	if got := int8(dst[2]); got != 127 {
+		t.Fatalf("block 0 digit 0 = %d, want 127", got)
+	}
+	if scale := binary.LittleEndian.Uint16(dst[34:36]); scale != Float32ToFloat16(1.0/127.0) {
+		t.Fatalf("block 1 scale = %#04x, want %#04x", scale, Float32ToFloat16(1.0/127.0))
+	}
+	decoded := make([]float32, len(row))
+	if err := DequantizeRow(decoded, Q8_0, dst); err != nil {
+		t.Fatal(err)
+	}
+	for i := range row {
+		if diff := math.Abs(float64(decoded[i] - row[i])); diff > 2.0/127.0+1e-6 {
+			t.Fatalf("element %d: quantized %.6g, want %.6g", i, decoded[i], row[i])
+		}
+	}
+	if err := QuantizeQ8_0Row(make([]byte, 33), row[:32]); err == nil {
+		t.Fatal("accepted a short destination")
+	}
+	if err := QuantizeQ8_0Row(make([]byte, 34), row[:31]); err == nil {
+		t.Fatal("accepted a non-32-aligned width")
+	}
+	row[0] = float32(math.NaN())
+	if err := QuantizeQ8_0Row(dst, row); err == nil {
+		t.Fatal("accepted a NaN input")
+	}
+}
+
 func TestPackedCPUDecodersAndMatMul(t *testing.T) {
 	for _, dtype := range []DType{BF16, Q2_0, IQ4NL, IQ4XS, IQ3XXS, IQ2XXS, IQ2XS, IQ2S, IQ3S, IQ1M} {
 		t.Run(dtype.String(), func(t *testing.T) {

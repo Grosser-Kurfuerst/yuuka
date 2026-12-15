@@ -1564,14 +1564,142 @@ __global__ void prefill_q8_0_pair_wmma_kernel(float * out0, float * out1,
 #endif
 }
 
-void launch_prefill_q8_0_pair(float * out0, float * out1, const float * x,
-                              const void * w0, const void * w1, uint64_t n_in,
-                              uint64_t n_out, uint64_t rows, hipStream_t stream) {
+template <uint32_t DType>
+__device__ __forceinline__ void narrow_pair_span16(const uint8_t * row, int64_t k,
+                                                   __half * out) {
+    if constexpr (DType == YUUKA_DTYPE_Q6_K) {
+        decode_q6k_span<16>(row + (k / 256) * 210, static_cast<int>(k % 256), out);
+    } else {
+        decode_span<DType, 16>(row, k, 16, out);
+    }
+}
+
+// prefill_narrow_pair_wmma_kernel is the generic paired narrow projection for
+// BF16, F16, Q4_K, Q5_K, Q6_K, and IQ4_XS. It shares the activation operand
+// between the two equal-shaped rank-16/32 projections and decodes each weight
+// span once to F16, matching the WMMA operand ordering and K16 accumulation
+// chain of the single-matrix route.
+template <uint32_t DType, int Waves>
+__global__ void prefill_narrow_pair_wmma_kernel(float * out0, float * out1,
+                                                const float * x, const uint8_t * w0,
+                                                const uint8_t * w1, int64_t width,
+                                                int64_t rank, int64_t rows,
+                                                uint64_t row_bytes) {
+#if defined(__gfx1151__)
+    const int lane = threadIdx.x % 32;
+    const int half_wave = lane / 16;
+    const int64_t row = (int64_t(blockIdx.y) * Waves + threadIdx.x / 32) * 16;
+    const int64_t channel = int64_t(blockIdx.x) * 16 + lane % 16;
+    const int64_t input_row = row + lane % 16;
+    const uint8_t * row0 = w0 + channel * row_bytes;
+    const uint8_t * row1 = w1 + channel * row_bytes;
+    NarrowAccumulator result0{}, result1{};
+    for (int64_t k = 0; k < width; k += 32) {
+        #pragma unroll
+        for (int part = 0; part < 2; ++part) {
+            NarrowOperand activation{};
+            if (input_row < rows) {
+                const auto * tile = reinterpret_cast<const float4 *>(
+                    x + input_row * width + k + part * 16);
+                #pragma unroll
+                for (int g = 0; g < 4; ++g) {
+                    const float4 value = tile[g ^ (2 * half_wave)];
+                    narrow_half4(activation, g, value.x, value.y, value.z, value.w);
+                }
+            }
+            alignas(16) __half values0[16];
+            alignas(16) __half values1[16];
+            narrow_pair_span16<DType>(row0, k + part * 16, values0);
+            narrow_pair_span16<DType>(row1, k + part * 16, values1);
+            NarrowOperand weight0{}, weight1{};
+            #pragma unroll
+            for (int g = 0; g < 4; ++g) {
+                const int source = g ^ (2 * half_wave);
+                const int base = 4 * source;
+                narrow_half4(weight0, g, __half2float(values0[base]),
+                             __half2float(values0[base + 1]), __half2float(values0[base + 2]),
+                             __half2float(values0[base + 3]));
+                narrow_half4(weight1, g, __half2float(values1[base]),
+                             __half2float(values1[base + 1]), __half2float(values1[base + 2]),
+                             __half2float(values1[base + 3]));
+            }
+            result0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(activation, weight0, result0);
+            result1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(activation, weight1, result1);
+        }
+    }
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int64_t token = row + 2 * i + half_wave;
+        if (token < rows) {
+            out0[token * rank + channel] = result0[i];
+            out1[token * rank + channel] = result1[i];
+        }
+    }
+#else
+    (void)out0;
+    (void)out1;
+    (void)x;
+    (void)w0;
+    (void)w1;
+    (void)width;
+    (void)rank;
+    (void)rows;
+    (void)row_bytes;
+#endif
+}
+
+void launch_prefill_narrow_pair(float * out0, float * out1, const float * x,
+                                const void * w0, const void * w1, uint64_t n_in,
+                                uint64_t n_out, uint64_t rows, uint32_t dtype,
+                                hipStream_t stream) {
     constexpr int waves = 1;
     const dim3 grid(n_out / 16, (rows + 16 * waves - 1) / (16 * waves));
-    prefill_q8_0_pair_wmma_kernel<waves><<<grid, waves * 32, 0, stream>>>(
-        out0, out1, x, static_cast<const uint8_t *>(w0), static_cast<const uint8_t *>(w1),
-        n_in, n_out, rows);
+    const auto * weights0 = static_cast<const uint8_t *>(w0);
+    const auto * weights1 = static_cast<const uint8_t *>(w1);
+    const uint64_t row_bytes = yuuka_packed_row_bytes(dtype, n_in);
+    switch (dtype) {
+        case YUUKA_DTYPE_Q8_0:
+            prefill_q8_0_pair_wmma_kernel<waves><<<grid, waves * 32, 0, stream>>>(
+                out0, out1, x, weights0, weights1, n_in, n_out, rows);
+            return;
+        case YUUKA_DTYPE_F32:
+            prefill_narrow_pair_wmma_kernel<YUUKA_DTYPE_F32, waves>
+                <<<grid, waves * 32, 0, stream>>>(out0, out1, x, weights0, weights1, n_in,
+                                                  n_out, rows, row_bytes);
+            return;
+        case YUUKA_DTYPE_BF16:
+            prefill_narrow_pair_wmma_kernel<YUUKA_DTYPE_BF16, waves>
+                <<<grid, waves * 32, 0, stream>>>(out0, out1, x, weights0, weights1, n_in,
+                                                  n_out, rows, row_bytes);
+            return;
+        case YUUKA_DTYPE_F16:
+            prefill_narrow_pair_wmma_kernel<YUUKA_DTYPE_F16, waves>
+                <<<grid, waves * 32, 0, stream>>>(out0, out1, x, weights0, weights1, n_in,
+                                                  n_out, rows, row_bytes);
+            return;
+        case YUUKA_DTYPE_Q4_K:
+            prefill_narrow_pair_wmma_kernel<YUUKA_DTYPE_Q4_K, waves>
+                <<<grid, waves * 32, 0, stream>>>(out0, out1, x, weights0, weights1, n_in,
+                                                  n_out, rows, row_bytes);
+            return;
+        case YUUKA_DTYPE_Q5_K:
+            prefill_narrow_pair_wmma_kernel<YUUKA_DTYPE_Q5_K, waves>
+                <<<grid, waves * 32, 0, stream>>>(out0, out1, x, weights0, weights1, n_in,
+                                                  n_out, rows, row_bytes);
+            return;
+        case YUUKA_DTYPE_Q6_K:
+            prefill_narrow_pair_wmma_kernel<YUUKA_DTYPE_Q6_K, waves>
+                <<<grid, waves * 32, 0, stream>>>(out0, out1, x, weights0, weights1, n_in,
+                                                  n_out, rows, row_bytes);
+            return;
+        case YUUKA_DTYPE_IQ4_XS:
+            prefill_narrow_pair_wmma_kernel<YUUKA_DTYPE_IQ4_XS, waves>
+                <<<grid, waves * 32, 0, stream>>>(out0, out1, x, weights0, weights1, n_in,
+                                                  n_out, rows, row_bytes);
+            return;
+        default:
+            return;
+    }
 }
 
 bool launch_gemm_f16_wide(float * out, const void * x, const void * w,
@@ -1934,6 +2062,18 @@ hipError_t launch_hc_up_read_mix_q8(float * out, const float * x, const void * w
             return hipGetLastError();
         case YUUKA_DTYPE_Q6_K:
             hc_up_read_mix_q8_kernel<YUUKA_DTYPE_Q6_K><<<grid, kThreads, 0, stream>>>(
+                out, x, weights, residual, scales, norm_w,
+                static_cast<int64_t>(rank), static_cast<int64_t>(hidden),
+                static_cast<int64_t>(rows), row_bytes);
+            return hipGetLastError();
+        case YUUKA_DTYPE_Q4_K:
+            hc_up_read_mix_q8_kernel<YUUKA_DTYPE_Q4_K><<<grid, kThreads, 0, stream>>>(
+                out, x, weights, residual, scales, norm_w,
+                static_cast<int64_t>(rank), static_cast<int64_t>(hidden),
+                static_cast<int64_t>(rows), row_bytes);
+            return hipGetLastError();
+        case YUUKA_DTYPE_Q5_K:
+            hc_up_read_mix_q8_kernel<YUUKA_DTYPE_Q5_K><<<grid, kThreads, 0, stream>>>(
                 out, x, weights, residual, scales, norm_w,
                 static_cast<int64_t>(rank), static_cast<int64_t>(hidden),
                 static_cast<int64_t>(rows), row_bytes);

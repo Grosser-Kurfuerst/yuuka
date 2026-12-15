@@ -204,13 +204,18 @@ int main() {
     } fused_cases[] = {
         {YUUKA_DTYPE_F32, "fused swiglu F32"},
         {YUUKA_DTYPE_F16, "fused swiglu F16"},
+        {YUUKA_DTYPE_IQ4_NL, "fused swiglu IQ4_NL"},
+        {YUUKA_DTYPE_IQ4_XS, "fused swiglu IQ4_XS"},
+        {YUUKA_DTYPE_Q8_0, "fused swiglu Q8_0"},
         {YUUKA_DTYPE_Q4_K, "fused swiglu Q4_K"},
+        {YUUKA_DTYPE_Q5_K, "fused swiglu Q5_K"},
         {YUUKA_DTYPE_Q6_K, "fused swiglu Q6_K"},
     };
     for (const auto & c : fused_cases) {
+        const bool rounded_oracle = c.dtype != YUUKA_DTYPE_F32 && c.dtype != YUUKA_DTYPE_F16;
         for (int64_t rows : {33, 70}) {
             ok = test_gemm_swiglu(device, stream, event, c.dtype, c.name, 256, 96,
-                                  rows, rng) && ok;
+                                  rows, rng, rounded_oracle) && ok;
         }
     }
     for (yuuka_dtype dtype : {YUUKA_DTYPE_Q4_K, YUUKA_DTYPE_Q5_K, YUUKA_DTYPE_Q6_K}) {

@@ -228,7 +228,7 @@ inline constexpr int8_t k_values_iq4nl_ref[16] = {
 };
 
 // dequant_ref_value restates the format arithmetic of one packed value. The
-// K-quant, IQ4_XS, and Q8_0 layouts are the ones the MoE and dequant tests generate.
+// K-quant, IQ4, and Q8_0 layouts are the ones the MoE and prefill tests generate.
 inline float dequant_ref_value(uint32_t dtype, const uint8_t * row, int64_t index) {
     if (dtype == YUUKA_DTYPE_Q4_K) {
         const uint8_t * blk = row + (index / 256) * 144;
@@ -281,6 +281,13 @@ inline float dequant_ref_value(uint32_t dtype, const uint8_t * row, int64_t inde
             sidx = (l - 96) / 16 + 6;
         }
         return d * float(scales[n * 8 + sidx]) * float(q - 32);
+    }
+    if (dtype == YUUKA_DTYPE_IQ4_NL) {
+        const uint8_t * blk = row + (index / 32) * 18;
+        const float d = half_to_float(uint16_t(blk[0] | (blk[1] << 8)));
+        const uint8_t packed = blk[2 + (index & 15)];
+        const int nibble = (index & 31) < 16 ? (packed & 0xF) : (packed >> 4);
+        return d * float(k_values_iq4nl_ref[nibble]);
     }
     if (dtype == YUUKA_DTYPE_IQ4_XS) {
         const uint8_t * blk = row + (index / 256) * 136;

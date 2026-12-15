@@ -170,14 +170,41 @@ func (m *Qwen4Model) addQwen4PLE(p *hip.Plan, history *hip.Buffer, a *qwen4Activ
 	)
 }
 
+// qwen4DecodePairEligible is the fast-route gate for the narrow beta/alpha
+// decode pair. The tier-1 decode contract keeps the separate per-row matvecs;
+// the pair is selected only when the fast route is enabled, the fusion is not
+// disabled for A/B measurement, both weights share a HIP-supported dense dtype,
+// and the shared K step is the 512-value stride of the paired streaming kernel.
+func (m *Qwen4Model) qwen4DecodePairEligible(a, b weight, nIn int64) bool {
+	return m.opts.PrefillFastNumerics && !m.opts.NoPairFusion &&
+		!m.opts.ForceDecodeGemv && a.dtype == b.dtype &&
+		nIn > 0 && nIn%512 == 0 &&
+		hip.DTypeTraits(a.dtype).HIPDense
+}
+
 func (m *Qwen4Model) addQwen4GDN(p *hip.Plan, s *Qwen4Session, layer int, prefix string) error {
 	a, c := &m.act, m.config
 	w := func(name string) *hip.Buffer { return m.weights[prefix+name].buf }
+	betaW, alphaW := m.weights[prefix+"ssm_beta.weight"], m.weights[prefix+"ssm_alpha.weight"]
+	decodePair := m.qwen4DecodePairEligible(betaW, alphaW, c.HiddenSize)
+	if decodePair {
+		if err := p.AddGemvPairAt(betaW.buf, 0, alphaW.buf, 0, a.subIn, 0,
+			a.beta, 0, a.alpha, 0, c.HiddenSize, c.SSMTimeStepRank,
+			c.SSMTimeStepRank, betaW.dtype, alphaW.dtype, hip.PairWriteBoth); err != nil {
+			return fmt.Errorf("gpu: %s beta/alpha decode pair: %w", prefix, err)
+		}
+	}
 	if err := errors.Join(
 		m.addDecodeMatvec(p, prefix+"attn_qkv.weight", a.subIn, a.qkv, c.HiddenSize, m.width.conv),
 		m.addDecodeMatvec(p, prefix+"attn_gate.weight", a.subIn, a.z, c.HiddenSize, c.SSMInnerSize),
-		m.addDecodeMatvec(p, prefix+"ssm_beta.weight", a.subIn, a.beta, c.HiddenSize, c.SSMTimeStepRank),
-		m.addDecodeMatvec(p, prefix+"ssm_alpha.weight", a.subIn, a.alpha, c.HiddenSize, c.SSMTimeStepRank),
+		func() error {
+			if decodePair {
+				return nil
+			}
+			return errors.Join(
+				m.addDecodeMatvec(p, prefix+"ssm_beta.weight", a.subIn, a.beta, c.HiddenSize, c.SSMTimeStepRank),
+				m.addDecodeMatvec(p, prefix+"ssm_alpha.weight", a.subIn, a.alpha, c.HiddenSize, c.SSMTimeStepRank))
+		}(),
 	); err != nil {
 		return err
 	}

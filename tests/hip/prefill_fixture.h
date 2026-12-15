@@ -137,6 +137,10 @@ inline std::vector<uint8_t> pack_weights(yuuka_dtype dtype, std::mt19937 & rng, 
             for (int64_t i = 0; i < n_in; ++i) {
                 put_half(dst + i * 2, dist(rng));
             }
+        } else if (dtype == YUUKA_DTYPE_BF16) {
+            for (int64_t i = 0; i < n_in; ++i) {
+                put_bf16(dst + i * 2, dist(rng));
+            }
         } else if (dtype == YUUKA_DTYPE_Q4_0) {
             for (int64_t b = 0; b < n_in / 32; ++b) {
                 put_half(dst + b * 18, 0.01f);

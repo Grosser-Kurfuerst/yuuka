@@ -93,3 +93,46 @@ branches in planners and kernel launchers.
 3. Expert route sweep and IQ1_M optimization.
 4. Real-model GSQ gates and full benchmark matrix.
 5. Load-time re-encode fallback only when a concrete checkpoint needs it.
+
+## Implementation status (2026-12-15)
+
+- Section 1: the shared descriptor lives in `tensor/traits.go` and
+  `backend/hip/bridge/quant_traits.def` / `quant_traits.cpp`;
+  `backend/hip/route_policy.go` holds the measured wide-F16 and auto-route
+  candidates with explicit portable fallbacks; `mmq_policy.cpp` is a keyed cell
+  table with `mmq_direct_reason`; bridge validators, the qwen4 planner, and the
+  decode/MoE selectors read the descriptors. Go/native table consistency and
+  route coverage tests are in place.
+- Section 2: the F16 WMMA grouped expert route now decodes every IQ codebook
+  (IQ2_XXS/IQ2_XS/IQ2_S/IQ3_S/IQ3_XXS/IQ4_NL/IQ4_XS/IQ1_M/Q2_0) with native
+  correctness and tile-invariance coverage; the GSQ sweep promotes IQ1_M from
+  128 rows and the other IQ codebooks from 512 rows, and its cells are recorded
+  in the GSQ report. IQ1_M took the measured F16 fast route instead of a
+  separate FP32 scalar rewrite; the FP32 grouped path stays as the exact
+  fallback. The GSQ tile re-sweep at 128/256/512/2048 rows confirmed the
+  16/32/64 assignment-tile ordering for the IQ codebooks and showed tile 32 on
+  the K-quant rows; `qwen4MoEPrefillTile` keeps the measured table (the 512-row
+  F16 promotion makes the int8 tile serve only below that floor or when F16 is
+  disabled).
+- Section 3: the narrow paired prefill projection covers BF16/F16/F32/K-quants/
+  IQ4_XS, the paired decode beta/alpha is fast-route gated, the mixed K-quant
+  hyper-connection outlier layer keeps the fused norm/quant, up/read-mix, and
+  reduce/combine path (the fused reduce/combine accepts Q8_0/Q4_K/Q5_K/Q6_K
+  injection weights), decode streaming is tested for every mixed dense dtype,
+  and the shared Q8_0 SwiGLU fused route was measured 2x slower than the split
+  MMQ pair and recorded as rejected.
+- Section 4: implemented as the opt-in `Qwen4ExpOptions.ReencodePrefillQ8`
+  load-time Q8_0 copy of packed non-Q8_0 dense prefill and routed-expert
+  matrices, with host-side `tensor.DequantizeRow`/`QuantizeQ8_0Row`, a resident
+  `PrefillReencodeBytes` admission charge, `--prefill-reencode-q8` CLI/server
+  flags, and encoder, eligibility, admission, buffer-separation, and
+  prefill-correctness tests. Decode keeps the original packed weights; the
+  copy is off by default.
+- Section 5: added `TestRealQwen4ExpGSQCPUPrefill` (model + shard env), ran it
+  with the GSQ checkpoint, ran the fast-route diverse-criteria gate (top-10,
+  greedy, PPL pass; the documented 0.999 cosine criterion remains unmet and is
+  recorded), and recorded the follow-up attribution and expert-sweep cells.
+  Additional single-request, graph/KV, serving-concurrency, and MTP GSQ cells
+  are recorded in the GSQ report; residual limits are the unpinned
+  power/thermal state and intermittent host GPU contention on the longest
+  cell's p95.

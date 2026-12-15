@@ -113,7 +113,7 @@ func (m *Qwen4Model) qwen4MoEF16Eligible(gate, down tensor.DType, rows, used, ex
 		used <= 0 || used > experts || hidden <= 0 || ffn <= 0 {
 		return false
 	}
-	return hip.MoEF16DType(gate) && hip.MoEF16DType(down) &&
+	return hip.MoEF16AutoEligible(gate, down, rows) &&
 		hidden%hip.MoEF16MinK() == 0 && ffn%hip.MoEF16MinK() == 0
 }
 
@@ -212,9 +212,9 @@ func (m *Qwen4Model) addQwen4PrefillMoE(p *hip.Plan, a *qwen4Activations, layer 
 			return false, err
 		}
 	}
-	gate := m.weights[prefix+"ffn_gate_exps.weight"]
-	up := m.weights[prefix+"ffn_up_exps.weight"]
-	down := m.weights[prefix+"ffn_down_exps.weight"]
+	gate := m.prefillWeight(prefix + "ffn_gate_exps.weight")
+	up := m.prefillWeight(prefix + "ffn_up_exps.weight")
+	down := m.prefillWeight(prefix + "ffn_down_exps.weight")
 	gatePath, gateTile, downPath, downTile, err := m.selectQwen4MoEPaths(
 		gate.dtype, down.dtype, rows, u, e, h, f)
 	if err != nil {
@@ -264,8 +264,8 @@ func (m *Qwen4Model) addQwen4PrefillMoE(p *hip.Plan, a *qwen4Activations, layer 
 	subInQ8Ready := false
 	if !dumpThis {
 		shared := c.SharedFFNSize
-		shGate := m.weights[prefix+"ffn_gate_shexp.weight"]
-		shUp := m.weights[prefix+"ffn_up_shexp.weight"]
+		shGate := m.prefillWeight(prefix + "ffn_gate_shexp.weight")
+		shUp := m.prefillWeight(prefix + "ffn_up_shexp.weight")
 		if m.fastPrefill(rows) && !m.opts.NoPairFusion && shGate.dtype == shUp.dtype &&
 			m.selectQwen4PrefillPath(shGate.dtype, rows, h, shared) == hip.PrefillWMMA {
 			err = p.AddGemmSwigluAt(shGate.buf, 0, shUp.buf, 0, pf.subIn, 0, pf.sharedGate, 0, h, shared, rows, shGate.dtype)
@@ -472,9 +472,9 @@ func (m *Qwen4Model) addQwen4VerifyMoESelected(p *hip.Plan, a *qwen4Activations,
 		pf.moeAssignRows, pf.moeAssignSlots, pf.moeAssignWeights, pf.moeOffsets, rows, e, u); err != nil {
 		return err
 	}
-	gate := m.weights[prefix+"ffn_gate_exps.weight"]
-	up := m.weights[prefix+"ffn_up_exps.weight"]
-	down := m.weights[prefix+"ffn_down_exps.weight"]
+	gate := m.prefillWeight(prefix + "ffn_gate_exps.weight")
+	up := m.prefillWeight(prefix + "ffn_up_exps.weight")
+	down := m.prefillWeight(prefix + "ffn_down_exps.weight")
 	if err := p.AddMoEGateUpSelected(pf.subIn, pf.moeIDs, gate.buf, up.buf, pf.moeGate,
 		h, f, rows, u, e, gate.dtype); err != nil {
 		return err

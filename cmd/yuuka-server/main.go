@@ -37,15 +37,16 @@ import (
 const maxRequestBody = 8 << 20
 
 type backendConfig struct {
-	Backend        string
-	Blocks         int
-	BlockSize      int
-	PrefillChunk   int
-	PrefillExact   bool
-	NoPackedHCDown bool
-	Graph          bool
-	ModelKey       string
-	KVFormat       memory.KVFormat
+	Backend           string
+	Blocks            int
+	BlockSize         int
+	PrefillChunk      int
+	PrefillExact      bool
+	NoPackedHCDown    bool
+	ReencodePrefillQ8 bool
+	Graph             bool
+	ModelKey          string
+	KVFormat          memory.KVFormat
 }
 
 type server struct {
@@ -74,6 +75,7 @@ func main() {
 	prefillChunk := flag.Int("prefill-chunk", 512, "prompt tokens processed per prefill opportunity")
 	noPackedHCDown := flag.Bool("no-packed-hc-down", false, "use the original HC down weights for qwen4exp HIP prefill")
 	prefillExact := flag.Bool("prefill-exact", false, "keep the tier-1 bitwise qwen4exp prefill route")
+	reencodePrefill := flag.Bool("prefill-reencode-q8", false, "re-encode quantized qwen4exp prefill weights to Q8_0 at load")
 	requestTimeout := flag.Duration("request-timeout", 5*time.Minute, "per-request deadline")
 	queueTimeout := flag.Duration("queue-timeout", 30*time.Second, "maximum queue wait")
 	prefixCache := flag.Bool("prefix-cache", true, "enable prompt prefix caching")
@@ -160,15 +162,16 @@ func main() {
 		log.Fatalf("--ctx %d exceeds model context %d", *contextSize, model.contextLength)
 	}
 	backend, err := newBackend(reader, model, backendConfig{
-		Backend:        *backendName,
-		Blocks:         *kvBlocks,
-		BlockSize:      *blockSize,
-		PrefillChunk:   *prefillChunk,
-		PrefillExact:   *prefillExact,
-		NoPackedHCDown: *noPackedHCDown,
-		Graph:          *graph,
-		ModelKey:       key,
-		KVFormat:       kvFormat,
+		Backend:           *backendName,
+		Blocks:            *kvBlocks,
+		BlockSize:         *blockSize,
+		PrefillChunk:      *prefillChunk,
+		PrefillExact:      *prefillExact,
+		NoPackedHCDown:    *noPackedHCDown,
+		ReencodePrefillQ8: *reencodePrefill,
+		Graph:             *graph,
+		ModelKey:          key,
+		KVFormat:          kvFormat,
 	})
 	if err != nil {
 		log.Fatal(err)

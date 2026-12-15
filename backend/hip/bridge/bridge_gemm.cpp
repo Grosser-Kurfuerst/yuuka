@@ -2,6 +2,7 @@
 #include "bridge_internal.h"
 
 #include "mmq_policy.h"
+#include "quant_traits.h"
 
 #include "yuuka_kernels.h"
 
@@ -10,14 +11,9 @@
 // layout serves, and every other Q8_0 shape has to stay on the WMMA route.
 yuuka_status check_mmq_weights(uint64_t n_in, uint64_t n_out, uint64_t batch,
                                uint32_t dtype) {
-    switch (dtype) {
-        case YUUKA_DTYPE_Q4_K:
-        case YUUKA_DTYPE_Q5_K:
-        case YUUKA_DTYPE_Q6_K:
-        case YUUKA_DTYPE_IQ4_NL:
-        case YUUKA_DTYPE_IQ4_XS:
-            return YUUKA_OK;
-        case YUUKA_DTYPE_Q8_0:
+    const yuuka::QuantTrait * trait = yuuka::quant_trait(dtype);
+    if (trait != nullptr && trait->int8_digits) {
+        if (dtype == YUUKA_DTYPE_Q8_0) {
             if (yuuka::mmq_direct_serves(dtype, n_in, n_out, batch)) {
                 return YUUKA_OK;
             }
@@ -27,11 +23,12 @@ yuuka_status check_mmq_weights(uint64_t n_in, uint64_t n_out, uint64_t batch,
                         static_cast<unsigned long long>(n_in),
                         static_cast<unsigned long long>(n_out),
                         static_cast<unsigned long long>(batch));
-        default:
-            return fail(YUUKA_ERR_UNSUPPORTED,
-                        "mmq weights must be Q4_K, Q5_K, Q6_K, Q8_0, IQ4_NL, or IQ4_XS, got %u",
-                        dtype);
+        }
+        return YUUKA_OK;
     }
+    return fail(YUUKA_ERR_UNSUPPORTED,
+                "mmq weights must be Q4_K, Q5_K, Q6_K, Q8_0, IQ4_NL, or IQ4_XS, got %u",
+                dtype);
 }
 
 // validate_gemm_plan_op checks a prefill GEMM operation. Path AUTO and WMMA
@@ -74,11 +71,8 @@ yuuka_status validate_gemm_plan_op(const yuuka_op & op) {
         !packed_hc && !wide_f16) {
         return fail(YUUKA_ERR_UNSUPPORTED, "unknown gemm path %u", path);
     }
-    const bool wide_f16_dtype =
-        dtype == YUUKA_DTYPE_Q8_0 || dtype == YUUKA_DTYPE_BF16 ||
-        dtype == YUUKA_DTYPE_F16 || dtype == YUUKA_DTYPE_Q4_K ||
-        dtype == YUUKA_DTYPE_Q5_K || dtype == YUUKA_DTYPE_Q6_K ||
-        dtype == YUUKA_DTYPE_IQ4_XS;
+    const yuuka::QuantTrait * dtype_trait = yuuka::quant_trait(dtype);
+    const bool wide_f16_dtype = dtype_trait != nullptr && dtype_trait->f16_dense;
     if (wide_f16 && !wide_f16_dtype) {
         return fail(YUUKA_ERR_UNSUPPORTED,
                     "wide F16 GEMM requires Q8_0, BF16, F16, Q4_K, Q5_K, Q6_K, or IQ4_XS weights, got %u", dtype);

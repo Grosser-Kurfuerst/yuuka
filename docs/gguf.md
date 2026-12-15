@@ -300,7 +300,11 @@ Support for a quantization type is not complete until it has reader validation,
 a correct reference path, a GPU kernel, and a benchmark entry. The supported
 set and its execution routes are defined in
 [kernels.md](kernels.md#3-supported-dtypes); the evidence is recorded in the
-model reports.
+model reports. A future codebook with a decode kernel but no bespoke prefill
+kernel can opt into `Qwen4ExpOptions.ReencodePrefillQ8`, which re-encodes its
+packed dense and expert prefill matrices to Q8_0 at load while decode keeps the
+original weights; the default path still requires direct per-dtype execution
+kernels.
 
 ## 10. Validation checklist
 

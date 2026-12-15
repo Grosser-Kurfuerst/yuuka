@@ -181,21 +181,80 @@ and 8192, exact and partial 128-row tiles, and a 512-row submission. The Go
 `TestGemmF16WideRoute` and `TestGemmF16ActRoute` plan tests pin the public paths
 and their rejections, `TestQwen4DenseF16ShapeEligible` pins the measured
 selection table, and `TestRealQwen4ExpGPUPrefillFastNumerics` remains the
-cosine/top-10/greedy/PPL gate for the fast route. The native
+cosine/top-10/greedy/PPL gate for the fast route. The `hip_prefill_wmma` suite
+covers the WMMA tiles and the fused SwiGLU epilogue for F32, F16, IQ4_NL,
+IQ4_XS, Q8_0, Q4_K, Q5_K, and Q6_K, using the F16-rounded operand oracle for
+the quantized entries. The native
 `hip_hc_correctness` suite covers the Phase 3 Q8_0 hyper-connection fusions: the
 fused norm/inject/Q8_1 quantize must reproduce the split norm plus quantize's
 digits and block scales bit for bit at 64, 128, 512, and 73 rows, and the fused
 Q8_0 up/read-mix must match the split WMMA projection plus read-mix at 128, 130,
 512, and 128 rows of the 2560-wide checkpoint.
 
+The shared quantization descriptor is covered by `tensor` trait tests,
+`tests/opbindings`' field-for-field comparison against
+`backend/hip/bridge/quant_traits.def`, and the route-policy tests in
+`backend/hip`: every supported `(dtype, operator class)` has a candidate route
+with a portable fallback, the measured wide F16 dense and int8 MMQ direct tables
+live behind explicit rules, the decode streaming route covers every mixed dense
+dtype, and the row-dependent IQ F16 expert promotion is pinned.
+
 The Phase 1 routed-expert F16 route is covered by the native
 `hip_moe_f16_correctness` test: Q4_K/Q5_K/Q6_K/Q8_0 weights at 1/16/17/127/128/
 129 rows, empty, small, and hot compact buckets, deterministic reruns, and a
 relative RMS below 3e-4 against an independent host decoder and F16 reference.
+It also covers every IQ codebook instantiated by the route (IQ2_XXS, IQ2_XS,
+IQ2_S, IQ3_S, IQ3_XXS, IQ4_XS, IQ4_NL, IQ1_M, Q2_0) against the device F16
+decode over the same packed bytes, and the tile-invariance test covers the same
+codebook pairs between the register-resident and LDS reference routes.
 `TestSelectMoEPrefillPath` and `TestSelectMoEPrefillPathForced` pin the route
-selection and the forced-route rejection rules. The qwen4 route A/B uses
+selection and the forced-route rejection rules; forced `f16` accepts IQ4_XS as
+an A/B capability while Auto promotes the remaining IQ codebooks only from 512
+rows (`TestMoEF16AutoPolicy`). The qwen4 route A/B uses
 `YUUKA_QWEN4_EXPERT_ROUTE=auto|mmq|q8|f32|f16` for a forced route and
 `YUUKA_QWEN4_DISABLE_MOE_F16=1` to keep int8 on Auto dispatch.
+
+The narrow paired prefill projection is covered by the native
+`hip_prefill_blas_bf16` test for Q8_0, BF16, F16, Q4_K, Q5_K, Q6_K, and IQ4_XS
+against the separate WMMA projections bit for bit. The qwen4 fast route also
+covers the paired beta/alpha decode form behind `Options.PrefillFastNumerics`:
+`TestQwen4DecodePairAndStreamingRoutes` pins the fast-route gate and the
+descriptor's streaming rule for every decode matvec. The non-Q8_0
+hyper-connection outlier layer is covered by the native `hip_hc_correctness`
+Q4_K/Q5_K/Q6_K injection and up/read-mix cases and by
+`TestQwen4HCFusionKQuantOutlier`; `TestQwen4PrefillHCMixedInject` keeps the
+mixed-dtype fallback.
+
+The opt-in GSQ mixed-quantization gate is
+`TestRealQwen4ExpGSQCPUPrefill`: with `YUUKA_TEST_QWEN4_MODEL` and
+`YUUKA_TEST_QWEN4_SHARD` set it compares tier-1 GPU logits and short greedy
+continuations against the pure-Go CPU reference on three short prompts and
+asserts the CPU parity anchor. `TestRealQwen4ExpGPUPrefillFastNumerics` remains
+the cosine/top-10/greedy/PPL gate for the fast route; on the GSQ checkpoint the
+0.999 cosine criterion is recorded as unmet (0.988-0.997) while top-10,
+greedy-continuation, and teacher-forced PPL criteria pass.
+
+The `hip_hc_correctness` suite also covers the mixed K-quant outlier layer:
+`HC_UP_READ_MIX_Q8` and `HC_NORM_QUANT_Q8` accept Q4_K/Q5_K/Q6_K up and
+injection weights and reproduce the split WMMA reference within the injected
+tolerance at 128 and 512 rows. `MOE_REDUCE_HC_COMBINE_Q8` now accepts the same
+Q8_0/Q4_K/Q5_K/Q6_K injection layouts and compares bit-identically against the
+`MOE_REDUCE_ADD` + `HC_WRITE_COMBINE` + `HC_NORM_QUANT_Q8` sequence at 64 and
+129 rows, including a nonzero row offset, so the mixed outlier layer keeps the
+fused reduce/combine, norm/quant, and up/read-mix path.
+
+The opt-in load-time Q8_0 prefill copy is covered at three layers:
+`tensor.TestQuantizeQ8_0Row` checks the block scale and digit encoding against
+`DequantizeRow` and rejects invalid widths and non-finite inputs;
+`TestQwen4PrefillReencodeAdmission` pins the resident `PrefillReencodeBytes`
+charge and its failure when a required copy does not fit; and
+`TestQwen4PrefillReencodeEligibility` pins which dense, expert, router, HC,
+embedding, and loose-parameter weights are eligible. `TestQwen4PrefillReencodeQ8`
+opens the four-layer fixture with `ReencodePrefillQ8`, checks the admission
+delta equals the reported copy bytes, checks the original and copy buffer
+identities and dtypes, verifies the prefill plan reads the re-encoded buffers
+while the decode plan reads no re-encoded buffer, and compares the prefill
+logits and top-1 token against the fast baseline.
 
 The Phase 7 register-resident expert route is covered by the native
 `hip_moe_f16_tile_invariance` test, which runs the production route and the
@@ -216,10 +275,11 @@ The Phase 7 fused reduce/combine is covered by the native
 inputs and requires byte-identical residual, injection gates, per-(row,stream)
 scales, Q8_1 digits, and Q8_1 block scales. It covers 1, 7, 64, 129, and 512
 rows, the 2560-wide checkpoint with a four-slot expert count, a single-slot
-count, F16 expert rows, a BF16 shared gate, and row blocks that start at row 7,
-512, and 1024 so the per-row spans of the fused op are compared against the
-split ops at the same offsets. A non-four-stream shape must be rejected by plan
-validation. `YUUKA_QWEN4_DISABLE_REDUCE_COMBINE=1` keeps the three-pass route in
+count, F16 expert rows, a BF16 shared gate, Q4_K/Q5_K/Q6_K injection weights,
+and row blocks that start at row 7, 512, and 1024 so the per-row spans of the
+fused op are compared against the split ops at the same offsets. A
+non-four-stream shape and an unsupported injection dtype must be rejected by
+plan validation. `YUUKA_QWEN4_DISABLE_REDUCE_COMBINE=1` keeps the three-pass route in
 the model attribution benchmark and in
 `TestRealQwen4ExpGPUPrefillFastNumerics`, and `YUUKA_QWEN4_MOE_OUT_F16=1`
 selects F16 expert rows for the A/B.
@@ -248,12 +308,14 @@ The Phase 7 plan's bit-exactness gates and the tests that enforce them:
 
 | Gate | Test | Coverage |
 | --- | --- | --- |
-| Expert tile invariance | `hip_moe_f16_tile_invariance` | production register route vs the LDS reference route at 1/7/9/16/17/33/48/95/96/127/128/129/512 assignments, empty and hot buckets, and every decoded dtype pair; the F16 down output is the RNE image of FP32 |
+| Expert tile invariance | `hip_moe_f16_tile_invariance` | production register route vs the LDS reference route at 1/7/9/16/17/33/48/95/96/127/128/129/512 assignments, empty and hot buckets, and every decoded dtype pair including every IQ codebook; the F16 down output is the RNE image of FP32 |
 | Dense tile invariance | `hip_gemm_f16_tile_invariance` | 128- and 256-channel tiles, the 256- and 512-thread layouts, the F16 activation copy, and the magic Q8_0 decode are byte-identical to the 128-channel FP32-activation kernel |
 | QSA tile invariance | `hip_qsa_sparse_f16_exact` | packed four-query tile vs single-row tile at 1/64/65 query rows, dense and truncated sparse |
 | Fused SSM convolution | `hip_ssm_conv_f16_exact` | fused projection + recurrent chunk vs split projection + convolution over two chunks at 128/129/161/512 rows |
 | Fused reduce/combine | `hip_hc_correctness` | fused op vs the three-op sequence at 1/7/64/129/512 rows and row offsets 0/7/512/1024 |
 | Dense, QSA, expert, HC, SSM plan admission | `hip_plan_validation` | the Phase 7 flags and their rejected combinations |
+| Quantization descriptor and routes | `tensor.TestQuantTraits*`, `opbindings.TestQuantTraitsMatchNative`, `hip.TestRouteCandidateCoverage` | one descriptor across Go/HIP, every supported `(dtype, class)` has a candidate with fallback, measured tables pin their cells |
+| Load-time Q8 prefill copy | `tensor.TestQuantizeQ8_0Row`, `gpu.TestQwen4PrefillReencode*` | encoder round-trip and rejections, eligibility, admission cost, prefill/decode buffer separation and correctness |
 
 The Phase 5 chunk policy adds these gates.
 `hip_gemm_correctness` runs the FP32 router tile against the scalar kernel at

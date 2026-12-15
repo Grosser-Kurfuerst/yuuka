@@ -277,9 +277,9 @@ func TestSelectMoEPrefillPathForced(t *testing.T) {
 			want: MoEPrefillF16, wantTile: MoEF16Tile,
 		},
 		{
-			name: "forced f16 iq4xs rejected", route: MoEPrefillRouteF16,
+			name: "forced f16 iq4xs", route: MoEPrefillRouteF16,
 			dtype: tensor.IQ4XS, rows: 512, used: 8, experts: 256, nIn: 2048, nOut: 512,
-			wantErr: "route f16 does not decode",
+			want: MoEPrefillF16, wantTile: MoEF16Tile,
 		},
 		{
 			name: "forced f16 below rows", route: MoEPrefillRouteF16,

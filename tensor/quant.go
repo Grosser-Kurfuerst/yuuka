@@ -87,6 +87,52 @@ func DequantizeRow(dst []float32, dtype DType, src []byte) error {
 	return nil
 }
 
+// QuantizeQ8_0Row encodes one FP32 row into GGML Q8_0 blocks. src width must
+// be a positive multiple of 32 and dst must hold width/32 blocks of 34 bytes.
+// Each block stores the FP16 scale amax/127 and the rounded, clamped int8
+// digits, matching the layout DequantizeRow and the Q8_0 kernels decode.
+func QuantizeQ8_0Row(dst []byte, src []float32) error {
+	if len(src) == 0 || len(src)%32 != 0 {
+		return fmt.Errorf("Q8_0 row width %d is not a positive multiple of 32", len(src))
+	}
+	want := len(src) / 32 * 34
+	if len(dst) != want {
+		return fmt.Errorf("Q8_0 destination length %d, want %d", len(dst), want)
+	}
+	for base := 0; base < len(src); base += 32 {
+		block := src[base : base+32]
+		var amax float32
+		for _, value := range block {
+			if math.IsNaN(float64(value)) || math.IsInf(float64(value), 0) {
+				return fmt.Errorf("Q8_0 row contains a non-finite value")
+			}
+			if a := float32(math.Abs(float64(value))); a > amax {
+				amax = a
+			}
+		}
+		scale := Float32ToFloat16(amax / 127)
+		if scale&0x7c00 == 0x7c00 {
+			return fmt.Errorf("Q8_0 block scale overflows binary16")
+		}
+		out := dst[base/32*34:]
+		binary.LittleEndian.PutUint16(out, scale)
+		inv := float32(0)
+		if amax > 0 {
+			inv = 127 / amax
+		}
+		for i, value := range block {
+			q := int(math.Round(float64(value * inv)))
+			if q < -127 {
+				q = -127
+			} else if q > 127 {
+				q = 127
+			}
+			out[2+i] = byte(int8(q))
+		}
+	}
+	return nil
+}
+
 func dequantizeQ2_0(dst []float32, src []byte) {
 	for off, si := 0, 0; si < len(src); off, si = off+64, si+18 {
 		d := Float16ToFloat32(binary.LittleEndian.Uint16(src[si:]))

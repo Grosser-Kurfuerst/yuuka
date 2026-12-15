@@ -109,58 +109,10 @@ type Block struct {
 // BlockLayout returns the known GGML storage block for a dtype. A known layout
 // does not imply a decoding kernel; use Supported for execution support.
 func (d DType) BlockLayout() (Block, error) {
-	switch d {
-	case F32:
-		return Block{1, 4}, nil
-	case F16, BF16:
-		return Block{1, 2}, nil
-	case Q2_0:
-		return Block{64, 18}, nil
-	case Q4_0:
-		return Block{32, 18}, nil
-	case Q4_1:
-		return Block{32, 20}, nil
-	case Q5_0:
-		return Block{32, 22}, nil
-	case Q5_1:
-		return Block{32, 24}, nil
-	case Q8_0:
-		return Block{32, 34}, nil
-	case Q8_1:
-		return Block{32, 40}, nil
-	case Q2_K:
-		return Block{256, 84}, nil
-	case Q3_K:
-		return Block{256, 110}, nil
-	case Q4_K:
-		return Block{256, 144}, nil
-	case Q5_K:
-		return Block{256, 176}, nil
-	case Q6_K:
-		return Block{256, 210}, nil
-	case Q8_K:
-		return Block{256, 292}, nil
-	case IQ2XXS:
-		return Block{256, 66}, nil
-	case IQ2XS:
-		return Block{256, 74}, nil
-	case IQ3XXS:
-		return Block{256, 98}, nil
-	case IQ1S:
-		return Block{256, 50}, nil
-	case IQ4NL:
-		return Block{32, 18}, nil
-	case IQ3S:
-		return Block{256, 110}, nil
-	case IQ2S:
-		return Block{256, 82}, nil
-	case IQ4XS:
-		return Block{256, 136}, nil
-	case IQ1M:
-		return Block{256, 56}, nil
-	default:
-		return Block{}, fmt.Errorf("%w: %s", ErrUnsupportedDType, d)
+	if traits, ok := DTypeTraits(d); ok {
+		return traits.Block, nil
 	}
+	return Block{}, fmt.Errorf("%w: %s", ErrUnsupportedDType, d)
 }
 
 // RowBytes returns the packed byte size of a row with columns elements.
@@ -186,12 +138,8 @@ func (d DType) RowBytes(columns int64) (uint64, error) {
 // Supported reports whether this build has a CPU reference decoding kernel for
 // the dtype.
 func (d DType) Supported() bool {
-	switch d {
-	case F32, F16, BF16, Q2_0, Q4_0, Q5_0, Q8_0, Q4_K, Q5_K, Q6_K, IQ2XXS, IQ2XS, IQ2S, IQ3XXS, IQ3S, IQ4NL, IQ4XS, IQ1M:
-		return true
-	default:
-		return false
-	}
+	traits, ok := DTypeTraits(d)
+	return ok && traits.CPUSupported
 }
 
 // LookupSupported reports whether a packed row of this dtype can be decoded
@@ -202,21 +150,13 @@ func (d DType) LookupSupported() bool {
 
 // HIPSupported reports whether the HIP backend has kernels for the dtype.
 func (d DType) HIPSupported() bool {
-	switch d {
-	case F32, F16, BF16, IQ4NL, IQ4XS, Q4_0, Q5_0, Q8_0, Q4_K, Q5_K, Q6_K:
-		return true
-	default:
-		return false
-	}
+	traits, ok := DTypeTraits(d)
+	return ok && traits.HIPDense
 }
 
 // HIPMoESupported reports whether the HIP grouped and selected expert kernels
 // decode this dtype. The additional expert formats stay outside dense HIP ops.
 func (d DType) HIPMoESupported() bool {
-	switch d {
-	case IQ2XXS, IQ2XS, IQ2S, IQ3S, IQ3XXS, IQ1M, Q2_0:
-		return true
-	default:
-		return d.HIPSupported()
-	}
+	traits, ok := DTypeTraits(d)
+	return ok && traits.HIPMoE
 }

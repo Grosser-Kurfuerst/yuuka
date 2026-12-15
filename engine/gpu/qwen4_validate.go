@@ -9,6 +9,7 @@ import (
 	"github.com/yuuka-ai/yuuka/gguf"
 	"github.com/yuuka-ai/yuuka/model/qwen4exp"
 	"github.com/yuuka-ai/yuuka/tensor"
+	"strings"
 )
 
 type qwen4WeightSpec struct {
@@ -16,12 +17,56 @@ type qwen4WeightSpec struct {
 	dtype         tensor.DType
 	packed        []byte
 	floats        []float32
+	cols, rows    int64
+	matrix        bool
+	expert        bool
 	prefillMatrix bool
 	packHCDown    bool
+	reencode      bool
+	reencodeBytes uint64
 }
 
 func (w qwen4WeightSpec) bytes() uint64 {
 	return uint64(len(w.packed)) + uint64(len(w.floats))*4
+}
+
+// qwen4ReencodeEligible reports whether a weight spec would get a Q8_0 prefill
+// copy when ReencodePrefillQ8 is enabled: a packed, block-quantized matrix
+// other than Q8_0 itself that has a HIP route, covering routed experts and
+// dense prefill projections. Hyper-connection parameters and the router keep
+// their original arithmetic because they are consumed by dedicated kernels or
+// choose expert assignments.
+func qwen4ReencodeEligible(w qwen4WeightSpec) bool {
+	if !w.matrix || len(w.packed) == 0 {
+		return false
+	}
+	traits, ok := tensor.DTypeTraits(w.dtype)
+	if !ok || traits.Decode == tensor.DecodeDense || w.dtype == tensor.Q8_0 {
+		return false
+	}
+	if w.expert {
+		return traits.HIPMoE
+	}
+	if !w.prefillMatrix || strings.HasPrefix(w.name, "output_hc_") ||
+		strings.Contains(w.name, "hc_attn_") || strings.Contains(w.name, "hc_ffn_") ||
+		strings.Contains(w.name, "hc_head_") || strings.Contains(w.name, "ffn_gate_inp") {
+		return false
+	}
+	return traits.HIPDense
+}
+
+// q8ReencodeGeometry returns the resident byte size, row byte size, and row
+// count of the Q8_0 prefill copy.
+func (w qwen4WeightSpec) q8ReencodeGeometry() (uint64, uint64, int64, error) {
+	if w.rows <= 0 || w.cols <= 0 || w.cols%32 != 0 {
+		return 0, 0, 0, fmt.Errorf("gpu: tensor %q width %d cannot be re-encoded to Q8_0",
+			w.name, w.cols)
+	}
+	rowBytes := uint64(w.cols/32) * 34
+	if uint64(w.rows) > math.MaxUint64/rowBytes {
+		return 0, 0, 0, fmt.Errorf("gpu: tensor %q Q8_0 re-encode size overflows", w.name)
+	}
+	return uint64(w.rows) * rowBytes, rowBytes, w.rows, nil
 }
 
 func validateQwen4ModelSupport(reader *gguf.Reader, model *qwen4exp.Model, blockSize int) error {
@@ -104,7 +149,9 @@ func qwen4Weights(reader *gguf.Reader, model *qwen4exp.Model, blockSize int) ([]
 			return
 		}
 		addRaw(name, data, info.DType)
-		weights[len(weights)-1].prefillMatrix = !expert && name != "token_embd.weight" && name != "output.weight"
+		spec := &weights[len(weights)-1]
+		spec.cols, spec.rows, spec.matrix, spec.expert = matrix.Cols, matrix.Rows, true, expert
+		spec.prefillMatrix = !expert && name != "token_embd.weight" && name != "output.weight"
 	}
 
 	// addView uploads a matrix that has no same-named GGUF tensor because the
@@ -122,7 +169,9 @@ func qwen4Weights(reader *gguf.Reader, model *qwen4exp.Model, blockSize int) ([]
 			return
 		}
 		addRaw(name, matrix.Data, matrix.DType)
-		weights[len(weights)-1].prefillMatrix = !expert && name != "token_embd.weight" && name != "output.weight"
+		spec := &weights[len(weights)-1]
+		spec.cols, spec.rows, spec.matrix, spec.expert = matrix.Cols, matrix.Rows, true, expert
+		spec.prefillMatrix = !expert && name != "token_embd.weight" && name != "output.weight"
 	}
 	addSpecial := func(name string, alternates []tensor.DType, cols, rows int64) {
 		if weightErr != nil {

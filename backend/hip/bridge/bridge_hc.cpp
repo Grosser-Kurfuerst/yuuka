@@ -1,6 +1,7 @@
 // Hyper-connection, PLE, and sparse QSA family.
 #include "bridge_internal.h"
 
+#include "quant_traits.h"
 #include "yuuka_kernels.h"
 
 bool checked_product(uint64_t & result, std::initializer_list<uint64_t> factors) {
@@ -160,8 +161,14 @@ yuuka_status validate_hc_plan_op(const yuuka_op & op) {
         const uint64_t mixes = op.n[2], batch = op.n[3];
         uint64_t row_bytes = 0, weights = 0, input_bytes = 0, residual = 0;
         uint64_t out_bytes = 0, scale_bytes = 0, norm_bytes = 0;
-        if (mixes != 4 || rank == 0 || width == 0 || batch == 0 ||
-            (op.u[0] != YUUKA_DTYPE_Q8_0 && op.u[0] != YUUKA_DTYPE_Q6_K) ||
+        const yuuka::QuantTrait * trait = yuuka::quant_trait(op.u[0]);
+        const bool up_dtype_ok =
+            trait != nullptr && trait->hip_dense && trait->dense_k_align > 0 &&
+            (op.u[0] == YUUKA_DTYPE_Q8_0 || op.u[0] == YUUKA_DTYPE_Q6_K ||
+             op.u[0] == YUUKA_DTYPE_Q4_K || op.u[0] == YUUKA_DTYPE_Q5_K);
+        if (mixes != 4 || rank == 0 || width == 0 || batch == 0 || !up_dtype_ok ||
+            rank % 64 != 0 ||
+            rank % static_cast<uint64_t>(trait->dense_k_align) != 0 ||
             !checked_row_bytes(rank, op.u[0], &row_bytes) ||
             __builtin_mul_overflow(mixes, width, &weights) ||
             __builtin_mul_overflow(weights, row_bytes, &weights) ||
@@ -183,17 +190,31 @@ yuuka_status validate_hc_plan_op(const yuuka_op & op) {
     }
     if (op.code == YUUKA_OP_HC_NORM_QUANT_Q8) {
         uint64_t row_el = 0, stream_el = 0, groups = 0, elements = 0;
+        const uint32_t inject_dtype = op.u[0] == 0 ? YUUKA_DTYPE_Q8_0 : op.u[0];
+        const yuuka::QuantTrait * trait = yuuka::quant_trait(inject_dtype);
+        const bool inject_ok =
+            trait != nullptr && trait->hip_dense && trait->dense_k_align > 0 &&
+            (inject_dtype == YUUKA_DTYPE_Q8_0 || inject_dtype == YUUKA_DTYPE_Q4_K ||
+             inject_dtype == YUUKA_DTYPE_Q5_K || inject_dtype == YUUKA_DTYPE_Q6_K);
         if (hidden == 0 || streams != 4 || rows == 0 || hidden % 4 != 0 ||
+            !inject_ok ||
             __builtin_mul_overflow(rows, hidden, &row_el) ||
             __builtin_mul_overflow(streams, hidden, &stream_el) ||
             __builtin_mul_overflow(rows, streams, &groups) ||
             __builtin_mul_overflow(groups, hidden, &elements) ||
-            stream_el % 128 != 0 || elements > UINT64_MAX / 4) {
+            stream_el % 128 != 0 ||
+            stream_el % static_cast<uint64_t>(trait->block_elements) != 0 ||
+            elements > UINT64_MAX / 4) {
             return fail(YUUKA_ERR_INVALID_ARGUMENT, "invalid HC norm/quant Q8 dimensions");
+        }
+        uint64_t inject_row_bytes = 0;
+        uint64_t inject_w_bytes = 0;
+        if (!checked_row_bytes(stream_el, inject_dtype, &inject_row_bytes) ||
+            __builtin_mul_overflow(inject_row_bytes, uint64_t(4), &inject_w_bytes)) {
+            return fail(YUUKA_ERR_INVALID_ARGUMENT, "HC norm/quant Q8 injection size overflow");
         }
         const uint64_t residual_bytes = elements * 4;
         const uint64_t norm_bytes = stream_el * 4;
-        const uint64_t inject_w_bytes = (stream_el / 32) * 4 * 34;
         const uint64_t group_bytes = groups * 4;
         const uint64_t ds_bytes = (elements / 32) * 8;
         return validate_plan_spans(op, {{residual_bytes, 16}, {norm_bytes, 16},
@@ -204,10 +225,16 @@ yuuka_status validate_hc_plan_op(const yuuka_op & op) {
         const uint64_t used = op.n[3];
         uint64_t row_el = 0, stream_el = 0, groups = 0, elements = 0;
         uint64_t assignments = 0, expert_el = 0, weight_el = 0, gate_bytes = 0;
+        const uint32_t inject_dtype = op.u[2] == 0 ? YUUKA_DTYPE_Q8_0 : op.u[2];
+        const yuuka::QuantTrait * inject_trait = yuuka::quant_trait(inject_dtype);
+        const bool inject_ok =
+            inject_trait != nullptr && inject_trait->hip_dense &&
+            (inject_dtype == YUUKA_DTYPE_Q8_0 || inject_dtype == YUUKA_DTYPE_Q4_K ||
+             inject_dtype == YUUKA_DTYPE_Q5_K || inject_dtype == YUUKA_DTYPE_Q6_K);
         if (hidden == 0 || streams != 4 || rows == 0 || used == 0 || hidden % 4 != 0 ||
             hidden > INT32_MAX || rows > INT32_MAX || used > INT32_MAX ||
             (op.u[0] != YUUKA_DTYPE_F32 && op.u[0] != YUUKA_DTYPE_BF16) ||
-            op.u[1] > 1 ||
+            op.u[1] > 1 || !inject_ok ||
             (op.flags & ~(YUUKA_OP_FLAG_TAIL | YUUKA_OP_FLAG_MOE_OUT_F16)) != 0 ||
             __builtin_mul_overflow(rows, hidden, &row_el) ||
             __builtin_mul_overflow(streams, hidden, &stream_el) ||
@@ -217,9 +244,18 @@ yuuka_status validate_hc_plan_op(const yuuka_op & op) {
             __builtin_mul_overflow(assignments, hidden, &expert_el) ||
             !checked_float_bytes(assignments, &weight_el) ||
             !checked_row_bytes(hidden, op.u[0], &gate_bytes) ||
-            stream_el % 128 != 0 || elements > UINT64_MAX / 4) {
+            stream_el % 128 != 0 ||
+            stream_el % static_cast<uint64_t>(inject_trait->block_elements) != 0 ||
+            elements > UINT64_MAX / 4) {
             return fail(YUUKA_ERR_INVALID_ARGUMENT,
                         "invalid fused MoE reduce + hyper-connection dimensions");
+        }
+        uint64_t inject_row_bytes = 0;
+        uint64_t inject_w_bytes = 0;
+        if (!checked_row_bytes(stream_el, inject_dtype, &inject_row_bytes) ||
+            __builtin_mul_overflow(inject_row_bytes, uint64_t(4), &inject_w_bytes)) {
+            return fail(YUUKA_ERR_INVALID_ARGUMENT,
+                        "fused MoE reduce + hyper-connection injection size overflow");
         }
         const bool out_f16 = (op.flags & YUUKA_OP_FLAG_MOE_OUT_F16) != 0;
         for (int i = 0; i < 13; ++i) {
@@ -231,7 +267,6 @@ yuuka_status validate_hc_plan_op(const yuuka_op & op) {
         const uint64_t residual_bytes = elements * 4;
         const uint64_t expert_bytes = out_f16 ? expert_el * 2 : expert_el * 4;
         const uint64_t norm_bytes = stream_el * 4;
-        const uint64_t inject_w_bytes = (stream_el / 32) * 4 * 34;
         const uint64_t group_bytes = groups * 4;
         const uint64_t ds_bytes = (elements / 32) * 8;
         return validate_plan_spans(op, {
@@ -243,7 +278,7 @@ yuuka_status validate_hc_plan_op(const yuuka_op & op) {
             {row_el * 4, 16},
             {group_bytes, 4},
             {norm_bytes, 16},
-            {inject_w_bytes, 16},
+            {inject_w_bytes, inject_dtype == YUUKA_DTYPE_Q8_0 ? uint64_t(16) : uint64_t(2)},
             {group_bytes, 4, true},
             {group_bytes, 4, true},
             {elements, 4, true},
@@ -704,10 +739,11 @@ yuuka_status dispatch_hc_norm_quant_q8(const yuuka_op & op, const OpContext & ct
     (void)position;
     (void)dynamic;
     (void)op;
+    const uint32_t inject_dtype = op.u[0] == 0 ? YUUKA_DTYPE_Q8_0 : op.u[0];
     const auto error = yuuka::launch_hc_norm_quant_q8(
         op_ptr<float>(op, 3), op_ptr<float>(op, 4), op_ptr<void>(op, 5),
         op_ptr<void>(op, 6), op_ptr<const float>(op, 0), op_ptr<const float>(op, 1),
-        op_ptr<const void>(op, 2), op.n[0], op.n[1], op.n[2], op.f[0], stream);
+        op_ptr<const void>(op, 2), op.n[0], op.n[1], op.n[2], op.f[0], inject_dtype, stream);
     if (error != hipSuccess) return fail(YUUKA_ERR_DEVICE, "HC norm/quant Q8: %s", hip_error(error));
     return YUUKA_OK;
 }
@@ -724,6 +760,7 @@ yuuka_status dispatch_moe_reduce_hc_combine_q8(const yuuka_op & op, const OpCont
     (void)position;
     (void)dynamic;
     (void)op;
+    const uint32_t inject_dtype = op.u[2] == 0 ? YUUKA_DTYPE_Q8_0 : op.u[2];
     const auto error = yuuka::launch_moe_reduce_hc_combine_q8(
         op_ptr<float>(op, 0), op_ptr<const void>(op, 1), op_ptr<const float>(op, 2),
         op_ptr<const float>(op, 3), op_ptr<const void>(op, 4),
@@ -731,7 +768,8 @@ yuuka_status dispatch_moe_reduce_hc_combine_q8(const yuuka_op & op, const OpCont
         op_ptr<const float>(op, 7), op_ptr<const void>(op, 8),
         op_ptr<float>(op, 9), op_ptr<float>(op, 10), op_ptr<void>(op, 11),
         op_ptr<void>(op, 12), op.n[0], op.n[1], op.n[2], op.n[3], op.f[0], stream,
-        (op.flags & YUUKA_OP_FLAG_MOE_OUT_F16) != 0, op.u[0], op.u[1] == 0);
+        (op.flags & YUUKA_OP_FLAG_MOE_OUT_F16) != 0, op.u[0], inject_dtype,
+        op.u[1] == 0);
     if (error != hipSuccess) {
         return fail(YUUKA_ERR_DEVICE, "fused MoE reduce + hyper-connection: %s",
                     hip_error(error));

@@ -1,4 +1,5 @@
 #include "../common.cuh"
+#include "../iq_decode.cuh"
 #include "../quant.cuh"
 #include "../yuuka_kernels.h"
 
@@ -172,6 +173,50 @@ __device__ __forceinline__ void load_down_wblock(
     }
 }
 
+// is_iq_expert_dtype selects the codebook span decoders of iq_decode.cuh. The
+// codebooks use 256-value blocks (32 for IQ4_NL and 64 for Q2_0) and are
+// decoded eight values at a time before the F16 WMMA stage.
+template <uint32_t DType>
+constexpr bool is_iq_expert_dtype() {
+    return DType == YUUKA_DTYPE_IQ2_XXS || DType == YUUKA_DTYPE_IQ2_XS ||
+           DType == YUUKA_DTYPE_IQ2_S || DType == YUUKA_DTYPE_IQ3_S ||
+           DType == YUUKA_DTYPE_IQ3_XXS || DType == YUUKA_DTYPE_IQ4_NL ||
+           DType == YUUKA_DTYPE_IQ4_XS || DType == YUUKA_DTYPE_IQ1_M ||
+           DType == YUUKA_DTYPE_Q2_0;
+}
+
+template <uint32_t DType>
+__device__ __forceinline__ void decode_iq_span8_words(const uint8_t * row, int64_t k,
+                                                      uint32_t out[4]) {
+    float v[8];
+    if constexpr (DType == YUUKA_DTYPE_IQ2_XXS) {
+        yuuka_iq::iq2xxs_span8(row + (k / 256) * 66, static_cast<int>(k % 256), v);
+    } else if constexpr (DType == YUUKA_DTYPE_IQ2_XS) {
+        yuuka_iq::iq2xs_span8(row + (k / 256) * 74, static_cast<int>(k % 256), v);
+    } else if constexpr (DType == YUUKA_DTYPE_IQ2_S) {
+        yuuka_iq::iq2s_span8(row + (k / 256) * 82, static_cast<int>(k % 256), v);
+    } else if constexpr (DType == YUUKA_DTYPE_IQ3_S) {
+        yuuka_iq::iq3s_span8(row + (k / 256) * 110, static_cast<int>(k % 256), v);
+    } else if constexpr (DType == YUUKA_DTYPE_IQ3_XXS) {
+        yuuka_iq::flash_span8<YUUKA_DTYPE_IQ3_XXS>(
+            row + (k / 256) * 98, static_cast<int>(k % 256), v);
+    } else if constexpr (DType == YUUKA_DTYPE_IQ4_NL) {
+        yuuka_iq::flash_span8<YUUKA_DTYPE_IQ4_NL>(
+            row + (k / 32) * 18, static_cast<int>(k % 32), v);
+    } else if constexpr (DType == YUUKA_DTYPE_IQ4_XS) {
+        yuuka_iq::flash_span8<YUUKA_DTYPE_IQ4_XS>(
+            row + (k / 256) * 136, static_cast<int>(k % 256), v);
+    } else if constexpr (DType == YUUKA_DTYPE_IQ1_M) {
+        yuuka_iq::iq1m_span8(row + (k / 256) * 56, static_cast<int>(k % 256), v);
+    } else {
+        static_assert(DType == YUUKA_DTYPE_Q2_0, "unsupported IQ expert dtype");
+        yuuka_iq::flash_span8<YUUKA_DTYPE_Q2_0>(
+            row + (k / 64) * 18, static_cast<int>(k % 64), v);
+    }
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) out[i] = pack_half2(v[2 * i], v[2 * i + 1]);
+}
+
 // decode_span8_words decodes eight consecutive weights of one packed row that
 // start at a multiple of eight inside one quantization block, applies the
 // block scale (and the Q4_K/Q5_K minimum) in F32 once, and returns four packed
@@ -181,7 +226,9 @@ __device__ __forceinline__ void load_down_wblock(
 template <uint32_t DType>
 __device__ __forceinline__ void decode_span8_words(const uint8_t * row, int64_t k,
                                                    uint32_t out[4]) {
-    if constexpr (DType == YUUKA_DTYPE_Q4_K) {
+    if constexpr (is_iq_expert_dtype<DType>()) {
+        decode_iq_span8_words<DType>(row, k, out);
+    } else if constexpr (DType == YUUKA_DTYPE_Q4_K) {
         const uint8_t * blk = row + (k / 256) * 144;
         const int j = static_cast<int>(k & 255);
         const int sub = j / 32;
@@ -712,7 +759,20 @@ __device__ __forceinline__ void decode16_words(const uint8_t * row, int64_t k,
                                                const uint32_t primary[4],
                                                const uint32_t secondary[4],
                                                uint32_t out[8]) {
-    if constexpr (DType == YUUKA_DTYPE_Q4_K || DType == YUUKA_DTYPE_Q5_K) {
+    if constexpr (is_iq_expert_dtype<DType>()) {
+        (void)header;
+        (void)primary;
+        (void)secondary;
+        uint32_t low[4];
+        uint32_t high[4];
+        decode_iq_span8_words<DType>(row, k, low);
+        decode_iq_span8_words<DType>(row, k + 8, high);
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            out[i] = low[i];
+            out[4 + i] = high[i];
+        }
+    } else if constexpr (DType == YUUKA_DTYPE_Q4_K || DType == YUUKA_DTYPE_Q5_K) {
         const int j = static_cast<int>(k & 255);
         const int sub = j / 32;
         uint8_t sc = 0;
@@ -781,6 +841,9 @@ __device__ __forceinline__ void load_code_spans(const uint8_t * row, int64_t k,
     secondary[1] = 0;
     secondary[2] = 0;
     secondary[3] = 0;
+    if constexpr (is_iq_expert_dtype<DType>()) {
+        return;
+    }
     if constexpr (DType == YUUKA_DTYPE_Q4_K) {
         const int j = static_cast<int>(k & 255);
         const uint4 raw = *reinterpret_cast<const uint4 *>(
@@ -1021,7 +1084,12 @@ int launch_down(void * out, const uint16_t * act, const void * down_exps,
 
 bool f16_expert_dtype(uint32_t dtype) {
     return dtype == YUUKA_DTYPE_Q4_K || dtype == YUUKA_DTYPE_Q5_K ||
-           dtype == YUUKA_DTYPE_Q6_K || dtype == YUUKA_DTYPE_Q8_0;
+           dtype == YUUKA_DTYPE_Q6_K || dtype == YUUKA_DTYPE_Q8_0 ||
+           dtype == YUUKA_DTYPE_IQ2_XXS || dtype == YUUKA_DTYPE_IQ2_XS ||
+           dtype == YUUKA_DTYPE_IQ2_S || dtype == YUUKA_DTYPE_IQ3_S ||
+           dtype == YUUKA_DTYPE_IQ3_XXS || dtype == YUUKA_DTYPE_IQ4_NL ||
+           dtype == YUUKA_DTYPE_IQ4_XS || dtype == YUUKA_DTYPE_IQ1_M ||
+           dtype == YUUKA_DTYPE_Q2_0;
 }
 
 constexpr uint32_t kFlagMask =
@@ -1049,28 +1117,29 @@ int launch_moe_gate_up_f16(const uint16_t * norm, const void * gate_exps,
         return YUUKA_ERR_INVALID_ARGUMENT;
     }
     const bool reference = (flags & YUUKA_OP_FLAG_MOE_F16_REFERENCE) != 0;
+    #define YUUKA_LAUNCH_MOE_F16_GATE_UP(DT)                                        \
+        case DT:                                                                    \
+            return launch_gate_up<DT>(out, norm, gate_exps, up_exps, counts,        \
+                                      assign_rows, experts, hidden, ffn,            \
+                                      hidden_row_bytes, offsets, stream, reference)
     switch (dtype) {
-        case YUUKA_DTYPE_Q4_K:
-            return launch_gate_up<YUUKA_DTYPE_Q4_K>(out, norm, gate_exps, up_exps,
-                                                    counts, assign_rows, experts,
-                                                    hidden, ffn, hidden_row_bytes,
-                                                    offsets, stream, reference);
-        case YUUKA_DTYPE_Q5_K:
-            return launch_gate_up<YUUKA_DTYPE_Q5_K>(out, norm, gate_exps, up_exps,
-                                                    counts, assign_rows, experts,
-                                                    hidden, ffn, hidden_row_bytes,
-                                                    offsets, stream, reference);
-        case YUUKA_DTYPE_Q6_K:
-            return launch_gate_up<YUUKA_DTYPE_Q6_K>(out, norm, gate_exps, up_exps,
-                                                    counts, assign_rows, experts,
-                                                    hidden, ffn, hidden_row_bytes,
-                                                    offsets, stream, reference);
+        YUUKA_LAUNCH_MOE_F16_GATE_UP(YUUKA_DTYPE_Q4_K);
+        YUUKA_LAUNCH_MOE_F16_GATE_UP(YUUKA_DTYPE_Q5_K);
+        YUUKA_LAUNCH_MOE_F16_GATE_UP(YUUKA_DTYPE_Q6_K);
+        YUUKA_LAUNCH_MOE_F16_GATE_UP(YUUKA_DTYPE_Q8_0);
+        YUUKA_LAUNCH_MOE_F16_GATE_UP(YUUKA_DTYPE_IQ2_XXS);
+        YUUKA_LAUNCH_MOE_F16_GATE_UP(YUUKA_DTYPE_IQ2_XS);
+        YUUKA_LAUNCH_MOE_F16_GATE_UP(YUUKA_DTYPE_IQ2_S);
+        YUUKA_LAUNCH_MOE_F16_GATE_UP(YUUKA_DTYPE_IQ3_S);
+        YUUKA_LAUNCH_MOE_F16_GATE_UP(YUUKA_DTYPE_IQ3_XXS);
+        YUUKA_LAUNCH_MOE_F16_GATE_UP(YUUKA_DTYPE_IQ4_NL);
+        YUUKA_LAUNCH_MOE_F16_GATE_UP(YUUKA_DTYPE_IQ4_XS);
+        YUUKA_LAUNCH_MOE_F16_GATE_UP(YUUKA_DTYPE_IQ1_M);
+        YUUKA_LAUNCH_MOE_F16_GATE_UP(YUUKA_DTYPE_Q2_0);
         default:
-            return launch_gate_up<YUUKA_DTYPE_Q8_0>(out, norm, gate_exps, up_exps,
-                                                    counts, assign_rows, experts,
-                                                    hidden, ffn, hidden_row_bytes,
-                                                    offsets, stream, reference);
+            return YUUKA_ERR_UNSUPPORTED;
     }
+    #undef YUUKA_LAUNCH_MOE_F16_GATE_UP
 }
 
 int launch_moe_down_f16(const uint16_t * act, const void * down_exps,
@@ -1092,28 +1161,30 @@ int launch_moe_down_f16(const uint16_t * act, const void * down_exps,
     }
     const bool reference = (flags & YUUKA_OP_FLAG_MOE_F16_REFERENCE) != 0;
     const bool out_f16 = (flags & YUUKA_OP_FLAG_MOE_OUT_F16) != 0;
+    #define YUUKA_LAUNCH_MOE_F16_DOWN(DT)                                           \
+        case DT:                                                                    \
+            return launch_down<DT>(out, act, down_exps, counts, assign_rows,        \
+                                   assign_slots, experts, used, hidden, ffn,        \
+                                   ffn_row_bytes, offsets, stream, reference,       \
+                                   out_f16)
     switch (dtype) {
-        case YUUKA_DTYPE_Q4_K:
-            return launch_down<YUUKA_DTYPE_Q4_K>(out, act, down_exps, counts,
-                                                 assign_rows, assign_slots, experts,
-                                                 used, hidden, ffn, ffn_row_bytes,
-                                                 offsets, stream, reference, out_f16);
-        case YUUKA_DTYPE_Q5_K:
-            return launch_down<YUUKA_DTYPE_Q5_K>(out, act, down_exps, counts,
-                                                 assign_rows, assign_slots, experts,
-                                                 used, hidden, ffn, ffn_row_bytes,
-                                                 offsets, stream, reference, out_f16);
-        case YUUKA_DTYPE_Q6_K:
-            return launch_down<YUUKA_DTYPE_Q6_K>(out, act, down_exps, counts,
-                                                 assign_rows, assign_slots, experts,
-                                                 used, hidden, ffn, ffn_row_bytes,
-                                                 offsets, stream, reference, out_f16);
+        YUUKA_LAUNCH_MOE_F16_DOWN(YUUKA_DTYPE_Q4_K);
+        YUUKA_LAUNCH_MOE_F16_DOWN(YUUKA_DTYPE_Q5_K);
+        YUUKA_LAUNCH_MOE_F16_DOWN(YUUKA_DTYPE_Q6_K);
+        YUUKA_LAUNCH_MOE_F16_DOWN(YUUKA_DTYPE_Q8_0);
+        YUUKA_LAUNCH_MOE_F16_DOWN(YUUKA_DTYPE_IQ2_XXS);
+        YUUKA_LAUNCH_MOE_F16_DOWN(YUUKA_DTYPE_IQ2_XS);
+        YUUKA_LAUNCH_MOE_F16_DOWN(YUUKA_DTYPE_IQ2_S);
+        YUUKA_LAUNCH_MOE_F16_DOWN(YUUKA_DTYPE_IQ3_S);
+        YUUKA_LAUNCH_MOE_F16_DOWN(YUUKA_DTYPE_IQ3_XXS);
+        YUUKA_LAUNCH_MOE_F16_DOWN(YUUKA_DTYPE_IQ4_NL);
+        YUUKA_LAUNCH_MOE_F16_DOWN(YUUKA_DTYPE_IQ4_XS);
+        YUUKA_LAUNCH_MOE_F16_DOWN(YUUKA_DTYPE_IQ1_M);
+        YUUKA_LAUNCH_MOE_F16_DOWN(YUUKA_DTYPE_Q2_0);
         default:
-            return launch_down<YUUKA_DTYPE_Q8_0>(out, act, down_exps, counts,
-                                                 assign_rows, assign_slots, experts,
-                                                 used, hidden, ffn, ffn_row_bytes,
-                                                 offsets, stream, reference, out_f16);
+            return YUUKA_ERR_UNSUPPORTED;
     }
+    #undef YUUKA_LAUNCH_MOE_F16_DOWN
 }
 
 } // namespace yuuka

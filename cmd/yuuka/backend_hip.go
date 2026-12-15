@@ -11,7 +11,7 @@ import (
 	"github.com/yuuka-ai/yuuka/model/qwen35"
 )
 
-func newHIPRuntime(l *loadedModel, capacity int, format qwen35.KVFormat, chunk chunkSizeOption, graph, noPackedHCDown, prefillExact bool) (engine.Runtime, error) {
+func newHIPRuntime(l *loadedModel, capacity int, format qwen35.KVFormat, chunk chunkSizeOption, graph, noPackedHCDown, prefillExact, reencodePrefill bool) (engine.Runtime, error) {
 	if chunk.rows <= 0 {
 		return nil, fmt.Errorf("chunk size must be positive")
 	}
@@ -21,7 +21,8 @@ func newHIPRuntime(l *loadedModel, capacity int, format qwen35.KVFormat, chunk c
 	}
 	if l.qwen4 != nil {
 		runtime, err := gpu.NewQwen4RuntimeWithOptions(l.reader, l.qwen4, capacity, opts,
-			gpu.Qwen4ExpOptions{DisablePackedHCDown: noPackedHCDown, PrefillFastNumerics: !prefillExact})
+			gpu.Qwen4ExpOptions{DisablePackedHCDown: noPackedHCDown, PrefillFastNumerics: !prefillExact,
+				ReencodePrefillQ8: reencodePrefill})
 		if err != nil {
 			return nil, fmt.Errorf("HIP runtime: %w", err)
 		}

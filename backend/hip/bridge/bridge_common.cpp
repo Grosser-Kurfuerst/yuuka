@@ -5,6 +5,8 @@
 // functions, and the shared library is built with hidden visibility.
 #include "bridge_internal.h"
 
+#include "quant_traits.h"
+
 thread_local std::string g_last_error;
 
 yuuka_status fail(yuuka_status status, const char * format, ...) {
@@ -42,73 +44,33 @@ bool is_gfx1151(const char * arch) {
 }
 
 bool check_gemv_shapes(uint64_t n_in, uint32_t dtype) {
-    switch (dtype) {
-        case YUUKA_DTYPE_F32:
-        case YUUKA_DTYPE_F16:
-        case YUUKA_DTYPE_BF16:
-            return n_in != 0;
-        case YUUKA_DTYPE_Q4_0:
-        case YUUKA_DTYPE_IQ4_NL:
-        case YUUKA_DTYPE_Q5_0:
-        case YUUKA_DTYPE_Q8_0:
-            return n_in % 32 == 0;
-        case YUUKA_DTYPE_Q4_K:
-        case YUUKA_DTYPE_IQ4_XS:
-        case YUUKA_DTYPE_Q5_K:
-        case YUUKA_DTYPE_Q6_K:
-            return n_in % 256 == 0;
-        default:
-            return false;
+    const yuuka::QuantTrait * trait = yuuka::quant_trait(dtype);
+    if (trait == nullptr || !trait->hip_dense || trait->dense_k_align <= 0) {
+        return false;
     }
+    if (trait->dense_k_align == 1) {
+        return n_in != 0;
+    }
+    return n_in % static_cast<uint64_t>(trait->dense_k_align) == 0;
 }
 
 bool checked_row_bytes(uint64_t n_in, uint32_t dtype, uint64_t * out) {
-    uint64_t blocks = 0;
-    switch (dtype) {
-        case YUUKA_DTYPE_F32:
-            return !__builtin_mul_overflow(n_in, uint64_t(4), out);
-        case YUUKA_DTYPE_F16:
-        case YUUKA_DTYPE_BF16:
-            return !__builtin_mul_overflow(n_in, uint64_t(2), out);
-        case YUUKA_DTYPE_Q4_0:
-        case YUUKA_DTYPE_IQ4_NL:
-            blocks = n_in / 32;
-            return !__builtin_mul_overflow(blocks, uint64_t(18), out);
-        case YUUKA_DTYPE_Q5_0:
-            blocks = n_in / 32;
-            return !__builtin_mul_overflow(blocks, uint64_t(22), out);
-        case YUUKA_DTYPE_Q8_0:
-            blocks = n_in / 32;
-            return !__builtin_mul_overflow(blocks, uint64_t(34), out);
-        case YUUKA_DTYPE_Q4_K:
-            blocks = n_in / 256;
-            return !__builtin_mul_overflow(blocks, uint64_t(144), out);
-        case YUUKA_DTYPE_Q5_K:
-            blocks = n_in / 256;
-            return !__builtin_mul_overflow(blocks, uint64_t(176), out);
-        case YUUKA_DTYPE_Q6_K:
-            blocks = n_in / 256;
-            return !__builtin_mul_overflow(blocks, uint64_t(210), out);
-        case YUUKA_DTYPE_IQ4_XS:
-            return !__builtin_mul_overflow(n_in / 256, uint64_t(136), out);
-        default:
-            return false;
+    const yuuka::QuantTrait * trait = yuuka::quant_trait(dtype);
+    if (trait == nullptr || !trait->hip_dense || trait->block_elements <= 0 ||
+        trait->block_bytes <= 0) {
+        return false;
     }
+    const uint64_t blocks = n_in / static_cast<uint64_t>(trait->block_elements);
+    return !__builtin_mul_overflow(blocks, static_cast<uint64_t>(trait->block_bytes), out);
 }
 
 // check_moe_iq_dtype reports whether a dtype is one of the IQ codebooks the MoE
 // kernels decode, whose rows hold 256-value blocks. The Q8_1 expert route
 // serves these alone.
 bool check_moe_iq_dtype(uint64_t n_in, uint32_t dtype) {
-    switch (dtype) {
-        case YUUKA_DTYPE_IQ2_XXS:
-        case YUUKA_DTYPE_IQ2_XS:
-        case YUUKA_DTYPE_IQ2_S:
-        case YUUKA_DTYPE_IQ3_S:
-            return n_in % 256 == 0;
-        default:
-            return false;
-    }
+    const yuuka::QuantTrait * trait = yuuka::quant_trait(dtype);
+    return trait != nullptr && trait->moe_dp4a && trait->moe_dp4a_k_align > 0 &&
+           n_in % static_cast<uint64_t>(trait->moe_dp4a_k_align) == 0;
 }
 
 // check_moe_dtype reports whether the MoE expert kernels decode a dtype. It
@@ -116,49 +78,21 @@ bool check_moe_iq_dtype(uint64_t n_in, uint32_t dtype) {
 // MoE kernels and yuuka_dequant_f16 read; general GEMV, GEMM, and LM-head
 // validation keeps using check_gemv_shapes so those paths stay closed.
 bool check_moe_dtype(uint64_t n_in, uint32_t dtype) {
-    switch (dtype) {
-        case YUUKA_DTYPE_IQ3_XXS:
-            return n_in % 256 == 0;
-        case YUUKA_DTYPE_Q2_0:
-            return n_in % 64 == 0;
-        case YUUKA_DTYPE_IQ1_M:
-            return n_in % 256 == 0;
-        case YUUKA_DTYPE_IQ2_XXS:
-        case YUUKA_DTYPE_IQ2_XS:
-        case YUUKA_DTYPE_IQ2_S:
-        case YUUKA_DTYPE_IQ3_S:
-            return check_moe_iq_dtype(n_in, dtype);
-        default:
-            return check_gemv_shapes(n_in, dtype);
-    }
+    const yuuka::QuantTrait * trait = yuuka::quant_trait(dtype);
+    return trait != nullptr && trait->hip_moe && trait->moe_k_align > 0 &&
+           n_in % static_cast<uint64_t>(trait->moe_k_align) == 0;
 }
 
 // moe_row_bytes returns the packed byte stride of one expert weight row. It
 // mirrors checked_row_bytes and adds the 56, 66, 74, 82, 98, and 110 byte IQ blocks.
 bool moe_row_bytes(uint64_t n_in, uint32_t dtype, uint64_t * out) {
-    uint64_t blocks = 0;
-    switch (dtype) {
-        case YUUKA_DTYPE_IQ1_M:
-            return !__builtin_mul_overflow(n_in / 256, uint64_t(56), out);
-        case YUUKA_DTYPE_IQ3_XXS:
-            return !__builtin_mul_overflow(n_in / 256, uint64_t(98), out);
-        case YUUKA_DTYPE_Q2_0:
-            return !__builtin_mul_overflow(n_in / 64, uint64_t(18), out);
-        case YUUKA_DTYPE_IQ2_XXS:
-            blocks = n_in / 256;
-            return !__builtin_mul_overflow(blocks, uint64_t(66), out);
-        case YUUKA_DTYPE_IQ2_XS:
-            blocks = n_in / 256;
-            return !__builtin_mul_overflow(blocks, uint64_t(74), out);
-        case YUUKA_DTYPE_IQ2_S:
-            blocks = n_in / 256;
-            return !__builtin_mul_overflow(blocks, uint64_t(82), out);
-        case YUUKA_DTYPE_IQ3_S:
-            blocks = n_in / 256;
-            return !__builtin_mul_overflow(blocks, uint64_t(110), out);
-        default:
-            return checked_row_bytes(n_in, dtype, out);
+    const yuuka::QuantTrait * trait = yuuka::quant_trait(dtype);
+    if (trait == nullptr || !trait->hip_moe || trait->block_elements <= 0 ||
+        trait->block_bytes <= 0) {
+        return false;
     }
+    const uint64_t blocks = n_in / static_cast<uint64_t>(trait->block_elements);
+    return !__builtin_mul_overflow(blocks, static_cast<uint64_t>(trait->block_bytes), out);
 }
 
 bool kv_dtype_ok(uint32_t dtype) {

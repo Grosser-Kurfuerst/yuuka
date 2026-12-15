@@ -207,6 +207,13 @@ type Qwen4ExpOptions struct {
 	// reports an error if the qwen4exp prefill route cannot be selected.
 	PackedHCDown bool
 
+	// ReencodePrefillQ8 re-encodes packed quantized prefill matrices to Q8_0 at
+	// model open, so future codebook dtypes without a direct prefill kernel can
+	// take the Q8_0 WMMA/MMQ routes while decode keeps reading the original
+	// packed weights. The re-encoded copy is resident in device memory and is
+	// charged to admission; when the option is false no copy is created.
+	ReencodePrefillQ8 bool
+
 	// DisablePackedHCDown keeps the original BF16 HC down weights for prefill.
 	// By default, eligible qwen4exp models select the packed route when the
 	// additional weights fit in the UMA budget.

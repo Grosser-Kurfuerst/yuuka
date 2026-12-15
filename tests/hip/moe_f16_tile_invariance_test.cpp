@@ -15,6 +15,7 @@
 #include "yuuka_hip.h"
 #include "test_harness.h"
 #include "host_ref.h"
+#include "iq_moe_fixture.h"
 
 #include <algorithm>
 #include <cmath>
@@ -202,9 +203,21 @@ int check_invariance(context & ctx, const char * label, const std::vector<int> &
     std::vector<uint8_t> gate_packed(size_t(experts) * ffn * gate_row);
     std::vector<uint8_t> up_packed(gate_packed.size());
     std::vector<uint8_t> down_packed(size_t(experts) * hidden * down_row);
-    fill_packed_kquant(gate_packed, gate_dtype, rng);
-    fill_packed_kquant(up_packed, gate_dtype, rng);
-    fill_packed_kquant(down_packed, down_dtype, rng);
+    if (is_iq_dtype(gate_dtype)) {
+        fill_packed_iq(gate_packed, gate_dtype, hidden, experts * ffn, 11);
+    } else {
+        fill_packed_kquant(gate_packed, gate_dtype, rng);
+    }
+    if (is_iq_dtype(gate_dtype)) {
+        fill_packed_iq(up_packed, gate_dtype, hidden, experts * ffn, 37);
+    } else {
+        fill_packed_kquant(up_packed, gate_dtype, rng);
+    }
+    if (is_iq_dtype(down_dtype)) {
+        fill_packed_iq(down_packed, down_dtype, ffn, experts * hidden, 53);
+    } else {
+        fill_packed_kquant(down_packed, down_dtype, rng);
+    }
 
     std::vector<uint16_t> norm(size_t(rows) * hidden);
     for (size_t i = 0; i < norm.size(); ++i) norm[i] = float_to_half(dist(rng));
@@ -233,10 +246,24 @@ int check_invariance(context & ctx, const char * label, const std::vector<int> &
         return rc;
     }
 
-    const bool act_equal = ref_act == new_act;
-    const bool out_equal = ref_out.size() == new_out.size() &&
-                           std::memcmp(ref_out.data(), new_out.data(),
-                                       ref_out.size() * sizeof(float)) == 0;
+    // Only assigned slots are written: a bucket count sum that does not fill
+    // the rounded row count leaves trailing (row, slot) entries untouched.
+    int assignments = 0;
+    for (int count : counts) assignments += count;
+    std::vector<uint8_t> written(size_t(slots), 0);
+    for (int j = 0; j < assignments; ++j) {
+        written[size_t(r.assign_rows[size_t(j)]) * used +
+                size_t(r.assign_slots[size_t(j)])] = 1;
+    }
+    const bool act_equal = std::equal(ref_act.begin(), ref_act.begin() + size_t(assignments) * ffn,
+                                      new_act.begin());
+    bool out_equal = ref_out.size() == new_out.size();
+    for (int slot = 0; slot < slots && out_equal; ++slot) {
+        if (!written[size_t(slot)]) continue;
+        const size_t base = size_t(slot) * hidden;
+        out_equal = std::memcmp(ref_out.data() + base, new_out.data() + base,
+                                size_t(hidden) * sizeof(float)) == 0;
+    }
 
     // The F16 down output must be the round-to-nearest image of the FP32 rows.
     std::vector<uint16_t> ref_f16;
@@ -256,17 +283,18 @@ int check_invariance(context & ctx, const char * label, const std::vector<int> &
         return rc;
     }
     free_buffers(b);
+    bool f16_matches = ref_f16.size() == new_f16.size();
 
-    bool f16_matches = ref_f16.size() == new_f16.size() && ref_f16 == new_f16;
     for (size_t i = 0; i < ref_f16.size() && f16_matches; ++i) {
-        if (ref_f16[i] != float_to_half(ref_out[i])) {
+        const int slot = int(i / hidden);
+        if (!written[size_t(slot)]) continue;
+        if (new_f16[i] != ref_f16[i] ||
+            ref_f16[i] != float_to_half(ref_out[i])) {
             f16_matches = false;
-            if (i < 4) {
-                std::fprintf(stderr,
-                             "f16 down row %zu: %04x vs round(%08x)=%04x\n", i,
-                             unsigned(ref_f16[i]), 0u,
-                             unsigned(float_to_half(ref_out[i])));
-            }
+            std::fprintf(stderr,
+                         "f16 down row %zu: %04x/%04x vs round= %04x value=%.9g\n", i,
+                         unsigned(new_f16[i]), unsigned(ref_f16[i]),
+                         unsigned(float_to_half(ref_out[i])), ref_out[i]);
         }
     }
 
@@ -334,6 +362,28 @@ int main() {
         status = check_invariance(ctx, "qwen4 shape tile 129",
                                   {129, 127, 0, 0, 0, 0, 0, 0}, 8, 2048, 512,
                                   YUUKA_DTYPE_Q4_K, YUUKA_DTYPE_Q5_K);
+    }
+    // Every IQ codebook the route instantiates must be bit-identical between
+    // the register-resident route and the LDS reference route.
+    const struct {
+        uint32_t gate;
+        uint32_t down;
+    } iq_tile_cases[] = {
+        {YUUKA_DTYPE_IQ2_XXS, YUUKA_DTYPE_IQ3_S},
+        {YUUKA_DTYPE_IQ2_XS, YUUKA_DTYPE_IQ2_S},
+        {YUUKA_DTYPE_IQ2_S, YUUKA_DTYPE_IQ3_S},
+        {YUUKA_DTYPE_IQ3_S, YUUKA_DTYPE_IQ3_S},
+        {YUUKA_DTYPE_IQ3_XXS, YUUKA_DTYPE_IQ3_S},
+        {YUUKA_DTYPE_IQ4_XS, YUUKA_DTYPE_IQ3_S},
+        {YUUKA_DTYPE_IQ4_NL, YUUKA_DTYPE_IQ4_NL},
+        {YUUKA_DTYPE_IQ1_M, YUUKA_DTYPE_IQ2_XXS},
+        {YUUKA_DTYPE_Q2_0, YUUKA_DTYPE_Q2_0},
+    };
+    for (const auto & c : iq_tile_cases) {
+        if (status == 0) {
+            status = check_invariance(ctx, "iq codebook sweep", {17, 129, 7}, 2,
+                                      512, 256, c.gate, c.down);
+        }
     }
 
     teardown(ctx);

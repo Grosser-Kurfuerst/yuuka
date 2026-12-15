@@ -60,12 +60,12 @@ matvec family of section 4.
 | `Q8_0` | per-row, streaming, int8 (opt-in) | rocWMMA, batched matvec | grouped, F16 WMMA | yes | yes |
 | `Q4_K`, `Q5_K`, `Q6_K` | per-row, streaming, int8 (opt-in) | rocWMMA, int8 MMQ, batched matvec | grouped, Q8_1 `dp4a`, int8 WMMA, F16 WMMA | no | yes |
 | `BF16` | per-row, streaming | rocWMMA, rocBLAS, FP32-activation AUTO, batched matvec | grouped | no | yes |
-| `IQ4_NL` | per-row, streaming | rocWMMA, int8 MMQ, batched matvec | grouped, int8 WMMA | no | yes |
-| `IQ4_XS` | per-row, streaming | rocWMMA, int8 MMQ, batched matvec | grouped, int8 WMMA | no | yes |
-| `IQ3_XXS`, `Q2_0` | no | no | grouped, int8 WMMA | no | no |
-| `IQ2_XXS`, `IQ2_S`, `IQ3_S` | no | no | grouped, Q8_1 `dp4a`, int8 WMMA | no | no |
-| `IQ2_XS` | no | no | grouped, Q8_1 `dp4a`, int8 WMMA | no | no |
-| `IQ1_M` | no | no | grouped | no | no |
+| `IQ4_NL` | per-row, streaming | rocWMMA, int8 MMQ, batched matvec | grouped, int8 WMMA, F16 WMMA | no | yes |
+| `IQ4_XS` | per-row, streaming | rocWMMA, int8 MMQ, batched matvec | grouped, int8 WMMA, F16 WMMA | no | yes |
+| `IQ3_XXS`, `Q2_0` | no | no | grouped, int8 WMMA, F16 WMMA | no | no |
+| `IQ2_XXS`, `IQ2_S`, `IQ3_S` | no | no | grouped, Q8_1 `dp4a`, int8 WMMA, F16 WMMA | no | no |
+| `IQ2_XS` | no | no | grouped, Q8_1 `dp4a`, int8 WMMA, F16 WMMA | no | no |
+| `IQ1_M` | no | no | grouped, F16 WMMA | no | no |
 
 The block dequantization operation expands packed K-quants, IQ codebooks, and
 `Q2_0` to FP16 for tests and tooling. Dense weight operators reject the
@@ -73,6 +73,18 @@ expert-only types `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ3_S`, `IQ3_XXS`, `IQ1_M`,
 and `Q2_0`.
 The int8 WMMA expert path accepts input widths divisible by 128 for
 `IQ4_NL` and `Q2_0`, and by 256 for the other supported types.
+
+Quantization capabilities, block layouts, route alignments, and minimum K/N
+constraints are described once by the shared descriptor in
+`tensor/traits.go`; the HIP bridge mirrors the same rows in
+`backend/hip/bridge/quant_traits.def` and `quant_traits.cpp`. Go and native
+validators, the expert-route policy, and the prefill/decode selectors read that
+descriptor instead of repeating dtype switches. `tests/opbindings` compares the
+two tables field for field, and the route-policy tests assert that every
+supported `(dtype, operator class)` has at least one candidate route with an
+explicit portable fallback. The measured wide F16 dense cells and the int8 MMQ
+direct-shape cells are route tables keyed by device, dtype, shape, and row
+bucket; unmeasured cells report the portable fallback.
 
 One plan opcode is intentionally native-only and has no Go binding:
 `YUUKA_OP_DEQUANT_F16`, the device decoder used by operator tests and benchmark
@@ -317,15 +329,35 @@ blocks in place. Two tiers sit above the 16-row streaming matvec family:
 - **The fast route (default)** takes the quantized multi-row routes: int8 WMMA
   MMQ for the packed projections including most Q8_0 dense weights, the wide
   F16 WMMA dense GEMM (`YUUKA_GEMM_PATH_F16_128`) for the measured Q8_0 and
-  BF16 projection classes, the paired Q8_0 beta/alpha projection, BF16
-  rocBLAS for the remaining BF16 weights, the fused SwiGLU gate/up pair for
-  the shared expert, the fused hyper-connection mix, the F16 WMMA assignment
+  BF16 projection classes, the paired narrow beta/alpha projection (Q8_0,
+  BF16, F16, Q4_K, Q5_K, Q6_K, IQ4_XS), BF16 rocBLAS for the remaining BF16
+  weights, the fused SwiGLU gate/up pair when the shared-expert projection
+  class selects WMMA, the fused hyper-connection mix (including the mixed
+  checkpoint's Q4_K down/inject/up outlier layer), the F16 WMMA assignment
   tiles for Q4_K/Q5_K/Q6_K/Q8_0 routed experts, and the int8 WMMA assignment
-  tiles for the remaining IQ4_XS and IQ experts. Those routes drift from the
+  tiles for the remaining IQ4_XS and IQ experts. On the GSQ expert geometry the
+  F16 WMMA expert route is selected for IQ1_M at every fast row count and for
+  the other IQ codebooks from 512 rows, where it beat the int8 WMMA route on
+  every measured pair (see the GSQ report); below that floor they keep the
+  measured int8 WMMA or Q8_1 `dp4a` fallback. Those routes drift from the
   FP32 reference on the qwen4exp checkpoints: measured relative logit RMS is
   0.12-0.17 against 2e-5 at or below 16 rows, which can move greedy tokens.
   They are accepted only by the diverse-criteria gate, never by the tier-1
   parity gate.
+
+`Options.ReencodePrefillQ8` (`--prefill-reencode-q8` on the CLI and server)
+opts into a load-time Q8_0 copy of every packed non-Q8_0 dense prefill
+projection and routed-expert matrix, while decode keeps reading the original
+weights. The copy is built row by row through the pure-Go dequantizer and
+`tensor.QuantizeQ8_0Row` into a resident device buffer; hyper-connection
+weights, the router, embeddings, and the output head keep their original
+layouts. Prefill planners resolve the copy through `prefillWeight` and select
+their routes with the Q8_0 dtype, so a future codebook with a decode kernel but
+no bespoke prefill kernel can take the Q8_0 WMMA/MMQ routes without a new
+kernel. The extra bytes are reported as `PrefillReencodeBytes` and charged to
+UMA admission; an opted-in open fails rather than silently dropping the copy
+when it does not fit. The option is off by default and creates no copy when
+false.
 
 The wide F16 dense route is a prefill-only GEMM. Its production tile covers 256
 output channels by 128 tokens with a 512-thread block: sixteen waves split into
@@ -365,10 +397,18 @@ The per-shape cells at 512 and 2048 rows are in
 outputs and the 8192 -> 256 hyper-connection down keep their int8 routes.
 `MoEPrefillF16` is unrelated: it is the grouped routed-expert route.
 
-The paired Q8_0 beta/alpha projection replaces the two 32-output WMMA
+The paired narrow beta/alpha projection replaces the two 32-output WMMA
 projections of one GDN layer with one launch that writes both rank-32 rows from
-a shared activation tile. It is selected on gfx1151 at 128 rows or more when
-both recurrent weights are Q8_0 and the hidden width is 128-aligned.
+a shared activation tile. On gfx1151 at 128 rows or more it accepts equal-shaped
+Q8_0, BF16, F16, F32, Q4_K, Q5_K, Q6_K, or IQ4_XS recurrent weights when the
+hidden width meets the dtype's K alignment and the rank is 16-aligned; every
+generic path decodes the same F16 operands and keeps the single-matrix WMMA
+accumulation order. On the GSQ checkpoint's 30 GDN layers the fused BF16 pair
+is 5.55 ms of the 512-row attribution total. The decode counterpart uses the
+same streaming pair kernel over the 512-value K step for equal-dtype narrow
+beta/alpha matrices and is gated behind `Options.PrefillFastNumerics` (and
+`NoPairFusion`/`ForceDecodeGemv` for A/B) so the tier-1 exact-output contract
+keeps its per-row matvecs.
 
 The FP32 MoE router takes the 64-row by 64-channel tiled GEMM for every fast
 submission of at least 64 rows; its final partial 64-row block pads the input
@@ -526,35 +566,45 @@ Routed-expert prefill route for chunks of at least sixteen rows:
 | Condition | Route |
 | --- | --- |
 | Q4_K/Q5_K/Q6_K/Q8_0 expert dtype, at least 128 rows, aligned K and output width, gfx1151 | F16 WMMA grouped |
+| IQ1_M expert dtype, at least 128 rows, aligned K and output width, gfx1151 | F16 WMMA grouped |
+| IQ codebook expert dtype other than IQ1_M, at least 512 rows, aligned K and output width, gfx1151 | F16 WMMA grouped |
 | K-quant or IQ expert dtype except IQ1_M, aligned K and output width | int8 WMMA grouped |
-| IQ1_M expert dtype | FP32 grouped |
 | IQ expert dtype, aligned K and a wider output alignment | Q8_1 `dp4a` grouped |
 | every other dtype and shape | FP32 grouped |
 
 The int8 assignment tile is selected per row class from the measured table
 recorded in the Qwen3.6 report; the `dp4a` route stays reachable through a
 planner option for A/B measurement. The F16 route walks each compact bucket in
-128-assignment tiles. It is the `qwen4exp` gfx1151 default at 128 rows or more. Q6_K expert matrices are decoded directly to F16; no load-time
-Q6_K-to-Q8_0 copy is materialized. A layer whose gate/up is IQ4_XS keeps the
-int8 route end to end because the down kernel consumes the F16 SwiGLU tile the
-gate/up kernel writes. IQ2_XS uses its own 74-byte block decoder in the span,
-dp4a, and int8 WMMA routes; IQ1_M uses the 56-byte block decoder on the FP32
-grouped path. Mixed-quantization checkpoints may choose different routes for
-gate/up and down: the two sides are selected independently, compact
-intermediate activations are used only when both sides are the int8 WMMA
-route, and an unaligned side keeps the FP32 grouped route instead of forcing
-the whole layer off the quantized path.
+128-assignment tiles. It is the `qwen4exp` gfx1151 default: the K-quant/Q8_0
+pair from 128 rows, IQ1_M from 128 rows because its FP32 grouped fallback is
+2-7x slower, and the remaining IQ codebooks from 512 rows, where the GSQ sweep
+measured the F16 pair faster on every gate/down pair (for example IQ2_XXS/IQ3_S
+at 512 rows: 3.03 vs 4.50 ms; IQ3_S/IQ3_S: 3.34 vs 3.97 ms). At 128 and 256
+rows the remaining IQ codebooks keep the int8 WMMA or Q8_1 `dp4a` route. Q6_K
+expert matrices are decoded directly to F16; no load-time Q6_K-to-Q8_0 copy is
+materialized. A layer whose gate/up is IQ4_XS can now take either the F16 route
+when both sides qualify or the int8 route end to end; mixed-quantization
+checkpoints choose the gate/up and down routes independently, use compact
+intermediate activations only when both sides are int8 WMMA, and keep the FP32
+grouped fallback for an unaligned side. IQ1_M uses the 56-byte block decoder on
+the FP32 grouped tier-1 path and its span decoder in the F16 WMMA route. The
+shared-expert Q8_0 gate/up fusion was measured slower than the two MMQ
+projections at 2048->512 (0.286 ms fused WMMA against 0.134 ms split pair at
+512 rows), so the Q8_0 shared expert keeps the split MMQ pair with one shared
+Q8_1 staging tile and the fused SwiGLU pair stays on the dtypes whose selected
+route is WMMA.
 
 The `qwen4exp` planner also exposes `Options.PrefillExpertRoute` for
 measurement: `Auto` keeps the measured dispatch, while `MMQ`, `Q8`, `F32`, and
 `F16` force one route and fail plan construction when the dtype or shape does
 not support it. `Options.DisableMoEPrefillF16` keeps the int8 route where the
-F16 route would otherwise be selected, so the two routes
-can be compared on identical plan inputs. The F16 route needs both the gate/up
-and down matrices to be dtypes it decodes, because the gate/up kernel writes
-the F16 SwiGLU tile the down kernel consumes; a layer with an IQ gate/up keeps
-the int8 route end to end. Production sessions leave the option at `Auto`; the
-Qwen4 report owns the A/B workflow.
+F16 route would otherwise be selected, so the two routes can be compared on
+identical plan inputs. The F16 route needs both the gate/up and down matrices
+to be dtypes it decodes, because the gate/up kernel writes the F16 SwiGLU tile
+the down kernel consumes; the forced route accepts every instantiated IQ
+codebook for A/B measurement even where Auto keeps an int8 route at short
+chunks. Production sessions leave the option at `Auto`; the Qwen4 report owns
+the A/B workflow.
 
 The router projection is deliberately not on the quantized prefill dispatch
 table: an `F32` router runs the measured FP32 tiled GEMM for whole 64-row blocks
@@ -709,9 +759,12 @@ first lane writes the averaged row. This supersedes the earlier rejected
 `HC_UP_MIX_Q8` prototype, which kept four separate accumulator sets and extra
 stage buffers; the current kernel keeps one accumulator set and one decoded
 weight tile. The plan selects the pair on gfx1151 for the Qwen4 fast prefill at
-128 rows or more when the down and injection are Q8_0 and the up is Q8_0 or
-Q6_K; `Options.DisablePrefillHCQ8` and `--prefill-exact` keep the split route,
-and other dtypes or shapes fall back to the split projection and read-mix.
+128 rows or more when the down, injection, and up weights are Q8_0/Q4_K/Q5_K/
+Q6_K and the widths meet the 32- or 256-value block alignment; the Q4_K
+outlier layer uses the same fused norm/quant, up/read-mix, and reduce/combine
+path as Q8_0. `Options.DisablePrefillHCQ8` and
+`--prefill-exact` keep the split route, and other dtypes or shapes fall back
+to the split projection and read-mix.
 
 ABI 28 adds `MOE_REDUCE_HC_COMBINE_Q8`, the Phase 7 fusion of the routed-expert
 reduce, the hyper-connection residual update, and the next mixer's norm, Q8_1
@@ -724,11 +777,15 @@ runs the `HC_NORM_QUANT_Q8` stage over the same row. The sublayer output is
 never materialized and the norm pass takes its operand from the LDS stage
 instead of re-reading the residual, so the pass removes the sublayer-output
 write and read and the residual re-read; `u[1]=1` selects the re-read operand
-for A/B measurement. Every stage keeps the arithmetic of the op it replaces, so
-the residual, the injection, the per-(row,stream) scales, and the Q8_1 digits
-and block scales are bit-identical to the three-op sequence; `hip_hc_correctness`
-compares them at 1/7/64/129/512 rows, at row offsets 0/7/512/1024, and for F16
-expert rows and a BF16 shared gate. The expert rows may be read as F16 with
+for A/B measurement. The injection weights in buf8 use the layout selected by
+`u[2]` (`0` selects Q8_0; Q4_K, Q5_K, and Q6_K are also accepted, with the
+K-quant shapes requiring `(hidden * streams) % 256 == 0`), sharing the
+`decode_span4` arithmetic of `HC_NORM_QUANT_Q8`. Every stage keeps the
+arithmetic of the op it replaces, so the residual, the injection, the
+per-(row,stream) scales, and the Q8_1 digits and block scales are bit-identical
+to the three-op sequence; `hip_hc_correctness` compares them at 1/7/64/129/512
+rows, at row offsets 0/7/512/1024, for F16 expert rows, a BF16 shared gate, and
+Q8_0/Q4_K/Q5_K/Q6_K injection weights. The expert rows may be read as F16 with
 `YUUKA_OP_FLAG_MOE_OUT_F16`, which is the round-to-nearest image of the FP32
 rows and therefore not bit-identical to the FP32 form; the planner keeps FP32
 (`Options.PrefillMoEOutF16` selects F16) because the fused reduce measured no
@@ -997,12 +1054,13 @@ dispatch benefits.
 | Stage | Fused form |
 | --- | --- |
 | Decode projection | Matvec plus residual add |
-| Decode pair | Two matvecs over one activation row, either two outputs or the SwiGLU product; the narrow recurrent pair uses the same form |
+| Decode pair | Two matvecs over one activation row, either two outputs or the SwiGLU product; the narrow recurrent pair uses the same form and is fast-route gated in qwen4exp |
 | Prefill FFN | gate + up + SwiGLU in one kernel, including the short-chunk form |
 | Prefill FFN, MMQ | SwiGLU plus Q8_1 quantization of the product |
 | Qwen4 routed experts, MMQ | Grouped gate/up, SwiGLU, and Q8_1 output for eligible 16- and 32-assignment tiles |
 | Qwen4 routed experts, F16 | Grouped gate/up pair and the F16 SwiGLU product for the F16 down kernel |
-| Qwen4 hyper-connections | Residual update plus norm, BF16 conversion, and the next sublayer's four-channel injection; BF16 up projection plus read-mix; Q8_0 norm/inject/Q8_1 quantize and Q8_0/Q6_K up projection plus read-mix on the fast prefill |
+| Qwen4 hyper-connections | Residual update plus norm, BF16 conversion, and the next sublayer's four-channel injection; BF16 up projection plus read-mix; Q8_0/Q4_K/Q5_K/Q6_K norm/inject/Q8_1 quantize and up projection plus read-mix on the fast prefill |
+| Prefill pair | Two equal-shaped narrow projections over one activation tile; Q8_0, BF16, F16, Q4_K, Q5_K, Q6_K, IQ4_XS |
 | Prefill Q8_1 reuse | One activation quantization per projection group; the shared-expert pair reuses the routed experts' tile |
 | Prefill norms and RoPE | Row/head batching of RMSNorm, head RMSNorm, and RoPE over a chunk |
 | Prefill KV | Batched KV writes for a chunk |
@@ -1063,11 +1121,18 @@ Rules that apply to every stage:
   Qwen4 checkpoint; the measured cells are 0.990-0.997. The top-10, greedy, and
   teacher-forced PPL gates pass, so the route stays the default under the
   diverse-criteria precedent. The Qwen4 report owns the per-cell record.
-- The explicit Q6_K-to-Q8_0 load-time prefill re-encode is not implemented. The
-  Q6_K expert down and dense Q6_K matrices decode directly, the original weights
-  serve both prefill and decode, and no materialized F16 model copy exists. The
-  optional conversion and its approximately 2.3 GiB prefill copy remain a
-  candidate only if the direct Q6_K path becomes a bottleneck.
+- The load-time re-encode path is opt-in (`Options.ReencodePrefillQ8`) and
+  targets packed non-Q8_0 dense prefill and routed-expert matrices with a HIP
+  execution route; it does not make an otherwise unsupported decode dtype
+  loadable, and Q6_K and the IQ codebooks already decode directly such that the
+  default route needs no copy. The copy is built on the host at model open, so
+  the option trades load time and resident bytes (`PrefillReencodeBytes`) for a
+  Q8_0 prefill route on a future codebook without a bespoke prefill kernel.
+- The IQ1_M FP32 grouped layer was not changed in isolation: the measured
+  F16 WMMA expert route replaces it on the fast prefill path (gate/up and down
+  together), while the FP32 grouped kernel remains the tier-1/forced-fallback
+  path chosen for the exact contract. The typed grouped-WS IQ1_M form measures
+  the same as the grouped codebook form because both use the same span decoder.
 - Device-specific tiles exist only on gfx1151 builds; other targets keep the
   generic tiles.
 - Dense int8 MMQ accepts Q4_K, Q5_K, Q6_K, IQ4_NL, and IQ4_XS. IQ4_NL uses

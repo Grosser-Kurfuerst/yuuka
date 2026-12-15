@@ -6,15 +6,20 @@ import (
 	"cmp"
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/yuuka-ai/yuuka/engine/gpu"
 	"github.com/yuuka-ai/yuuka/gguf"
 	"github.com/yuuka-ai/yuuka/model/qwen4exp"
 	"github.com/yuuka-ai/yuuka/scheduler"
+	"github.com/yuuka-ai/yuuka/tensor"
 	"github.com/yuuka-ai/yuuka/tokenizer"
 )
 
@@ -104,4 +109,137 @@ func BenchmarkRealQwen4GPUPrefixTTFT(b *testing.B) {
 		b.Logf("model_device_bytes=%d prefix_entries=%d prefix_hits=%d",
 			backend.GPUModel().MemoryUsage().TotalDeviceBytes, m.Metrics().Prefix.Entries, m.Metrics().Prefix.Hits)
 	}
+}
+
+// BenchmarkRealQwen4GPUServingConcurrency measures the continuous serving
+// path on the real qwen4exp checkpoint with the production fast prefill route.
+// It opens the optional PLE shard from YUUKA_TEST_QWEN4_SHARD and reports the
+// wall time, aggregate output tok/s, and median TTFT and request latency for a
+// mixed concurrency batch. Environment overrides: YUUKA_QWEN4_SERVING_PROMPT,
+// YUUKA_QWEN4_SERVING_DECODE, YUUKA_QWEN4_SERVING_CONCURRENCY,
+// YUUKA_QWEN4_SERVING_REQUESTS, YUUKA_QWEN4_SERVING_GRAPH=1,
+// YUUKA_QWEN4_SERVING_EXACT=1.
+func BenchmarkRealQwen4GPUServingConcurrency(b *testing.B) {
+	b.StopTimer()
+	path := os.Getenv("YUUKA_TEST_QWEN4_MODEL")
+	if path == "" {
+		b.Fatal("set YUUKA_TEST_QWEN4_MODEL to the first model shard")
+	}
+	envInt := func(name string, fallback int) int {
+		b.Helper()
+		raw := os.Getenv(name)
+		if raw == "" {
+			return fallback
+		}
+		n, err := strconv.Atoi(raw)
+		if err != nil || n <= 0 {
+			b.Fatalf("%s=%q must be a positive integer", name, raw)
+		}
+		return n
+	}
+	require := func(err error) {
+		b.Helper()
+		if err != nil {
+			b.Fatal(err)
+		}
+	}
+	var shards []string
+	if shard := os.Getenv("YUUKA_TEST_QWEN4_SHARD"); shard != "" {
+		shards = append(shards, shard)
+	}
+	reader, err := gguf.OpenWithShards(path, shards)
+	require(err)
+	defer func() { require(reader.Close()) }()
+	model, err := qwen4exp.Load(reader)
+	require(err)
+	tok, err := tokenizer.NewFromGGUF(reader)
+	require(err)
+	const contextSize, blockSize, chunk = 512, 16, 128
+	promptTokens := envInt("YUUKA_QWEN4_SERVING_PROMPT", 128)
+	decodeTokens := envInt("YUUKA_QWEN4_SERVING_DECODE", 64)
+	concurrency := envInt("YUUKA_QWEN4_SERVING_CONCURRENCY", 4)
+	requests := envInt("YUUKA_QWEN4_SERVING_REQUESTS", 8)
+	if promptTokens > contextSize-decodeTokens {
+		b.Fatal("prompt plus decode tokens exceed the serving context")
+	}
+	text := strings.Repeat("The quick brown fox jumps over the lazy dog. ", promptTokens/8+2)
+	tokens, err := tok.Encode(text)
+	require(err)
+	if len(tokens) < promptTokens {
+		b.Fatalf("corpus produced %d tokens, need %d", len(tokens), promptTokens)
+	}
+	prompt := tokens[:promptTokens]
+	blocks := ((contextSize + blockSize - 1) / blockSize) * concurrency
+	graph := os.Getenv("YUUKA_QWEN4_SERVING_GRAPH") == "1"
+	exact := os.Getenv("YUUKA_QWEN4_SERVING_EXACT") == "1"
+	backend, err := NewQwen4ExpGPUBackendWithOptions(reader, model, "qwen4-serving-concurrency", gpu.Options{
+		Blocks: blocks, BlockSize: blockSize, PrefillChunk: chunk,
+		EnableGraph: graph, GraphMinSteps: 1,
+		KVType: tensor.F16, KVTypeSet: true,
+	}, gpu.Qwen4ExpOptions{PrefillFastNumerics: !exact})
+	require(err)
+	manager, err := NewManager(backend, tok, Options{
+		ContextSize: contextSize, PrefixEnabled: false, PrefixEntries: 1,
+		Scheduler: scheduler.Config{
+			MaxActive: concurrency, MaxQueue: concurrency * 2, MaxBatch: concurrency,
+			PrefillChunk: chunk, PrefillPerCycle: 1, DecodePerCycle: concurrency,
+			RequestTimeout: time.Minute, QueueTimeout: time.Second,
+		},
+	})
+	if err != nil {
+		b.Fatal(errors.Join(err, backend.Close()))
+	}
+	defer func() { require(manager.Close()) }()
+	require(manager.Start(b.Context()))
+	type result struct {
+		latency, ttft time.Duration
+		tokens        int
+	}
+	run := func(count int) ([]result, time.Duration) {
+		results := make([]result, count)
+		sem := make(chan struct{}, concurrency)
+		var wg sync.WaitGroup
+		wallStart := time.Now()
+		for i := range count {
+			wg.Add(1)
+			go func(index int) {
+				defer wg.Done()
+				sem <- struct{}{}
+				defer func() { <-sem }()
+				start := time.Now()
+				out, err := manager.Generate(context.Background(), Request{
+					ID: fmt.Sprintf("bench-%d", index), Prompt: prompt,
+					MaxTokens: decodeTokens, IgnoreEOS: true,
+				})
+				if err != nil {
+					b.Errorf("request %d: %v", index, err)
+					return
+				}
+				results[index] = result{latency: time.Since(start), ttft: out.TimeToFirst, tokens: out.OutputTokens}
+			}(i)
+		}
+		wg.Wait()
+		return results, time.Since(wallStart)
+	}
+	run(1)
+	results, wall := run(requests)
+	latencies := make([]time.Duration, 0, requests)
+	ttfts := make([]time.Duration, 0, requests)
+	totalTokens := 0
+	for _, r := range results {
+		if r.tokens == 0 {
+			b.Fatal("a measured request produced no tokens")
+		}
+		totalTokens += r.tokens
+		latencies = append(latencies, r.latency)
+		ttfts = append(ttfts, r.ttft)
+	}
+	slices.Sort(latencies)
+	slices.Sort(ttfts)
+	b.Logf("yuuka-serving concurrency=%d requests=%d prompt=%d decode=%d graph=%v exact=%v wall_ms=%.2f aggregate_tok_s=%.2f p50_ttft_ms=%.2f p50_latency_ms=%.2f model_device_bytes=%d",
+		concurrency, requests, promptTokens, decodeTokens, graph, exact,
+		float64(wall.Microseconds())/1000, float64(totalTokens)/wall.Seconds(),
+		float64(ttfts[len(ttfts)/2].Microseconds())/1000,
+		float64(latencies[len(latencies)/2].Microseconds())/1000,
+		backend.GPUModel().MemoryUsage().TotalDeviceBytes)
 }

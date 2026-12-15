@@ -2,6 +2,7 @@
 // Q8_1 quantizers.
 #include "bridge_internal.h"
 
+#include "quant_traits.h"
 #include "yuuka_kernels.h"
 
 // validate_q8_1_quantize checks the quantizer call: the FP32 source must hold
@@ -121,9 +122,10 @@ yuuka_status validate_gemv_plan_op(const yuuka_op & op, bool batched) {
 }
 
 bool check_stream_width(uint64_t n_in, uint32_t dtype) {
-    const uint64_t alignment =
-        dtype == YUUKA_DTYPE_BF16 || dtype == YUUKA_DTYPE_IQ4_NL ? 32 : 256;
-    return check_gemv_shapes(n_in, dtype) && n_in % alignment == 0;
+    const yuuka::QuantTrait * trait = yuuka::quant_trait(dtype);
+    return trait != nullptr && trait->stream_k_align > 0 &&
+           check_gemv_shapes(n_in, dtype) &&
+           n_in % static_cast<uint64_t>(trait->stream_k_align) == 0;
 }
 
 // validate_lm_head_plan_op checks the streaming LM head operation. It accepts
@@ -341,27 +343,41 @@ yuuka_status validate_prefill_q8_0_pair(const yuuka_op & op) {
     const uint64_t width = op.n[0], rank = op.n[1], rows = op.n[2];
     if (width == 0 || rank == 0 || rows == 0 ||
         width > INT32_MAX || rank > INT32_MAX || rows > INT32_MAX) {
-        return fail(YUUKA_ERR_INVALID_ARGUMENT, "invalid prefill Q8_0 pair dimensions");
+        return fail(YUUKA_ERR_INVALID_ARGUMENT, "invalid prefill narrow pair dimensions");
     }
-    if (op.u[0] != YUUKA_DTYPE_Q8_0 || op.u[1] != YUUKA_DTYPE_Q8_0 ||
-        width % 128 != 0 || rank % 16 != 0) {
-        return fail(YUUKA_ERR_UNSUPPORTED, "prefill Q8_0 pair needs Q8_0 weights, width divisible by 128 and rank divisible by 16");
+    const yuuka::QuantTrait * trait = yuuka::quant_trait(op.u[0]);
+    if (op.u[0] != op.u[1] || trait == nullptr || !trait->hip_dense ||
+        !(trait->decode == yuuka::QuantDecode::Q8 || trait->decode == yuuka::QuantDecode::Dense ||
+          trait->decode == yuuka::QuantDecode::KQuant || trait->decode == yuuka::QuantDecode::IQ4) ||
+        width % 32 != 0 || width % static_cast<uint64_t>(trait->dense_k_align) != 0 ||
+        rank % 16 != 0) {
+        return fail(YUUKA_ERR_UNSUPPORTED,
+                    "prefill narrow pair needs equal dense weights, width aligned to the dtype and rank divisible by 16");
     }
-    const uint64_t weight_bytes = (width / 32) * 34 * rank;
+    uint64_t row_bytes = 0;
+    uint64_t weight_bytes = 0;
+    if (!checked_row_bytes(width, op.u[0], &row_bytes) ||
+        __builtin_mul_overflow(row_bytes, rank, &weight_bytes)) {
+        return fail(YUUKA_ERR_INVALID_ARGUMENT, "prefill narrow pair dimensions overflow");
+    }
     const uint64_t out_bytes = rows * rank * sizeof(float);
+    const uint64_t weight_align =
+        op.u[0] == YUUKA_DTYPE_Q4_K || op.u[0] == YUUKA_DTYPE_Q5_K ? 16 : 2;
     const uint64_t bytes[] = {weight_bytes, weight_bytes, rows * width * sizeof(float),
                               out_bytes, out_bytes};
-    constexpr uint64_t align[] = {2, 2, 16, 4, 4};
+    const uint64_t align[] = {weight_align, weight_align, 16, 4, 4};
     for (int i = 0; i < 5; ++i) {
         if (op.off[i] % align[i] != 0 || !buffer_range_ok(op.buf[i], op.off[i], bytes[i])) {
-            return fail(YUUKA_ERR_INVALID_ARGUMENT, "invalid prefill Q8_0 pair buffer %d range or alignment", i);
+            return fail(YUUKA_ERR_INVALID_ARGUMENT,
+                        "invalid prefill narrow pair buffer %d range or alignment", i);
         }
     }
     for (int dst = 3; dst < 5; ++dst) {
         for (int src = 0; src < dst; ++src) {
             if (op.buf[src] == op.buf[dst] && op.off[src] < op.off[dst] + bytes[dst] &&
                 op.off[dst] < op.off[src] + bytes[src]) {
-                return fail(YUUKA_ERR_INVALID_ARGUMENT, "prefill Q8_0 pair output overlaps buffer %d", src);
+                return fail(YUUKA_ERR_INVALID_ARGUMENT,
+                            "prefill narrow pair output overlaps buffer %d", src);
             }
         }
     }
@@ -392,9 +408,9 @@ yuuka_status validate_gemv_i8_plan_op(const yuuka_op & op) {
                     static_cast<unsigned long long>(n_in),
                     static_cast<unsigned long long>(n_out));
     }
-    const bool k_quant = dtype == YUUKA_DTYPE_Q4_K || dtype == YUUKA_DTYPE_Q5_K ||
-                         dtype == YUUKA_DTYPE_Q6_K;
-    if (!k_quant && dtype != YUUKA_DTYPE_Q8_0) {
+    const yuuka::QuantTrait * trait = yuuka::quant_trait(dtype);
+    const bool k_quant = trait != nullptr && trait->int8_matvec;
+    if (!k_quant) {
         return fail(YUUKA_ERR_UNSUPPORTED, "unsupported int8 gemv dtype %u", dtype);
     }
     uint64_t row_bytes = 0;
@@ -756,10 +772,10 @@ yuuka_status dispatch_prefill_q8_0_pair(const yuuka_op & op, const OpContext & c
     (void)position;
     (void)dynamic;
     (void)op;
-    yuuka::launch_prefill_q8_0_pair(
-                    op_ptr<float>(op, 3), op_ptr<float>(op, 4), op_ptr<const float>(op, 2),
-                    op_ptr<const void>(op, 0), op_ptr<const void>(op, 1),
-                    op.n[0], op.n[1], op.n[2], stream);
+    yuuka::launch_prefill_narrow_pair(
+        op_ptr<float>(op, 3), op_ptr<float>(op, 4), op_ptr<const float>(op, 2),
+        op_ptr<const void>(op, 0), op_ptr<const void>(op, 1),
+        op.n[0], op.n[1], op.n[2], op.u[0], stream);
                 return YUUKA_OK;
 }
 
@@ -850,7 +866,7 @@ yuuka_status validate_prefill_q8_0_pair(const yuuka_op * op, bool gfx1151) {
     (void)status;
     (void)op;
     if (!gfx1151) {
-                        return fail(YUUKA_ERR_UNSUPPORTED, "prefill Q8_0 pair requires gfx1151");
+                        return fail(YUUKA_ERR_UNSUPPORTED, "prefill narrow pair requires gfx1151");
                     }
                     status = validate_prefill_q8_0_pair(*op);
                     return status;

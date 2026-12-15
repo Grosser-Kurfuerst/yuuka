@@ -99,24 +99,31 @@ func (p *Plan) AddHCNormScalesAt(src, weight, bf16, scales, injectW, injectOut *
 	return p.add(op)
 }
 
-// AddHCNormQuantQ8At fuses the Q8_0 down projection's norm, injection, and Q8_1
-// activation quantization. It computes one RMS scale per (row,stream), writes
-// the int8 Q8_1 digits and float2 block scales of the normalized row, records
-// the scales for the reconstructed up/mix, and writes the four injection gates.
-// offsets holds the byte offsets of the seven buffers in the listed order; a
-// row-tiled caller advances the per-row spans so a residual update and its
-// consuming norm can run as one working-set-sized block. residual is
-// [rows,streams,hidden] FP32, normWeight is [streams,hidden] FP32, injectW is
-// [streams,streams*hidden] Q8_0, injectOut is [rows,streams] FP32, scales is
-// [rows,streams] FP32, qs is [rows,streams*hidden] int8, and ds is
-// [rows,streams*hidden/32] float2.
+// AddHCNormQuantQ8At fuses the int8 down projection's norm, injection, and Q8_1
+// activation quantization with Q8_0 injection weights.
 func (p *Plan) AddHCNormQuantQ8At(residual, normWeight, injectW, injectOut, scales, qs, ds *Buffer,
 	offsets [7]uint64, hidden, streams, rows int64, eps float32) error {
+	return p.AddHCNormQuantQ8TypedAt(residual, normWeight, injectW, injectOut, scales, qs, ds,
+		offsets, hidden, streams, rows, eps, tensor.Q8_0)
+}
+
+// AddHCNormQuantQ8TypedAt is AddHCNormQuantQ8At with an explicit injection
+// weight dtype. It accepts Q8_0 and the K-quant Q4_K/Q5_K/Q6_K layouts so a
+// mixed checkpoint's non-Q8_0 hyper-connection outlier layer keeps the fused
+// path.
+func (p *Plan) AddHCNormQuantQ8TypedAt(residual, normWeight, injectW, injectOut, scales, qs, ds *Buffer,
+	offsets [7]uint64, hidden, streams, rows int64, eps float32, injectDType tensor.DType) error {
 	if hidden <= 0 || streams != 4 || rows <= 0 {
 		return errors.New("hip: invalid hyper-connection norm/quant dimensions")
 	}
+	switch injectDType {
+	case tensor.Q8_0, tensor.Q4_K, tensor.Q5_K, tensor.Q6_K:
+	default:
+		return fmt.Errorf("hip: hyper-connection norm/quant does not support %s inject weights", injectDType)
+	}
 	op := C.yuuka_op{code: C.YUUKA_OP_HC_NORM_QUANT_Q8}
 	op.n[0], op.n[1], op.n[2] = C.uint64_t(hidden), C.uint64_t(streams), C.uint64_t(rows)
+	op.u[0] = C.uint32_t(injectDType)
 	op.f[0] = C.float(eps)
 	return p.addWithBuffers(op, offsets[:], residual, normWeight, injectW, injectOut,
 		scales, qs, ds)
@@ -197,24 +204,27 @@ func (p *Plan) AddHCUpReadMixAt(weight, x, norm, dst, scratch *Buffer, offsets [
 	return p.addWithBuffers(op, offsets[:], weight, x, norm, dst, scratch)
 }
 
-// AddHCUpReadMixQ8At appends the prefill-only fused Q8_0/Q6_K up projection and
-// read-mix. It reconstructs each stream lane from the residual, the
-// per-(row,stream) norm scales, and the stream norm weights, so no FP32
-// normalized matrix is materialized. offsets holds the byte offsets of the six
-// buffers in the listed order; a row-tiled caller advances the per-row spans.
-// out is [rows,hidden], x is the low-rank input [rows,rank], weight is
-// [streams*hidden,rank], residual is [rows,streams,hidden], scales is
-// [rows,streams], and normWeight is [streams,hidden]. dtype is the packed
-// weight dtype and must be Q8_0 or Q6_K.
+// AddHCUpReadMixQ8At appends the prefill-only fused up projection and read-mix.
+// It reconstructs each stream lane from the residual, the per-(row,stream) norm
+// scales, and the stream norm weights, so no FP32 normalized matrix is
+// materialized. offsets holds the byte offsets of the six buffers in the listed
+// order; a row-tiled caller advances the per-row spans. out is [rows,hidden],
+// x is the low-rank input [rows,rank], weight is [streams*hidden,rank], residual
+// is [rows,streams,hidden], scales is [rows,streams], and normWeight is
+// [streams,hidden]. dtype is the packed weight dtype and supports Q8_0, Q6_K,
+// Q4_K, and Q5_K.
 func (p *Plan) AddHCUpReadMixQ8At(out, x, weight, residual, scales, normWeight *Buffer,
 	offsets [6]uint64, rank, hidden, streams, rows int64, dtype tensor.DType) error {
 	if rank <= 0 || hidden <= 0 || streams != 4 || rows <= 0 {
 		return errors.New("hip: invalid hyper-connection Q8 up/mix dimensions")
 	}
 	switch dtype {
-	case tensor.Q8_0, tensor.Q6_K:
+	case tensor.Q8_0, tensor.Q6_K, tensor.Q4_K, tensor.Q5_K:
 	default:
 		return fmt.Errorf("hip: hyper-connection Q8 up/mix does not support %s", dtype)
+	}
+	if align := DTypeTraits(dtype).DenseKAlign; rank%align != 0 {
+		return fmt.Errorf("hip: hyper-connection Q8 up/mix rank %d is not a multiple of %d", rank, align)
 	}
 	op := C.yuuka_op{code: C.YUUKA_OP_HC_UP_READ_MIX_Q8}
 	op.n[0], op.n[1] = C.uint64_t(rank), C.uint64_t(hidden)

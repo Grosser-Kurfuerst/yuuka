@@ -395,16 +395,39 @@ const (
 // FP32 tile on gfx1151. WMMA rounds both operands to FP16 and accumulates
 // in FP32. Both row-major FP32 outputs have rows*nOut values.
 func (p *Plan) AddPrefillQ8Pair(a, b, x, outA, outB *Buffer, nIn, nOut, rows int64) error {
+	return p.AddPrefillNarrowPairAt(a, 0, b, 0, x, 0, outA, 0, outB, 0, nIn, nOut, rows, tensor.Q8_0)
+}
+
+// AddPrefillNarrowPairAt appends two equal-shaped narrow projections over one
+// shared FP32 activation tile. Supported weight dtypes are Q8_0, BF16, F16,
+// F32, Q4_K, Q5_K, Q6_K, and IQ4_XS on gfx1151; both buffers must use the same
+// dtype and shape.
+func (p *Plan) AddPrefillNarrowPairAt(a *Buffer, aOff uint64, b *Buffer, bOff uint64,
+	x *Buffer, xOff uint64, outA *Buffer, outAOff uint64, outB *Buffer, outBOff uint64,
+	nIn, nOut, rows int64, dtype tensor.DType) error {
 	if nIn <= 0 || nOut <= 0 || rows <= 0 {
-		return errors.New("hip: prefill Q8_0 pair dimensions must be positive")
+		return errors.New("hip: prefill narrow pair dimensions must be positive")
+	}
+	switch dtype {
+	case tensor.Q8_0, tensor.BF16, tensor.F16, tensor.F32,
+		tensor.Q4_K, tensor.Q5_K, tensor.Q6_K, tensor.IQ4XS:
+	default:
+		return fmt.Errorf("hip: prefill narrow pair does not decode dtype %s", dtype)
+	}
+	trait := DTypeTraits(dtype)
+	if nIn%32 != 0 || nIn%trait.DenseKAlign != 0 || nOut%16 != 0 {
+		return fmt.Errorf("hip: prefill narrow pair needs K%%32 and K%%%d and N%%16 == 0, got %d->%d",
+			trait.DenseKAlign, nIn, nOut)
 	}
 	if err := p.check(a, b, x, outA, outB); err != nil {
 		return err
 	}
 	op := C.yuuka_op{code: C.YUUKA_OP_PREFILL_Q8_0_PAIR}
 	op.buf[0], op.buf[1], op.buf[2], op.buf[3], op.buf[4] = a.ptr, b.ptr, x.ptr, outA.ptr, outB.ptr
+	op.off[0], op.off[1], op.off[2] = C.uint64_t(aOff), C.uint64_t(bOff), C.uint64_t(xOff)
+	op.off[3], op.off[4] = C.uint64_t(outAOff), C.uint64_t(outBOff)
 	op.n[0], op.n[1], op.n[2] = C.uint64_t(nIn), C.uint64_t(nOut), C.uint64_t(rows)
-	op.u[0], op.u[1] = C.YUUKA_DTYPE_Q8_0, C.YUUKA_DTYPE_Q8_0
+	op.u[0], op.u[1] = C.uint32_t(dtype), C.uint32_t(dtype)
 	return p.add(op)
 }
 

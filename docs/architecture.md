@@ -330,8 +330,9 @@ Event -> Go completion -> sampling/streaming
 - ABI 28 adds `MOE_REDUCE_HC_COMBINE_Q8`, the Phase 7 fusion of the
   routed-expert reduce, the hyper-connection residual update, and the next
   mixer's norm, Q8_1 quantization, and injection into one pass over the expert
-  rows. It reuses `YUUKA_OP_FLAG_MOE_OUT_F16` for F16 expert rows and carries
-  the norm-operand selection in `u[1]`.
+  rows. It reuses `YUUKA_OP_FLAG_MOE_OUT_F16` for F16 expert rows, carries
+  the norm-operand selection in `u[1]`, and selects the injection weight layout
+  (Q8_0 default, or Q4_K/Q5_K/Q6_K) in `u[2]`.
 - ABI 29 adds `YUUKA_OP_FLAG_F16_ACT` to the wide F16 dense GEMM path: buf1 is
   a pre-converted F16 activation copy, and `u[2]`/`u[3]` select the 128- or
   256-channel tile and the 256- or 512-thread wave layout. The F16 copy is the
@@ -451,11 +452,14 @@ in eight independent segments with the preceding tokens for each segment.
 The first such chunk applies Linux `MADV_RANDOM` to the mapping pages wholly
 inside the PLE tensor. Single-token decode and smaller chunks gather serially.
 The device budget includes the packed backbone, main KV, compressed indexer
-pools, and activations. Open checks the budget against device memory and Linux
-`MemAvailable`, retaining an OS/runtime reserve. Startup copies packed weights
-through bounded reusable staging, with the temporary device span included in
-admission and released before sessions open. Keep the reader open through
-model close.
+pools, and activations. When `Qwen4ExpOptions.ReencodePrefillQ8` is enabled,
+the resident Q8_0 prefill copies are reported as `PrefillReencodeBytes` and
+charged to the same admission budget; an opted-in open fails if they do not
+fit, while the default leaves the copies absent. Open checks the budget against
+device memory and Linux `MemAvailable`, retaining an OS/runtime reserve.
+Startup copies packed weights through bounded reusable staging, with the
+temporary device span included in admission and released before sessions
+open. Keep the reader open through model close.
 
 The main KV and compressed indexer pools share the page table. Copying a page
 copies both tracks. A `YQ4S` v1 snapshot contains the non-paged PLE, recurrent,

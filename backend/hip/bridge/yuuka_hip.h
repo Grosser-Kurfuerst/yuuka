@@ -400,21 +400,24 @@ static inline int yuuka_moe_tiles_compute_layout(uint64_t rows, uint64_t experts
  * checked against that projection with an explicit tolerance.
  * Other output/input overlaps are invalid.
  *
- * HC_UP_READ_MIX_Q8: prefill-only fused Q8_0/Q6_K up projection and read-mix.
- *   n={rank,hidden,streams,rows}, u[0]=weight dtype. buf0 FP32 out
- *   [rows,hidden], buf1 FP32 low-rank input [rows,rank], buf2 packed weights
- *   [streams*hidden,rank], buf3 FP32 residual [rows,streams,hidden], buf4 FP32
- *   per-(row,stream) norms scales [rows,streams], buf5 FP32 stream norm weights
- *   [streams,hidden]. The kernel reconstructs each lane's normalized value from
- *   the residual, the scale, and the norm weight, so no FP32 normalized matrix
- *   is required. It requires streams==4, rank divisible by 64, hidden divisible
- *   by 32, and rows>=128; otherwise the kernel fails and the caller keeps the
- *   split up projection and HC_READ_MIX.
+ * HC_UP_READ_MIX_Q8: prefill-only fused up projection and read-mix for
+ *   Q8_0/Q4_K/Q5_K/Q6_K weights. n={rank,hidden,streams,rows}, u[0]=weight
+ *   dtype. buf0 FP32 out [rows,hidden], buf1 FP32 low-rank input [rows,rank],
+ *   buf2 packed weights [streams*hidden,rank], buf3 FP32 residual
+ *   [rows,streams,hidden], buf4 FP32 per-(row,stream) norms scales
+ *   [rows,streams], buf5 FP32 stream norm weights [streams,hidden]. The kernel
+ *   reconstructs each lane's normalized value from the residual, the scale, and
+ *   the norm weight, so no FP32 normalized matrix is required. It requires
+ *   streams==4, rank divisible by 64, hidden divisible by 32, and rows>=128;
+ *   the weight dtype also needs its block alignment on rank (256 for the
+ *   K-quants). Otherwise the kernel fails and the caller keeps the split up
+ *   projection and HC_READ_MIX.
  *
  * HC_NORM_QUANT_Q8: prefill-only fused norm + inject + Q8_1 quantize for the
  *   int8 down projection. n={hidden,streams,rows}, f[0]=eps. buf0 FP32 residual
- *   [rows,streams,hidden], buf1 FP32 norm weights [streams,hidden], buf2 Q8_0
- *   injection weights [streams,streams*hidden], buf3 FP32 injection output
+ *   [rows,streams,hidden], buf1 FP32 norm weights [streams,hidden], buf2
+ *   injection weights [streams,streams*hidden] in u[0] (0 selects Q8_0; Q4_K,
+ *   Q5_K, and Q6_K are also accepted), buf3 FP32 injection output
  *   [rows,streams], buf4 FP32 per-(row,stream) scales [rows,streams], buf5 int8
  *   Q8_1 digits [rows,streams*hidden], buf6 float2 Q8_1 block scales
  *   [rows,streams*hidden/32]. It matches the split norm + quantize + inject
@@ -429,8 +432,9 @@ static inline int yuuka_moe_tiles_compute_layout(uint64_t rows, uint64_t experts
  *   expert output [rows,hidden], buf4 shared gate [hidden], buf5 FP32 shared
  *   norm [rows,hidden], buf6 FP32 inject [rows,streams] of the sublayer being
  *   added, and buf7..buf12 the HC_NORM_QUANT_Q8 operands and outputs of the
- *   next mixer: buf7 FP32 norm weights [streams,hidden], buf8 Q8_0 injection
- *   weights [streams,streams*hidden], buf9 FP32 injection output
+ *   next mixer: buf7 FP32 norm weights [streams,hidden], buf8 injection
+ *   weights [streams,streams*hidden] in u[2] (0 selects Q8_0; Q4_K, Q5_K, and
+ *   Q6_K are also accepted), buf9 FP32 injection output
  *   [rows,streams], buf10 FP32 scales [rows,streams], buf11 int8 Q8_1 digits
  *   [rows,streams*hidden], buf12 float2 block scales
  *   [rows,streams*hidden/32]. Every stage keeps the arithmetic of the split op
@@ -666,11 +670,14 @@ YUUKA_API yuuka_status yuuka_gemv_batch(yuuka_stream * stream, yuuka_buffer * ou
  *   SILU_MUL_QUANT_Q8_1: buf0 FP32 gate, buf1 FP32 up, buf2 int8 dst,
  *                        buf3 float2 block scales; n={width,rows}; offsets
  *                        must be aligned to 16, 16, 4 and 8 bytes
- *   PREFILL_Q8_0_PAIR:   buf0/1 Q8_0 weights, buf2 shared FP32 inputs,
- *                        buf3/4 FP32 outputs; n={n_in,n_out,rows};
- *                        u[0/1]=Q8_0; gfx1151 only, n_in multiple of 128
- *                        and n_out multiple of 16. WMMA rounds the
- *                        inputs and dequantized weights to FP16.
+ *   PREFILL_Q8_0_PAIR:   buf0/1 equal-shaped narrow weights, buf2 shared
+ *                        FP32 inputs, buf3/4 FP32 outputs;
+ *                        n={n_in,n_out,rows}; u[0]=u[1] selects Q8_0, BF16,
+ *                        F16, F32, Q4_K, Q5_K, Q6_K, or IQ4_XS; gfx1151 only,
+ *                        n_in aligned to the dtype block and 32, n_out
+ *                        multiple of 16. WMMA rounds the inputs and dequantized
+ *                        weights to FP16. The opcode name is retained for ABI
+ *                        compatibility.
  *   GEMM with path MMQ:  buf0 packed weights, buf1 Q8_1 int8 activations,
  *                        buf2 FP32 out, buf3 float2 block scales;
  *                        n={n_in,n_out,rows}; u[0]=Q4_K/Q5_K/Q6_K;

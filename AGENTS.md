@@ -75,9 +75,11 @@ tensors may use any dtype in F32/F16/Q4_0/Q5_0/Q8_0/Q4_K/Q5_K/Q6_K or the
 IQ2_XXS/IQ2_XS/IQ2_S/IQ3_S codebooks and the `IQ1_M` FP32 grouped path, which only the MoE kernels and
 `yuuka_dequant_f16` decode on the device. The `qwen4exp` F16 prefill route
 decodes Q4_K/Q5_K/Q6_K/Q8_0 experts on the fly, so no materialized F16 expert
-copy is required; the planned Q6_K-to-Q8_0 load-time re-encode is not
-implemented because direct Q6_K F16 decode measured inside its gate, so the
-original Q6_K weights serve both prefill and decode. The `qwen4exp` fast prefill
+copy is required; the original Q6_K weights serve both prefill and decode.
+`Options.ReencodePrefillQ8` is the opt-in fallback for a future codebook
+without a bespoke prefill kernel: it re-encodes packed non-Q8_0 dense prefill
+and routed-expert matrices to Q8_0 at load, reports and admits the extra
+`PrefillReencodeBytes`, and leaves decode on the original weights. The `qwen4exp` fast prefill
 route also takes the wide F16 WMMA dense GEMM (256 output channels by 128
 tokens with a 512-thread block, plus a 128-channel reference tile,
 Q8_0/BF16/F16 weights decoded on the fly, an optional cached F16 activation
@@ -100,7 +102,10 @@ The `qwen4exp` fast prefill route also fuses the routed-expert reduce, the gated
 shared expert, the hyper-connection residual update, and the next mixer's
 norm/Q8_1/injection into one pass (`MOE_REDUCE_HC_COMBINE_Q8`, ABI 28), which is
 bit-identical to the three ops it replaces and keeps the 512-row block
-scheduling; `Options.DisablePrefillReduceCombine` restores the three passes for
+scheduling; the injection weight layout in `u[2]` covers Q8_0 and
+Q4_K/Q5_K/Q6_K so the mixed outlier layer also keeps the fused pass, sharing
+the `decode_span4` per-value arithmetic of `HC_NORM_QUANT_Q8`.
+`Options.DisablePrefillReduceCombine` restores the three passes for
 A/B measurement. The route also fuses the gated delta-net four-tap depthwise
 convolution into the wide F16 input projection's epilogue (ABI 31): the
 projection convolves tokens 3..31 of every 32-token tile from its stage LDS and

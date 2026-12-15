@@ -231,7 +231,7 @@ func TestQwen4PackedHCDownAdmission(t *testing.T) {
 			wantErr: "packed_hc_down=10"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := admitQwen4Load(base, packedBytes, uploadBytes, tt.available, tt.deviceTotal, tt.required)
+			got, err := admitQwen4Load(base, packedBytes, 0, uploadBytes, tt.available, tt.deviceTotal, tt.required, false)
 			if tt.wantErr != "" {
 				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
 					t.Fatalf("admission error %v, want %q", err, tt.wantErr)
@@ -769,6 +769,373 @@ func TestQwen4GPUChunkedPrefillEvictionBoundary(t *testing.T) {
 	qwen4OK(t, err)
 	if len(ops) == 0 || r.session.Position() != 16 {
 		t.Fatalf("profile returned %d operations and advanced to %d", len(ops), r.session.Position())
+	}
+}
+
+func TestQwen4PrefillReencodeAdmission(t *testing.T) {
+	const reencodeBytes, uploadBytes = 10, 4
+	base := Qwen4MemoryUsage{BackboneDeviceBytes: 90, ActivationBytes: 5, TotalDeviceBytes: 95}
+	withCopy := base
+	withCopy.PrefillReencodeBytes = reencodeBytes
+	withCopy.TotalDeviceBytes += reencodeBytes
+	for _, tt := range []struct {
+		name        string
+		packedBytes uint64
+		reencode    uint64
+		available   uint64
+		deviceTotal uint64
+		requirePack bool
+		requireCopy bool
+		want        Qwen4MemoryUsage
+		wantErr     string
+	}{
+		{name: "copy fits", reencode: reencodeBytes, available: 130, deviceTotal: 200,
+			requireCopy: true, want: withCopy},
+		{name: "required copy exceeds budget", reencode: reencodeBytes, available: 115,
+			deviceTotal: 200, requireCopy: true, wantErr: "prefill_reencode=10"},
+		{name: "packed dropped for required copy", packedBytes: reencodeBytes, reencode: 7,
+			available: 121, deviceTotal: 200, requireCopy: true,
+			want: func() Qwen4MemoryUsage {
+				u := base
+				u.PrefillReencodeBytes = 7
+				u.TotalDeviceBytes += 7
+				return u
+			}()},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := admitQwen4Load(base, tt.packedBytes, tt.reencode, uploadBytes,
+				tt.available, tt.deviceTotal, tt.requirePack, tt.requireCopy)
+			if tt.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+					t.Fatalf("admission error %v, want %q", err, tt.wantErr)
+				}
+				return
+			}
+			qwen4OK(t, err)
+			if got != tt.want {
+				t.Fatalf("resident budget %+v, want %+v", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestQwen4PrefillReencodeEligibility(t *testing.T) {
+	makeSpec := func(name string, dtype tensor.DType, expert, prefillMatrix, matrix bool) qwen4WeightSpec {
+		return qwen4WeightSpec{name: name, dtype: dtype, packed: []byte{1}, rows: 4, cols: 64,
+			matrix: matrix, expert: expert, prefillMatrix: prefillMatrix}
+	}
+	for _, tt := range []struct {
+		name string
+		spec qwen4WeightSpec
+		want bool
+	}{
+		{"dense q4_k", makeSpec("blk.0.attn_q.weight", tensor.Q4_K, false, true, true), true},
+		{"dense iq4_xs", makeSpec("blk.0.attn_k.weight", tensor.IQ4XS, false, true, true), true},
+		{"dense q8_0", makeSpec("blk.0.ssm_out.weight", tensor.Q8_0, false, true, true), false},
+		{"dense bf16", makeSpec("blk.0.attn_q.weight", tensor.BF16, false, true, true), false},
+		{"dense iq2_xxs", makeSpec("blk.0.attn_q.weight", tensor.IQ2XXS, false, true, true), false},
+		{"expert iq3_xxs", makeSpec("blk.0.ffn_gate_exps.weight", tensor.IQ3XXS, true, false, true), true},
+		{"expert q2_0", makeSpec("blk.0.ffn_down_exps.weight", tensor.Q2_0, true, false, true), true},
+		{"router", makeSpec("blk.0.ffn_gate_inp.weight", tensor.Q4_K, false, true, true), false},
+		{"hc weight", makeSpec("blk.0.hc_attn_down.weight", tensor.Q4_K, false, true, true), false},
+		{"embedding", makeSpec("token_embd.weight", tensor.IQ4XS, false, false, true), false},
+		{"loose parameter", makeSpec("blk.0.ssm_conv1d.weight", tensor.F16, false, false, false), false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := qwen4ReencodeEligible(tt.spec); got != tt.want {
+				t.Fatalf("qwen4ReencodeEligible = %t, want %t", got, tt.want)
+			}
+		})
+	}
+}
+
+// TestQwen4PrefillReencodeQ8 covers the opt-in load-time Q8_0 prefill copy:
+// packed dense and expert weights are re-encoded for prefill while decode
+// keeps the original weights, admission accounts for the extra bytes, and the
+// prefill plan reads the re-encoded buffers.
+func TestQwen4PrefillReencodeQ8(t *testing.T) {
+	qwen4RequireHIP(t)
+	reader, model := qwen4Fixture(t)
+	const capacity = 512
+	opts := Options{PrefillChunk: qwen4FastPrefillMinRows, KVType: tensor.F16, KVTypeSet: true}
+	base, err := NewQwen4RuntimeWithOptions(reader, model, capacity, opts, Qwen4ExpOptions{
+		PrefillFastNumerics: true,
+	})
+	qwen4OK(t, err)
+	t.Cleanup(func() { qwen4OK(t, base.Close()) })
+	reencoded, err := NewQwen4RuntimeWithOptions(reader, model, capacity, opts, Qwen4ExpOptions{
+		PrefillFastNumerics: true,
+		ReencodePrefillQ8:   true,
+	})
+	qwen4OK(t, err)
+	t.Cleanup(func() { qwen4OK(t, reencoded.Close()) })
+
+	if u := base.model.usage; u.PrefillReencodeBytes != 0 || len(base.model.prefillWeights) != 0 {
+		t.Fatalf("default open created a prefill re-encode copy: %+v", u)
+	}
+	if len(reencoded.model.prefillWeights) == 0 || reencoded.model.usage.PrefillReencodeBytes == 0 {
+		t.Fatal("ReencodePrefillQ8 did not create a resident prefill copy")
+	}
+	if got, want := reencoded.model.usage.TotalDeviceBytes,
+		base.model.usage.TotalDeviceBytes+reencoded.model.usage.PrefillReencodeBytes; got != want {
+		t.Fatalf("re-encode admission total %d, want base %d + copy %d",
+			got, base.model.usage.TotalDeviceBytes, reencoded.model.usage.PrefillReencodeBytes)
+	}
+	for _, name := range []string{
+		"blk.0.attn_qkv.weight", "blk.0.attn_gate.weight",
+		"blk.0.ffn_gate_exps.weight", "blk.0.ffn_down_shexp.weight",
+	} {
+		original := reencoded.model.weights[name]
+		copyW, ok := reencoded.model.prefillWeights[name]
+		if !ok || original.dtype == tensor.Q8_0 || copyW.dtype != tensor.Q8_0 {
+			t.Fatalf("%s: prefill copy dtype %v, original %v, present %t",
+				name, copyW.dtype, original.dtype, ok)
+		}
+		if copyW.buf.ID() == original.buf.ID() {
+			t.Fatalf("%s: prefill and decode share one buffer", name)
+		}
+	}
+	for _, name := range []string{
+		"token_embd.weight", "output.weight",
+		"blk.0.hc_attn_down.weight", "blk.0.hc_attn_up.weight",
+		"blk.0.ffn_gate_inp.weight", "blk.0.ssm_out.weight",
+	} {
+		if _, ok := reencoded.model.prefillWeights[name]; ok {
+			t.Fatalf("%s acquired an unexpected prefill re-encode copy", name)
+		}
+	}
+
+	prompt := qwen4Tokens(qwen4FastPrefillMinRows)
+	baseline, err := base.Forward(prompt)
+	qwen4OK(t, err)
+	got, err := reencoded.Forward(prompt)
+	qwen4OK(t, err)
+	if len(got) != len(baseline) {
+		t.Fatalf("logit length %d, want %d", len(got), len(baseline))
+	}
+	var diffSq, baseSq float64
+	var maxAbs float64
+	for i := range got {
+		d := float64(got[i] - baseline[i])
+		diffSq += d * d
+		baseSq += float64(baseline[i]) * float64(baseline[i])
+		maxAbs = max(maxAbs, math.Abs(d))
+	}
+	relRMS := math.Sqrt(diffSq / max(baseSq, 1e-30))
+	t.Logf("prefill re-encode logits vs fast baseline: max abs %.6g, relative RMS %.6g, top1 %d/%d",
+		maxAbs, relRMS, qwen4Argmax(got), qwen4Argmax(baseline))
+	if relRMS > 0.02 || qwen4Argmax(got) != qwen4Argmax(baseline) {
+		t.Fatalf("re-encoded prefill drifted from the fast baseline: relative RMS %.6g", relRMS)
+	}
+
+	// The prefill plan must read the re-encoded buffers, and the decode plan
+	// must keep every original weight.
+	reencodedIDs := make(map[uintptr]bool, len(reencoded.model.prefillWeights))
+	for _, w := range reencoded.model.prefillWeights {
+		reencodedIDs[w.buf.ID()] = true
+	}
+	prefillPlan := reencoded.session.prefillPlans[qwen4FastPrefillMinRows]
+	if prefillPlan == nil {
+		t.Fatal("missing cached prefill plan")
+	}
+	prefillUsesCopy, prefillUsesOriginal := false, false
+	originalIDs := make(map[uintptr]bool)
+	for _, w := range reencoded.model.weights {
+		originalIDs[w.buf.ID()] = true
+	}
+	qkvCopy := reencoded.model.prefillWeights["blk.0.attn_qkv.weight"].buf.ID()
+	qkvOriginal := reencoded.model.weights["blk.0.attn_qkv.weight"].buf.ID()
+	for _, op := range prefillPlan.Ops() {
+		for _, buf := range op.Bufs {
+			if buf == qkvCopy {
+				prefillUsesCopy = true
+			}
+			if buf == qkvOriginal {
+				prefillUsesOriginal = true
+			}
+		}
+	}
+	if !prefillUsesCopy || prefillUsesOriginal {
+		t.Fatalf("prefill plan qkv weight use: copy=%t original=%t",
+			prefillUsesCopy, prefillUsesOriginal)
+	}
+	for _, op := range reencoded.session.plan.Ops() {
+		for _, buf := range op.Bufs {
+			if reencodedIDs[buf] {
+				t.Fatalf("decode plan reads a re-encoded prefill buffer on op %s", op.Name())
+			}
+		}
+	}
+}
+
+// TestQwen4HCFusionKQuantOutlier covers the non-Q8_0 mixed hyper-connection
+// layer: the Q4_K down/inject/up triple keeps the fused norm/quant and
+// up/read-mix route, while an unsupported inject dtype or misaligned rank
+// falls back to the split path.
+func TestQwen4HCFusionKQuantOutlier(t *testing.T) {
+	qwen4RequireHIP(t)
+	device, err := hip.Open(0)
+	qwen4OK(t, err)
+	t.Cleanup(func() { qwen4OK(t, device.Close()) })
+	arch := device.Info().GCNArch
+	if arch != "gfx1151" {
+		t.Skipf("native HC fusion requires gfx1151, got %s", arch)
+	}
+	c := &qwen4exp.Config{HiddenSize: 2048, HCCount: 4, HCLowRank: 256}
+	makeModel := func(down, inject, up tensor.DType, rank int64) *Qwen4Model {
+		cfg := *c
+		cfg.HCLowRank = rank
+		w := func(dtype tensor.DType) weight { return weight{dtype: dtype} }
+		return &Qwen4Model{
+			device: device, config: &cfg,
+			opts: qwen4ModelOpts(Options{}, Qwen4ExpOptions{PrefillFastNumerics: true}),
+			weights: map[string]weight{
+				"hc.down.weight":   w(down),
+				"hc.inject.weight": w(inject),
+				"hc.up.weight":     w(up),
+			},
+		}
+	}
+	for _, tc := range []struct {
+		name             string
+		down, inject, up tensor.DType
+		rank             int64
+		want             bool
+	}{
+		{"q4_k outlier", tensor.Q4_K, tensor.Q4_K, tensor.Q4_K, 256, true},
+		{"q4_k down q8 inject", tensor.Q4_K, tensor.Q8_0, tensor.Q6_K, 256, true},
+		{"q8_0 pair", tensor.Q8_0, tensor.Q8_0, tensor.Q8_0, 256, true},
+		{"unsupported up", tensor.Q4_K, tensor.Q4_K, tensor.BF16, 256, false},
+		{"misaligned rank", tensor.Q4_K, tensor.Q4_K, tensor.Q4_K, 192, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := makeModel(tc.down, tc.inject, tc.up, tc.rank)
+			if got := m.usePrefillHCFusionQ8("hc.", 512); got != tc.want {
+				t.Fatalf("usePrefillHCFusionQ8 = %t, want %t", got, tc.want)
+			}
+		})
+	}
+	makePair := func(down, inject, up, nextInject tensor.DType, disabled bool) *Qwen4Model {
+		w := func(dtype tensor.DType) weight { return weight{dtype: dtype} }
+		opts := Qwen4ExpOptions{PrefillFastNumerics: true, DisablePrefillReduceCombine: disabled}
+		return &Qwen4Model{
+			device: device, config: c,
+			opts: qwen4ModelOpts(Options{}, opts),
+			weights: map[string]weight{
+				"a.down.weight":   w(down),
+				"a.inject.weight": w(inject),
+				"a.up.weight":     w(up),
+				"b.down.weight":   w(down),
+				"b.inject.weight": w(nextInject),
+				"b.up.weight":     w(up),
+			},
+		}
+	}
+	for _, tc := range []struct {
+		name                   string
+		down, inject, up, next tensor.DType
+		disabled               bool
+		want                   bool
+	}{
+		{"q4_k outlier", tensor.Q4_K, tensor.Q4_K, tensor.Q4_K, tensor.Q4_K, false, true},
+		{"q8_0 pair", tensor.Q8_0, tensor.Q8_0, tensor.Q8_0, tensor.Q8_0, false, true},
+		{"mixed q8 inject", tensor.Q4_K, tensor.Q8_0, tensor.Q6_K, tensor.Q8_0, false, true},
+		{"unsupported next inject", tensor.Q4_K, tensor.Q4_K, tensor.Q4_K, tensor.BF16, false, false},
+		{"disabled", tensor.Q4_K, tensor.Q4_K, tensor.Q4_K, tensor.Q4_K, true, false},
+	} {
+		t.Run("reduce/combine "+tc.name, func(t *testing.T) {
+			m := makePair(tc.down, tc.inject, tc.up, tc.next, tc.disabled)
+			if got := m.usePrefillReduceCombine("a.", "b.", 512); got != tc.want {
+				t.Fatalf("usePrefillReduceCombine = %t, want %t", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestQwen4DecodePairAndStreamingRoutes pins the fast-route gate of the narrow
+// beta/alpha decode pair and checks that every decode matvec follows the shared
+// quantization descriptor's streaming route contract.
+func TestQwen4DecodePairAndStreamingRoutes(t *testing.T) {
+	pairModel := func(opts Options, q4 Qwen4ExpOptions) *Qwen4Model {
+		return &Qwen4Model{opts: qwen4ModelOpts(opts, q4)}
+	}
+	for _, tc := range []struct {
+		name string
+		m    *Qwen4Model
+		a, b weight
+		nIn  int64
+		want bool
+	}{
+		{"fast bf16", pairModel(Options{}, Qwen4ExpOptions{PrefillFastNumerics: true}),
+			weight{dtype: tensor.BF16}, weight{dtype: tensor.BF16}, 2048, true},
+		{"fast q4_k", pairModel(Options{}, Qwen4ExpOptions{PrefillFastNumerics: true}),
+			weight{dtype: tensor.Q4_K}, weight{dtype: tensor.Q4_K}, 2048, true},
+		{"exact tier-1", pairModel(Options{}, Qwen4ExpOptions{}),
+			weight{dtype: tensor.BF16}, weight{dtype: tensor.BF16}, 2048, false},
+		{"no pair fusion", pairModel(Options{NoPairFusion: true}, Qwen4ExpOptions{PrefillFastNumerics: true}),
+			weight{dtype: tensor.BF16}, weight{dtype: tensor.BF16}, 2048, false},
+		{"force gemv", pairModel(Options{ForceDecodeGemv: true}, Qwen4ExpOptions{PrefillFastNumerics: true}),
+			weight{dtype: tensor.BF16}, weight{dtype: tensor.BF16}, 2048, false},
+		{"mixed dtypes", pairModel(Options{}, Qwen4ExpOptions{PrefillFastNumerics: true}),
+			weight{dtype: tensor.BF16}, weight{dtype: tensor.Q8_0}, 2048, false},
+		{"misaligned step", pairModel(Options{}, Qwen4ExpOptions{PrefillFastNumerics: true}),
+			weight{dtype: tensor.BF16}, weight{dtype: tensor.BF16}, 256, false},
+		{"unsupported dtype", pairModel(Options{}, Qwen4ExpOptions{PrefillFastNumerics: true}),
+			weight{dtype: tensor.IQ2XXS}, weight{dtype: tensor.IQ2XXS}, 2048, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := tc.m.qwen4DecodePairEligible(tc.a, tc.b, tc.nIn); got != tc.want {
+				t.Fatalf("qwen4DecodePairEligible = %t, want %t", got, tc.want)
+			}
+		})
+	}
+	qwen4RequireHIP(t)
+	reader, model := qwen4Fixture(t)
+	const capacity = 64
+	build := func(fast bool) *Qwen4Runtime {
+		r, err := NewQwen4RuntimeWithOptions(reader, model, capacity,
+			Options{PrefillChunk: 1, KVType: tensor.F32, KVTypeSet: true},
+			Qwen4ExpOptions{PrefillFastNumerics: fast})
+		qwen4OK(t, err)
+		t.Cleanup(func() { qwen4OK(t, r.Close()) })
+		return r
+	}
+	exact := build(false)
+	fast := build(true)
+	// Every non-pair matvec must follow the descriptor's decode route rule (the
+	// exact route keeps the 512-output floor; the fast route uses the default).
+	for _, test := range []struct {
+		name  string
+		r     *Qwen4Runtime
+		floor int64
+	}{
+		{"exact", exact, qwen4ExactDecodeFloor},
+		{"fast", fast, 0},
+	} {
+		weightByID := make(map[uintptr]weight, len(test.r.model.weights))
+		for _, w := range test.r.model.weights {
+			weightByID[w.buf.ID()] = w
+		}
+		for _, op := range test.r.session.plan.Ops() {
+			var path hip.DecodeGemvPath
+			switch op.Code {
+			case hip.OpGemv:
+				path = hip.DecodeGemvPerRow
+			case hip.OpLMHead:
+				path = hip.DecodeGemvStreaming
+			default:
+				continue
+			}
+			w, ok := weightByID[op.Bufs[0]]
+			if !ok {
+				t.Fatalf("%s plan matvec %s has an unknown weight buffer", test.name, op.Name())
+			}
+			want := hip.SelectDecodeGemvPathWithFloor(w.dtype, op.N[0], op.N[1], false, test.floor)
+			if path != want {
+				t.Fatalf("%s plan matvec %s %dx%d dtype %s runs %s, want %s",
+					test.name, op.Name(), op.N[0], op.N[1], w.dtype, path, want)
+			}
+		}
 	}
 }
 

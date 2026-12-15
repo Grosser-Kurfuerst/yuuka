@@ -25,27 +25,39 @@ func (m *Qwen4Model) usePrefillHCFusion(prefix string, rows int64) bool {
 		m.weights[prefix+"up.weight"].dtype == tensor.BF16
 }
 
-// usePrefillHCFusionQ8 reports whether the Qwen4 fast prefill may run the Q8_0
+// usePrefillHCFusionQ8 reports whether the Qwen4 fast prefill may run the
 // hyper-connection pair: the fused norm/inject/Q8_1 kernel for the int8 down,
 // and the fused up projection plus read-mix that reconstructs each stream lane
 // from the residual and the per-(row,stream) scales. The route is gfx1151-only
 // and applies at 128 rows or more; tier-1 plans and DisablePrefillHCQ8 keep the
-// split norm, quantize, up projection, and read-mix.
+// split norm, quantize, up projection, and read-mix. A mixed checkpoint's
+// non-Q8_0 K-quant down/inject/up layer takes the same fused route with its
+// own block width and decode kind.
 func (m *Qwen4Model) usePrefillHCFusionQ8(prefix string, rows int64) bool {
 	c := m.config
 	if m.opts.DisablePrefillHCQ8 || m.device == nil || !m.fastPrefill(rows) {
 		return false
 	}
 	arch, _, _ := strings.Cut(m.DeviceArchitecture(), ":")
-	if arch != "gfx1151" || c.HCCount != 4 || c.HiddenSize%32 != 0 || c.HCLowRank%64 != 0 {
+	if arch != "gfx1151" || c.HCCount != 4 {
 		return false
+	}
+	allowed := func(dtype tensor.DType) bool {
+		return dtype == tensor.Q8_0 || dtype == tensor.Q4_K ||
+			dtype == tensor.Q5_K || dtype == tensor.Q6_K
 	}
 	down, up := m.weights[prefix+"down.weight"], m.weights[prefix+"up.weight"]
 	inject := m.weights[prefix+"inject.weight"]
-	if down.dtype != tensor.Q8_0 || inject.dtype != tensor.Q8_0 {
+	if !allowed(down.dtype) || !allowed(inject.dtype) || !allowed(up.dtype) {
 		return false
 	}
-	return up.dtype == tensor.Q8_0 || up.dtype == tensor.Q6_K
+	width := int64(c.HiddenSize) * int64(c.HCCount)
+	if down.dtype == tensor.Q8_0 && inject.dtype == tensor.Q8_0 && up.dtype == tensor.Q8_0 {
+		return c.HiddenSize%32 == 0 && c.HCLowRank%64 == 0 && width%128 == 0
+	}
+	// The K-quant outlier layer needs 256-value blocks on the normalized row,
+	// the injection rows, and the low-rank up weight.
+	return width%256 == 0 && c.HCLowRank%256 == 0
 }
 
 // addQwen4HCMixQ8 runs the prefill hyper-connection mix with the fused Q8_0
@@ -89,9 +101,9 @@ func (m *Qwen4Model) addQwen4HCMixQ8Rows(p *hip.Plan, a *qwen4Activations, prefi
 	// per-stream scales for the up/mix, and the injection gates in one kernel,
 	// so the FP32 normalized matrix is never materialized.
 	if !normReady {
-		if err := p.AddHCNormQuantQ8At(a.residual, normW, injectW.buf, a.hcInject, pf.hcNormScales,
+		if err := p.AddHCNormQuantQ8TypedAt(a.residual, normW, injectW.buf, a.hcInject, pf.hcNormScales,
 			pf.xQ8, pf.xDS, [7]uint64{residualBytes, 0, 0, streamBytes, streamBytes, q8Bytes, dsBytes},
-			c.HiddenSize, c.HCCount, rows, float32(c.RMSNormEps)); err != nil {
+			c.HiddenSize, c.HCCount, rows, float32(c.RMSNormEps), injectW.dtype); err != nil {
 			return fmt.Errorf("gpu: %sQ8 norm/quant: %w", prefix, err)
 		}
 	}
@@ -142,9 +154,10 @@ type qwen4HCUpdate struct {
 // usePrefillReduceCombine reports whether the routed-expert reduce, the
 // hyper-connection residual update, and the next mixer's norm, Q8_1
 // quantization, and injection may run as one fused pass. The route is
-// prefill-only, gfx1151-only, and requires the fused Q8_0 hyper-connection
-// kernels on both sides of the update; Options.DisablePrefillReduceCombine
-// keeps the three separate passes for A/B measurement.
+// prefill-only, gfx1151-only, and requires the fused hyper-connection kernels on
+// both sides of the update; the next mixer's injection weights may be Q8_0 or
+// a K-quant. Options.DisablePrefillReduceCombine keeps the three separate passes
+// for A/B measurement.
 func (m *Qwen4Model) usePrefillReduceCombine(ffnPrefix, nextPrefix string, rows int64) bool {
 	if m.opts.DisablePrefillReduceCombine || nextPrefix == "" || ffnPrefix == "" {
 		return false
@@ -153,7 +166,9 @@ func (m *Qwen4Model) usePrefillReduceCombine(ffnPrefix, nextPrefix string, rows 
 	if !m.usePrefillHCFusionQ8(ffnPrefix, rows) || !m.usePrefillHCFusionQ8(nextPrefix, rows) {
 		return false
 	}
-	if m.weights[nextPrefix+"inject.weight"].dtype != tensor.Q8_0 {
+	switch m.weights[nextPrefix+"inject.weight"].dtype {
+	case tensor.Q8_0, tensor.Q4_K, tensor.Q5_K, tensor.Q6_K:
+	default:
 		return false
 	}
 	hidden, streams := uint64(c.HiddenSize), uint64(c.HCCount)
@@ -217,7 +232,7 @@ func (m *Qwen4Model) addQwen4ReduceCombineRows(p *hip.Plan, layerPrefix, nextPre
 	if err := p.AddMoEReduceHCCombineQ8Mode(pf.residual, pf.moeOut, pf.moeWeights, pf.sharedOut,
 		gateVec.buf, pf.subIn, inject, m.weights[nextPrefix+"norm.weight"].buf, injectW.buf,
 		nextInject, pf.hcNormScales, pf.xQ8, pf.xDS, offsets, h, c.HCCount, rows, u,
-		float32(c.RMSNormEps), gateVec.dtype, expertF16, stageRow); err != nil {
+		float32(c.RMSNormEps), gateVec.dtype, injectW.dtype, expertF16, stageRow); err != nil {
 		return fmt.Errorf("gpu: %s fused reduce/combine: %w", layerPrefix, err)
 	}
 	return nil

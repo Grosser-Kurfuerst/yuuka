@@ -48,6 +48,7 @@ if(YUUKA_ENABLE_HIP)
         backend/hip/bridge/bridge_moe.cpp
         backend/hip/bridge/bridge_hc.cpp
         backend/hip/bridge/mmq_policy.cpp
+        backend/hip/bridge/quant_traits.cpp
     )
     set_source_files_properties(${_yuuka_bridge_sources} PROPERTIES
                                 LANGUAGE HIP

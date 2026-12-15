@@ -201,9 +201,10 @@ void launch_lm_head_pair_f32out(float * out0, float * out1, const float * x,
                                 const void * w0, const void * w1, uint64_t n_in,
                                 uint64_t n_out0, uint64_t n_out1, uint32_t dtype,
                                 int swiglu, hipStream_t stream);
-void launch_prefill_q8_0_pair(float * out0, float * out1, const float * x,
-                              const void * w0, const void * w1, uint64_t n_in,
-                              uint64_t n_out, uint64_t rows, hipStream_t stream);
+void launch_prefill_narrow_pair(float * out0, float * out1, const float * x,
+                                const void * w0, const void * w1, uint64_t n_in,
+                                uint64_t n_out, uint64_t rows, uint32_t dtype,
+                                hipStream_t stream);
 void launch_lm_head_f32out(float * out, const float * x, const void * w,
                            uint64_t n_in, uint64_t n_out, uint64_t rows,
                            uint32_t dtype, hipStream_t stream);
@@ -313,30 +314,33 @@ hipError_t launch_hc_write_norm(float * residual, const float * sub_out, const f
     uint64_t rows, float eps, hipStream_t stream,
     const uint16_t * inject_w = nullptr, float * inject_out = nullptr,
     float * scales = nullptr, bool inject_q8 = false);
-/* launch_hc_norm_quant_q8 fuses the Q8_0 down projection's activation
+/* launch_hc_norm_quant_q8 fuses the int8 down projection's activation
  * preparation. For each row it computes one RMS scale per stream, writes the
  * Q8_1 digits and block scales of the normalized row for the int8 GEMM, records
- * the scales for the reconstructed up/mix, and folds the four Q8_0 injection
- * dots over the same normalized values. It matches the split norm + quantize +
- * inject arithmetic. The inject weights are Q8_0 rows of width streams*hidden. */
+ * the scales for the reconstructed up/mix, and folds the four injection dots
+ * over the same normalized values. dtype selects Q8_0 or the K-quant inject
+ * weight layout. It matches the split norm + quantize + inject arithmetic. */
 hipError_t launch_hc_norm_quant_q8(float * inject_out, float * scales, void * qs, void * ds,
     const float * residual, const float * norm_w, const void * inject_w,
-    uint64_t hidden, uint64_t streams, uint64_t rows, float eps, hipStream_t stream);
+    uint64_t hidden, uint64_t streams, uint64_t rows, float eps, uint32_t dtype,
+    hipStream_t stream);
 /* launch_moe_reduce_hc_combine_q8 fuses the routed-expert reduce, the gated
  * shared expert, the hyper-connection residual update, and the next mixer's
- * norm, Q8_1 quantization, and Q8_0 injection dots into one pass over the
- * expert rows. expert_out is [rows*used, hidden] in FP32, or F16 when
+ * norm, Q8_1 quantization, and Q8_0/K-quant injection dots into one pass over
+ * the expert rows. expert_out is [rows*used, hidden] in FP32, or F16 when
  * expert_f16 is set; weights is [rows, used]; shared_out and shared_norm are
  * [rows, hidden]; shared_gate is [hidden] in FP32 or BF16 (shared_gate_dtype);
  * inject is the [rows, streams] gate of the sublayer whose output is being
- * added; norm_w is [streams, hidden] and inject_w the Q8_0 [streams,
- * streams*hidden] injection weights of the next mixer. It writes the updated
- * residual in place plus the next mixer's inject_out [rows, streams], scales
- * [rows, streams], Q8_1 digits qs [rows, streams*hidden], and block scales ds
- * [rows, streams*hidden/32]. It requires streams == 4 and hidden divisible by 4
- * with streams*hidden divisible by 128. stage_row keeps the updated residual row
- * in LDS for the norm pass, which needs a row that fits the LDS budget; without
- * it the norm pass re-reads the row the same workgroup just wrote. */
+ * added; norm_w is [streams, hidden] and inject_w the [streams,
+ * streams*hidden] injection weights of the next mixer in inject_dtype (Q8_0,
+ * Q4_K, Q5_K, or Q6_K). It writes the updated residual in place plus the next
+ * mixer's inject_out [rows, streams], scales [rows, streams], Q8_1 digits qs
+ * [rows, streams*hidden], and block scales ds [rows, streams*hidden/32]. It
+ * requires streams == 4 and hidden divisible by 4 with streams*hidden divisible
+ * by 128 (and by 256 for K-quant injection). stage_row keeps the updated
+ * residual row in LDS for the norm pass, which needs a row that fits the LDS
+ * budget; without it the norm pass re-reads the row the same workgroup just
+ * wrote. */
 hipError_t launch_moe_reduce_hc_combine_q8(
     float * residual, const void * expert_out, const float * weights,
     const float * shared_out, const void * shared_gate, const float * shared_norm,
@@ -344,15 +348,15 @@ hipError_t launch_moe_reduce_hc_combine_q8(
     float * inject_out, float * scales, void * qs, void * ds,
     uint64_t hidden, uint64_t streams, uint64_t rows, uint64_t used, float eps,
     hipStream_t stream, bool expert_f16, uint32_t shared_gate_dtype,
-    bool stage_row = true);
+    uint32_t inject_dtype, bool stage_row = true);
 hipError_t launch_hc_up_read_mix(float * out, const uint16_t * x, const uint16_t * w,
     const void * normed, float * scratch, uint64_t rank, uint64_t hidden,
     uint64_t streams, uint64_t rows, hipStream_t stream, bool norm_bf16 = false,
     const float * residual = nullptr, const float * scales = nullptr,
     const float * norm_w = nullptr);
-/* launch_hc_up_read_mix_q8 runs the Q8_0/Q6_K up projection and the read-mix in
- * one kernel for the prefill route. It takes a reconstructed norm: the kernel
- * rebuilds each stream lane from residual * scales[row*streams+stream] *
+/* launch_hc_up_read_mix_q8 runs the Q8_0/Q6_K/Q4_K/Q5_K up projection and the
+ * read-mix in one kernel for the prefill route. It takes a reconstructed norm:
+ * the kernel rebuilds each stream lane from residual * scales[row*streams+stream] *
  * norm_w[stream*hidden+column], so no FP32 normalized matrix is materialized.
  * The weight layout is [streams*hidden, rank] with stream-major rows. It needs
  * streams == 4, rank divisible by 64, hidden divisible by 32, and at least 128

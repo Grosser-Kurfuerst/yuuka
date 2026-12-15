@@ -2,6 +2,7 @@
 // shared expert, and the fused int8/F16 prefill routes.
 #include "bridge_internal.h"
 
+#include "quant_traits.h"
 #include "yuuka_kernels.h"
 
 // Compact buckets are indexed by int32 offsets supplied by MOE_ROUTE.
@@ -309,23 +310,9 @@ yuuka_status validate_moe_gate_up_q8_plan_op(const yuuka_op & op) {
 // served set is the union of both decode families. Every codebook packs
 // packed blocks. IQ4_NL and Q2_0 can also complete a 128-value step.
 bool check_moe_mmq_dtype(uint64_t n_in, uint32_t dtype) {
-    switch (dtype) {
-        case YUUKA_DTYPE_IQ4_NL:
-        case YUUKA_DTYPE_Q2_0:
-            return n_in % 128 == 0;
-        case YUUKA_DTYPE_IQ3_XXS:
-        case YUUKA_DTYPE_IQ4_XS:
-        case YUUKA_DTYPE_Q4_K:
-        case YUUKA_DTYPE_Q5_K:
-        case YUUKA_DTYPE_Q6_K:
-        case YUUKA_DTYPE_IQ2_XXS:
-        case YUUKA_DTYPE_IQ2_XS:
-        case YUUKA_DTYPE_IQ2_S:
-        case YUUKA_DTYPE_IQ3_S:
-            return n_in % 256 == 0;
-        default:
-            return false;
-    }
+    const yuuka::QuantTrait * trait = yuuka::quant_trait(dtype);
+    return trait != nullptr && trait->moe_int8_digits && trait->moe_mmq_k_align > 0 &&
+           n_in % static_cast<uint64_t>(trait->moe_mmq_k_align) == 0;
 }
 
 // check_moe_mmq_tile reports whether the assignment tile width is one of the
@@ -522,15 +509,9 @@ yuuka_status validate_moe_down_mmq_plan_op(const yuuka_op & op) {
 // (Q6_K per 16) and require K to be a multiple of 256 so every 64-value stage
 // stays inside whole quantization blocks.
 bool check_moe_f16_dtype(uint64_t n_in, uint32_t dtype) {
-    switch (dtype) {
-        case YUUKA_DTYPE_Q4_K:
-        case YUUKA_DTYPE_Q5_K:
-        case YUUKA_DTYPE_Q6_K:
-        case YUUKA_DTYPE_Q8_0:
-            return n_in % 256 == 0;
-        default:
-            return false;
-    }
+    const yuuka::QuantTrait * trait = yuuka::quant_trait(dtype);
+    return trait != nullptr && trait->f16_expert && trait->moe_f16_k_align > 0 &&
+           n_in % static_cast<uint64_t>(trait->moe_f16_k_align) == 0;
 }
 
 // validate_moe_gate_up_f16_plan_op checks the F16 WMMA gate/up projection. The

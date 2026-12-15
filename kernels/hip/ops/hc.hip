@@ -306,7 +306,7 @@ __global__ void norm_vec4_row(float4 * dst, uint2 * bf16, const float4 * src,
     }
 }
 
-// hc_norm_quant_q8_kernel fuses the Q8_0 prefill down projection's activation
+// hc_norm_quant_q8_kernel fuses the prefill down projection's activation
 // preparation: it computes one RMS scale per (row,stream), writes the Q8_1
 // digits and block scales of the normalized row for the int8 GEMM, and
 // accumulates the four injection gates over the same normalized values. It
@@ -315,10 +315,11 @@ __global__ void norm_vec4_row(float4 * dst, uint2 * bf16, const float4 * src,
 // norm, quantize, and injection sequence. One CTA owns one row; the first pass
 // reduces the stream scales, the second pass quantizes 128-value chunks (eight
 // lanes per 32-value block) and folds the inject dot products.
+template <uint32_t InjectDType>
 __global__ void hc_norm_quant_q8(float * inject_out, float * scales, int8_t * qs,
                                  float2 * ds, const float * residual, const float * norm_w,
                                  const uint8_t * inject_w, uint64_t hidden,
-                                 uint64_t streams, float eps) {
+                                 uint64_t streams, float eps, uint64_t inject_row_bytes) {
     const uint64_t row = blockIdx.x;
     const uint64_t width = hidden * streams;
     const float * src = residual + row * width;
@@ -365,7 +366,6 @@ __global__ void hc_norm_quant_q8(float * inject_out, float * scales, int8_t * qs
     const int warp = threadIdx.x / kWave;
     const int lane = threadIdx.x % kWave;
     const uint64_t warps_per_row = width / 128;
-    const uint64_t inject_row_bytes = (width / 32) * 34;
     float inject[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     for (uint64_t chunk = static_cast<uint64_t>(warp); chunk < warps_per_row;
          chunk += kThreads / kWave) {
@@ -379,20 +379,10 @@ __global__ void hc_norm_quant_q8(float * inject_out, float * scales, int8_t * qs
         const float4 w = *reinterpret_cast<const float4 *>(weight);
         const float4 value = make_float4(v.x * chunk_scale * w.x, v.y * chunk_scale * w.y,
                                          v.z * chunk_scale * w.z, v.w * chunk_scale * w.w);
-        const uint64_t block = col0 / 32;
-        const uint64_t within = col0 % 32;
         #pragma unroll
         for (int out = 0; out < 4; ++out) {
-            const uint8_t * isrc = inject_w + static_cast<uint64_t>(out) * inject_row_bytes +
-                                   block * 34;
-            const float iscale = load_f16_device(isrc);
-            uint32_t packed = 0;
-            __builtin_memcpy(&packed, isrc + 2 + within, 4);
-            const int8_t * digit = reinterpret_cast<const int8_t *>(&packed);
-            inject[out] = fmaf(value.x, iscale * float(digit[0]), inject[out]);
-            inject[out] = fmaf(value.y, iscale * float(digit[1]), inject[out]);
-            inject[out] = fmaf(value.z, iscale * float(digit[2]), inject[out]);
-            inject[out] = fmaf(value.w, iscale * float(digit[3]), inject[out]);
+            const uint8_t * irow = inject_w + static_cast<uint64_t>(out) * inject_row_bytes;
+            hc_inject4<InjectDType>(irow, col0, value, inject[out]);
         }
 
         float amax = fmaxf(fmaxf(fabsf(value.x), fabsf(value.y)),
@@ -721,11 +711,18 @@ hipError_t launch_hc_write_norm(float * residual, const float * sub_out, const f
 hipError_t launch_hc_norm_quant_q8(float * inject_out, float * scales, void * qs, void * ds,
                                    const float * residual, const float * norm_w,
                                    const void * inject_w, uint64_t hidden, uint64_t streams,
-                                   uint64_t rows, float eps, hipStream_t stream) {
+                                   uint64_t rows, float eps, uint32_t dtype,
+                                   hipStream_t stream) {
+    const uint64_t width = hidden * streams;
+    const bool kquant_inject =
+        dtype == YUUKA_DTYPE_Q4_K || dtype == YUUKA_DTYPE_Q5_K ||
+        dtype == YUUKA_DTYPE_Q6_K;
     if (inject_out == nullptr || scales == nullptr || qs == nullptr || ds == nullptr ||
         residual == nullptr || norm_w == nullptr || inject_w == nullptr ||
         streams != kStreamsPerRow || hidden == 0 || hidden % 4 != 0 || rows == 0 ||
-        rows > UINT32_MAX || (hidden * streams) % 128 != 0 ||
+        rows > UINT32_MAX || width % 128 != 0 ||
+        (dtype != YUUKA_DTYPE_Q8_0 && !kquant_inject) ||
+        (kquant_inject && width % 256 != 0) ||
         !aligned16(residual) || !aligned16(norm_w) ||
         reinterpret_cast<uintptr_t>(scales) % alignof(float) != 0 ||
         reinterpret_cast<uintptr_t>(inject_out) % alignof(float) != 0 ||
@@ -733,9 +730,31 @@ hipError_t launch_hc_norm_quant_q8(float * inject_out, float * scales, void * qs
         reinterpret_cast<uintptr_t>(ds) % alignof(float2) != 0) {
         return hipErrorInvalidValue;
     }
-    hc_norm_quant_q8<<<static_cast<unsigned>(rows), kThreads, 0, stream>>>(
-        inject_out, scales, static_cast<int8_t *>(qs), static_cast<float2 *>(ds),
-        residual, norm_w, static_cast<const uint8_t *>(inject_w), hidden, streams, eps);
+    const auto * weights = static_cast<const uint8_t *>(inject_w);
+    const uint64_t row_bytes = yuuka_packed_row_bytes(dtype, width);
+    if (row_bytes == 0) {
+        return hipErrorNotSupported;
+    }
+    const auto launch = [&](auto tag) {
+        constexpr uint32_t kDType = decltype(tag)::value;
+        hc_norm_quant_q8<kDType><<<static_cast<unsigned>(rows), kThreads, 0, stream>>>(
+            inject_out, scales, static_cast<int8_t *>(qs), static_cast<float2 *>(ds),
+            residual, norm_w, weights, hidden, streams, eps, row_bytes);
+    };
+    switch (dtype) {
+        case YUUKA_DTYPE_Q8_0:
+            launch(std::integral_constant<uint32_t, YUUKA_DTYPE_Q8_0>{});
+            break;
+        case YUUKA_DTYPE_Q4_K:
+            launch(std::integral_constant<uint32_t, YUUKA_DTYPE_Q4_K>{});
+            break;
+        case YUUKA_DTYPE_Q5_K:
+            launch(std::integral_constant<uint32_t, YUUKA_DTYPE_Q5_K>{});
+            break;
+        default:
+            launch(std::integral_constant<uint32_t, YUUKA_DTYPE_Q6_K>{});
+            break;
+    }
     return hipGetLastError();
 }
 

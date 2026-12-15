@@ -124,6 +124,69 @@ bool test_prefill_q8_pair(yuuka_device * device, yuuka_stream * stream,
 }
 
 
+bool test_prefill_narrow_pair(yuuka_device * device, yuuka_stream * stream,
+                              yuuka_event * event, yuuka_dtype dtype, const char * name,
+                              int64_t rows, std::mt19937 & rng) {
+    constexpr int64_t width = 2048, rank = 32;
+    const size_t valid = rows * rank;
+    std::uniform_real_distribution<float> input(-0.5f, 0.5f);
+    std::vector<float> x(width * rows);
+    for (float & value : x) value = input(rng);
+    std::vector<uint8_t> weights[2];
+    Buffer packed[2], output[2], activation;
+    const std::vector<float> sentinel(valid + rank, kGemmSentinel);
+    bool ok = alloc(device, activation, x.size() * sizeof(float)) && upload_vec(activation, x);
+    for (int p = 0; p < 2; ++p) {
+        weights[p] = pack_weights(dtype, rng, width, rank);
+        ok = ok && alloc(device, packed[p], weights[p].size()) &&
+             alloc(device, output[p], sentinel.size() * sizeof(float)) &&
+             upload_vec(packed[p], weights[p]) && upload_vec(output[p], sentinel);
+    }
+    yuuka_plan * plan = nullptr;
+    if (ok) {
+        yuuka_op op{};
+        op.code = YUUKA_OP_PREFILL_Q8_0_PAIR;
+        op.buf[0] = packed[0].buf;
+        op.buf[1] = packed[1].buf;
+        op.buf[2] = activation.buf;
+        op.buf[3] = output[0].buf;
+        op.buf[4] = output[1].buf;
+        op.n[0] = width;
+        op.n[1] = rank;
+        op.n[2] = rows;
+        op.u[0] = op.u[1] = dtype;
+        ok = check_status(yuuka_plan_create(device, &plan), "create narrow pair plan") &&
+             check_status(yuuka_plan_add(plan, &op), "add narrow pair") &&
+             execute(plan, stream, event, 0);
+    }
+    for (int p = 0; p < 2 && ok; ++p) {
+        std::vector<float> got(sentinel.size());
+        ok = download_vec(output[p], got) &&
+             std::equal(got.begin() + valid, got.end(), sentinel.begin() + valid);
+        std::vector<float> baseline(sentinel.size());
+        ok = ok && check_status(yuuka_gemm_wmma(stream, output[p].buf, activation.buf,
+                                        packed[p].buf, width, rank, rows, dtype, event),
+                         "separate narrow projection") &&
+             check_status(yuuka_event_wait(event), "separate narrow projection wait") &&
+             download_vec(output[p], baseline);
+        if (!ok || std::memcmp(got.data(), baseline.data(), valid * sizeof(float)) != 0) {
+            std::fprintf(stderr, "%s narrow pair differs from original WMMA output %d\n",
+                         name, p);
+            ok = false;
+            break;
+        }
+    }
+    yuuka_plan_destroy(plan);
+    for (int p = 0; p < 2; ++p) {
+        release(output[p]);
+        release(packed[p]);
+    }
+    release(activation);
+    std::printf("%s narrow pair, %lld rows: %s\n", name,
+                static_cast<long long>(rows), ok ? "ok" : "FAILED");
+    return ok;
+}
+
 bool test_silu_mul_quant_q8_1(yuuka_device * device, yuuka_stream * stream,
                              yuuka_event * event, std::mt19937 & rng) {
     constexpr uint64_t width = 256, rows = 17, channels = 65, offset = 16;
@@ -1016,6 +1079,24 @@ int main() {
         for (int64_t rows : {128, 131, 512}) {
             ok = test_prefill_q8_pair(device, stream, event, rows, false, pair_rng) && ok;
             ok = test_prefill_q8_pair(device, stream, event, rows, true, pair_rng) && ok;
+        }
+        const struct {
+            yuuka_dtype dtype;
+            const char * name;
+        } narrow_cases[] = {
+            {YUUKA_DTYPE_BF16, "BF16"},
+            {YUUKA_DTYPE_F16, "F16"},
+            {YUUKA_DTYPE_Q4_K, "Q4_K"},
+            {YUUKA_DTYPE_Q5_K, "Q5_K"},
+            {YUUKA_DTYPE_Q6_K, "Q6_K"},
+            {YUUKA_DTYPE_IQ4_XS, "IQ4_XS"},
+        };
+        auto narrow_rng = rng;
+        for (const auto & c : narrow_cases) {
+            for (int64_t rows : {128, 131}) {
+                ok = test_prefill_narrow_pair(device, stream, event, c.dtype, c.name,
+                                              rows, narrow_rng) && ok;
+            }
         }
     }
     yuuka_event_destroy(event);
