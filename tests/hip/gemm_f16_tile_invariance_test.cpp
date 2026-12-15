@@ -46,11 +46,13 @@ std::vector<uint8_t> make_weights(uint32_t dtype, int64_t n_in, int64_t n_out,
             const uint16_t value = uint16_t(0x3000u | (rng() & 0x3FFu));
             std::memcpy(weights.data() + i, &value, 2);
         }
-    } else {
+    } else if (dtype == YUUKA_DTYPE_BF16) {
         for (size_t i = 0; i < weights.size(); i += 2) {
             const uint16_t value = uint16_t(0x3E80u | (rng() & 0x7Fu));
             std::memcpy(weights.data() + i, &value, 2);
         }
+    } else {
+        fill_packed_kquant(weights, dtype, rng);
     }
     return weights;
 }
@@ -109,7 +111,11 @@ int cast_activation(context & ctx, yuuka_buffer * x, yuuka_buffer * x16, int64_t
 int run_case(context & ctx, uint32_t dtype, int64_t n_in, int64_t n_out, int64_t rows,
              uint32_t seed) {
     const char * name = dtype == YUUKA_DTYPE_Q8_0 ? "Q8_0"
-                      : dtype == YUUKA_DTYPE_F16 ? "F16" : "BF16";
+                      : dtype == YUUKA_DTYPE_F16 ? "F16"
+                      : dtype == YUUKA_DTYPE_BF16 ? "BF16"
+                      : dtype == YUUKA_DTYPE_Q4_K ? "Q4_K"
+                      : dtype == YUUKA_DTYPE_Q5_K ? "Q5_K"
+                      : dtype == YUUKA_DTYPE_Q6_K ? "Q6_K" : "IQ4_XS";
     std::vector<uint8_t> weights = make_weights(dtype, n_in, n_out, seed);
     std::mt19937 rng(seed ^ 0x9E3779B9u);
     std::vector<float> x(size_t(n_in * rows));
@@ -194,6 +200,11 @@ int main() {
     // The other two weight dtypes.
     if (status == 0) status = run_case(ctx, YUUKA_DTYPE_BF16, 2048, 512, 128, 7);
     if (status == 0) status = run_case(ctx, YUUKA_DTYPE_F16, 256, 256, 128, 8);
+    // K-quant and IQ4_XS weights use the same decode for every tile arm.
+    if (status == 0) status = run_case(ctx, YUUKA_DTYPE_Q4_K, 2048, 512, 128, 9);
+    if (status == 0) status = run_case(ctx, YUUKA_DTYPE_Q5_K, 256, 256, 128, 10);
+    if (status == 0) status = run_case(ctx, YUUKA_DTYPE_Q6_K, 2048, 512, 129, 11);
+    if (status == 0) status = run_case(ctx, YUUKA_DTYPE_IQ4_XS, 2048, 512, 128, 12);
 
     teardown(ctx);
     if (status == 0) {

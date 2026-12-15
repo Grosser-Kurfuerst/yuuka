@@ -102,11 +102,11 @@ const (
 	// exact int32 accumulation with FP32 weight scales. It needs the Q8_1
 	// activation and scale buffers, so it is only appended with AddGemmMmqAt.
 	GemmMMQ GemmPath = 3
-	// GemmF16 is the prefill-only wide WMMA route: Q8_0, BF16, or F16 weights
-	// decoded to F16 in shared memory, FP32 activations, a 128- or 256-channel
-	// by 128-token tile, and FP32 output. It is gfx1151-only and needs at least
-	// 128 rows with K%64 and N%128 == 0. AddGemmF16ActAt is the fused form that
-	// reads an F16 activation copy.
+	// GemmF16 is the prefill-only wide WMMA route: Q8_0, BF16, F16, Q4_K, Q5_K,
+	// Q6_K, or IQ4_XS weights decoded to F16 in shared memory, FP32 activations,
+	// a 128- or 256-channel by 128-token tile, and FP32 output. It is
+	// gfx1151-only and needs at least 128 rows with K%64 and N%128 == 0.
+	// AddGemmF16ActAt is the fused form that reads an F16 activation copy.
 	GemmF16 GemmPath = 5
 
 	// gemmPathBLAS is the rocBLAS route. It is not part of the public path

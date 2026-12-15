@@ -941,6 +941,14 @@ func TestQwen4DenseF16ShapeEligible(t *testing.T) {
 		{"bf16 indexer k", tensor.BF16, 512, 2048, 128, false},
 		{"bf16 ple key", tensor.BF16, 512, 2048, 8192, true},
 		{"q4_k hc up", tensor.Q4_K, 512, 256, 8192, false},
+		{"q4_k attn q", tensor.Q4_K, 512, 2048, 8192, true},
+		{"q4_k attn gate", tensor.Q4_K, 128, 2048, 4096, true},
+		{"q5_k shared down", tensor.Q5_K, 512, 512, 2048, true},
+		{"q6_k ssm out", tensor.Q6_K, 2048, 4096, 2048, true},
+		{"iq4_xs attn q", tensor.IQ4XS, 512, 2048, 8192, true},
+		{"iq4_xs ssm out", tensor.IQ4XS, 128, 4096, 2048, true},
+		{"iq4_xs unmeasured output", tensor.IQ4XS, 512, 2048, 6144, false},
+		{"q4_k 4096 rows", tensor.Q4_K, 4096, 2048, 8192, false},
 	}
 	for _, test := range cases {
 		t.Run(test.name, func(t *testing.T) {
@@ -980,6 +988,8 @@ func TestQwen4PrefillSSMConvEligible(t *testing.T) {
 		{"q8_0 qkv", fast, 512, 2048, 8192, tensor.Q8_0, true},
 		{"q8_0 qkv 2048 rows", fast, 2048, 2048, 8192, tensor.Q8_0, true},
 		{"bf16 ple key", fast, 512, 2048, 8192, tensor.BF16, true},
+		{"q4_k qkv", fast, 512, 2048, 8192, tensor.Q4_K, true},
+		{"iq4_xs qkv", fast, 512, 2048, 8192, tensor.IQ4XS, true},
 		{"q8_0 gate width", fast, 512, 2048, 512, tensor.Q8_0, false},
 		{"f16 weights", fast, 512, 2048, 8192, tensor.F16, false},
 		{"below the fast row floor", fast, qwen4FastPrefillMinRows - 1, 2048, 8192, tensor.Q8_0, false},

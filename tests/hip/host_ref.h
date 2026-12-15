@@ -222,8 +222,13 @@ inline uint64_t row_bytes(uint32_t dtype, int64_t n_in) {
     }
 }
 
+// k_values_iq4nl_ref is the IQ4 codebook the dense F16 and IQ tests decode.
+inline constexpr int8_t k_values_iq4nl_ref[16] = {
+    -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
+};
+
 // dequant_ref_value restates the format arithmetic of one packed value. The
-// K-quant and Q8_0 layouts are the ones the MoE and dequant tests generate.
+// K-quant, IQ4_XS, and Q8_0 layouts are the ones the MoE and dequant tests generate.
 inline float dequant_ref_value(uint32_t dtype, const uint8_t * row, int64_t index) {
     if (dtype == YUUKA_DTYPE_Q4_K) {
         const uint8_t * blk = row + (index / 256) * 144;
@@ -277,6 +282,20 @@ inline float dequant_ref_value(uint32_t dtype, const uint8_t * row, int64_t inde
         }
         return d * float(scales[n * 8 + sidx]) * float(q - 32);
     }
+    if (dtype == YUUKA_DTYPE_IQ4_XS) {
+        const uint8_t * blk = row + (index / 256) * 136;
+        const int sub = int((index % 256) / 32);
+        const int within = int(index & 31);
+        const float d = half_to_float(uint16_t(blk[0] | (blk[1] << 8)));
+        uint16_t scales_hi = 0;
+        std::memcpy(&scales_hi, blk + 2, 2);
+        const uint8_t lo = uint8_t((blk[4 + sub / 2] >> (4 * (sub % 2))) & 0xF);
+        const uint8_t hi = uint8_t((scales_hi >> (2 * sub)) & 3);
+        const float scale = d * float(int((int(lo) | int(hi << 4)) - 32));
+        const uint8_t packed = blk[8 + sub * 16 + (within & 15)];
+        const int nibble = within < 16 ? (packed & 0xF) : (packed >> 4);
+        return scale * float(k_values_iq4nl_ref[nibble]);
+    }
     const uint8_t * blk = row + (index / 32) * 34;
     const float d = half_to_float(uint16_t(blk[0] | (blk[1] << 8)));
     return d * float(int8_t(blk[2 + (index & 31)]));
@@ -316,6 +335,9 @@ inline void fill_packed_kquant(std::vector<uint8_t> & data, uint32_t dtype,
         } else if (dtype == YUUKA_DTYPE_Q6_K) {
             for (int i = 0; i < 16; ++i) blk[192 + i] = uint8_t(rng() & 0x0F);
             put_half(blk + 208, 0.0002f);
+        } else if (dtype == YUUKA_DTYPE_IQ4_XS) {
+            put_half(blk, 0.0005f);
+            for (int i = 2; i < 8; ++i) blk[i] = 0x88;
         } else {
             put_half(blk, 0.0005f);
         }

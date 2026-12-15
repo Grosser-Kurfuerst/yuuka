@@ -166,7 +166,7 @@ func TestGemmF16WideRouteRejects(t *testing.T) {
 		dtype         tensor.DType
 		rows, in, out int64
 	}{
-		{"q4_k weights", tensor.Q4_K, 512, 2048, 512},
+		{"q4_0 weights", tensor.Q4_0, 512, 2048, 512},
 		{"rows below tile", tensor.Q8_0, 127, 2048, 512},
 		{"unaligned k", tensor.Q8_0, 512, 200, 512},
 		{"narrow output", tensor.Q8_0, 512, 2048, 64},

@@ -44,15 +44,12 @@ struct buffer {
     }
 };
 
-std::vector<uint8_t> make_q8_0_weights(int64_t n_in, int64_t n_out, uint32_t seed) {
-    const uint64_t row_bytes = uint64_t(n_in / 32) * 34;
-    std::vector<uint8_t> weights(size_t(row_bytes * uint64_t(n_out)));
+std::vector<uint8_t> make_weights(uint32_t dtype, int64_t n_in, int64_t n_out,
+                                  uint32_t seed) {
+    const uint64_t rb = row_bytes(dtype, n_in);
+    std::vector<uint8_t> weights(size_t(rb * uint64_t(n_out)));
     std::mt19937 rng(seed);
-    for (auto & value : weights) value = uint8_t(rng() & 0xFF);
-    for (size_t off = 0; off < weights.size(); off += 34) {
-        const uint16_t scale = float_to_half(0.002f);
-        std::memcpy(weights.data() + off, &scale, 2);
-    }
+    fill_packed_kquant(weights, dtype, rng);
     return weights;
 }
 
@@ -77,7 +74,7 @@ bool add_cast(yuuka_plan * plan, yuuka_buffer * src, yuuka_buffer * dst, uint64_
 
 bool add_gemm(yuuka_plan * plan, yuuka_buffer * w, yuuka_buffer * x16,
               yuuka_buffer * out, yuuka_buffer * raw, yuuka_buffer * taps,
-              int64_t n_in, int64_t n_out, int64_t rows, bool fused) {
+              int64_t n_in, int64_t n_out, int64_t rows, uint32_t dtype, bool fused) {
     yuuka_op op{};
     op.code = YUUKA_OP_GEMM;
     op.flags = YUUKA_OP_FLAG_F16_ACT;
@@ -87,7 +84,7 @@ bool add_gemm(yuuka_plan * plan, yuuka_buffer * w, yuuka_buffer * x16,
     op.n[0] = uint64_t(n_in);
     op.n[1] = uint64_t(n_out);
     op.n[2] = uint64_t(rows);
-    op.u[0] = YUUKA_DTYPE_Q8_0;
+    op.u[0] = dtype;
     op.u[1] = YUUKA_GEMM_PATH_F16_128;
     if (fused) {
         op.flags |= YUUKA_OP_FLAG_SSM_CONV;
@@ -210,7 +207,8 @@ int compare_round(const geometry & g, int64_t rows, int round,
 
 // run_case submits both arms with identical inputs over two chunks so the
 // second chunk's boundary rows read the first chunk's carry state.
-int run_case(context & ctx, const geometry & g, int64_t rows, uint32_t seed) {
+int run_case(context & ctx, const geometry & g, int64_t rows, uint32_t seed,
+             uint32_t dtype) {
     const int64_t key_dim = g.groups * g.state;
     CHECK(2 * key_dim + g.inner == g.conv_dim);
     CHECK(g.inner == g.heads * g.state);
@@ -218,7 +216,7 @@ int run_case(context & ctx, const geometry & g, int64_t rows, uint32_t seed) {
     const size_t n_out = size_t(g.conv_dim);
     const size_t n_in = size_t(g.hidden);
 
-    const std::vector<uint8_t> weights = make_q8_0_weights(g.hidden, g.conv_dim, seed);
+    const std::vector<uint8_t> weights = make_weights(dtype, g.hidden, g.conv_dim, seed);
     const std::vector<float> x = make_random(n_in * size_t(rows), seed + 1, 0.01f);
     const std::vector<float> taps = make_random(n_out * 4, seed + 2, 0.25f);
     const std::vector<float> z = make_random(size_t(g.inner) * size_t(rows), seed + 3, 0.02f);
@@ -284,14 +282,14 @@ int run_case(context & ctx, const geometry & g, int64_t rows, uint32_t seed) {
     CHECK_STATUS(yuuka_plan_create(ctx.device, &fused));
     ok = add_cast(split, xb.buf, x16.buf, uint64_t(n_in) * uint64_t(rows)) &&
          add_gemm(split, w.buf, x16.buf, qkv_ref.buf, nullptr, nullptr, g.hidden,
-                  g.conv_dim, rows, false) &&
+                  g.conv_dim, rows, dtype, false) &&
          add_recurrent(split, conv_state[0].buf, rec_state[0].buf, qkv_ref.buf, zb.buf,
                        alphab.buf, betab.buf, convwb.buf, dtb.buf, ab.buf, normb.buf,
                        out_ref.buf, conv_ref.buf, prepared[0].buf, rows, g.groups, g.heads,
                        g.state, g.conv_dim, g.inner, false);
     ok = ok && add_cast(fused, xb.buf, x16.buf, uint64_t(n_in) * uint64_t(rows)) &&
          add_gemm(fused, w.buf, x16.buf, conv_out.buf, raw.buf, tapsb.buf, g.hidden,
-                  g.conv_dim, rows, true) &&
+                  g.conv_dim, rows, dtype, true) &&
          add_recurrent(fused, conv_state[1].buf, rec_state[1].buf, raw.buf, zb.buf,
                        alphab.buf, betab.buf, convwb.buf, dtb.buf, ab.buf, normb.buf,
                        out_fused.buf, conv_out.buf, prepared[1].buf, rows, g.groups, g.heads,
@@ -332,10 +330,14 @@ int main() {
     // and a 256-value inner width over a 768-wide projection.
     const geometry g{2, 2, 128, 256, 768, 512};
     int status = 0;
-    if (status == 0) status = run_case(ctx, g, 128, 11);
-    if (status == 0) status = run_case(ctx, g, 129, 12);
-    if (status == 0) status = run_case(ctx, g, 161, 13);
-    if (status == 0) status = run_case(ctx, g, 512, 14);
+    if (status == 0) status = run_case(ctx, g, 128, 11, YUUKA_DTYPE_Q8_0);
+    if (status == 0) status = run_case(ctx, g, 129, 12, YUUKA_DTYPE_Q8_0);
+    if (status == 0) status = run_case(ctx, g, 161, 13, YUUKA_DTYPE_Q8_0);
+    if (status == 0) status = run_case(ctx, g, 512, 14, YUUKA_DTYPE_Q8_0);
+    if (status == 0) status = run_case(ctx, g, 129, 15, YUUKA_DTYPE_Q4_K);
+    if (status == 0) status = run_case(ctx, g, 129, 16, YUUKA_DTYPE_Q5_K);
+    if (status == 0) status = run_case(ctx, g, 129, 17, YUUKA_DTYPE_Q6_K);
+    if (status == 0) status = run_case(ctx, g, 129, 18, YUUKA_DTYPE_IQ4_XS);
 
     teardown(ctx);
     if (status == 0) {

@@ -74,10 +74,14 @@ yuuka_status validate_gemm_plan_op(const yuuka_op & op) {
         !packed_hc && !wide_f16) {
         return fail(YUUKA_ERR_UNSUPPORTED, "unknown gemm path %u", path);
     }
-    if (wide_f16 && (dtype != YUUKA_DTYPE_Q8_0 && dtype != YUUKA_DTYPE_BF16 &&
-                     dtype != YUUKA_DTYPE_F16)) {
+    const bool wide_f16_dtype =
+        dtype == YUUKA_DTYPE_Q8_0 || dtype == YUUKA_DTYPE_BF16 ||
+        dtype == YUUKA_DTYPE_F16 || dtype == YUUKA_DTYPE_Q4_K ||
+        dtype == YUUKA_DTYPE_Q5_K || dtype == YUUKA_DTYPE_Q6_K ||
+        dtype == YUUKA_DTYPE_IQ4_XS;
+    if (wide_f16 && !wide_f16_dtype) {
         return fail(YUUKA_ERR_UNSUPPORTED,
-                    "wide F16 GEMM requires Q8_0, BF16, or F16 weights, got %u", dtype);
+                    "wide F16 GEMM requires Q8_0, BF16, F16, Q4_K, Q5_K, Q6_K, or IQ4_XS weights, got %u", dtype);
     }
     if (wide_f16 && (n_in % 64 != 0 || n_out % 128 != 0 || batch < 128)) {
         return fail(YUUKA_ERR_UNSUPPORTED,

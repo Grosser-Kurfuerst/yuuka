@@ -349,8 +349,8 @@ static inline int yuuka_moe_tiles_compute_layout(uint64_t rows, uint64_t experts
 #define YUUKA_GEMM_PATH_WMMA 2u
 #define YUUKA_GEMM_PATH_MMQ 3u
 #define YUUKA_GEMM_PATH_BF16_HC_PACKED 4u
-/* F16_128 is the prefill-only wide WMMA route: Q8_0/BF16/F16 weights decoded to
- * F16 in shared memory, 128 or 256 output channels and 128 tokens per CTA, and
+/* F16_128 is the prefill-only wide WMMA route: Q8_0/BF16/F16/Q4_K/Q5_K/Q6_K/IQ4_XS
+ * weights decoded to F16 in shared memory, 128 or 256 output channels and 128 tokens per CTA, and
  * FP32 output. It takes the same buffer slots as WMMA. u[2] overrides the
  * channel tile (0 picks 256 when n_out is 256-aligned, 128 keeps the reference
  * tile); u[3] overrides the wave layout (0 selects the measured 512-thread

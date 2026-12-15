@@ -92,7 +92,7 @@ void launch_gemm_wmma_f32out(float * out, const float * x, const void * w,
                              uint32_t dtype, hipStream_t stream);
 
 /* Wide F16 WMMA prefill GEMM over a 128-token row tile. Accepts Q8_0, BF16,
- * and F16 weights and writes FP32. channel_tile selects 128 or 256 output
+ * F16, Q4_K, Q5_K, Q6_K, and IQ4_XS weights and writes FP32. channel_tile selects 128 or 256 output
  * channels per CTA (0 picks 256 when n_out is 256-aligned); threads selects the
  * 256- or 512-thread wave layout (0 picks the measured 512-thread form). With
  * flags & YUUKA_OP_FLAG_F16_ACT the activation operand is an F16 copy of

@@ -105,12 +105,14 @@ func (m *Qwen4Model) selectQwen4PrefillPath(dtype tensor.DType, rows, nIn, nOut 
 
 // qwen4DenseF16ShapeEligible is the measured shape table of the wide F16 dense
 // route. The 256-channel tile with a cached F16 activation is the measured
-// winner on the wide Q8_0 projection classes and on the BF16 PLE/indexer
-// projections; the table is re-screened at 128, 512, and 2048 rows in
-// docs/benchmarks/qwen4_35b_a3b.md. Narrow outputs keep the int8 MMQ, rocBLAS,
-// or 128-channel F16 reference route. The 4096 -> 2048 cells are selected from
-// 256 rows up on the projection group's total, because the int8 route needs its
-// own Q8_1 quantize pass even where its GEMM is slightly faster.
+// winner on the wide Q8_0 projection classes, the BF16 PLE/indexer
+// projections, and the mixed-quantization checkpoint's K-quant and IQ4_XS
+// attention/recurrent projections; the Qwen4 report owns the Q8_0/BF16 cells
+// and the mixed checkpoint measured the K-quant/IQ4_XS cells at 128, 512, and
+// 2048 rows. Narrow outputs keep the int8 MMQ, rocBLAS, or 128-channel F16
+// reference route. The 4096 -> 2048 cells are selected from 256 rows up on the
+// projection group's total, because the int8 route needs its own Q8_1 quantize
+// pass even where its GEMM is slightly faster.
 func qwen4DenseF16ShapeEligible(dtype tensor.DType, rows, nIn, nOut int64) bool {
 	if rows < 128 || nIn%64 != 0 || nOut%128 != 0 || nOut <= 256 {
 		return false
@@ -119,6 +121,13 @@ func qwen4DenseF16ShapeEligible(dtype tensor.DType, rows, nIn, nOut int64) bool 
 	case tensor.BF16:
 		// The indexer query projection and the PLE key/value projections.
 		return nOut >= 512
+	case tensor.Q4_K, tensor.Q5_K, tensor.Q6_K:
+		// Mixed-quantization qwen4exp attention and recurrent projections.
+		return rows <= 2048 && (nIn == 2048 && (nOut == 512 || nOut == 4096 || nOut == 8192) ||
+			(nIn == 4096 && nOut == 2048) || (nIn == 512 && nOut == 2048))
+	case tensor.IQ4XS:
+		return rows <= 2048 && (nIn == 2048 && (nOut == 4096 || nOut == 8192) ||
+			(nIn == 4096 && nOut == 2048))
 	case tensor.Q8_0:
 		switch {
 		case nIn == 256 && nOut >= 4096:

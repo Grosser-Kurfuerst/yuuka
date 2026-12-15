@@ -249,7 +249,7 @@ func (p *Plan) AddGemmF16ActAt(w *Buffer, wOff uint64, x16 *Buffer, x16Off uint6
 		return errors.New("hip: GEMM dimensions must be positive")
 	}
 	switch dtype {
-	case tensor.Q8_0, tensor.BF16, tensor.F16:
+	case tensor.Q8_0, tensor.BF16, tensor.F16, tensor.Q4_K, tensor.Q5_K, tensor.Q6_K, tensor.IQ4XS:
 	default:
 		return fmt.Errorf("hip: wide F16 GEMM does not decode dtype %s", dtype)
 	}
@@ -311,7 +311,7 @@ func (p *Plan) AddGemmF16ActSSMConvAt(w *Buffer, wOff uint64, x16 *Buffer, x16Of
 		return errors.New("hip: GEMM dimensions must be positive")
 	}
 	switch dtype {
-	case tensor.Q8_0, tensor.BF16, tensor.F16:
+	case tensor.Q8_0, tensor.BF16, tensor.F16, tensor.Q4_K, tensor.Q5_K, tensor.Q6_K, tensor.IQ4XS:
 	default:
 		return fmt.Errorf("hip: wide F16 GEMM does not decode dtype %s", dtype)
 	}

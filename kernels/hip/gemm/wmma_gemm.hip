@@ -1607,6 +1607,26 @@ bool launch_gemm_f16_wide(float * out, const void * x, const void * w,
                     out, static_cast<const float *>(x), weights,
                     static_cast<int64_t>(n_in), static_cast<int64_t>(n_out),
                     static_cast<int64_t>(batch), row_bytes, stream);
+            case YUUKA_DTYPE_Q4_K:
+                return launch_wmma_direct_wide<YUUKA_DTYPE_Q4_K>(
+                    out, static_cast<const float *>(x), weights,
+                    static_cast<int64_t>(n_in), static_cast<int64_t>(n_out),
+                    static_cast<int64_t>(batch), row_bytes, stream);
+            case YUUKA_DTYPE_Q5_K:
+                return launch_wmma_direct_wide<YUUKA_DTYPE_Q5_K>(
+                    out, static_cast<const float *>(x), weights,
+                    static_cast<int64_t>(n_in), static_cast<int64_t>(n_out),
+                    static_cast<int64_t>(batch), row_bytes, stream);
+            case YUUKA_DTYPE_Q6_K:
+                return launch_wmma_direct_wide<YUUKA_DTYPE_Q6_K>(
+                    out, static_cast<const float *>(x), weights,
+                    static_cast<int64_t>(n_in), static_cast<int64_t>(n_out),
+                    static_cast<int64_t>(batch), row_bytes, stream);
+            case YUUKA_DTYPE_IQ4_XS:
+                return launch_wmma_direct_wide<YUUKA_DTYPE_IQ4_XS>(
+                    out, static_cast<const float *>(x), weights,
+                    static_cast<int64_t>(n_in), static_cast<int64_t>(n_out),
+                    static_cast<int64_t>(batch), row_bytes, stream);
             default:
                 return false;
         }
@@ -1627,6 +1647,26 @@ bool launch_gemm_f16_wide(float * out, const void * x, const void * w,
                 row_bytes, channel_tile, threads, stream);
         case YUUKA_DTYPE_F16:
             return launch_wmma_wide<YUUKA_DTYPE_F16, true>(
+                out, x, weights, static_cast<int64_t>(n_in),
+                static_cast<int64_t>(n_out), static_cast<int64_t>(batch),
+                row_bytes, channel_tile, threads, stream);
+        case YUUKA_DTYPE_Q4_K:
+            return launch_wmma_wide<YUUKA_DTYPE_Q4_K, true>(
+                out, x, weights, static_cast<int64_t>(n_in),
+                static_cast<int64_t>(n_out), static_cast<int64_t>(batch),
+                row_bytes, channel_tile, threads, stream);
+        case YUUKA_DTYPE_Q5_K:
+            return launch_wmma_wide<YUUKA_DTYPE_Q5_K, true>(
+                out, x, weights, static_cast<int64_t>(n_in),
+                static_cast<int64_t>(n_out), static_cast<int64_t>(batch),
+                row_bytes, channel_tile, threads, stream);
+        case YUUKA_DTYPE_Q6_K:
+            return launch_wmma_wide<YUUKA_DTYPE_Q6_K, true>(
+                out, x, weights, static_cast<int64_t>(n_in),
+                static_cast<int64_t>(n_out), static_cast<int64_t>(batch),
+                row_bytes, channel_tile, threads, stream);
+        case YUUKA_DTYPE_IQ4_XS:
+            return launch_wmma_wide<YUUKA_DTYPE_IQ4_XS, true>(
                 out, x, weights, static_cast<int64_t>(n_in),
                 static_cast<int64_t>(n_out), static_cast<int64_t>(batch),
                 row_bytes, channel_tile, threads, stream);
@@ -1691,6 +1731,26 @@ bool launch_gemm_f16_ssm_conv(float * conv_out, float * raw_out, const void * x,
             return true;
         case YUUKA_DTYPE_F16:
             launch_wmma_wide_tile<YUUKA_DTYPE_F16, 256, 2, 512, 64, true, false, true>(
+                conv_out, input, weights, in, out, rows, row_bytes, stream, conv_w,
+                raw_out);
+            return true;
+        case YUUKA_DTYPE_Q4_K:
+            launch_wmma_wide_tile<YUUKA_DTYPE_Q4_K, 256, 2, 512, 64, true, false, true>(
+                conv_out, input, weights, in, out, rows, row_bytes, stream, conv_w,
+                raw_out);
+            return true;
+        case YUUKA_DTYPE_Q5_K:
+            launch_wmma_wide_tile<YUUKA_DTYPE_Q5_K, 256, 2, 512, 64, true, false, true>(
+                conv_out, input, weights, in, out, rows, row_bytes, stream, conv_w,
+                raw_out);
+            return true;
+        case YUUKA_DTYPE_Q6_K:
+            launch_wmma_wide_tile<YUUKA_DTYPE_Q6_K, 256, 2, 512, 64, true, false, true>(
+                conv_out, input, weights, in, out, rows, row_bytes, stream, conv_w,
+                raw_out);
+            return true;
+        case YUUKA_DTYPE_IQ4_XS:
+            launch_wmma_wide_tile<YUUKA_DTYPE_IQ4_XS, 256, 2, 512, 64, true, false, true>(
                 conv_out, input, weights, in, out, rows, row_bytes, stream, conv_w,
                 raw_out);
             return true;

@@ -332,7 +332,7 @@ output channels by 128 tokens with a 512-thread block: sixteen waves split into
 eight channel waves and two token waves, each wave holding two 16-channel
 fragments by four 16-token fragments. One decoded weight stage (32 KiB) and one
 activation stage (16 KiB) fill the 48 KiB workgroup LDS, so the CTA runs at one
-workgroup per CU; the Q8_0/BF16/F16 weights and the F16 activation are staged
+workgroup per CU; the Q8_0, BF16, F16, Q4_K, Q5_K, Q6_K, and IQ4_XS weights and the F16 activation are staged
 with a 64-value K step and consumed as four dependent K16 WMMA steps. Direct
 fragment stores write the FP32 output. A 128-channel by 128-token reference tile
 with a 256-thread block and 32 KiB of LDS stays available through
@@ -357,7 +357,9 @@ planner selects the F16 route per measured shape: the 2048 -> 4096/8192 query
 projections at every fast-route row count, the 4096 -> 2048 output projections
 from 256 rows up (the int8 route's own Q8_1 pass makes the group total higher
 even where its GEMM is 1.2 ms faster), the 256 -> 8192 hyper-connection up
-projection, and the BF16 PLE and indexer projections at 512 outputs or more.
+projection, the BF16 PLE and indexer projections at 512 outputs or more, and
+the mixed-quantization checkpoint's Q4_K/Q5_K/Q6_K/IQ4_XS attention and
+recurrent projections at up to 2048 rows.
 The per-shape cells at 512 and 2048 rows are in
 [docs/benchmarks/qwen4_35b_a3b.md](benchmarks/qwen4_35b_a3b.md). The 512-wide
 outputs and the 8192 -> 256 hyper-connection down keep their int8 routes.
@@ -646,8 +648,9 @@ and blends the streams in order.
 
 ABI 24 adds the wide F16 dense GEMM path `YUUKA_GEMM_PATH_F16_128` to the
 `GEMM` opcode; the buffer slots and output contract are the same as
-`YUUKA_GEMM_PATH_WMMA`. The route is gfx1151-only, takes Q8_0, BF16, or F16
-weights, and requires at least 128 rows with K%64 and N%128 == 0.
+`YUUKA_GEMM_PATH_WMMA`. The route is gfx1151-only, takes Q8_0, BF16, F16,
+Q4_K, Q5_K, Q6_K, or IQ4_XS weights, and requires at least 128 rows with K%64
+and N%128 == 0.
 ABI 29 adds `YUUKA_OP_FLAG_F16_ACT` to that path: buf1 becomes the pre-converted
 F16 activation copy of `n[2] * n[0]` halves. It also assigns `u[2]` to the
 channel tile (0, 128, or 256) and `u[3]` to the wave layout (0, 256, or 512).
@@ -970,8 +973,8 @@ declaration. The per-shape cells and the achieved rate of each route are in
 | --- | --- | --- | ---: | ---: | --- |
 | Routed expert gate/up, register codes | Q4_K/Q5_K (Q6_K/Q8_0 variants) | `MOE_GATE_UP` route `MOE_F16` (+ `MOE_F16_REFERENCE`) | 192 | 18,688 static | Bit-identical to the LDS reference route |
 | Routed expert down, register codes | Q4_K/Q5_K (Q6_K/Q8_0 variants) | `MOE_DOWN` route `MOE_F16` (+ `MOE_F16_REFERENCE`, `MOE_OUT_F16`) | 192 | 24,832 static | Bit-identical to the LDS reference route |
-| Wide F16 dense, 256ch x 128tok, 512 threads | Q8_0/BF16/F16 | `GEMM` path `F16_128` (+ `F16_ACT`) | 158-159 | 49,152 static | Bit-identical across tile widths and to the in-tile F16 conversion |
-| Fused SSM convolution epilogue | Q8_0/BF16/F16, N%256 == 0 | `GEMM` path `F16_128` + `SSM_CONV` | 158-159 | 49,152 static | Bit-identical to the split projection plus standalone convolution |
+| Wide F16 dense, 256ch x 128tok, 512 threads | Q8_0/BF16/F16/Q4_K/Q5_K/Q6_K/IQ4_XS | `GEMM` path `F16_128` (+ `F16_ACT`) | 158-159 | 49,152 static | Bit-identical across tile widths and to the in-tile F16 conversion |
+| Fused SSM convolution epilogue | Q8_0/BF16/F16/Q4_K/Q5_K/Q6_K/IQ4_XS, N%256 == 0 | `GEMM` path `F16_128` + `SSM_CONV` | 158-159 | 49,152 static | Bit-identical to the split projection plus standalone convolution |
 | SSM convolution boundary pass | FP32, four taps | `RECURRENT_CHUNK` + `SSM_CONV_APPLIED` | 66 | 0 | Same `ssm_conv4_value` order as every convolution route |
 | Packed four-query QSA tile, 8:1 | F16 KV, 256-wide heads | `QSA_ATTENTION` (+ `QSA_SINGLE_ROW`) | 198 | 30,152 static | 0 at one row, 7.45e-9 at 64/65; 2.93e-6 sparse vs host |
 | Fused MoE reduce + HC combine | FP32 or F16 expert rows, four streams | `MOE_REDUCE_HC_COMBINE_Q8` | 42 (LDS stage) / 46 (re-read) | 5,264 static + 32,768 dynamic | Bit-identical to reduce + write-combine + norm/quant |

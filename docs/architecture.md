@@ -320,7 +320,7 @@ Event -> Go completion -> sampling/streaming
 - ABI 23 adds the F16 WMMA routed-expert prefill ops `MOE_GATE_UP_F16` and
   `MOE_DOWN_F16` with their compact-assignment argument layouts.
 - ABI 24 adds the wide F16 dense GEMM path `YUUKA_GEMM_PATH_F16_128` to the
-  existing `GEMM` opcode. It takes Q8_0, BF16, or F16 weights with FP32
+  existing `GEMM` opcode. It takes Q8_0, BF16, F16, Q4_K, Q5_K, Q6_K, or IQ4_XS weights with FP32
   activations at 128 or more rows.
 - ABI 27 adds the two flags of the Phase 7 register-resident routed-expert
   route on the existing `MOE_GATE_UP_F16` / `MOE_DOWN_F16` opcodes:

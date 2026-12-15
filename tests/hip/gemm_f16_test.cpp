@@ -36,16 +36,32 @@ float dequant_weight(uint32_t dtype, const uint8_t * row, int64_t k) {
         const int8_t q = static_cast<int8_t>(blk[2 + (k & 31)]);
         return half_to_float(scale_bits) * float(q);
     }
-    uint16_t bits = 0;
-    std::memcpy(&bits, row + 2 * k, 2);
-    if (dtype == YUUKA_DTYPE_F16) {
-        return half_to_float(bits);
+    if (dtype == YUUKA_DTYPE_F16 || dtype == YUUKA_DTYPE_BF16) {
+        uint16_t bits = 0;
+        std::memcpy(&bits, row + 2 * k, 2);
+        if (dtype == YUUKA_DTYPE_F16) {
+            return half_to_float(bits);
+        }
+        // BF16 is the high half of an F32 bit pattern.
+        const uint32_t expanded = uint32_t(bits) << 16;
+        float value = 0.0f;
+        std::memcpy(&value, &expanded, 4);
+        return value;
     }
-    // BF16 is the high half of an F32 bit pattern.
-    const uint32_t expanded = uint32_t(bits) << 16;
-    float value = 0.0f;
-    std::memcpy(&value, &expanded, 4);
-    return value;
+    return dequant_ref_value(dtype, row, k);
+}
+
+const char * dtype_name(uint32_t dtype) {
+    switch (dtype) {
+    case YUUKA_DTYPE_Q8_0: return "Q8_0";
+    case YUUKA_DTYPE_F16: return "F16";
+    case YUUKA_DTYPE_BF16: return "BF16";
+    case YUUKA_DTYPE_Q4_K: return "Q4_K";
+    case YUUKA_DTYPE_Q5_K: return "Q5_K";
+    case YUUKA_DTYPE_Q6_K: return "Q6_K";
+    case YUUKA_DTYPE_IQ4_XS: return "IQ4_XS";
+    default: return "unknown";
+    }
 }
 
 // reference computes out = W * x with F16-rounded operands and F32
@@ -94,13 +110,15 @@ int run_case(context & ctx, uint32_t dtype, int64_t n_in, int64_t n_out, int64_t
             const uint16_t value = uint16_t(0x3000u | (rng() & 0x3FFu));
             std::memcpy(weights.data() + i, &value, 2);
         }
-    } else {
+    } else if (dtype == YUUKA_DTYPE_BF16) {
         for (size_t i = 0; i < weights.size(); i += 2) {
             // BF16 exponent 0x7D with a random mantissa, so the weights span
             // roughly [0.125, 0.25] and the F16 round-trip is exact.
             const uint16_t value = uint16_t(0x3E80u | (rng() & 0x7Fu));
             std::memcpy(weights.data() + i, &value, 2);
         }
+    } else {
+        fill_packed_kquant(weights, dtype, rng);
     }
     std::vector<float> x(size_t(n_in * rows));
     for (size_t i = 0; i < x.size(); ++i) {
@@ -146,8 +164,7 @@ int run_case(context & ctx, uint32_t dtype, int64_t n_in, int64_t n_out, int64_t
         max_abs = std::max(max_abs, std::abs(float(d)));
     }
     const double rms = scale > 0.0 ? std::sqrt(diff / scale) : 0.0;
-    const char * name = dtype == YUUKA_DTYPE_Q8_0 ? "Q8_0"
-                      : dtype == YUUKA_DTYPE_F16 ? "F16" : "BF16";
+    const char * name = dtype_name(dtype);
     std::printf("f16-wide %s K=%lld N=%lld rows=%lld rel_rms=%.3e max_abs=%.3e\n",
                 name,
                 static_cast<long long>(n_in), static_cast<long long>(n_out),
@@ -190,6 +207,13 @@ int main() {
     // F16 weights.
     if (status == 0) status = run_case(ctx, YUUKA_DTYPE_F16, 256, 128, 128, 1e-4f);
     if (status == 0) status = run_case(ctx, YUUKA_DTYPE_F16, 2048, 512, 128, 1e-4f);
+    // K-quant and IQ4_XS weights on the mixed-quantization projection shapes.
+    if (status == 0) status = run_case(ctx, YUUKA_DTYPE_Q4_K, 2048, 512, 128, 2e-4f);
+    if (status == 0) status = run_case(ctx, YUUKA_DTYPE_Q5_K, 2048, 512, 128, 2e-4f);
+    if (status == 0) status = run_case(ctx, YUUKA_DTYPE_Q6_K, 2048, 512, 128, 2e-4f);
+    if (status == 0) status = run_case(ctx, YUUKA_DTYPE_IQ4_XS, 2048, 512, 128, 2e-4f);
+    if (status == 0) status = run_case(ctx, YUUKA_DTYPE_Q4_K, 2048, 8192, 128, 2e-4f);
+    if (status == 0) status = run_case(ctx, YUUKA_DTYPE_IQ4_XS, 4096, 2048, 129, 2e-4f);
 
     teardown(ctx);
     if (status == 0) {
