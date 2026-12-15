@@ -16,7 +16,7 @@ import (
 	"github.com/yuuka-ai/yuuka/tensor"
 )
 
-// AddPLEDequantAt unpacks staged PLE rows in IQ4_NL, BF16, F16, or F32 to FP32.
+// AddPLEDequantAt unpacks staged PLE rows in IQ4_NL, Q8_0, BF16, F16, or F32 to FP32.
 func (p *Plan) AddPLEDequantAt(src, dst *Buffer, srcOff, dstOff uint64, cols, rows int64, dtype tensor.DType) error {
 	if cols <= 0 || rows <= 0 {
 		return errors.New("hip: invalid PLE packed row dimensions")

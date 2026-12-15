@@ -64,10 +64,13 @@ matvec family of section 4.
 | `IQ4_XS` | per-row, streaming | rocWMMA, int8 MMQ, batched matvec | grouped, int8 WMMA | no | yes |
 | `IQ3_XXS`, `Q2_0` | no | no | grouped, int8 WMMA | no | no |
 | `IQ2_XXS`, `IQ2_S`, `IQ3_S` | no | no | grouped, Q8_1 `dp4a`, int8 WMMA | no | no |
+| `IQ2_XS` | no | no | grouped, Q8_1 `dp4a`, int8 WMMA | no | no |
+| `IQ1_M` | no | no | grouped | no | no |
 
 The block dequantization operation expands packed K-quants, IQ codebooks, and
 `Q2_0` to FP16 for tests and tooling. Dense weight operators reject the
-expert-only types `IQ2_XXS`, `IQ2_S`, `IQ3_S`, `IQ3_XXS`, and `Q2_0`.
+expert-only types `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ3_S`, `IQ3_XXS`, `IQ1_M`,
+and `Q2_0`.
 The int8 WMMA expert path accepts input widths divisible by 128 for
 `IQ4_NL` and `Q2_0`, and by 256 for the other supported types.
 
@@ -79,7 +82,7 @@ writes its paged routes through it, while the deprecated
 exercised by the native tests. `tests/opbindings` fails when any other opcode
 loses its Go binding or when the entry is stale.
 
-`Q4_1`, `Q5_1`, `Q2_K`, `Q3_K`, `Q8_K`, `IQ1_S`, and `IQ2_XS` have no device kernel.
+`Q4_1`, `Q5_1`, `Q2_K`, `Q3_K`, `Q8_K`, and `IQ1_S` have no device kernel.
 
 ### 3.1 KV formats
 
@@ -521,7 +524,8 @@ Routed-expert prefill route for chunks of at least sixteen rows:
 | Condition | Route |
 | --- | --- |
 | Q4_K/Q5_K/Q6_K/Q8_0 expert dtype, at least 128 rows, aligned K and output width, gfx1151 | F16 WMMA grouped |
-| K-quant or IQ expert dtype, aligned K and output width | int8 WMMA grouped |
+| K-quant or IQ expert dtype except IQ1_M, aligned K and output width | int8 WMMA grouped |
+| IQ1_M expert dtype | FP32 grouped |
 | IQ expert dtype, aligned K and a wider output alignment | Q8_1 `dp4a` grouped |
 | every other dtype and shape | FP32 grouped |
 
@@ -531,7 +535,13 @@ planner option for A/B measurement. The F16 route walks each compact bucket in
 128-assignment tiles. It is the `qwen4exp` gfx1151 default at 128 rows or more. Q6_K expert matrices are decoded directly to F16; no load-time
 Q6_K-to-Q8_0 copy is materialized. A layer whose gate/up is IQ4_XS keeps the
 int8 route end to end because the down kernel consumes the F16 SwiGLU tile the
-gate/up kernel writes.
+gate/up kernel writes. IQ2_XS uses its own 74-byte block decoder in the span,
+dp4a, and int8 WMMA routes; IQ1_M uses the 56-byte block decoder on the FP32
+grouped path. Mixed-quantization checkpoints may choose different routes for
+gate/up and down: the two sides are selected independently, compact
+intermediate activations are used only when both sides are the int8 WMMA
+route, and an unaligned side keeps the FP32 grouped route instead of forcing
+the whole layer off the quantized path.
 
 The `qwen4exp` planner also exposes `Options.PrefillExpertRoute` for
 measurement: `Auto` keeps the measured dispatch, while `MMQ`, `Q8`, `F32`, and
@@ -857,9 +867,11 @@ validator when they are combined with anything else.
 
 ### 5.9 Per-layer embedding and sparse attention
 
-The PLE operators unpack staged rows to FP32, gate the shared values per stream
+The PLE operators unpack staged rows to FP32 (`PLE_DEQUANT` accepts `IQ4_NL`,
+`Q8_0`, `BF16`, `F16`, or `F32`), gate the shared values per stream
 with the signed square root of the scaled query/key dot product, and add the
 gated values and dilated depthwise convolution to the residual. The convolution
+weights accept `F32`, `F16`, or `BF16`. The convolution
 history is time-major and retained across chunks. Multi-row execution updates
 history after all rows have read it.
 

@@ -1,9 +1,10 @@
 // Shared reference blocks for the IQ dequantization and MoE tests.
 //
 // These are the first IQ2_XXS, IQ3_S, and IQ2_S blocks of
-// Qwen3.6-35B-A3B-UD-IQ2_XXS.gguf, pinned against ggml by
+// Qwen3.6-35B-A3B-UD-IQ2_XXS.gguf and the first IQ2_XS and IQ1_M blocks of
+// Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS, pinned against ggml by
 // tensor/quant_test.go. The native IQ tests decode the same bytes, and the Go
-// test reads this header, so all three copies cannot drift.
+// test reads this header, so all copies cannot drift.
 
 #pragma once
 
@@ -26,6 +27,12 @@ inline constexpr IQReferenceBlock kIQReferenceBlocks[] = {
      "57099f38722503000d3a00c3f51de39e4c4a0e193e06d87f1b3f001d4f7f4900b602489e7a4b"
      "8a3a5ea690784a9e256b50e3007be615268e7d57c371164b0f34398a00c024c1000d70b0999b"
      "a959fb9c8ee7"},
+    {"IQ2_XS",
+     "bd1085eea4213866911196e7eece2c4cbe82238e63aca4a938016ae6762f045a397c5a6dbd23ad"
+     "f81a4535862f9305e653e8ecbd80f5bac57d2dc3d116da433bf05b76769985d68c5345"},
+    {"IQ1_M",
+     "0e9b3ffeb5d5b028e344ae77df1c2edac72ffa206d406a81835e5a7302d7ce41ee5b2697428cd5"
+     "c69becd169bb04ebc693e6d4e4d2e6d21c"},
 };
 
 // iq_reference_block returns the hex-encoded reference block for name, or

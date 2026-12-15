@@ -58,10 +58,10 @@ constexpr int kMaxTileJ = 128;
 // their digits come from the iq*_dot8 decoders in kernels/hip/iq_decode.cuh.
 template <uint32_t DType>
 constexpr bool is_iq_codebook() {
-    return DType == YUUKA_DTYPE_IQ2_XXS || DType == YUUKA_DTYPE_IQ2_S ||
-           DType == YUUKA_DTYPE_IQ3_S || DType == YUUKA_DTYPE_IQ3_XXS ||
-           DType == YUUKA_DTYPE_IQ4_NL || DType == YUUKA_DTYPE_IQ4_XS ||
-           DType == YUUKA_DTYPE_Q2_0;
+    return DType == YUUKA_DTYPE_IQ2_XXS || DType == YUUKA_DTYPE_IQ2_XS ||
+           DType == YUUKA_DTYPE_IQ2_S || DType == YUUKA_DTYPE_IQ3_S ||
+           DType == YUUKA_DTYPE_IQ3_XXS || DType == YUUKA_DTYPE_IQ4_NL ||
+           DType == YUUKA_DTYPE_IQ4_XS || DType == YUUKA_DTYPE_Q2_0;
 }
 
 // iq_scale_per_16 reports whether a codebook carries one weight scale per 16
@@ -71,7 +71,7 @@ constexpr bool is_iq_codebook() {
 // wrong. IQ2_XXS and IQ3_S hold one scale per 32-value group.
 template <uint32_t DType>
 constexpr bool iq_scale_per_16() {
-    return DType == YUUKA_DTYPE_IQ2_S;
+    return DType == YUUKA_DTYPE_IQ2_S || DType == YUUKA_DTYPE_IQ2_XS;
 }
 
 // stage_iq_weights stages the kTileI x kStepK IQ weight tile. One thread owns one
@@ -91,6 +91,7 @@ __device__ __forceinline__ void stage_iq_weights(int8_t * tile_a, float * scale_
     constexpr int kBlockValues = DType == YUUKA_DTYPE_IQ4_NL ? 32 :
                                  DType == YUUKA_DTYPE_Q2_0 ? 64 : 256;
     constexpr uint64_t kBlockBytes = DType == YUUKA_DTYPE_IQ2_XXS ? 66 :
+                                     DType == YUUKA_DTYPE_IQ2_XS ? 74 :
                                      DType == YUUKA_DTYPE_IQ2_S ? 82 :
                                      DType == YUUKA_DTYPE_IQ3_S ? 110 :
                                      DType == YUUKA_DTYPE_IQ3_XXS ? 98 :
@@ -126,6 +127,8 @@ __device__ __forceinline__ void stage_iq_weights(int8_t * tile_a, float * scale_
         float scale_hi = 0.0f;
         if constexpr (DType == YUUKA_DTYPE_IQ2_XXS) {
             yuuka_iq::iq2xxs_dot32(blk, j, w8, scale_lo, scale_hi);
+        } else if constexpr (DType == YUUKA_DTYPE_IQ2_XS) {
+            yuuka_iq::iq2xs_dot32(blk, j, w8, scale_lo, scale_hi);
         } else if constexpr (DType == YUUKA_DTYPE_IQ2_S) {
             yuuka_iq::iq2s_dot32(blk, j, w8, scale_lo, scale_hi);
         } else if constexpr (DType == YUUKA_DTYPE_IQ3_S) {
@@ -160,6 +163,7 @@ __device__ __forceinline__ void stage_iq_direct_weights(
     constexpr int kBlockValues = DType == YUUKA_DTYPE_IQ4_NL ? 32 :
                                  DType == YUUKA_DTYPE_Q2_0 ? 64 : 256;
     constexpr uint64_t kBlockBytes = DType == YUUKA_DTYPE_IQ2_XXS ? 66 :
+                                     DType == YUUKA_DTYPE_IQ2_XS ? 74 :
                                      DType == YUUKA_DTYPE_IQ2_S ? 82 :
                                      DType == YUUKA_DTYPE_IQ3_S ? 110 :
                                      DType == YUUKA_DTYPE_IQ3_XXS ? 98 :
@@ -198,6 +202,8 @@ __device__ __forceinline__ void stage_iq_direct_weights(
 #endif
         if constexpr (DType == YUUKA_DTYPE_IQ2_XXS) {
             yuuka_iq::iq2xxs_dot32(blk, j, w8, scale_lo, scale_hi);
+        } else if constexpr (DType == YUUKA_DTYPE_IQ2_XS) {
+            yuuka_iq::iq2xs_dot32(blk, j, w8, scale_lo, scale_hi);
         } else if constexpr (DType == YUUKA_DTYPE_IQ2_S) {
             yuuka_iq::iq2s_dot32(blk, j, w8, scale_lo, scale_hi);
         } else if constexpr (DType == YUUKA_DTYPE_IQ3_S) {
@@ -306,8 +312,8 @@ struct Tile {
 // using it.
 template <uint32_t DType, bool kActivationBySlot, bool kFused>
 constexpr bool is_direct_iq_codebook() {
-    return (kFused || kActivationBySlot || DType == YUUKA_DTYPE_IQ2_S) &&
-        (DType == YUUKA_DTYPE_IQ2_S ||
+    return (kFused || kActivationBySlot || DType == YUUKA_DTYPE_IQ2_S || DType == YUUKA_DTYPE_IQ2_XS) &&
+        (DType == YUUKA_DTYPE_IQ2_XS || DType == YUUKA_DTYPE_IQ2_S ||
          DType == YUUKA_DTYPE_IQ3_S || DType == YUUKA_DTYPE_IQ3_XXS ||
          DType == YUUKA_DTYPE_IQ4_XS || DType == YUUKA_DTYPE_IQ4_NL || DType == YUUKA_DTYPE_Q2_0);
 }
@@ -1428,6 +1434,7 @@ int launch_moe_mmq(void * out, const int8_t * xs, const float2 * xds,
                 break
         switch (dtype) {
             YUUKA_MOE_FLAT_CASE(YUUKA_DTYPE_IQ2_S);
+            YUUKA_MOE_FLAT_CASE(YUUKA_DTYPE_IQ2_XS);
             YUUKA_MOE_FLAT_CASE(YUUKA_DTYPE_IQ3_S);
             YUUKA_MOE_FLAT_CASE(YUUKA_DTYPE_IQ3_XXS);
             YUUKA_MOE_FLAT_CASE(YUUKA_DTYPE_IQ4_XS);
@@ -1462,6 +1469,10 @@ int launch_moe_mmq(void * out, const int8_t * xs, const float2 * xds,
     YUUKA_MOE_MMQ_CASE(YUUKA_DTYPE_IQ2_XXS, 32)
     YUUKA_MOE_MMQ_CASE(YUUKA_DTYPE_IQ2_XXS, 64)
     YUUKA_MOE_MMQ_CASE(YUUKA_DTYPE_IQ2_XXS, 128)
+    YUUKA_MOE_MMQ_CASE(YUUKA_DTYPE_IQ2_XS, 16)
+    YUUKA_MOE_MMQ_CASE(YUUKA_DTYPE_IQ2_XS, 32)
+    YUUKA_MOE_MMQ_CASE(YUUKA_DTYPE_IQ2_XS, 64)
+    YUUKA_MOE_MMQ_CASE(YUUKA_DTYPE_IQ2_XS, 128)
     YUUKA_MOE_MMQ_CASE(YUUKA_DTYPE_IQ2_S, 16)
     YUUKA_MOE_MMQ_CASE(YUUKA_DTYPE_IQ2_S, 32)
     YUUKA_MOE_MMQ_CASE(YUUKA_DTYPE_IQ2_S, 64)

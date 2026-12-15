@@ -444,7 +444,8 @@ matrix state are the exception: they stay contiguous per session and are
 snapshotted when a prefix is shared.
 
 The `qwen4exp` runtime keeps the PLE embedding table in the reader's host
-mapping and uploads only the selected packed rows into a reusable staging
+mapping, whether it comes from the main file or an auxiliary `--shard` GGUF,
+and uploads only the selected packed rows into a reusable staging
 buffer. For HIP prefill chunks of at least 128 tokens, the host gathers rows
 in eight independent segments with the preceding tokens for each segment.
 The first such chunk applies Linux `MADV_RANDOM` to the mapping pages wholly

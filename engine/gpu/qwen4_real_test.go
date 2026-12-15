@@ -56,8 +56,7 @@ func TestRealQwen4ExpGPUPackedHCDown(t *testing.T) {
 		t.Skipf("prefill row cap %d keeps the packed HC down route disabled", qwen4PrefillRowCap)
 	}
 	qwen4RequireHIP(t)
-	reader, err := gguf.Open(path)
-	qwen4OK(t, err)
+	reader := openQwen4TestReader(t, path)
 	defer func() { qwen4OK(t, reader.Close()) }()
 	spec, err := qwen4exp.Load(reader)
 	qwen4OK(t, err)
@@ -157,8 +156,7 @@ func (s *qwen4SharedRealModel) acquire(
 		s.reader = nil
 	}
 	s.spec = nil
-	reader, err := gguf.Open(path)
-	qwen4OK(t, err)
+	reader := openQwen4TestReader(t, path)
 	spec, err := qwen4exp.Load(reader)
 	if err != nil {
 		_ = reader.Close()
@@ -297,6 +295,23 @@ func qwen4RelativeRMS(t *testing.T, got, want []float32) float64 {
 		t.Fatal("nonfinite relative RMS")
 	}
 	return result
+}
+
+// openQwen4TestReader opens the main GGUF with the optional auxiliary PLE
+// shard from YUUKA_TEST_QWEN4_SHARD. It lets the real-model tests and
+// benchmarks run on mixed-quantization checkpoints whose PLE table lives in
+// its own file.
+func openQwen4TestReader(t testing.TB, path string) *gguf.Reader {
+	t.Helper()
+	var shards []string
+	if shard := os.Getenv("YUUKA_TEST_QWEN4_SHARD"); shard != "" {
+		shards = append(shards, shard)
+	}
+	r, err := gguf.OpenWithShards(path, shards)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return r
 }
 
 func TestRealQwen4ExpGPUDecode(t *testing.T) {
@@ -624,8 +639,7 @@ func TestRealQwen4ExpGPUPrefillFastNumerics(t *testing.T) {
 		t.Skip("skipping tier-2 gate in -short mode")
 	}
 	const capacity = 8192 + 64
-	reader, err := gguf.Open(path)
-	qwen4OK(t, err)
+	reader := openQwen4TestReader(t, path)
 	defer func() { qwen4OK(t, reader.Close()) }()
 	spec, err := qwen4exp.Load(reader)
 	qwen4OK(t, err)
@@ -820,8 +834,7 @@ func TestRealQwen4MTPMatchesGreedy(t *testing.T) {
 	if promptLen <= 1 || gen <= 0 {
 		t.Fatalf("invalid MTP sizes prompt=%d decode=%d", promptLen, gen)
 	}
-	reader, err := gguf.Open(path)
-	qwen4OK(t, err)
+	reader := openQwen4TestReader(t, path)
 	defer func() { qwen4OK(t, reader.Close()) }()
 	model, err := qwen4exp.Load(reader)
 	qwen4OK(t, err)

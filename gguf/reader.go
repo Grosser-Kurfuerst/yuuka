@@ -542,8 +542,23 @@ func splitPaths(path string, count uint64) ([]string, error) {
 	return paths, nil
 }
 
+// perLayerEmbeddingTensor is the only tensor an auxiliary shard may provide.
+// A split shard that holds only this tensor may be replaced by a standalone
+// PLE shard, matching the packed model layouts that keep the PLE table in its
+// own file.
+const perLayerEmbeddingTensor = "per_layer_token_embd.weight"
+
 // Open maps and validates a GGUF model, including split shards when present.
 func Open(path string) (*Reader, error) {
+	return OpenWithShards(path, nil)
+}
+
+// OpenWithShards maps a GGUF model together with explicit auxiliary shards.
+// Each auxiliary shard must contain only the per_layer_token_embd.weight
+// tensor, which replaces any table in the main file. It also stands in for a
+// missing split shard when the main header's split.tensors.count shows that
+// the absent shard held that one tensor.
+func OpenWithShards(path string, extraPaths []string) (*Reader, error) {
 	abs, err := filepath.Abs(path)
 	if err != nil {
 		return nil, fmt.Errorf("resolve model path: %w", err)
@@ -585,21 +600,59 @@ func Open(path string) (*Reader, error) {
 		alignment: meta.alignment,
 		metadata:  meta.metadata,
 		tensors:   make(map[string]*Tensor),
-		shards:    make([]*shard, 0, shardCount),
+		shards:    make([]*shard, 0, int(shardCount)+len(extraPaths)),
 	}
-	mapped := make([][]byte, 0, shardCount)
+	mapped := make([][]byte, 0, int(shardCount)+len(extraPaths))
 	cleanup := func() {
 		for _, m := range mapped {
 			_ = unmapFile(m)
 		}
 	}
 
+	attach := func(shardPath string, shardData []byte, shardMeta *fileMeta) error {
+		sh := &shard{path: shardPath, data: shardData, dataOffset: shardMeta.dataStart}
+		index := len(r.shards)
+		r.shards = append(r.shards, sh)
+		for _, info := range shardMeta.tensors {
+			if _, exists := r.tensors[info.Name]; exists {
+				return fmt.Errorf("%w: tensor %q appears in more than one shard",
+					ErrMalformed, info.Name)
+			}
+			absOffset := sh.dataOffset + info.Offset
+			if absOffset < sh.dataOffset {
+				return fmt.Errorf("%w: tensor %q offset overflows", ErrMalformed, info.Name)
+			}
+			if info.Offset%meta.alignment != 0 {
+				return fmt.Errorf("%w: tensor %q offset %d is not aligned to %d",
+					ErrMalformed, info.Name, info.Offset, meta.alignment)
+			}
+			end := absOffset + info.Bytes
+			if end < absOffset || end > uint64(len(shardData)) {
+				return fmt.Errorf("%w: tensor %q range [%d,%d) exceeds shard size %d",
+					ErrMalformed, info.Name, absOffset, end, len(shardData))
+			}
+			info.Absolute = absOffset
+			info.Shard = index
+			info.shard = sh
+			r.tensors[info.Name] = info
+			r.order = append(r.order, info)
+		}
+		return nil
+	}
+
+	missingShards := 0
+	lastMissing := -1
 	for i, shardPath := range paths {
 		shardData := data
 		var shardMeta *fileMeta
 		if i > 0 {
 			shardData, err = mapFile(shardPath)
 			if err != nil {
+				if errors.Is(err, os.ErrNotExist) {
+					missingShards++
+					lastMissing = i
+					continue
+				}
 				cleanup()
 				return nil, fmt.Errorf("split shard %d: %w", i, err)
 			}
@@ -641,36 +694,94 @@ func Open(path string) (*Reader, error) {
 					ErrMalformed, i, countValue, shardCount)
 			}
 		}
-		sh := &shard{path: shardPath, data: shardData, dataOffset: shardMeta.dataStart}
-		r.shards = append(r.shards, sh)
-		for _, info := range shardMeta.tensors {
-			if _, exists := r.tensors[info.Name]; exists {
-				cleanup()
-				return nil, fmt.Errorf("%w: tensor %q appears in more than one shard",
-					ErrMalformed, info.Name)
-			}
-			absOffset := sh.dataOffset + info.Offset
-			if absOffset < sh.dataOffset {
-				cleanup()
-				return nil, fmt.Errorf("%w: tensor %q offset overflows", ErrMalformed, info.Name)
-			}
-			if info.Offset%meta.alignment != 0 {
-				cleanup()
-				return nil, fmt.Errorf("%w: tensor %q offset %d is not aligned to %d",
-					ErrMalformed, info.Name, info.Offset, meta.alignment)
-			}
-			end := absOffset + info.Bytes
-			if end < absOffset || end > uint64(len(shardData)) {
-				cleanup()
-				return nil, fmt.Errorf("%w: tensor %q range [%d,%d) exceeds shard size %d",
-					ErrMalformed, info.Name, absOffset, end, len(shardData))
-			}
-			info.Absolute = absOffset
-			info.Shard = i
-			info.shard = sh
-			r.tensors[info.Name] = info
-			r.order = append(r.order, info)
+		if err := attach(shardPath, shardData, shardMeta); err != nil {
+			cleanup()
+			return nil, err
 		}
+	}
+
+	if missingShards > 0 {
+		// Only a shard that held the PLE table may be absent; its replacement
+		// must come from an explicit auxiliary shard. A missing shard without
+		// that evidence stays an error.
+		if len(extraPaths) == 0 {
+			cleanup()
+			return nil, fmt.Errorf("%w: missing split shard %d", ErrMalformed, lastMissing)
+		}
+		if missingShards > 1 {
+			cleanup()
+			return nil, fmt.Errorf("%w: %d missing split shards cannot be satisfied by a PLE shard",
+				ErrMalformed, missingShards)
+		}
+		if _, exists := r.tensors[perLayerEmbeddingTensor]; exists {
+			cleanup()
+			return nil, fmt.Errorf("%w: missing split shard cannot be the PLE table, which is already present",
+				ErrMalformed)
+		}
+		value, ok := meta.metadata["split.tensors.count"]
+		if !ok {
+			cleanup()
+			return nil, fmt.Errorf("%w: missing split shard without split.tensors.count", ErrMalformed)
+		}
+		total, err := value.AsUint()
+		if err != nil || uint64(len(r.order))+1 != total {
+			cleanup()
+			return nil, fmt.Errorf("%w: missing split shard does not account for exactly one tensor",
+				ErrMalformed)
+		}
+	}
+
+	extraPLE := false
+	for _, extraPath := range extraPaths {
+		extraAbs, err := filepath.Abs(extraPath)
+		if err != nil {
+			cleanup()
+			return nil, fmt.Errorf("resolve shard path: %w", err)
+		}
+		extraData, err := mapFile(extraAbs)
+		if err != nil {
+			cleanup()
+			return nil, fmt.Errorf("extra shard: %w", err)
+		}
+		extraMeta, err := parseFile(extraAbs, extraData)
+		if err != nil {
+			_ = unmapFile(extraData)
+			cleanup()
+			return nil, err
+		}
+		mapped = append(mapped, extraData)
+		if extraMeta.version != meta.version || extraMeta.alignment != meta.alignment {
+			cleanup()
+			return nil, fmt.Errorf("%w: extra shard header differs from the main file", ErrMalformed)
+		}
+		if len(extraMeta.tensors) != 1 || extraMeta.tensors[0].Name != perLayerEmbeddingTensor {
+			cleanup()
+			return nil, fmt.Errorf("%w: extra shard must contain only %s",
+				ErrMalformed, perLayerEmbeddingTensor)
+		}
+		if extraPLE {
+			cleanup()
+			return nil, fmt.Errorf("%w: more than one auxiliary PLE shard", ErrMalformed)
+		}
+		extraPLE = true
+		if old, exists := r.tensors[perLayerEmbeddingTensor]; exists {
+			filtered := r.order[:0]
+			for _, t := range r.order {
+				if t != old {
+					filtered = append(filtered, t)
+				}
+			}
+			r.order = filtered
+			delete(r.tensors, perLayerEmbeddingTensor)
+		}
+		if err := attach(extraAbs, extraData, extraMeta); err != nil {
+			cleanup()
+			return nil, err
+		}
+	}
+	if missingShards > 0 && !extraPLE {
+		cleanup()
+		return nil, fmt.Errorf("%w: missing split shard needs an auxiliary PLE shard", ErrMalformed)
 	}
 
 	if err := r.validateOverlaps(); err != nil {

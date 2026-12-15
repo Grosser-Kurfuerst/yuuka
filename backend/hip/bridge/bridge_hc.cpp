@@ -20,7 +20,8 @@ yuuka_status validate_ple_plan_op(const yuuka_op & op) {
     switch (op.code) {
         case YUUKA_OP_PLE_DEQUANT: {
             if (dtype != YUUKA_DTYPE_F32 && dtype != YUUKA_DTYPE_F16 &&
-                dtype != YUUKA_DTYPE_BF16 && dtype != YUUKA_DTYPE_IQ4_NL) {
+                dtype != YUUKA_DTYPE_BF16 && dtype != YUUKA_DTYPE_IQ4_NL &&
+                dtype != YUUKA_DTYPE_Q8_0) {
                 return fail(YUUKA_ERR_UNSUPPORTED, "unsupported PLE packed row dtype %u", dtype);
             }
             const uint64_t rows = op.n[1];
@@ -44,7 +45,8 @@ yuuka_status validate_ple_plan_op(const yuuka_op & op) {
                                             {value_bytes, 4}, {full_bytes, 4, true}});
         }
         case YUUKA_OP_PLE_CONV_ADD: {
-            if (dtype != YUUKA_DTYPE_F32 && dtype != YUUKA_DTYPE_F16) {
+            if (dtype != YUUKA_DTYPE_F32 && dtype != YUUKA_DTYPE_F16 &&
+                dtype != YUUKA_DTYPE_BF16) {
                 return fail(YUUKA_ERR_UNSUPPORTED, "unsupported PLE convolution weight dtype %u", dtype);
             }
             const uint64_t rows = op.n[1], kernel = op.n[2], dilation = op.n[3];

@@ -568,10 +568,11 @@ YUUKA_API yuuka_status yuuka_lm_head_ws(yuuka_stream * stream, yuuka_buffer * ou
  *
  * dst[n_out, n_in] = dequant(src[n_out, n_in])
  *
- * src is a packed Q4_K, Q5_K, Q6_K, IQ2_XXS, IQ2_S, IQ3_S, IQ3_XXS, IQ4_NL,
- * IQ4_XS, or Q2_0 matrix. K must contain whole storage blocks: 32 values for
- * IQ4_NL, 64 for Q2_0, and 256 for the other types. The destination holds
- * n_in*n_out*2 bytes. This operation rounds decoded weights to FP16.
+ * src is a packed Q4_K, Q5_K, Q6_K, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_S, IQ3_XXS,
+ * IQ4_NL, IQ4_XS, IQ1_M, or Q2_0 matrix. K must contain whole storage blocks:
+ * 32 values for IQ4_NL, 64 for Q2_0, and 256 for the other types. The
+ * destination holds n_in*n_out*2 bytes. This operation rounds decoded weights
+ * to FP16.
  */
 YUUKA_API yuuka_status yuuka_dequant_f16(yuuka_stream * stream, yuuka_buffer * dst,
                         const yuuka_buffer * src, uint64_t n_in, uint64_t n_out,
@@ -762,9 +763,9 @@ YUUKA_API yuuka_status yuuka_gemv_batch(yuuka_stream * stream, yuuka_buffer * ou
  * With offsets int32[experts], the router packs each assignment buffer into
  * rows*used entries and writes its exclusive bucket starts. Grouped consumers
  * use matching counts, offsets and assignment buffers from the same route.
- * Expert tensors accept dense matvec dtypes and IQ2_XXS, IQ2_S, IQ3_S,
- * IQ3_XXS, and Q2_0. The grouped and selected kernels implement prefill and
- * decode respectively.
+ * Expert tensors accept dense matvec dtypes and IQ2_XXS, IQ2_XS, IQ2_S,
+ * IQ3_S, IQ3_XXS, IQ1_M, and Q2_0. The grouped and selected kernels implement
+ * prefill and decode respectively.
  *   MOE_ROUTE:      buf0 logits [rows,experts], buf1 ids, buf2 weights,
  *                   buf3 counts, buf4 assign_rows, buf5 assign_slots,
  *                   buf6 assign_weights, optional buf7 offsets, optional buf8
@@ -803,8 +804,8 @@ YUUKA_API yuuka_status yuuka_gemv_batch(yuuka_stream * stream, yuuka_buffer * ou
  * Q8_1 expert family. These are the grouped kernels over an int8 activation
  * tile: QUANT_Q8_1 produces norm_qs/norm_ds from the normalized rows, and
  * SILU_MUL_QUANT_Q8_1 produces act_qs/act_ds from the gate and up outputs. Only
- * IQ2_XXS, IQ2_S, and IQ3_S weights are accepted, hidden and ffn must be
- * multiples of 256, and the K width of each op must be a multiple of 256. The
+ * IQ2_XXS, IQ2_XS, IQ2_S, and IQ3_S weights are accepted, hidden and ffn must
+ * be multiples of 256, and the K width of each op must be a multiple of 256. The
  * grouped assignment inputs are the MOE_ROUTE outputs. Gate/up accepts optional
  * offsets in buf9 and down accepts optional offsets in buf7.
  *   MOE_GATE_UP_Q8: buf0 norm_qs int8[rows,hidden], buf1 norm_ds
@@ -820,8 +821,8 @@ YUUKA_API yuuka_status yuuka_gemv_batch(yuuka_stream * stream, yuuka_buffer * ou
  * Int8 WMMA expert family. These are the grouped kernels over the same Q8_1
  * activation tile, with the assignment bucket walked in tiles of n[5] rows and
  * the int8 weights dotted by 16x16x16 WMMA instead of dp4a. They accept the
- * K-quant expert dtypes (Q4_K, Q5_K, Q6_K), IQ2_XXS, IQ2_S, IQ3_S, IQ3_XXS,
- * IQ4_NL, IQ4_XS, and Q2_0. K must be a multiple of 128 for IQ4_NL and Q2_0,
+ * K-quant expert dtypes (Q4_K, Q5_K, Q6_K), IQ2_XXS, IQ2_XS, IQ2_S, IQ3_S,
+ * IQ3_XXS, IQ4_NL, IQ4_XS, and Q2_0. K must be a multiple of 128 for IQ4_NL and Q2_0,
  * and of 256 for the other dtypes. Output width must be a multiple of 128. Optional offsets are in buf9 for gate/up and buf7
  * for down. Q4_K and Q5_K weight offsets must be eight-byte-aligned.
  * The assignment inputs are the MOE_ROUTE outputs. n[5] is
@@ -870,14 +871,14 @@ YUUKA_API yuuka_status yuuka_gemv_batch(yuuka_stream * stream, yuuka_buffer * ou
  *
  * Per-layer embedding operations support graph replay at any row count:
  *   PLE_DEQUANT: buf0 packed [rows,cols], buf1 F32 [rows,cols].
- *                n={cols,rows}; u[0]=IQ4_NL/BF16/F16/F32.
+ *                n={cols,rows}; u[0]=IQ4_NL/Q8_0/BF16/F16/F32.
  *   PLE_GATE_MUL: buf0 normalized keys, buf1 normalized queries, buf2
  *                 values [rows,hidden], buf3 output. Keys, queries, and
  *                 output are F32 [rows,streams,hidden]. n={hidden,streams,rows}.
  *   PLE_CONV_ADD: buf0 residual, buf1 gated, buf2 conv input (F32 [rows,width]),
  *                 buf3 history F32 [(kernel-1)*dilation,width] (oldest first),
  *                 buf4 weights [width,kernel]. n={width,rows,kernel,dilation};
- *                 u[0]=F32/F16. Updates residual and history in place.
+ *                 u[0]=F32/F16/BF16. Updates residual and history in place.
  *
  * QSA shares the block table between the compressed indexer and main KV.
  * QSA graph capture requires one row and reads the position from dynamic[1].

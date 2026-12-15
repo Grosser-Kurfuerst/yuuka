@@ -147,12 +147,16 @@ inline uint64_t block_bytes(uint32_t dtype) {
         return 136;
     case YUUKA_DTYPE_IQ2_XXS:
         return 66;
+    case YUUKA_DTYPE_IQ2_XS:
+        return 74;
     case YUUKA_DTYPE_IQ2_S:
         return 82;
     case YUUKA_DTYPE_IQ3_S:
         return 110;
     case YUUKA_DTYPE_IQ3_XXS:
         return 98;
+    case YUUKA_DTYPE_IQ1_M:
+        return 56;
     case YUUKA_DTYPE_Q2_0:
         return 18;
     default:
@@ -201,12 +205,16 @@ inline uint64_t row_bytes(uint32_t dtype, int64_t n_in) {
         return uint64_t(n_in / 256) * 136;
     case YUUKA_DTYPE_IQ2_XXS:
         return uint64_t(n_in / 256) * 66;
+    case YUUKA_DTYPE_IQ2_XS:
+        return uint64_t(n_in / 256) * 74;
     case YUUKA_DTYPE_IQ2_S:
         return uint64_t(n_in / 256) * 82;
     case YUUKA_DTYPE_IQ3_S:
         return uint64_t(n_in / 256) * 110;
     case YUUKA_DTYPE_IQ3_XXS:
         return uint64_t(n_in / 256) * 98;
+    case YUUKA_DTYPE_IQ1_M:
+        return uint64_t(n_in / 256) * 56;
     case YUUKA_DTYPE_Q2_0:
         return uint64_t(n_in / 64) * 18;
     default:

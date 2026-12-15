@@ -124,3 +124,92 @@ func TestQwen4PackedRowsAgainstGGML(t *testing.T) {
 		})
 	}
 }
+
+func TestMixedQuantIQRowsAgainstGGML(t *testing.T) {
+	model := os.Getenv("YUUKA_TEST_QWEN4_MIXED_MODEL")
+	if model == "" {
+		t.Skip("set YUUKA_TEST_QWEN4_MIXED_MODEL to the first shard of a mixed-quantization qwen4exp checkpoint")
+	}
+	shard := os.Getenv("YUUKA_TEST_QWEN4_MIXED_SHARD")
+	lib := os.Getenv("YUUKA_TEST_GGML_BASE")
+	if lib == "" {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			t.Fatal(err)
+		}
+		lib = filepath.Join(home, "strix-llama.cpp", "build", "bin", "libggml-base.so")
+	}
+	var shards []string
+	if shard != "" {
+		shards = append(shards, shard)
+	}
+	r, err := gguf.OpenWithShards(model, shards)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := r.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	for _, tc := range []struct {
+		dtype tensor.DType
+		name  string
+	}{
+		{tensor.IQ2XS, ".ffn_down_exps.weight"},
+		{tensor.IQ1M, ".ffn_gate_exps.weight"},
+		{tensor.Q8_0, "per_layer_token_embd.weight"},
+	} {
+		t.Run(tc.dtype.String(), func(t *testing.T) {
+			var info *gguf.Tensor
+			for _, candidate := range r.Tensors() {
+				match := candidate.Name == tc.name
+				if strings.HasPrefix(tc.name, ".") {
+					match = strings.HasSuffix(candidate.Name, tc.name)
+				}
+				if match && candidate.DType == tc.dtype {
+					info = candidate
+					break
+				}
+			}
+			if info == nil {
+				t.Fatalf("missing %s tensor %q", tc.dtype, tc.name)
+			}
+			data, err := info.Data()
+			if err != nil {
+				t.Fatal(err)
+			}
+			cols := info.Columns()
+			size, err := tc.dtype.RowBytes(cols)
+			if err != nil {
+				t.Fatal(err)
+			}
+			row := data[:size]
+			got, want := make([]float32, cols), make([]float32, cols)
+			if err := tensor.DequantizeRow(got, tc.dtype, row); err != nil {
+				t.Fatal(err)
+			}
+			fn := "dequantize_row_" + strings.ToLower(tc.dtype.String())
+			cmd := exec.Command("python3", "-c", ggmlRowOracle, lib, fn, strconv.FormatInt(cols, 10))
+			cmd.Stdin = bytes.NewReader(row)
+			out, err := cmd.Output()
+			if err != nil {
+				if exit, ok := err.(*exec.ExitError); ok {
+					t.Fatalf("ggml oracle: %v: %s", err, exit.Stderr)
+				}
+				t.Fatal(err)
+			}
+			if int64(len(out)) != cols*4 {
+				t.Fatalf("ggml oracle returned %d bytes, want %d", len(out), cols*4)
+			}
+			if _, err := binary.Decode(out, binary.LittleEndian, want); err != nil {
+				t.Fatal(err)
+			}
+			for i, value := range got {
+				if diff := math.Abs(float64(value) - float64(want[i])); math.IsNaN(diff) || diff > 1e-6 {
+					t.Fatalf("%s row 0 column %d: got %g, want %g (error %g)", info.Name, i, value, want[i], diff)
+				}
+			}
+		})
+	}
+}

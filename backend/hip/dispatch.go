@@ -120,7 +120,7 @@ const (
 	// MoEPrefillMMQ is the grouped int8 WMMA route: the same Q8_1 activation
 	// tile dotted by 16x16x16 int8 WMMA over an assignment tile of TileJ rows,
 	// so one decoded weight tile serves the whole assignment tile. It decodes
-	// the K-quants and the IQ2_XXS/IQ2_S/IQ3_S codebooks.
+	// the K-quants and the IQ2_XXS/IQ2_XS/IQ2_S/IQ3_S codebooks.
 	MoEPrefillMMQ
 	// MoEPrefillF16 is the grouped F16 WMMA route: packed Q4_K/Q5_K/Q6_K and
 	// Q8_0 expert weights are decoded to F16 once per K32 stage, kept in
@@ -154,11 +154,12 @@ const MoEMMQMaxTileJ = 128
 // SelectMoEPrefillPath returns the routed-expert prefill route and, for the
 // int8 WMMA route, its assignment tile width.
 //
-// The int8 WMMA route serves the K-quant and the IQ expert dtypes when every
-// weight row satisfies MoEMMQMinK and the output width fills
-// the 128-channel tile; its assignment tile width comes from the measured table
-// in moeAssignmentTile. Both quantized routes require at least
-// MoEPrefillMinRows rows: below that the Q8_1 activation pass and the grouped
+// The int8 WMMA route serves the K-quant and the IQ expert dtypes, including
+// IQ2_XS; IQ1_M stays on the FP32 grouped route because its per-run delta does
+// not fit the int8 digit form. It applies when every weight row satisfies
+// MoEMMQMinK and the output width fills the 128-channel tile; its assignment
+// tile width comes from the measured table in moeAssignmentTile. Both quantized
+// routes require at least MoEPrefillMinRows rows: below that the Q8_1 activation pass and the grouped
 // tile cost more than they save, which is also why the one-row FFN of the last
 // prefill chunk stays on the FP32 grouped route. Everything else falls back to
 // the Q8_1 dp4a route for the IQ codebooks and to the FP32 grouped route
@@ -180,7 +181,7 @@ func SelectMoEPrefillPath(dtype tensor.DType, rows, used, experts, nIn, nOut int
 		return MoEPrefillMMQ, moeAssignmentTile(rows, experts, used)
 	}
 	switch dtype {
-	case tensor.IQ2XXS, tensor.IQ2S, tensor.IQ3S:
+	case tensor.IQ2XXS, tensor.IQ2XS, tensor.IQ2S, tensor.IQ3S:
 		if nIn%256 == 0 && nOut%256 == 0 {
 			return MoEPrefillQ8, 0
 		}
@@ -264,7 +265,7 @@ func SelectMoEPrefillPathForced(route MoEPrefillRoute, dtype tensor.DType,
 		return MoEPrefillMMQ, moeAssignmentTile(rows, experts, used), nil
 	case MoEPrefillRouteQ8:
 		switch dtype {
-		case tensor.IQ2XXS, tensor.IQ2S, tensor.IQ3S:
+		case tensor.IQ2XXS, tensor.IQ2XS, tensor.IQ2S, tensor.IQ3S:
 		default:
 			return 0, 0, fmt.Errorf("route q8 does not decode dtype %v", dtype)
 		}
@@ -329,7 +330,8 @@ func MoEMMQMinK(dtype tensor.DType) int64 {
 func MoEMMQDType(dtype tensor.DType) bool {
 	switch dtype {
 	case tensor.Q4_K, tensor.Q5_K, tensor.Q6_K,
-		tensor.IQ2XXS, tensor.IQ2S, tensor.IQ3S, tensor.IQ3XXS, tensor.IQ4NL, tensor.IQ4XS, tensor.Q2_0:
+		tensor.IQ2XXS, tensor.IQ2XS, tensor.IQ2S, tensor.IQ3S, tensor.IQ3XXS,
+		tensor.IQ4NL, tensor.IQ4XS, tensor.Q2_0:
 		return true
 	default:
 		return false

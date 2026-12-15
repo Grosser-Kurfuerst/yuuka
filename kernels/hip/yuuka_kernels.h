@@ -593,7 +593,7 @@ void launch_moe_reduce_add(float * x, const void * expert_out,
  * scale per 32 values in norm_qs/norm_ds (gate and up) and act_qs/act_ds (down);
  * the packed IQ weight digits are decoded to int8 and dotted with dp4a. Both
  * require the K width and the output width to be multiples of 256 and serve only
- * IQ2_XXS, IQ2_S, and IQ3_S. */
+ * IQ2_XXS, IQ2_XS, IQ2_S, and IQ3_S. */
 void launch_moe_gate_up_grouped_q8(const int8_t * norm_qs,
                                    const float2 * norm_ds, const void * gate_exps,
                                    const void * up_exps, const int32_t * counts,

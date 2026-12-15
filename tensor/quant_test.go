@@ -175,7 +175,7 @@ func TestDequantizeQ6K(t *testing.T) {
 }
 
 func TestIQDTypeCapabilities(t *testing.T) {
-	for _, dtype := range []DType{IQ2XXS, IQ2S, IQ3S} {
+	for _, dtype := range []DType{IQ2XXS, IQ2XS, IQ2S, IQ3S, IQ1M} {
 		if !dtype.Supported() {
 			t.Fatalf("%s has no CPU decoder", dtype)
 		}
@@ -197,7 +197,7 @@ func TestIQDTypeCapabilities(t *testing.T) {
 			t.Fatalf("%s lost HIP MoE support", dtype)
 		}
 	}
-	for _, dtype := range []DType{Q2_K, Q3_K, Q8_K, IQ2XS, IQ1S} {
+	for _, dtype := range []DType{Q2_K, Q3_K, Q8_K, IQ1S} {
 		if dtype.HIPMoESupported() {
 			t.Fatalf("%s incorrectly reports a HIP MoE kernel", dtype)
 		}
@@ -229,6 +229,17 @@ func TestIQGridDigitsAreNonZero(t *testing.T) {
 	for i, word := range iq2s_grid {
 		check("IQ2_S", i, word, 8)
 	}
+	for i, word := range iq2xs_grid {
+		check("IQ2_XS", i, word, 8)
+	}
+	for i, word := range iq1s_grid {
+		for j := 0; j < 8; j++ {
+			v := int8(word >> (8 * j))
+			if v < -1 || v > 1 {
+				t.Fatalf("IQ1_M grid[%d] byte %d is %d, want -1, 0, or 1", i, j, v)
+			}
+		}
+	}
 	for i, word := range iq3xxs_grid {
 		check("IQ3_XXS", i, uint64(word), 4)
 	}
@@ -255,7 +266,7 @@ func iqReferenceBlocks(t *testing.T) map[string]string {
 		}
 		blocks[string(match[1])] = raw
 	}
-	for _, name := range []string{"IQ2_XXS", "IQ3_S", "IQ2_S"} {
+	for _, name := range []string{"IQ2_XXS", "IQ3_S", "IQ2_S", "IQ2_XS", "IQ1_M"} {
 		if blocks[name] == "" {
 			t.Fatalf("shared IQ fixtures lack %s", name)
 		}
@@ -293,6 +304,18 @@ func TestDequantizeIQReference(t *testing.T) {
 			first: []float32{0.016642197966575623, 0.0030962228775024414, 0.0030962228775024414, -0.0030962228775024414, 0.0030962228775024414, 0.016642197966575623, -0.0030962228775024414, 0.0030962228775024414},
 			sum:   -0.14647985994815826,
 		},
+		{
+			name:  "IQ2_XS",
+			dtype: IQ2XS,
+			first: []float32{-0.023497641086578369, -0.0075192451477050781, -0.0075192451477050781, 0.0075192451477050781, -0.0075192451477050781, -0.0075192451477050781, -0.023497641086578369, 0.0075192451477050781},
+			sum:   -0.2341811,
+		},
+		{
+			name:  "IQ1_M",
+			dtype: IQ1M,
+			first: []float32{-0.0059213638305664062, 0.041449546813964844, -0.0059213638305664062, -0.0059213638305664062, 0.041449546813964844, -0.0059213638305664062, -0.053292274475097656, 0.041449546813964844},
+			sum:   0.23008728,
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -322,7 +345,7 @@ func TestDequantizeIQReference(t *testing.T) {
 
 func TestMatMulMatchesDequantizedDot(t *testing.T) {
 	const rows, cols = 3, 256
-	cases := []DType{F32, F16, Q4_0, Q5_0, Q8_0, Q4_K, Q5_K, Q6_K, IQ2XXS, IQ2S, IQ3S}
+	cases := []DType{F32, F16, Q4_0, Q5_0, Q8_0, Q4_K, Q5_K, Q6_K, IQ2XXS, IQ2XS, IQ2S, IQ3S, IQ1M}
 	for _, dtype := range cases {
 		t.Run(dtype.String(), func(t *testing.T) {
 			block, err := dtype.BlockLayout()
@@ -371,7 +394,7 @@ func TestMatMulMatchesDequantizedDot(t *testing.T) {
 					for i := 0; i < len(row); i += 210 {
 						putHalf(row, i+208, 0.25)
 					}
-				case IQ2XXS, IQ2S, IQ3S:
+				case IQ2XXS, IQ2S, IQ3S, IQ2XS, IQ1M:
 					blockBytes, err := dtype.BlockLayout()
 					if err != nil {
 						t.Fatal(err)
@@ -419,6 +442,11 @@ func TestFlashNextDTypeCapabilities(t *testing.T) {
 			t.Errorf("%s has incorrect CPU, HIP dense, or HIP expert capabilities", dtype)
 		}
 	}
+	for _, dtype := range []DType{IQ2XXS, IQ2XS, IQ2S, IQ3S, IQ1M} {
+		if !dtype.Supported() || !dtype.LookupSupported() || dtype.HIPSupported() || !dtype.HIPMoESupported() {
+			t.Errorf("%s has incorrect CPU, HIP dense, or HIP expert capabilities", dtype)
+		}
+	}
 	if Q2_K.LookupSupported() {
 		t.Error("known layout without a decoder must not support lookup")
 	}
@@ -433,7 +461,7 @@ func TestBFloat16ToFloat32(t *testing.T) {
 }
 
 func TestPackedCPUDecodersAndMatMul(t *testing.T) {
-	for _, dtype := range []DType{BF16, Q2_0, IQ4NL, IQ4XS, IQ3XXS, IQ2XXS, IQ2S, IQ3S} {
+	for _, dtype := range []DType{BF16, Q2_0, IQ4NL, IQ4XS, IQ3XXS, IQ2XXS, IQ2XS, IQ2S, IQ3S, IQ1M} {
 		t.Run(dtype.String(), func(t *testing.T) {
 			layout, err := dtype.BlockLayout()
 			if err != nil {

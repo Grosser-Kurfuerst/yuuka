@@ -42,8 +42,12 @@ __device__ __forceinline__ float moe_packed_value(uint32_t dtype,
     switch (dtype) {
     case YUUKA_DTYPE_IQ2_XXS:
         return yuuka_iq::iq2xxs_value(row + (index / 256) * 66, static_cast<int>(index % 256));
+    case YUUKA_DTYPE_IQ2_XS:
+        return yuuka_iq::iq2xs_value(row + (index / 256) * 74, static_cast<int>(index % 256));
     case YUUKA_DTYPE_IQ2_S:
         return yuuka_iq::iq2s_value(row + (index / 256) * 82, static_cast<int>(index % 256));
+    case YUUKA_DTYPE_IQ1_M:
+        return yuuka_iq::iq1m_value(row + (index / 256) * 56, static_cast<int>(index % 256));
     case YUUKA_DTYPE_IQ3_S:
         return yuuka_iq::iq3s_value(row + (index / 256) * 110, static_cast<int>(index % 256));
     case YUUKA_DTYPE_IQ3_XXS:
@@ -58,7 +62,7 @@ __device__ __forceinline__ float moe_packed_value(uint32_t dtype,
 // MoeCodebook selects the compile-time decode form of a launch. Generic keeps
 // the runtime dtype, so the eight general matvec dtypes share one
 // instantiation.
-enum class MoeCodebook { Generic, IQ2XXS, IQ2S, IQ3S, IQ3XXS, IQ4NL, IQ4XS, Q2_0 };
+enum class MoeCodebook { Generic, IQ1M, IQ2XS, IQ2XXS, IQ2S, IQ3S, IQ3XXS, IQ4NL, IQ4XS, Q2_0 };
 
 // moe_span8 decodes the eight values that start at base, which must be a
 // multiple of eight and inside the row. The IQ forms fetch one codebook entry
@@ -66,7 +70,11 @@ enum class MoeCodebook { Generic, IQ2XXS, IQ2S, IQ3S, IQ3XXS, IQ4NL, IQ4XS, Q2_0
 template <MoeCodebook kCodebook>
 __device__ __forceinline__ void moe_span8(uint32_t dtype, const uint8_t * row,
                                           int64_t base, float (&out)[kLaneValues]) {
-    if constexpr (kCodebook == MoeCodebook::IQ2XXS) {
+    if constexpr (kCodebook == MoeCodebook::IQ1M) {
+        yuuka_iq::iq1m_span8(row + (base / 256) * 56, static_cast<int>(base % 256), out);
+    } else if constexpr (kCodebook == MoeCodebook::IQ2XS) {
+        yuuka_iq::iq2xs_span8(row + (base / 256) * 74, static_cast<int>(base % 256), out);
+    } else if constexpr (kCodebook == MoeCodebook::IQ2XXS) {
         yuuka_iq::iq2xxs_span8(row + (base / 256) * 66, static_cast<int>(base % 256), out);
     } else if constexpr (kCodebook == MoeCodebook::IQ2S) {
         yuuka_iq::iq2s_span8(row + (base / 256) * 82, static_cast<int>(base % 256), out);
@@ -831,6 +839,8 @@ __device__ __forceinline__ void moe_dot8(const uint8_t * row, int64_t base,
                                          int32_t (&w)[2], float & scale) {
     if constexpr (kCodebook == MoeCodebook::IQ2XXS) {
         yuuka_iq::iq2xxs_dot8(row + (base / 256) * 66, static_cast<int>(base % 256), w, scale);
+    } else if constexpr (kCodebook == MoeCodebook::IQ2XS) {
+        yuuka_iq::iq2xs_dot8(row + (base / 256) * 74, static_cast<int>(base % 256), w, scale);
     } else if constexpr (kCodebook == MoeCodebook::IQ2S) {
         yuuka_iq::iq2s_dot8(row + (base / 256) * 82, static_cast<int>(base % 256), w, scale);
     } else {
@@ -1686,6 +1696,10 @@ namespace {
 // kernels.
 MoeCodebook moe_codebook(uint32_t dtype) {
     switch (dtype) {
+    case YUUKA_DTYPE_IQ1_M:
+        return MoeCodebook::IQ1M;
+    case YUUKA_DTYPE_IQ2_XS:
+        return MoeCodebook::IQ2XS;
     case YUUKA_DTYPE_IQ2_XXS:
         return MoeCodebook::IQ2XXS;
     case YUUKA_DTYPE_IQ2_S:
@@ -1869,6 +1883,12 @@ void launch_moe_gate_up_grouped(const float * norm, const void * gate_exps,
             norm, gate, up, counts, assign_rows, assign_slots, gate_out, up_out,       \
             rows, experts, used, hidden, ffn, hidden_row_bytes, dtype, offsets)
     switch (moe_codebook(dtype)) {
+    case MoeCodebook::IQ1M:
+        YUUKA_LAUNCH_MOE_GATE_UP_GROUPED(MoeCodebook::IQ1M, kAssignTileIQ);
+        break;
+    case MoeCodebook::IQ2XS:
+        YUUKA_LAUNCH_MOE_GATE_UP_GROUPED(MoeCodebook::IQ2XS, kAssignTileIQ);
+        break;
     case MoeCodebook::IQ2XXS:
         YUUKA_LAUNCH_MOE_GATE_UP_GROUPED(MoeCodebook::IQ2XXS, kAssignTileIQ);
         break;
@@ -1914,6 +1934,12 @@ void launch_moe_down_grouped(const float * act, const void * down_exps,
             act, down, counts, assign_rows, assign_slots, out, rows, experts, used,     \
             hidden, ffn, ffn_row_bytes, dtype, offsets)
     switch (moe_codebook(dtype)) {
+    case MoeCodebook::IQ1M:
+        YUUKA_LAUNCH_MOE_DOWN_GROUPED(MoeCodebook::IQ1M, kAssignTileIQ);
+        break;
+    case MoeCodebook::IQ2XS:
+        YUUKA_LAUNCH_MOE_DOWN_GROUPED(MoeCodebook::IQ2XS, kAssignTileIQ);
+        break;
     case MoeCodebook::IQ2XXS:
         YUUKA_LAUNCH_MOE_DOWN_GROUPED(MoeCodebook::IQ2XXS, kAssignTileIQ);
         break;
@@ -1966,6 +1992,12 @@ void launch_moe_gate_up_grouped_ws(const float * norm, const void * gate_exps,
                 norm, gate, up, counts, assign_rows, assign_slots, gate_out, up_out,   \
                 rows, experts, used, hidden, ffn, hidden_row_bytes, dtype, offsets)
     switch (moe_codebook(dtype)) {
+    case MoeCodebook::IQ1M:
+        YUUKA_LAUNCH_MOE_GATE_UP_GROUPED_WS(MoeCodebook::IQ1M, 0, kAssignTileIQ);
+        break;
+    case MoeCodebook::IQ2XS:
+        YUUKA_LAUNCH_MOE_GATE_UP_GROUPED_WS(MoeCodebook::IQ2XS, 0, kAssignTileIQ);
+        break;
     case MoeCodebook::IQ2XXS:
         YUUKA_LAUNCH_MOE_GATE_UP_GROUPED_WS(MoeCodebook::IQ2XXS, 0, kAssignTileIQ);
         break;
@@ -2042,6 +2074,12 @@ void launch_moe_down_grouped_ws(const float * act, const void * down_exps,
                 act, down, counts, assign_rows, assign_slots, out, rows, experts, used, \
                 hidden, ffn, ffn_row_bytes, dtype, offsets)
     switch (moe_codebook(dtype)) {
+    case MoeCodebook::IQ1M:
+        YUUKA_LAUNCH_MOE_DOWN_GROUPED_WS(MoeCodebook::IQ1M, 0, kAssignTileIQ);
+        break;
+    case MoeCodebook::IQ2XS:
+        YUUKA_LAUNCH_MOE_DOWN_GROUPED_WS(MoeCodebook::IQ2XS, 0, kAssignTileIQ);
+        break;
     case MoeCodebook::IQ2XXS:
         YUUKA_LAUNCH_MOE_DOWN_GROUPED_WS(MoeCodebook::IQ2XXS, 0, kAssignTileIQ);
         break;
@@ -2124,6 +2162,9 @@ void launch_moe_gate_up_grouped_q8(const int8_t * norm_qs,
     case MoeCodebook::IQ2XXS:
         YUUKA_LAUNCH_MOE_GATE_UP_GROUPED_Q8(MoeCodebook::IQ2XXS);
         break;
+    case MoeCodebook::IQ2XS:
+        YUUKA_LAUNCH_MOE_GATE_UP_GROUPED_Q8(MoeCodebook::IQ2XS);
+        break;
     case MoeCodebook::IQ2S:
         YUUKA_LAUNCH_MOE_GATE_UP_GROUPED_Q8(MoeCodebook::IQ2S);
         break;
@@ -2157,6 +2198,9 @@ void launch_moe_down_grouped_q8(const int8_t * act_qs, const float2 * act_ds,
     switch (moe_codebook(dtype)) {
     case MoeCodebook::IQ2XXS:
         YUUKA_LAUNCH_MOE_DOWN_GROUPED_Q8(MoeCodebook::IQ2XXS);
+        break;
+    case MoeCodebook::IQ2XS:
+        YUUKA_LAUNCH_MOE_DOWN_GROUPED_Q8(MoeCodebook::IQ2XS);
         break;
     case MoeCodebook::IQ2S:
         YUUKA_LAUNCH_MOE_DOWN_GROUPED_Q8(MoeCodebook::IQ2S);
@@ -2259,6 +2303,8 @@ void launch_moe_gate_up_selected(const float * norm, const int32_t * ids,
                             norm, ids, gate, up, act, used, hidden, ffn, hidden_row_bytes); \
                     return
             switch (codebook) {
+                YUUKA_TUNED_CASE(IQ1M);
+                YUUKA_TUNED_CASE(IQ2XS);
                 YUUKA_TUNED_CASE(IQ2XXS);
                 YUUKA_TUNED_CASE(IQ2S);
                 YUUKA_TUNED_CASE(IQ3S);
@@ -2277,6 +2323,12 @@ void launch_moe_gate_up_selected(const float * norm, const int32_t * ids,
         moe_gate_up_selected_kernel<CODEBOOK><<<grid, kThreads, 0, stream>>>(           \
             norm, ids, gate, up, act, rows, used, hidden, ffn, hidden_row_bytes, dtype)
     switch (codebook) {
+    case MoeCodebook::IQ1M:
+        YUUKA_LAUNCH_MOE_GATE_UP_SELECTED(MoeCodebook::IQ1M);
+        break;
+    case MoeCodebook::IQ2XS:
+        YUUKA_LAUNCH_MOE_GATE_UP_SELECTED(MoeCodebook::IQ2XS);
+        break;
     case MoeCodebook::IQ2XXS:
         YUUKA_LAUNCH_MOE_GATE_UP_SELECTED(MoeCodebook::IQ2XXS);
         break;
@@ -2342,6 +2394,8 @@ void launch_moe_down_selected(const float * act, const int32_t * ids,
                             act, ids, down, out, used, hidden, ffn, ffn_row_bytes); \
                     return
             switch (codebook) {
+                YUUKA_TUNED_CASE(IQ1M);
+                YUUKA_TUNED_CASE(IQ2XS);
                 YUUKA_TUNED_CASE(IQ2XXS);
                 YUUKA_TUNED_CASE(IQ2S);
                 YUUKA_TUNED_CASE(IQ3S);
@@ -2360,6 +2414,12 @@ void launch_moe_down_selected(const float * act, const int32_t * ids,
         moe_down_selected_kernel<CODEBOOK><<<grid, kThreads, 0, stream>>>(              \
             act, ids, down, out, rows, used, hidden, ffn, ffn_row_bytes, dtype)
     switch (codebook) {
+    case MoeCodebook::IQ1M:
+        YUUKA_LAUNCH_MOE_DOWN_SELECTED(MoeCodebook::IQ1M);
+        break;
+    case MoeCodebook::IQ2XS:
+        YUUKA_LAUNCH_MOE_DOWN_SELECTED(MoeCodebook::IQ2XS);
+        break;
     case MoeCodebook::IQ2XXS:
         YUUKA_LAUNCH_MOE_DOWN_SELECTED(MoeCodebook::IQ2XXS);
         break;

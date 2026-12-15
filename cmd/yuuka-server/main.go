@@ -62,6 +62,7 @@ type server struct {
 
 func main() {
 	modelPath := flag.String("model", "", "GGUF model path")
+	shardList := flag.String("shard", "", "comma-separated auxiliary GGUF shards (PLE table)")
 	addr := flag.String("addr", "127.0.0.1:8080", "listen address")
 	contextSize := flag.Int("ctx", 4096, "maximum prompt plus output tokens per request")
 	modelName := flag.String("model-name", "yuuka", "model identifier returned by the API")
@@ -119,6 +120,12 @@ func main() {
 			log.Fatal("--kv-blocks is too small for one context")
 		}
 	}
+	var shards []string
+	for _, part := range strings.Split(*shardList, ",") {
+		if part = strings.TrimSpace(part); part != "" {
+			shards = append(shards, part)
+		}
+	}
 	key := *modelKey
 	if key == "" {
 		hashed, err := hashFile(*modelPath)
@@ -126,10 +133,17 @@ func main() {
 			log.Fatal(err)
 		}
 		key = hashed
+		for _, shard := range shards {
+			shardHash, err := hashFile(shard)
+			if err != nil {
+				log.Fatal(err)
+			}
+			key += "|shard=" + shardHash
+		}
 	}
 	key += "|kv=" + kvFormat.String()
 
-	reader, err := gguf.Open(*modelPath)
+	reader, err := gguf.OpenWithShards(*modelPath, shards)
 	if err != nil {
 		log.Fatal(err)
 	}

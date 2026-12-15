@@ -43,6 +43,49 @@ func cxxIntArray(t *testing.T, path, name string, want int) []int64 {
 	return values
 }
 
+func cxxUint64Array(t *testing.T, path, name string, want int) []uint64 {
+	t.Helper()
+	src, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read %s: %v", path, err)
+	}
+	pattern := regexp.MustCompile(`\b` + regexp.QuoteMeta(name) + `\s*(?:\[[^\]]*\])?\s*=\s*\{([^}]*)\}`)
+	match := pattern.FindSubmatch(src)
+	if match == nil {
+		t.Fatalf("%s: array %s not found", path, name)
+	}
+	fields := strings.FieldsFunc(string(match[1]), func(r rune) bool {
+		return r == ',' || unicode.IsSpace(r)
+	})
+	values := make([]uint64, 0, len(fields))
+	for _, field := range fields {
+		field = strings.TrimSuffix(strings.TrimSuffix(field, "ull"), "ULL")
+		field = strings.TrimSuffix(strings.TrimSuffix(field, "u"), "U")
+		value, err := strconv.ParseUint(field, 0, 64)
+		if err != nil {
+			t.Fatalf("%s: parse %q: %v", name, field, err)
+		}
+		values = append(values, value)
+	}
+	if len(values) != want {
+		t.Fatalf("%s has %d values, want %d", name, len(values), want)
+	}
+	return values
+}
+
+func compareU64Table(t *testing.T, name string, device, reference []uint64) {
+	t.Helper()
+	if len(device) != len(reference) {
+		t.Fatalf("%s has %d device values, want %d", name, len(device), len(reference))
+	}
+	for i := range device {
+		if device[i] != reference[i] {
+			t.Fatalf("%s[%d] = %#x on the device, want the reference %#x",
+				name, i, device[i], reference[i])
+		}
+	}
+}
+
 func compareTable(t *testing.T, name string, device, reference []int64) {
 	t.Helper()
 	if len(device) != len(reference) {
@@ -85,6 +128,11 @@ func TestIQDeviceCodebooksMatchReference(t *testing.T) {
 		iq2sRef[i] = int64(value)
 	}
 	compareTable(t, "iq2s_grid", iq2s, iq2sRef)
+
+	compareU64Table(t, "iq2xs_grid",
+		cxxUint64Array(t, decode, "k_iq2xs_grid", len(iq2xs_grid)), iq2xs_grid[:])
+	compareU64Table(t, "iq1s_grid",
+		cxxUint64Array(t, decode, "k_iq1s_grid", len(iq1s_grid)), iq1s_grid[:])
 
 	iq3s := cxxIntArray(t, decode, "k_iq3s_grid", len(iq3s_grid))
 	iq3sRef := make([]int64, len(iq3s_grid))

@@ -486,6 +486,110 @@ func TestReaderRejectsMissingShard(t *testing.T) {
 	assertNoMapping(t, path)
 }
 
+func TestReaderAcceptsPLEExtraShardForMissingSplit(t *testing.T) {
+	dir := t.TempDir()
+	main := filepath.Join(dir, "model-00001-of-00002.gguf")
+	extra := filepath.Join(dir, "ple.gguf")
+	backboneData := make([]byte, 8)
+	binary.LittleEndian.PutUint32(backboneData, math.Float32bits(2))
+	writeTestFile(t, main, testFile{
+		metadata: []testKV{
+			{"split.no", u32Value(0)},
+			{"split.count", u32Value(2)},
+			{"split.tensors.count", u64Value(2)},
+		},
+		tensors: []testTensor{{"blk.0", []uint64{2}, tensor.F32, 0}},
+		data:    backboneData,
+	})
+	pleData := make([]byte, 8)
+	binary.LittleEndian.PutUint32(pleData, math.Float32bits(5))
+	binary.LittleEndian.PutUint32(pleData[4:], math.Float32bits(6))
+	writeTestFile(t, extra, testFile{
+		tensors: []testTensor{{perLayerEmbeddingTensor, []uint64{2}, tensor.F32, 0}},
+		data:    pleData,
+	})
+	r, err := OpenWithShards(main, []string{extra})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	if len(r.Tensors()) != 2 {
+		t.Fatalf("tensor count=%d, want 2", len(r.Tensors()))
+	}
+	raw, err := r.TensorData(perLayerEmbeddingTensor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := math.Float32frombits(binary.LittleEndian.Uint32(raw)); got != 5 {
+		t.Fatalf("PLE first value=%v, want 5", got)
+	}
+	if info, ok := r.Tensor(perLayerEmbeddingTensor); !ok || info.Columns() != 2 || info.Rows() != 1 {
+		t.Fatalf("unexpected PLE descriptor: info=%v ok=%v", info, ok)
+	}
+}
+
+func TestReaderMissingSplitWithoutPLEExtraIsRejected(t *testing.T) {
+	dir := t.TempDir()
+	main := filepath.Join(dir, "model-00001-of-00002.gguf")
+	writeTestFile(t, main, testFile{
+		metadata: []testKV{
+			{"split.no", u32Value(0)},
+			{"split.count", u32Value(2)},
+			{"split.tensors.count", u64Value(2)},
+		},
+		tensors: []testTensor{{"blk.0", []uint64{2}, tensor.F32, 0}},
+		data:    make([]byte, 8),
+	})
+	if _, err := Open(main); err == nil || !errors.Is(err, ErrMalformed) {
+		t.Fatalf("missing split shard without extra: err=%v", err)
+	}
+	other := filepath.Join(dir, "other.gguf")
+	writeTestFile(t, other, testFile{
+		tensors: []testTensor{{"blk.1", []uint64{2}, tensor.F32, 0}},
+		data:    make([]byte, 8),
+	})
+	if _, err := OpenWithShards(main, []string{other}); err == nil || !errors.Is(err, ErrMalformed) {
+		t.Fatalf("non-PLE extra shard accepted: err=%v", err)
+	}
+}
+
+func TestReaderExtraShardOverridesPLETable(t *testing.T) {
+	dir := t.TempDir()
+	main := filepath.Join(dir, "model.gguf")
+	baseData := make([]byte, 40)
+	binary.LittleEndian.PutUint32(baseData, math.Float32bits(1))
+	binary.LittleEndian.PutUint32(baseData[32:], math.Float32bits(3))
+	writeTestFile(t, main, testFile{
+		tensors: []testTensor{
+			{"blk.0", []uint64{2}, tensor.F32, 0},
+			{perLayerEmbeddingTensor, []uint64{2}, tensor.F32, 32},
+		},
+		data: baseData,
+	})
+	extra := filepath.Join(dir, "ple.gguf")
+	pleData := make([]byte, 8)
+	binary.LittleEndian.PutUint32(pleData, math.Float32bits(9))
+	writeTestFile(t, extra, testFile{
+		tensors: []testTensor{{perLayerEmbeddingTensor, []uint64{2}, tensor.F32, 0}},
+		data:    pleData,
+	})
+	r, err := OpenWithShards(main, []string{extra})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	if len(r.Tensors()) != 2 {
+		t.Fatalf("tensor count=%d, want 2", len(r.Tensors()))
+	}
+	raw, err := r.TensorData(perLayerEmbeddingTensor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := math.Float32frombits(binary.LittleEndian.Uint32(raw)); got != 9 {
+		t.Fatalf("overridden PLE value=%v, want 9", got)
+	}
+}
+
 func TestReaderRejectsDuplicateShardTensor(t *testing.T) {
 	dir := t.TempDir()
 	paths := []string{

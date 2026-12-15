@@ -99,10 +99,14 @@ func requestNPU(enabled bool) {
 }
 
 func load(path string) (*loadedModel, error) {
+	return loadWithShards(path, nil)
+}
+
+func loadWithShards(path string, shards []string) (*loadedModel, error) {
 	if path == "" {
 		return nil, errors.New("--model is required")
 	}
-	r, err := gguf.Open(path)
+	r, err := gguf.OpenWithShards(path, shards)
 	if err != nil {
 		return nil, err
 	}
@@ -159,15 +163,26 @@ func (l *loadedModel) generationOptions(opts engine.GenerateOptions) engine.Gene
 	return opts
 }
 
+func parseShardPaths(value string) []string {
+	var paths []string
+	for _, part := range strings.Split(value, ",") {
+		if part = strings.TrimSpace(part); part != "" {
+			paths = append(paths, part)
+		}
+	}
+	return paths
+}
+
 func runInspect(args []string) (err error) {
 	fs := flag.NewFlagSet("inspect", flag.ContinueOnError)
 	modelPath := fs.String("model", "", "GGUF model path")
+	shardPaths := fs.String("shard", "", "comma-separated auxiliary GGUF shards (PLE table)")
 	tensors := fs.Bool("tensors", false, "list every tensor")
 	hash := fs.Bool("hash", false, "print the model SHA-256")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	l, err := load(*modelPath)
+	l, err := loadWithShards(*modelPath, parseShardPaths(*shardPaths))
 	if err != nil {
 		return err
 	}
@@ -290,6 +305,7 @@ func fileSHA256(path string) (string, error) {
 func runGenerate(args []string) error {
 	fs := flag.NewFlagSet("run", flag.ContinueOnError)
 	modelPath := fs.String("model", "", "GGUF model path")
+	shards := fs.String("shard", "", "comma-separated auxiliary GGUF shards (PLE table)")
 	prompt := fs.String("prompt", "", "prompt text (reads stdin when empty)")
 	system := fs.String("system", "", "system message for chat mode")
 	chat := fs.Bool("chat", false, "render the model chat template")
@@ -318,7 +334,7 @@ func runGenerate(args []string) error {
 	if err != nil {
 		return err
 	}
-	l, err := load(*modelPath)
+	l, err := loadWithShards(*modelPath, parseShardPaths(*shards))
 	if err != nil {
 		return err
 	}
@@ -402,6 +418,7 @@ func runGenerate(args []string) error {
 func runBench(args []string) error {
 	fs := flag.NewFlagSet("bench", flag.ContinueOnError)
 	modelPath := fs.String("model", "", "GGUF model path")
+	shardPaths := fs.String("shard", "", "comma-separated auxiliary GGUF shards (PLE table)")
 	promptTokens := fs.Int("prompt-tokens", 128, "prompt length in tokens")
 	decodeTokens := fs.Int("decode-tokens", 32, "generated tokens per repetition")
 	contextSize := fs.Int("ctx", 0, "context capacity (default: prompt + decode + 64)")
@@ -429,7 +446,7 @@ func runBench(args []string) error {
 	if *promptTokens <= 0 || *decodeTokens <= 0 {
 		return errors.New("prompt and decode token counts must be positive")
 	}
-	l, err := load(*modelPath)
+	l, err := loadWithShards(*modelPath, parseShardPaths(*shardPaths))
 	if err != nil {
 		return err
 	}

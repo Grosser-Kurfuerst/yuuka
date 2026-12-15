@@ -28,8 +28,12 @@ __device__ __forceinline__ int64_t row_stride(uint32_t dtype, int64_t n_in) {
             return yuuka_packed_row_bytes(dtype, n_in);
         case YUUKA_DTYPE_IQ2_XXS:
             return blocks * 66;
+        case YUUKA_DTYPE_IQ2_XS:
+            return blocks * 74;
         case YUUKA_DTYPE_IQ2_S:
             return blocks * 82;
+        case YUUKA_DTYPE_IQ1_M:
+            return blocks * 56;
         case YUUKA_DTYPE_IQ3_S:
             return blocks * 110;
         default:
@@ -73,6 +77,19 @@ __global__ void dequant_span_kernel(__half * dst, const uint8_t * w, int64_t n_i
                 } else {
                     value = packed_value(dtype, rowp, k);
                 }
+                out[j] = __float2half(value);
+            }
+            continue;
+        }
+        if (dtype == YUUKA_DTYPE_IQ2_XS || dtype == YUUKA_DTYPE_IQ1_M) {
+            const int block_bytes = dtype == YUUKA_DTYPE_IQ2_XS ? 74 : 56;
+            const uint8_t * blk = rowp + (col / 256) * block_bytes;
+            const int j0 = static_cast<int>(col % 256);
+            for (int j = 0; j < kSpan; ++j) {
+                const int jj = j0 + j;
+                const float value = dtype == YUUKA_DTYPE_IQ2_XS
+                    ? yuuka_iq::iq2xs_value(blk, jj)
+                    : yuuka_iq::iq1m_value(blk, jj);
                 out[j] = __float2half(value);
             }
             continue;

@@ -51,6 +51,9 @@ std::vector<uint8_t> ref_block(uint32_t dtype) {
     if (dtype == YUUKA_DTYPE_IQ3_S) {
         return from_hex(iq_reference_block("IQ3_S"));
     }
+    if (dtype == YUUKA_DTYPE_IQ2_XS) {
+        return from_hex(iq_reference_block("IQ2_XS"));
+    }
     return from_hex(iq_reference_block("IQ2_S"));
 }
 
@@ -67,6 +70,11 @@ std::vector<uint8_t> packed_row(uint32_t dtype, const std::vector<uint8_t> & blo
     if (dtype == YUUKA_DTYPE_IQ2_S) {
         for (int i = 0; i < 8; ++i) {
             out[74 + i] = 0x0F;
+        }
+    }
+    if (dtype == YUUKA_DTYPE_IQ2_XS) {
+        for (int i = 0; i < 8; ++i) {
+            out[66 + i] = 0x0F;
         }
     }
     return out;
@@ -99,6 +107,11 @@ void fill_matrix_wide(std::vector<uint8_t> & packed, uint32_t dtype,
             if (dtype == YUUKA_DTYPE_IQ2_S) {
                 for (int i = 0; i < 8; ++i) {
                     value[74 + i] = 0x0F;
+                }
+            }
+            if (dtype == YUUKA_DTYPE_IQ2_XS) {
+                for (int i = 0; i < 8; ++i) {
+                    value[66 + i] = 0x0F;
                 }
             }
             std::memcpy(packed.data() + (size_t(row) * blocks + b) * bytes,
@@ -1382,7 +1395,7 @@ int main() {
         return 1;
     }
     for (uint32_t dtype : {uint32_t(YUUKA_DTYPE_IQ2_XXS), uint32_t(YUUKA_DTYPE_IQ2_S),
-                           uint32_t(YUUKA_DTYPE_IQ3_S)}) {
+                           uint32_t(YUUKA_DTYPE_IQ2_XS), uint32_t(YUUKA_DTYPE_IQ3_S)}) {
         for (int tile_j : {16, 32, 64, 128}) {
             if (check_case(ctx, dtype, tile_j) != 0) {
                 teardown(ctx);
@@ -1397,7 +1410,8 @@ int main() {
             return 1;
         }
     }
-    for (const auto & format : {fused_format{YUUKA_DTYPE_IQ2_S, 256, 82},
+    for (const auto & format : {fused_format{YUUKA_DTYPE_IQ2_XS, 256, 74},
+                                fused_format{YUUKA_DTYPE_IQ2_S, 256, 82},
                                 fused_format{YUUKA_DTYPE_IQ3_S, 256, 110},
                                 fused_format{YUUKA_DTYPE_IQ3_XXS, 256, 98},
                                 fused_format{YUUKA_DTYPE_IQ4_XS, 256, 136},

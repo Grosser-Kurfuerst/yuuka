@@ -319,6 +319,7 @@ bool check_moe_mmq_dtype(uint64_t n_in, uint32_t dtype) {
         case YUUKA_DTYPE_Q5_K:
         case YUUKA_DTYPE_Q6_K:
         case YUUKA_DTYPE_IQ2_XXS:
+        case YUUKA_DTYPE_IQ2_XS:
         case YUUKA_DTYPE_IQ2_S:
         case YUUKA_DTYPE_IQ3_S:
             return n_in % 256 == 0;

@@ -72,7 +72,9 @@ __global__ void ple_conv_add(float * residual, const float * gated, const float 
             const int64_t wi = c * kernel + t;
             const float weight = dtype == YUUKA_DTYPE_F32
                 ? static_cast<const float *>(weights)[wi]
-                : load_f16_device(static_cast<const uint8_t *>(weights) + 2 * wi);
+                : dtype == YUUKA_DTYPE_BF16
+                    ? load_bf16_device(static_cast<const uint8_t *>(weights) + 2 * wi)
+                    : load_f16_device(static_cast<const uint8_t *>(weights) + 2 * wi);
             conv = fmaf(weight, value, conv);
         }
         residual[i] += gated[i] + gate_activation(conv, YUUKA_GATE_SILU);

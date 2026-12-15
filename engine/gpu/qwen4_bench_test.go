@@ -343,8 +343,7 @@ func BenchmarkRealQwen4MoECounts(b *testing.B) {
 			b.Fatal(err)
 		}
 	}
-	reader, err := gguf.Open(path)
-	require(err)
+	reader := openQwen4TestReader(b, path)
 	defer func() { require(reader.Close()) }()
 	model, err := qwen4exp.Load(reader)
 	require(err)
@@ -419,8 +418,7 @@ func BenchmarkRealQwen4QSAUnion(b *testing.B) {
 			b.Fatal(err)
 		}
 	}
-	reader, err := gguf.Open(path)
-	require(err)
+	reader := openQwen4TestReader(b, path)
 	defer func() { require(reader.Close()) }()
 	model, err := qwen4exp.Load(reader)
 	require(err)
@@ -554,8 +552,7 @@ func BenchmarkRealQwen4GPUAttribution(b *testing.B) {
 			b.Fatal(err)
 		}
 	}
-	reader, err := gguf.Open(path)
-	require(err)
+	reader := openQwen4TestReader(b, path)
 	defer func() { require(reader.Close()) }()
 	model, err := qwen4exp.Load(reader)
 	require(err)
@@ -1020,8 +1017,7 @@ func BenchmarkRealQwen4GPUMTP(b *testing.B) {
 		require(err)
 		return n
 	}
-	reader, err := gguf.Open(path)
-	require(err)
+	reader := openQwen4TestReader(b, path)
 	defer func() { require(reader.Close()) }()
 	model, err := qwen4exp.Load(reader)
 	require(err)
@@ -1084,8 +1080,7 @@ func BenchmarkRealQwen4MoEVerifyUnion(b *testing.B) {
 			b.Fatal(err)
 		}
 	}
-	reader, err := gguf.Open(path)
-	require(err)
+	reader := openQwen4TestReader(b, path)
 	defer func() { require(reader.Close()) }()
 	model, err := qwen4exp.Load(reader)
 	require(err)

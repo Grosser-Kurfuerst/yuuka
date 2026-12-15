@@ -33,6 +33,7 @@ const (
 	IQ3S   DType = 21
 	IQ2S   DType = 22
 	IQ4XS  DType = 23
+	IQ1M   DType = 29
 	BF16   DType = 30
 	Q2_0   DType = 42
 )
@@ -92,6 +93,8 @@ func (d DType) String() string {
 		return "IQ2_S"
 	case IQ4XS:
 		return "IQ4_XS"
+	case IQ1M:
+		return "IQ1_M"
 	default:
 		return fmt.Sprintf("DType(%d)", uint32(d))
 	}
@@ -153,6 +156,8 @@ func (d DType) BlockLayout() (Block, error) {
 		return Block{256, 82}, nil
 	case IQ4XS:
 		return Block{256, 136}, nil
+	case IQ1M:
+		return Block{256, 56}, nil
 	default:
 		return Block{}, fmt.Errorf("%w: %s", ErrUnsupportedDType, d)
 	}
@@ -182,7 +187,7 @@ func (d DType) RowBytes(columns int64) (uint64, error) {
 // the dtype.
 func (d DType) Supported() bool {
 	switch d {
-	case F32, F16, BF16, Q2_0, Q4_0, Q5_0, Q8_0, Q4_K, Q5_K, Q6_K, IQ2XXS, IQ2S, IQ3XXS, IQ3S, IQ4NL, IQ4XS:
+	case F32, F16, BF16, Q2_0, Q4_0, Q5_0, Q8_0, Q4_K, Q5_K, Q6_K, IQ2XXS, IQ2XS, IQ2S, IQ3XXS, IQ3S, IQ4NL, IQ4XS, IQ1M:
 		return true
 	default:
 		return false
@@ -209,7 +214,7 @@ func (d DType) HIPSupported() bool {
 // decode this dtype. The additional expert formats stay outside dense HIP ops.
 func (d DType) HIPMoESupported() bool {
 	switch d {
-	case IQ2XXS, IQ2S, IQ3S, IQ3XXS, Q2_0:
+	case IQ2XXS, IQ2XS, IQ2S, IQ3S, IQ3XXS, IQ1M, Q2_0:
 		return true
 	default:
 		return d.HIPSupported()

@@ -59,7 +59,7 @@ func qwen4Weights(reader *gguf.Reader, model *qwen4exp.Model, blockSize int) ([]
 		}
 	}
 	switch model.PLETable.DType {
-	case tensor.IQ4NL, tensor.BF16, tensor.F16, tensor.F32:
+	case tensor.IQ4NL, tensor.BF16, tensor.F16, tensor.F32, tensor.Q8_0:
 	default:
 		return nil, fmt.Errorf("gpu: unsupported PLE table dtype %s", model.PLETable.DType)
 	}
@@ -124,7 +124,7 @@ func qwen4Weights(reader *gguf.Reader, model *qwen4exp.Model, blockSize int) ([]
 		addRaw(name, matrix.Data, matrix.DType)
 		weights[len(weights)-1].prefillMatrix = !expert && name != "token_embd.weight" && name != "output.weight"
 	}
-	addSpecial := func(name string, alternate tensor.DType, cols, rows int64) {
+	addSpecial := func(name string, alternates []tensor.DType, cols, rows int64) {
 		if weightErr != nil {
 			return
 		}
@@ -137,7 +137,13 @@ func qwen4Weights(reader *gguf.Reader, model *qwen4exp.Model, blockSize int) ([]
 			weightErr = fmt.Errorf("gpu: tensor %q does not match qwen4exp shape %d x %d", name, rows, cols)
 			return
 		}
-		if info.DType != tensor.F32 && info.DType != alternate {
+		allowed := info.DType == tensor.F32
+		for _, dtype := range alternates {
+			if info.DType == dtype {
+				allowed = true
+			}
+		}
+		if !allowed {
 			weightErr = fmt.Errorf("gpu: tensor %q uses unsupported HIP dtype %s", name, info.DType)
 			return
 		}
@@ -188,7 +194,7 @@ func qwen4Weights(reader *gguf.Reader, model *qwen4exp.Model, blockSize int) ([]
 			addFloats(p+"ple_norm_key.weight", w.NormKey)
 			addFloats(p+"ple_norm_query.weight", w.NormQuery)
 			addFloats(p+"ple_norm_conv.weight", w.NormConv)
-			addSpecial(p+"ple_conv1d.weight", tensor.F16, c.PLE.ConvKernel, c.HCCount*c.HiddenSize)
+			addSpecial(p+"ple_conv1d.weight", []tensor.DType{tensor.F16, tensor.BF16}, c.PLE.ConvKernel, c.HCCount*c.HiddenSize)
 		}
 		if w := layer.Recurrent; w != nil {
 			addView(p+"attn_qkv.weight", w.QKV, false)
@@ -221,7 +227,7 @@ func qwen4Weights(reader *gguf.Reader, model *qwen4exp.Model, blockSize int) ([]
 		addMatrix(p+"ffn_gate_exps.weight", w.GateExps, true)
 		addMatrix(p+"ffn_up_exps.weight", w.UpExps, true)
 		addMatrix(p+"ffn_down_exps.weight", w.DownExps, true)
-		addSpecial(p+"ffn_gate_inp_shexp.weight", tensor.BF16, c.HiddenSize, 1)
+		addSpecial(p+"ffn_gate_inp_shexp.weight", []tensor.DType{tensor.BF16}, c.HiddenSize, 1)
 		if weightErr != nil {
 			return nil, weightErr
 		}
@@ -252,7 +258,7 @@ func qwen4Weights(reader *gguf.Reader, model *qwen4exp.Model, blockSize int) ([]
 		addMatrix(p+"ffn_gate_exps.weight", moe.GateExps, true)
 		addMatrix(p+"ffn_up_exps.weight", moe.UpExps, true)
 		addMatrix(p+"ffn_down_exps.weight", moe.DownExps, true)
-		addSpecial(p+"ffn_gate_inp_shexp.weight", tensor.BF16, c.HiddenSize, 1)
+		addSpecial(p+"ffn_gate_inp_shexp.weight", []tensor.DType{tensor.BF16}, c.HiddenSize, 1)
 		addMatrix(p+"nextn.eh_proj.weight", mtp.EHProj, false)
 		addFloats(p+"nextn.enorm.weight", mtp.ENorm)
 		addFloats(p+"nextn.hnorm.weight", mtp.HNorm)

@@ -229,27 +229,28 @@ func (m *Qwen4Model) addQwen4PrefillMoE(p *hip.Plan, a *qwen4Activations, layer 
 	if m.opts.DisableMoETiles {
 		tiles = nil
 	}
-	path := gatePath
-	if gatePath != downPath || mode == prefillAllLogits || m.opts.ForceMoEF32Grouped ||
-		!m.fastPrefill(rows) {
-		path = hip.MoEPrefillF32Grouped
+	fastMoE := m.fastPrefill(rows) && mode != prefillAllLogits && !m.opts.ForceMoEF32Grouped
+	if !fastMoE {
+		gatePath = hip.MoEPrefillF32Grouped
+		downPath = hip.MoEPrefillF32Grouped
 	}
 	// The typed grouped kernels decode the same digits as the grouped kernels
 	// and are bitwise equal to them at every row count, so tier 1 takes them
 	// wherever the grouped route is selected. Options.ForceMoEF32Grouped keeps
 	// the untyped kernels for A/B measurement.
-	useWS := path == hip.MoEPrefillF32Grouped && !m.opts.ForceMoEF32Grouped &&
-		!m.fastPrefill(rows)
+	useWS := !m.opts.ForceMoEF32Grouped && !m.fastPrefill(rows)
 	dumpThis := m.moeDiag.isDumpLayer(layer)
-	if dumpThis && path == hip.MoEPrefillF16 {
+	if dumpThis && (gatePath == hip.MoEPrefillF16 || downPath == hip.MoEPrefillF16) {
 		// The diagnostic dump records the FP32 gate/up and Q8_1 SwiGLU tensors,
 		// which the F16 route does not materialize. Keep the measured int8 route
 		// for the dump layer so the snapshot stays complete.
-		path = hip.MoEPrefillMMQ
+		gatePath = hip.MoEPrefillMMQ
+		downPath = hip.MoEPrefillMMQ
 		gateTile = qwen4MoEPrefillTile(rows)
 		downTile = qwen4MoEPrefillTile(rows)
 	}
-	q8 := path != hip.MoEPrefillF32Grouped && path != hip.MoEPrefillF16
+	gateQ8 := gatePath == hip.MoEPrefillMMQ || gatePath == hip.MoEPrefillQ8
+	downQ8 := downPath == hip.MoEPrefillMMQ || downPath == hip.MoEPrefillQ8
 	expertF16 := false
 	// Gate-tested on all 10 fixed prompt lengths: BF16 moeOut regresses L=73
 	// greedy parity (27/64 vs 64/64), so production retains coalesced FP32
@@ -285,7 +286,7 @@ func (m *Qwen4Model) addQwen4PrefillMoE(p *hip.Plan, a *qwen4Activations, layer 
 			return false, err
 		}
 	}
-	if path == hip.MoEPrefillF16 {
+	if gatePath == hip.MoEPrefillF16 && downPath == hip.MoEPrefillF16 {
 		// The gate/up kernel consumes an F16 copy of subIn and writes the F16
 		// SwiGLU tile the down kernel reads, so the layer skips the standalone
 		// Q8_1 quantization pass entirely.
@@ -316,102 +317,129 @@ func (m *Qwen4Model) addQwen4PrefillMoE(p *hip.Plan, a *qwen4Activations, layer 
 		); err != nil {
 			return false, err
 		}
-	} else if q8 {
-		if !subInQ8Ready {
-			if err := p.AddQuantizeQ8_1At(pf.subIn, 0, pf.xQ8, pf.xDS, h, rows); err != nil {
-				return false, err
-			}
+	} else {
+		if gatePath == hip.MoEPrefillF16 || downPath == hip.MoEPrefillF16 {
+			return false, fmt.Errorf("gpu: %s mixed expert routes cannot combine the F16 route (%v/%v)",
+				prefix, gatePath, downPath)
 		}
-		// Keep intermediate Q8 and split gate/up outputs in compact expert
-		// assignment order so down reads them sequentially with zero gather.
+		// Compact intermediate Q8/SwiGLU rows only when the MMQ gate/up and MMQ
+		// down run together; every other pairing keeps slot order. A mixed layer
+		// routes gate/up and down independently, so a checkpoint whose gate and
+		// down dtypes differ still gets the fast route for each side.
 		var compactFlag uint32
-		if path == hip.MoEPrefillMMQ && offsets != nil {
+		if gatePath == hip.MoEPrefillMMQ && downPath == hip.MoEPrefillMMQ &&
+			offsets != nil && tiles != nil {
 			compactFlag = hip.MoEFlagCompactAct
 		}
-		// Fused K=128 gate/up + SwiGLU + Q8_1 avoids intermediate FP32 writes
-		// and standalone quantization across IQ2_S, IQ3_XXS, IQ3_S, and IQ4_XS.
-		fuseGateUp := gateTile == 16 || gateTile == 32
-		if path == hip.MoEPrefillMMQ && fuseGateUp {
-			if tiles != nil {
-				err = p.AddMoEGateUpSwiGLUQ8MMQCompactTilesFlags(pf.xQ8, pf.xDS, gate.buf, up.buf, counts, rr, ss,
-					pf.moeQ8, pf.moeDS, offsets, tiles, h, f, rows, e, u, gateTile, gate.dtype, compactFlag)
-			} else {
-				err = p.AddMoEGateUpSwiGLUQ8MMQCompact(pf.xQ8, pf.xDS, gate.buf, up.buf, counts, rr, ss,
-					pf.moeQ8, pf.moeDS, offsets, h, f, rows, e, u, gateTile, gate.dtype)
-				compactFlag = 0
+		if gateQ8 {
+			if !subInQ8Ready {
+				if err := p.AddQuantizeQ8_1At(pf.subIn, 0, pf.xQ8, pf.xDS, h, rows); err != nil {
+					return false, err
+				}
 			}
-			if err != nil {
-				return false, err
-			}
-			if dumpThis {
-				// Populate pre-quantization FP32 SwiGLU activations in pf.moeGate
-				// without disturbing the production Q8 tensors in pf.moeQ8/pf.moeDS.
+			// Fused K=128 gate/up + SwiGLU + Q8_1 avoids intermediate FP32 writes
+			// and standalone quantization across IQ2_S, IQ2_XS, IQ3_S, and IQ4_XS.
+			fuseGateUp := gatePath == hip.MoEPrefillMMQ && downPath == hip.MoEPrefillMMQ &&
+				(gateTile == 16 || gateTile == 32)
+			if fuseGateUp {
 				if tiles != nil {
-					err = p.AddMoEGateUpMMQCompactTilesFlags(pf.xQ8, pf.xDS, gate.buf, up.buf, counts, rr, ss,
-						pf.moeGate, pf.moeUp, offsets, tiles, h, f, rows, e, u, gateTile, gate.dtype, compactFlag)
+					err = p.AddMoEGateUpSwiGLUQ8MMQCompactTilesFlags(pf.xQ8, pf.xDS, gate.buf, up.buf, counts, rr, ss,
+						pf.moeQ8, pf.moeDS, offsets, tiles, h, f, rows, e, u, gateTile, gate.dtype, compactFlag)
 				} else {
-					err = p.AddMoEGateUpMMQCompact(pf.xQ8, pf.xDS, gate.buf, up.buf, counts, rr, ss,
-						pf.moeGate, pf.moeUp, offsets, h, f, rows, e, u, gateTile, gate.dtype)
+					err = p.AddMoEGateUpSwiGLUQ8MMQCompact(pf.xQ8, pf.xDS, gate.buf, up.buf, counts, rr, ss,
+						pf.moeQ8, pf.moeDS, offsets, h, f, rows, e, u, gateTile, gate.dtype)
 				}
 				if err != nil {
 					return false, err
 				}
-				if err := p.AddSiluMul(pf.moeGate, pf.moeUp, pf.moeGate, rows*u*f); err != nil {
+				if dumpThis {
+					// Populate pre-quantization FP32 SwiGLU activations in pf.moeGate
+					// without disturbing the production Q8 tensors in pf.moeQ8/pf.moeDS.
+					if tiles != nil {
+						err = p.AddMoEGateUpMMQCompactTilesFlags(pf.xQ8, pf.xDS, gate.buf, up.buf, counts, rr, ss,
+							pf.moeGate, pf.moeUp, offsets, tiles, h, f, rows, e, u, gateTile, gate.dtype, compactFlag)
+					} else {
+						err = p.AddMoEGateUpMMQCompact(pf.xQ8, pf.xDS, gate.buf, up.buf, counts, rr, ss,
+							pf.moeGate, pf.moeUp, offsets, h, f, rows, e, u, gateTile, gate.dtype)
+					}
+					if err != nil {
+						return false, err
+					}
+					if err := p.AddSiluMul(pf.moeGate, pf.moeUp, pf.moeGate, rows*u*f); err != nil {
+						return false, err
+					}
+				}
+			} else {
+				if gatePath == hip.MoEPrefillMMQ {
+					if tiles != nil {
+						err = p.AddMoEGateUpMMQCompactTilesFlags(pf.xQ8, pf.xDS, gate.buf, up.buf, counts, rr, ss,
+							pf.moeGate, pf.moeUp, offsets, tiles, h, f, rows, e, u, gateTile, gate.dtype, compactFlag)
+					} else {
+						err = p.AddMoEGateUpMMQCompact(pf.xQ8, pf.xDS, gate.buf, up.buf, counts, rr, ss,
+							pf.moeGate, pf.moeUp, offsets, h, f, rows, e, u, gateTile, gate.dtype)
+					}
+				} else {
+					err = p.AddMoEGateUpQ8Compact(pf.xQ8, pf.xDS, gate.buf, up.buf, counts, rr, ss,
+						pf.moeGate, pf.moeUp, offsets, h, f, rows, e, u, gate.dtype)
+				}
+				if err != nil {
 					return false, err
+				}
+				if downQ8 {
+					if err := p.AddSiluMulQuantQ8_1At(pf.moeGate, 0, pf.moeUp, 0, pf.moeQ8, 0, pf.moeDS, 0, f, rows*u); err != nil {
+						return false, err
+					}
+				} else if err := p.AddSiluMul(pf.moeGate, pf.moeUp, pf.moeGate, rows*u*f); err != nil {
+					return false, err
+				}
+				if dumpThis && downQ8 {
+					if err := p.AddSiluMul(pf.moeGate, pf.moeUp, pf.moeGate, rows*u*f); err != nil {
+						return false, err
+					}
 				}
 			}
 		} else {
-			if path == hip.MoEPrefillMMQ {
-				if tiles != nil {
-					err = p.AddMoEGateUpMMQCompactTilesFlags(pf.xQ8, pf.xDS, gate.buf, up.buf, counts, rr, ss,
-						pf.moeGate, pf.moeUp, offsets, tiles, h, f, rows, e, u, gateTile, gate.dtype, compactFlag)
-				} else {
-					err = p.AddMoEGateUpMMQCompact(pf.xQ8, pf.xDS, gate.buf, up.buf, counts, rr, ss,
-						pf.moeGate, pf.moeUp, offsets, h, f, rows, e, u, gateTile, gate.dtype)
-					compactFlag = 0
-				}
+			if useWS {
+				err = p.AddMoEGateUpGroupedWSCompact(pf.subIn, gate.buf, up.buf, counts, rr, ss, pf.moeGate,
+					pf.moeUp, offsets, h, f, rows, e, u, gate.dtype)
 			} else {
-				err = p.AddMoEGateUpQ8Compact(pf.xQ8, pf.xDS, gate.buf, up.buf, counts, rr, ss,
-					pf.moeGate, pf.moeUp, offsets, h, f, rows, e, u, gate.dtype)
+				err = p.AddMoEGateUpGroupedCompact(pf.subIn, gate.buf, up.buf, counts, rr, ss, pf.moeGate,
+					pf.moeUp, offsets, h, f, rows, e, u, gate.dtype)
 			}
 			if err != nil {
 				return false, err
 			}
-			if err := p.AddSiluMulQuantQ8_1At(pf.moeGate, 0, pf.moeUp, 0, pf.moeQ8, 0, pf.moeDS, 0, f, rows*u); err != nil {
+			if downQ8 {
+				if err := p.AddSiluMulQuantQ8_1At(pf.moeGate, 0, pf.moeUp, 0, pf.moeQ8, 0, pf.moeDS, 0, f, rows*u); err != nil {
+					return false, err
+				}
+			} else if err := p.AddSiluMul(pf.moeGate, pf.moeUp, pf.moeGate, rows*u*f); err != nil {
 				return false, err
 			}
-			if dumpThis {
+			if dumpThis && downQ8 {
 				if err := p.AddSiluMul(pf.moeGate, pf.moeUp, pf.moeGate, rows*u*f); err != nil {
 					return false, err
 				}
 			}
 		}
-		if path == hip.MoEPrefillMMQ {
-			if tiles != nil {
-				err = p.AddMoEDownMMQCompactTilesFlags(pf.moeQ8, pf.moeDS, down.buf, counts, rr, ss, pf.moeOut, offsets, tiles,
-					f, h, rows, e, u, downTile, down.dtype, compactFlag)
+		if downQ8 {
+			if downPath == hip.MoEPrefillMMQ {
+				if tiles != nil {
+					err = p.AddMoEDownMMQCompactTilesFlags(pf.moeQ8, pf.moeDS, down.buf, counts, rr, ss, pf.moeOut, offsets, tiles,
+						f, h, rows, e, u, downTile, down.dtype, compactFlag)
+				} else {
+					err = p.AddMoEDownMMQCompact(pf.moeQ8, pf.moeDS, down.buf, counts, rr, ss, pf.moeOut, offsets,
+						f, h, rows, e, u, downTile, down.dtype)
+				}
 			} else {
-				err = p.AddMoEDownMMQCompact(pf.moeQ8, pf.moeDS, down.buf, counts, rr, ss, pf.moeOut, offsets,
-					f, h, rows, e, u, downTile, down.dtype)
+				err = p.AddMoEDownQ8Compact(pf.moeQ8, pf.moeDS, down.buf, counts, rr, ss, pf.moeOut, offsets,
+					f, h, rows, e, u, down.dtype)
 			}
+		} else if useWS {
+			err = p.AddMoEDownGroupedWSCompact(pf.moeGate, down.buf, counts, rr, ss, pf.moeOut, offsets, f, h, rows, e, u, down.dtype)
 		} else {
-			err = p.AddMoEDownQ8Compact(pf.moeQ8, pf.moeDS, down.buf, counts, rr, ss, pf.moeOut, offsets,
-				f, h, rows, e, u, down.dtype)
+			err = p.AddMoEDownGroupedCompact(pf.moeGate, down.buf, counts, rr, ss, pf.moeOut, offsets, f, h, rows, e, u, down.dtype)
 		}
-	} else if useWS {
-		err = errors.Join(
-			p.AddMoEGateUpGroupedWSCompact(pf.subIn, gate.buf, up.buf, counts, rr, ss, pf.moeGate,
-				pf.moeUp, offsets, h, f, rows, e, u, gate.dtype),
-			p.AddSiluMul(pf.moeGate, pf.moeUp, pf.moeGate, rows*u*f),
-			p.AddMoEDownGroupedWSCompact(pf.moeGate, down.buf, counts, rr, ss, pf.moeOut, offsets, f, h, rows, e, u, down.dtype),
-		)
-	} else {
-		err = errors.Join(
-			p.AddMoEGateUpGroupedCompact(pf.subIn, gate.buf, up.buf, counts, rr, ss, pf.moeGate,
-				pf.moeUp, offsets, h, f, rows, e, u, gate.dtype),
-			p.AddSiluMul(pf.moeGate, pf.moeUp, pf.moeGate, rows*u*f),
-			p.AddMoEDownGroupedCompact(pf.moeGate, down.buf, counts, rr, ss, pf.moeOut, offsets, f, h, rows, e, u, down.dtype),
-		)
 	}
 	if err != nil || dumpThis {
 		return false, err

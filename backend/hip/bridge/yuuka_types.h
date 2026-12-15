@@ -41,13 +41,15 @@ typedef enum yuuka_dtype {
     YUUKA_DTYPE_Q4_K = 12,
     YUUKA_DTYPE_Q5_K = 13,
     YUUKA_DTYPE_Q6_K = 14,
-    /* IQ2_XXS, IQ2_S, IQ3_S, IQ3_XXS and Q2_0 are MoE/dequant only. */
+    /* IQ2_XXS, IQ2_XS, IQ2_S, IQ3_S, IQ3_XXS, IQ1_M and Q2_0 are MoE/dequant only. */
     YUUKA_DTYPE_IQ2_XXS = 16,
+    YUUKA_DTYPE_IQ2_XS = 17,
     YUUKA_DTYPE_IQ3_XXS = 18,
     YUUKA_DTYPE_IQ4_NL = 20,
     YUUKA_DTYPE_IQ3_S = 21,
     YUUKA_DTYPE_IQ2_S = 22,
     YUUKA_DTYPE_IQ4_XS = 23,
+    YUUKA_DTYPE_IQ1_M = 29,
     YUUKA_DTYPE_BF16 = 30,
     YUUKA_DTYPE_Q2_0 = 42
 } yuuka_dtype;

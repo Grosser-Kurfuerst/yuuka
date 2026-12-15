@@ -102,6 +102,7 @@ bool checked_row_bytes(uint64_t n_in, uint32_t dtype, uint64_t * out) {
 bool check_moe_iq_dtype(uint64_t n_in, uint32_t dtype) {
     switch (dtype) {
         case YUUKA_DTYPE_IQ2_XXS:
+        case YUUKA_DTYPE_IQ2_XS:
         case YUUKA_DTYPE_IQ2_S:
         case YUUKA_DTYPE_IQ3_S:
             return n_in % 256 == 0;
@@ -120,7 +121,10 @@ bool check_moe_dtype(uint64_t n_in, uint32_t dtype) {
             return n_in % 256 == 0;
         case YUUKA_DTYPE_Q2_0:
             return n_in % 64 == 0;
+        case YUUKA_DTYPE_IQ1_M:
+            return n_in % 256 == 0;
         case YUUKA_DTYPE_IQ2_XXS:
+        case YUUKA_DTYPE_IQ2_XS:
         case YUUKA_DTYPE_IQ2_S:
         case YUUKA_DTYPE_IQ3_S:
             return check_moe_iq_dtype(n_in, dtype);
@@ -130,10 +134,12 @@ bool check_moe_dtype(uint64_t n_in, uint32_t dtype) {
 }
 
 // moe_row_bytes returns the packed byte stride of one expert weight row. It
-// mirrors checked_row_bytes and adds the 66, 82, and 110 byte IQ blocks.
+// mirrors checked_row_bytes and adds the 56, 66, 74, 82, 98, and 110 byte IQ blocks.
 bool moe_row_bytes(uint64_t n_in, uint32_t dtype, uint64_t * out) {
     uint64_t blocks = 0;
     switch (dtype) {
+        case YUUKA_DTYPE_IQ1_M:
+            return !__builtin_mul_overflow(n_in / 256, uint64_t(56), out);
         case YUUKA_DTYPE_IQ3_XXS:
             return !__builtin_mul_overflow(n_in / 256, uint64_t(98), out);
         case YUUKA_DTYPE_Q2_0:
@@ -141,6 +147,9 @@ bool moe_row_bytes(uint64_t n_in, uint32_t dtype, uint64_t * out) {
         case YUUKA_DTYPE_IQ2_XXS:
             blocks = n_in / 256;
             return !__builtin_mul_overflow(blocks, uint64_t(66), out);
+        case YUUKA_DTYPE_IQ2_XS:
+            blocks = n_in / 256;
+            return !__builtin_mul_overflow(blocks, uint64_t(74), out);
         case YUUKA_DTYPE_IQ2_S:
             blocks = n_in / 256;
             return !__builtin_mul_overflow(blocks, uint64_t(82), out);

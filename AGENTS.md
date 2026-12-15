@@ -39,13 +39,13 @@ The repository contains an end-to-end single-node implementation:
   golden token tests.
 - CPU reference forward pass for the Qwen3.6 hybrid MoE layout (`qwen35moe`),
   including top-k routed experts and a shared expert, validated on a real
-  Qwen3.6-35B-A3B IQ2_XXS GGUF. CPU dequantization for `IQ2_XXS`, `IQ2_S`, and
-  `IQ3_S` is included, and the HIP MoE expert kernels and `yuuka_dequant_f16`
-  decode the same codebooks on the device.
+  Qwen3.6-35B-A3B IQ2_XXS GGUF. CPU dequantization for `IQ2_XXS`, `IQ2_XS`,
+  `IQ2_S`, `IQ3_S`, and `IQ1_M` is included, and the HIP MoE expert kernels and
+  `yuuka_dequant_f16` decode the same codebooks on the device.
 - HIP C ABI, plan executor, and kernels for the full `qwen35` and `qwen35moe`
   decode and chunked prefill graphs. MoE prefill runs the grouped expert
   kernels, which have an int8 `dp4a` form over a Q8_1 activation tile for the
-  IQ2_XXS/IQ2_S/IQ3_S experts, an FP32 form for every other dtype and shape,
+  IQ2_XXS/IQ2_XS/IQ2_S/IQ3_S experts, an FP32 form for every other dtype and shape,
   the int8 WMMA (`moe_gate_up_mmq` / `moe_down_mmq`) form for the K-quant and IQ
   expert dtypes, and the F16 WMMA (`moe_gate_up_pair_f16` / `moe_down_f16`)
   prefill route for Q4_K/Q5_K/Q6_K/Q8_0 experts at 128 or more rows. The int8
@@ -72,7 +72,7 @@ The repository contains an end-to-end single-node implementation:
 The HIP planner executes `qwen35moe` decode and chunked prefill with grouped
 expert kernels for prefill and selected-expert kernels for decode; expert
 tensors may use any dtype in F32/F16/Q4_0/Q5_0/Q8_0/Q4_K/Q5_K/Q6_K or the
-IQ2_XXS/IQ2_S/IQ3_S codebooks, which only the MoE kernels and
+IQ2_XXS/IQ2_XS/IQ2_S/IQ3_S codebooks and the `IQ1_M` FP32 grouped path, which only the MoE kernels and
 `yuuka_dequant_f16` decode on the device. The `qwen4exp` F16 prefill route
 decodes Q4_K/Q5_K/Q6_K/Q8_0 experts on the fly, so no materialized F16 expert
 copy is required; the planned Q6_K-to-Q8_0 load-time re-encode is not

@@ -87,6 +87,37 @@ void dequant_and_gate(Fixture & f, int rows, int hidden) {
     compare("PLE signed gate", f.download<float>(out, gated.size()), gated, 1e-6f);
 }
 
+void dequant_q8_0(Fixture & f, int rows, int hidden) {
+    const int blocks = hidden / 32;
+    std::vector<uint8_t> packed(rows * blocks * 34);
+    std::vector<float> ref(rows * hidden);
+    for (int r = 0; r < rows; ++r) {
+        for (int b = 0; b < blocks; ++b) {
+            uint8_t * block = packed.data() + (r * blocks + b) * 34;
+            block[1] = uint8_t(0x20 + 4 * ((r + b) % 4));
+            const float scale = std::ldexp(1.0f, ((r + b) % 4) - 7);
+            for (int i = 0; i < 32; ++i) {
+                const int digit = ((i * 7 + r * 3 + b) % 255) - 127;
+                block[2 + i] = uint8_t(int8_t(digit));
+                ref[(r * blocks + b) * 32 + i] = scale * float(digit);
+            }
+        }
+    }
+    auto * src = f.upload(packed);
+    auto * dst = f.upload(std::vector<float>(ref.size(), 0.0f));
+    auto * plan = f.plan();
+    yuuka_op op{};
+    op.code = YUUKA_OP_PLE_DEQUANT;
+    op.buf[0] = src;
+    op.buf[1] = dst;
+    op.n[0] = hidden;
+    op.n[1] = rows;
+    op.u[0] = YUUKA_DTYPE_Q8_0;
+    check(yuuka_plan_add(plan, &op), "add PLE Q8_0 dequant");
+    f.execute(plan);
+    compare("PLE Q8_0 dequant", f.download<float>(dst, ref.size()), ref, 1e-6f);
+}
+
 void conv(Fixture & f, uint32_t dtype, int width) {
     constexpr int kernel = 4, dilation = 3, rows = 19;
     constexpr int history_rows = (kernel - 1) * dilation;
@@ -191,6 +222,8 @@ int main() {
         for (int hidden : {2560, 2048}) {
             dequant_and_gate(f, 1, hidden);
             dequant_and_gate(f, 17, hidden);
+            dequant_q8_0(f, 1, hidden);
+            dequant_q8_0(f, 17, hidden);
         }
         for (uint32_t dtype : {YUUKA_DTYPE_F32, YUUKA_DTYPE_F16}) {
             for (int width : {10240, 8192}) conv(f, dtype, width);

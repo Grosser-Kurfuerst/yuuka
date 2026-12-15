@@ -57,8 +57,9 @@ yuuka_status validate_dequant_plan_op(const yuuka_op & op) {
     const uint64_t n_in = op.n[0];
     const uint64_t n_out = op.n[1];
     const uint32_t dtype = op.u[0];
-    const bool iq = dtype == YUUKA_DTYPE_IQ2_XXS || dtype == YUUKA_DTYPE_IQ2_S ||
-                    dtype == YUUKA_DTYPE_IQ3_S || dtype == YUUKA_DTYPE_IQ3_XXS ||
+    const bool iq = dtype == YUUKA_DTYPE_IQ2_XXS || dtype == YUUKA_DTYPE_IQ2_XS ||
+                    dtype == YUUKA_DTYPE_IQ2_S || dtype == YUUKA_DTYPE_IQ3_S ||
+                    dtype == YUUKA_DTYPE_IQ3_XXS || dtype == YUUKA_DTYPE_IQ1_M ||
                     dtype == YUUKA_DTYPE_IQ4_NL || dtype == YUUKA_DTYPE_IQ4_XS ||
                     dtype == YUUKA_DTYPE_Q2_0;
     if (!iq && dtype != YUUKA_DTYPE_Q4_K && dtype != YUUKA_DTYPE_Q5_K &&

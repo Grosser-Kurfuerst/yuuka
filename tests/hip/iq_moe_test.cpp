@@ -1,4 +1,4 @@
-// Pins the device IQ2_XXS, IQ2_S, and IQ3_S block decoding and the selected and
+// Pins the device IQ2_XXS, IQ2_XS, IQ2_S, IQ3_S, and IQ1_M block decoding and the selected and
 // grouped MoE expert pipelines against the host reference.
 //
 // The three packed blocks are the first block of each type from
@@ -450,6 +450,52 @@ int main() {
         std::printf("dequant added dtype %u: exact reference match\n", dtype);
     }
 
+    // New codebooks added for mixed quantization checkpoints: IQ2_XS and
+    // IQ1_M have their own block layouts and reference fixtures. The
+    // yuuka_dequant_f16 decode must match the pinned first values and sum.
+    {
+        struct new_block_case {
+            const char * name;
+            uint32_t dtype;
+            const char * hex;
+            size_t bytes;
+            float first[8];
+            float sum;
+        };
+        const new_block_case new_blocks[] = {
+            {"IQ2_XS", YUUKA_DTYPE_IQ2_XS, iq_reference_block("IQ2_XS"), 74,
+             {-0.023497641086578369f, -0.0075192451477050781f,
+              -0.0075192451477050781f, 0.0075192451477050781f,
+              -0.0075192451477050781f, -0.0075192451477050781f,
+              -0.023497641086578369f, 0.0075192451477050781f},
+             -0.2341811f},
+            {"IQ1_M", YUUKA_DTYPE_IQ1_M, iq_reference_block("IQ1_M"), 56,
+             {-0.0059213638305664062f, 0.041449546813964844f,
+              -0.0059213638305664062f, -0.0059213638305664062f,
+              0.041449546813964844f, -0.0059213638305664062f,
+              -0.053292274475097656f, 0.041449546813964844f},
+             0.23008728f},
+        };
+        for (const auto & tc : new_blocks) {
+            const std::vector<uint8_t> raw = from_hex(tc.hex);
+            CHECK(raw.size() == tc.bytes);
+            const std::vector<float> got =
+                dequant_f16_matrix(ctx, raw, 256, 1, tc.dtype);
+            CHECK(!got.empty());
+            float first_diff = 0.0f;
+            for (int j = 0; j < 8; ++j) {
+                first_diff = std::fmax(first_diff, std::fabs(got[j] - tc.first[j]));
+            }
+            float sum = 0.0f;
+            for (float value : got) sum += value;
+            const float sum_diff = std::fabs(sum - tc.sum);
+            std::printf("dequant %s: first8 max abs diff %.3g, block sum diff %.3g\n",
+                        tc.name, first_diff, sum_diff);
+            CHECK(first_diff <= 2e-5f);
+            CHECK(sum_diff <= 5e-3f);
+        }
+    }
+
     // The MoE pipeline needs 256-value blocks in every expert row, so the
     // expert FFN width and the hidden width are both one block.
     const int hidden = 256, ffn = 256, experts = 2, used = 1, rows = 1;
@@ -535,6 +581,125 @@ int main() {
             std::printf("moe %s path, down dtype %u: max abs diff %.3g\n",
                         selected != 0 ? "selected" : "grouped", down_dtype, worst);
             CHECK(worst <= 1e-2f);
+        }
+    }
+
+    // Mixed expert codebooks: IQ2_XS and IQ1_M run through the FP32 grouped
+    // and selected decode paths and are compared with the host over the same
+    // decoded weights and routing.
+    for (uint32_t dtype : {YUUKA_DTYPE_IQ2_XS, YUUKA_DTYPE_IQ1_M}) {
+        const char * name = dtype == YUUKA_DTYPE_IQ2_XS ? "IQ2_XS" : "IQ1_M";
+        const std::vector<uint8_t> block = from_hex(iq_reference_block(name));
+        auto append_mixed = [&](std::vector<uint8_t> & packed, int row) {
+            std::vector<uint8_t> out = block;
+            out[4] = uint8_t((out[4] + 11 * row) & 0xFF);
+            packed.insert(packed.end(), out.begin(), out.end());
+        };
+        std::vector<uint8_t> mixed_gate, mixed_up, mixed_down;
+        for (int row = 0; row < experts * ffn; ++row) {
+            append_mixed(mixed_gate, row);
+            append_mixed(mixed_up, row + 1);
+        }
+        for (int row = 0; row < experts * hidden; ++row) {
+            append_mixed(mixed_down, row + 2);
+        }
+        const std::vector<float> mixed_gate_host =
+            dequant_f16_matrix(ctx, mixed_gate, hidden, uint64_t(experts) * ffn, dtype);
+        const std::vector<float> mixed_up_host =
+            dequant_f16_matrix(ctx, mixed_up, hidden, uint64_t(experts) * ffn, dtype);
+        const std::vector<float> mixed_down_host =
+            dequant_f16_matrix(ctx, mixed_down, ffn, uint64_t(experts) * hidden, dtype);
+        CHECK(!mixed_gate_host.empty() && !mixed_up_host.empty() && !mixed_down_host.empty());
+        for (int selected = 0; selected < 2; ++selected) {
+            moe_buffers b;
+            CHECK(alloc_buffers(ctx, b, rows, experts, used, hidden, ffn, mixed_gate,
+                                mixed_up, mixed_down, norm, logits));
+            std::vector<float> got, weights;
+            std::vector<int32_t> ids;
+            if (run_pipeline(ctx, b, selected, hidden, ffn, rows, experts, used,
+                             dtype, dtype, got, ids, weights) != 0) {
+                free_buffers(b);
+                teardown(ctx);
+                return 1;
+            }
+            free_buffers(b);
+            CHECK(ids.size() == size_t(slots));
+            CHECK(ids[0] == 0);
+            std::vector<float> want(rows * hidden, 0.0f);
+            for (int row = 0; row < rows; ++row) {
+                for (int slot = 0; slot < used; ++slot) {
+                    const int expert = ids[row * used + slot];
+                    CHECK(expert >= 0 && expert < experts);
+                    std::vector<float> act(ffn);
+                    for (int j = 0; j < ffn; ++j) {
+                        const float * gate_row =
+                            &mixed_gate_host[(uint64_t(expert) * ffn + j) * hidden];
+                        const float * up_row =
+                            &mixed_up_host[(uint64_t(expert) * ffn + j) * hidden];
+                        const float * x = &norm[uint64_t(row) * hidden];
+                        act[j] = silu(dot(gate_row, x, hidden)) *
+                                 dot(up_row, x, hidden);
+                    }
+                    for (int i = 0; i < hidden; ++i) {
+                        const float * down_row =
+                            &mixed_down_host[(uint64_t(expert) * hidden + i) * ffn];
+                        want[uint64_t(row) * hidden + i] +=
+                            weights[row * used + slot] * dot(down_row, act.data(), ffn);
+                    }
+                }
+            }
+            float worst = 0.0f;
+            for (size_t i = 0; i < got.size(); ++i) {
+                worst = std::fmax(worst, std::fabs(got[i] - want[i]));
+            }
+            std::printf("moe %s %s path: max abs diff %.3g\n", name,
+                        selected != 0 ? "selected" : "grouped", worst);
+            CHECK(worst <= 1e-2f);
+        }
+        if (dtype == YUUKA_DTYPE_IQ2_XS) {
+            moe_buffers q8_buffers;
+            CHECK(alloc_buffers(ctx, q8_buffers, rows, experts, used, hidden, ffn,
+                                mixed_gate, mixed_up, mixed_down, norm, logits));
+            std::vector<float> q8_out, q8_weights;
+            std::vector<int32_t> q8_ids;
+            if (run_pipeline(ctx, q8_buffers, 2, hidden, ffn, rows, experts, used,
+                             dtype, dtype, q8_out, q8_ids, q8_weights) != 0) {
+                free_buffers(q8_buffers);
+                teardown(ctx);
+                return 1;
+            }
+            free_buffers(q8_buffers);
+            CHECK(q8_ids.size() == size_t(slots));
+            CHECK(q8_ids[0] == 0);
+            std::vector<float> want(rows * hidden, 0.0f);
+            for (int row = 0; row < rows; ++row) {
+                const auto begin = norm.begin() + uint64_t(row) * hidden;
+                const std::vector<float> x =
+                    quantize_q8_1_host(std::vector<float>(begin, begin + hidden));
+                const int expert = q8_ids[row * used];
+                std::vector<float> act(ffn);
+                for (int j = 0; j < ffn; ++j) {
+                    const float * gate_row =
+                        &mixed_gate_host[(uint64_t(expert) * ffn + j) * hidden];
+                    const float * up_row =
+                        &mixed_up_host[(uint64_t(expert) * ffn + j) * hidden];
+                    act[j] = silu(dot(gate_row, x.data(), hidden)) *
+                             dot(up_row, x.data(), hidden);
+                }
+                const std::vector<float> q_act = quantize_q8_1_host(act);
+                for (int i = 0; i < hidden; ++i) {
+                    const float * down_row =
+                        &mixed_down_host[(uint64_t(expert) * hidden + i) * ffn];
+                    want[uint64_t(row) * hidden + i] =
+                        q8_weights[row * used] * dot(down_row, q_act.data(), ffn);
+                }
+            }
+            float worst = 0.0f;
+            for (size_t i = 0; i < q8_out.size(); ++i) {
+                worst = std::fmax(worst, std::fabs(q8_out[i] - want[i]));
+            }
+            std::printf("moe %s q8 grouped path: max abs diff %.3g\n", name, worst);
+            CHECK(worst <= 2e-2f);
         }
     }
 

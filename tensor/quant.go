@@ -69,9 +69,17 @@ func DequantizeRow(dst []float32, dtype DType, src []byte) error {
 		for off, si := 0, 0; off < len(dst); off, si = off+256, si+82 {
 			dequantizeIQ2SBlock(dst[off:off+256], src[si:si+82])
 		}
+	case IQ2XS:
+		for off, si := 0, 0; off < len(dst); off, si = off+256, si+74 {
+			dequantizeIQ2XSBlock(dst[off:off+256], src[si:si+74])
+		}
 	case IQ3S:
 		for off, si := 0, 0; off < len(dst); off, si = off+256, si+110 {
 			dequantizeIQ3SBlock(dst[off:off+256], src[si:si+110])
+		}
+	case IQ1M:
+		for off, si := 0, 0; off < len(dst); off, si = off+256, si+56 {
+			dequantizeIQ1MBlock(dst[off:off+256], src[si:si+56])
 		}
 	default:
 		return fmt.Errorf("%w: %s", ErrUnsupportedDType, dtype)
@@ -137,6 +145,80 @@ func dequantizeIQ3XXS(dst []float32, src []byte) {
 						dst[out+i] = scale * float32(uint8(grid>>(8*j))) * sign
 					}
 				}
+			}
+		}
+	}
+}
+
+// dequantizeIQ2XSBlock expands one 256-value IQ2_XS block. Each index word
+// carries the low nine bits of the codebook index and a seven-bit sign pattern.
+func dequantizeIQ2XSBlock(dst []float32, src []byte) {
+	d := Float16ToFloat32(binary.LittleEndian.Uint16(src))
+	for ib32 := 0; ib32 < 8; ib32++ {
+		s := src[66+ib32]
+		db := [2]float32{
+			d * (0.5 + float32(s&0x0f)) * 0.25,
+			d * (0.5 + float32(s>>4)) * 0.25,
+		}
+		for l := 0; l < 4; l++ {
+			qs := binary.LittleEndian.Uint16(src[2+2*(4*ib32+l):])
+			grid := iq2xs_grid[qs&511]
+			signs := ksigns_iq2xs[qs>>9]
+			out := ib32*32 + l*8
+			for j := 0; j < 8; j++ {
+				sign := float32(1)
+				if signs&(1<<uint(j)) != 0 {
+					sign = -1
+				}
+				dst[out+j] = db[l/2] * float32(uint8(grid>>(8*j))) * sign
+			}
+		}
+	}
+}
+
+// dequantizeIQ1MBlock expands one 256-value IQ1_M block. The four 16-bit scale
+// words hold the shared FP16 scale in their high nibbles and the per-group
+// 3-bit scales in the low twelve bits.
+func dequantizeIQ1MBlock(dst []float32, src []byte) {
+	var sc [4]uint16
+	for i := range sc {
+		sc[i] = binary.LittleEndian.Uint16(src[48+2*i:])
+	}
+	scale := (sc[0] >> 12) | ((sc[1] >> 8) & 0x00f0) | ((sc[2] >> 4) & 0x0f00) | (sc[3] & 0xf000)
+	d := Float16ToFloat32(scale)
+	for ib := 0; ib < 8; ib++ {
+		dl1 := d * (2*float32((sc[ib/2]>>(6*(ib%2)+0))&0x7) + 1)
+		dl2 := d * (2*float32((sc[ib/2]>>(6*(ib%2)+3))&0x7) + 1)
+		qh0, qh1 := src[32+2*ib], src[32+2*ib+1]
+		idx := [4]uint16{
+			uint16(src[4*ib]) | (uint16(qh0) << 8 & 0x700),
+			uint16(src[4*ib+1]) | (uint16(qh0) << 4 & 0x700),
+			uint16(src[4*ib+2]) | (uint16(qh1) << 8 & 0x700),
+			uint16(src[4*ib+3]) | (uint16(qh1) << 4 & 0x700),
+		}
+		delta := [4]float32{0.125, 0.125, 0.125, 0.125}
+		if qh0&0x08 != 0 {
+			delta[0] = -0.125
+		}
+		if qh0&0x80 != 0 {
+			delta[1] = -0.125
+		}
+		if qh1&0x08 != 0 {
+			delta[2] = -0.125
+		}
+		if qh1&0x80 != 0 {
+			delta[3] = -0.125
+		}
+		for l := 0; l < 4; l++ {
+			grid := iq1s_grid[idx[l]]
+			dl := dl1
+			if l >= 2 {
+				dl = dl2
+			}
+			out := ib*32 + l*8
+			for j := 0; j < 8; j++ {
+				v := int8(grid >> (8 * j))
+				dst[out+j] = dl * (float32(v) + delta[l])
 			}
 		}
 	}
@@ -555,8 +637,12 @@ func (m Matrix) matmulRows(dst, x []float32, batch int, rowStart, rowEnd int64, 
 						dequantizeIQ2XXSBlock(values[:], block)
 					case IQ2S:
 						dequantizeIQ2SBlock(values[:], block)
+					case IQ2XS:
+						dequantizeIQ2XSBlock(values[:], block)
 					case IQ3S:
 						dequantizeIQ3SBlock(values[:], block)
+					case IQ1M:
+						dequantizeIQ1MBlock(values[:], block)
 					}
 					for i := range width {
 						sum += xb[off+i] * values[i]

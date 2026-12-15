@@ -56,6 +56,13 @@ copied into Go heap memory. Tensor data is read-only for the model lifetime.
   ordering, and tensor-to-shard assignment. Every shard must repeat the split
   count declared by shard 0 and carry the expected shard index. A model is
   usable only when every required tensor is present exactly once.
+- **Auxiliary PLE shard.** `OpenWithShards` accepts explicit auxiliary GGUF
+  shards whose only tensor is `per_layer_token_embd.weight`. Such a shard
+  replaces the PLE table in the main file, or stands in for a single missing
+  split shard when `split.tensors.count` shows that the absent shard held only
+  that tensor. Any other auxiliary tensor, a second auxiliary PLE shard, or a
+  missing shard without that evidence is rejected. The CLI and server accept
+  these paths through `--shard` (comma-separated).
 - **Duplicate and missing entries.** Duplicate metadata keys or tensor names are
   errors. Missing required tensors are errors. Extra tensors are permitted and
   do not change the model view.
@@ -88,18 +95,20 @@ here; execution support per backend is owned by
 | `Q4_K` | 256-value superblock with scale/min encoding |
 | `Q5_K` | 256-value K-quant superblock |
 | `IQ2_XXS` | 256-value codebook block, 66 bytes |
+| `IQ2_XS` | 256-value codebook block, nine-bit index and seven-bit signs, 74 bytes |
 | `IQ2_S` | 256-value codebook block with 8-bit scales, 82 bytes |
 | `IQ3_S` | 256-value codebook block, 110 bytes |
 | `IQ3_XXS` | 256-value codebook block, 98 bytes |
 | `IQ4_NL` | 32-value codebook block, 18 bytes |
 | `IQ4_XS` | 256-value codebook block with per-group scales, 136 bytes |
+| `IQ1_M` | 256-value signed-ternary codebook block with per-run delta and 3-bit scales, 56 bytes |
 
 The reader validates block-size divisibility where the format requires it, but
 must not reject a tensor merely because a particular kernel does not support its
 shape. Unsupported execution combinations are reported by the planner as
 capability errors.
 
-`Q4_1`, `Q5_1`, `Q2_K`, `Q3_K`, `Q8_K`, `IQ1_S`, and `IQ2_XS` have no execution path and are capability failures.
+`Q4_1`, `Q5_1`, `Q2_K`, `Q3_K`, `Q8_K`, and `IQ1_S` have no execution path and are capability failures.
 
 > Do not pre-expand all quantized weights into a full FP16 matrix for decode.
 > Dequantization, multiplication, and reduction are fused in the kernel. See
@@ -247,8 +256,10 @@ dtype is rejected during planning instead of falling back silently.
 
 The `qwen4exp` adapter validates the architecture metadata and exact tensor
 shapes across GGUF shards. It borrows packed matrix bytes from the reader's
-mapping, including the per-layer embedding table. It decodes vectors and
-depthwise convolution tensors during load. The adapter reports
+mapping, including the per-layer embedding table, which may come from an
+auxiliary `--shard` file with its own dtype such as `Q8_0`. It decodes vectors
+and depthwise convolution tensors during load, including `BF16` PLE
+convolution weights. The adapter reports
 packed backbone and embedding-table bytes plus F16 cache budgets for the main
 key/value cache and the compressed indexer keys.
 
