@@ -108,8 +108,8 @@ func (m *Qwen4Model) selectQwen4PrefillPath(dtype tensor.DType, rows, nIn, nOut 
 // winner on the wide Q8_0 projection classes, the BF16 PLE/indexer
 // projections, and the mixed-quantization checkpoint's K-quant and IQ4_XS
 // attention/recurrent projections; the Qwen4 report owns the Q8_0/BF16 cells
-// and the mixed checkpoint measured the K-quant/IQ4_XS cells at 128, 512, and
-// 2048 rows. Narrow outputs keep the int8 MMQ, rocBLAS, or 128-channel F16
+// and docs/benchmarks/qwen4_35b_a3b_gsq_rco_iq3_xxs.md records the mixed
+// checkpoint's K-quant/IQ4_XS cells at 128, 512, and 2048 rows. Narrow outputs keep the int8 MMQ, rocBLAS, or 128-channel F16
 // reference route. The 4096 -> 2048 cells are selected from 256 rows up on the
 // projection group's total, because the int8 route needs its own Q8_1 quantize
 // pass even where its GEMM is slightly faster.

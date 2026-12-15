@@ -359,7 +359,7 @@ from 256 rows up (the int8 route's own Q8_1 pass makes the group total higher
 even where its GEMM is 1.2 ms faster), the 256 -> 8192 hyper-connection up
 projection, the BF16 PLE and indexer projections at 512 outputs or more, and
 the mixed-quantization checkpoint's Q4_K/Q5_K/Q6_K/IQ4_XS attention and
-recurrent projections at up to 2048 rows.
+recurrent projections at up to 2048 rows ([Qwen4 GSQ-RCO report](benchmarks/qwen4_35b_a3b_gsq_rco_iq3_xxs.md)).
 The per-shape cells at 512 and 2048 rows are in
 [docs/benchmarks/qwen4_35b_a3b.md](benchmarks/qwen4_35b_a3b.md). The 512-wide
 outputs and the 8192 -> 256 hyper-connection down keep their int8 routes.
