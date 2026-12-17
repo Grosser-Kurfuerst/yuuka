@@ -277,6 +277,7 @@ func (s *Qwen4Session) Prefill(tokens []int32, final bool) ([]float32, error) {
 	if err := s.checkTokens(tokens); err != nil {
 		return nil, err
 	}
+	s.clearMTPPromptLocked()
 	if err := s.syncPrefillPlans(); err != nil {
 		return nil, err
 	}
@@ -340,6 +341,7 @@ func (s *Qwen4Session) PrefillLogits(tokens []int32) ([][]float32, error) {
 	if err := s.checkTokens(tokens); err != nil {
 		return nil, err
 	}
+	s.clearMTPPromptLocked()
 	if err := s.syncPrefillPlans(); err != nil {
 		return nil, err
 	}
@@ -378,6 +380,7 @@ func (s *Qwen4Session) ProfileChunk(tokens []int32, final bool) ([]hip.OpTime, e
 	if len(tokens) > m.prefillRows {
 		return nil, fmt.Errorf("gpu: qwen4exp profile requires at most %d prompt rows", m.prefillRows)
 	}
+	s.clearMTPPromptLocked()
 	if err := s.syncPrefillPlans(); err != nil {
 		return nil, err
 	}

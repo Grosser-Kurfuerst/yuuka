@@ -63,6 +63,7 @@ type Qwen4Session struct {
 	mtpPromptStarted         bool
 	mtpReady                 bool
 	mtpDecodePrepared        bool
+	mtpPrefixResume          bool
 	mtpNextn                 []float32
 	mtpPending               []float32
 	mtpTargetPending         []float32
@@ -272,6 +273,16 @@ func (s *Qwen4Session) checkTokens(tokens []int32) error {
 	return nil
 }
 
+// clearMTPPromptLocked drops any prompt-boundary draft state when the session is
+// driven through the plain target-only Prefill/Decode surface. It requires the
+// model lock.
+func (s *Qwen4Session) clearMTPPromptLocked() {
+	s.mtpPromptStarted = false
+	s.mtpReady = false
+	s.mtpDecodePrepared = false
+	s.mtpPrefixResume = false
+}
+
 func (s *Qwen4Session) stagePLE(token int32) error {
 	if len(s.pleRowIDs) == 0 {
 		return nil
@@ -381,6 +392,7 @@ func (s *Qwen4Session) Decode(token int32) ([]float32, error) {
 	if err := s.checkTokens([]int32{token}); err != nil {
 		return nil, err
 	}
+	s.clearMTPPromptLocked()
 	if _, err := s.runStep(token, s.plan, true, false); err != nil {
 		return nil, err
 	}
@@ -639,6 +651,7 @@ func (s *Qwen4Session) ForwardTrace(tokens []int32) ([]float32, [][]float32, err
 	if err := s.checkTokens(tokens); err != nil {
 		return nil, nil, err
 	}
+	s.clearMTPPromptLocked()
 	if s.tracePlan == nil {
 		return nil, nil, fmt.Errorf("gpu: qwen4exp session has no trace plan")
 	}
@@ -688,6 +701,7 @@ func (s *Qwen4Session) ProfileStep(token int32) ([]hip.OpTime, error) {
 	if err := s.checkTokens([]int32{token}); err != nil {
 		return nil, err
 	}
+	s.clearMTPPromptLocked()
 	return s.runStep(token, s.plan, true, true)
 }
 
@@ -792,6 +806,27 @@ func (s *Qwen4Session) restore(data []byte, position int) error {
 	if s.closed || position < 0 || position > s.capacity {
 		return fmt.Errorf("gpu: invalid qwen4exp snapshot position %d", position)
 	}
+	var mtpState *qwen4MTPPrefixState
+	if len(data) >= 4 && string(data[:4]) == mtpPrefixMagic {
+		parsed, ok := decodeQwen4MTPPrefixSnapshot(data)
+		if !ok {
+			return fmt.Errorf("gpu: invalid MTP prefix snapshot")
+		}
+		if parsed.mtpPos != position-1 || position <= 0 {
+			return fmt.Errorf("gpu: MTP prefix snapshot position %d does not precede restore position %d",
+				parsed.mtpPos, position)
+		}
+		hc := int(s.model.width.hc)
+		if len(parsed.pending) != hc || len(parsed.targetPending) != hc {
+			return fmt.Errorf("gpu: MTP prefix snapshot hidden rows have %d values, want %d",
+				len(parsed.pending), hc)
+		}
+		if parsed.lastToken < 0 || int64(parsed.lastToken) >= s.model.config.VocabSize {
+			return fmt.Errorf("gpu: MTP prefix snapshot token %d is out of range", parsed.lastToken)
+		}
+		mtpState = &parsed
+		data = parsed.yq4s
+	}
 	if err := s.codec.Validate(data, position); err != nil {
 		return fmt.Errorf("gpu: %w", err)
 	}
@@ -816,7 +851,14 @@ func (s *Qwen4Session) restore(data []byte, position int) error {
 		}
 	}
 	s.position, s.mtpPos, s.failed = position, position, nil
-	s.mtpPromptStarted, s.mtpReady, s.mtpDecodePrepared = false, false, false
+	s.mtpPromptStarted, s.mtpReady, s.mtpDecodePrepared, s.mtpPrefixResume = false, false, false, false
+	if mtpState != nil {
+		s.mtpPos = mtpState.mtpPos
+		s.mtpLastToken = mtpState.lastToken
+		s.mtpPending = append(s.mtpPending[:0], mtpState.pending...)
+		s.mtpTargetPending = append(s.mtpTargetPending[:0], mtpState.targetPending...)
+		s.mtpReady, s.mtpPrefixResume = true, true
+	}
 	return nil
 }
 
@@ -849,6 +891,6 @@ func (s *Qwen4Session) reset() error {
 		s.plePrev[i] = -1
 	}
 	s.position, s.mtpPos, s.decodeSteps, s.failed = 0, 0, 0, nil
-	s.mtpPromptStarted, s.mtpReady, s.mtpDecodePrepared = false, false, false
+	s.mtpPromptStarted, s.mtpReady, s.mtpDecodePrepared, s.mtpPrefixResume = false, false, false, false
 	return nil
 }

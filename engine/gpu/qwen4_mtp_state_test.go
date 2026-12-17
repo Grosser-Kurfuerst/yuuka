@@ -77,3 +77,40 @@ func TestQwen4MTPCycleStateMatchesCPU(t *testing.T) {
 		}
 	}
 }
+
+// TestQwen4MTPPrefixSnapshotReadiness pins the prompt-boundary MTP snapshot:
+// a session without a completed MTP prompt has no MTP snapshot, a plain YQ4S
+// snapshot is not MTP-ready, and SnapshotMTP wraps the target state with the
+// draft fields that resume an MTP request.
+func TestQwen4MTPPrefixSnapshotReadiness(t *testing.T) {
+	qwen4RequireHIP(t)
+	reader, model := qwen4FusedMTPFixture(t)
+	rt, err := NewQwen4RuntimeWithKVType(reader, model, 64, tensor.F32)
+	qwen4OK(t, err)
+	defer func() { qwen4OK(t, rt.Close()) }()
+	if _, err := rt.session.SnapshotMTP(); err == nil {
+		t.Fatal("SnapshotMTP succeeded before an MTP prompt")
+	}
+	prompt := []int32{5, 9, 3, 7, 11}
+	if _, err := rt.session.PrefillMTPStep(prompt, true); err != nil {
+		t.Fatal(err)
+	}
+	plain, err := rt.session.Snapshot()
+	qwen4OK(t, err)
+	if MTPPrefixSnapshotReady(plain) {
+		t.Fatal("plain YQ4S snapshot reported as MTP-ready")
+	}
+	mtp, err := rt.session.SnapshotMTP()
+	qwen4OK(t, err)
+	if !MTPPrefixSnapshotReady(mtp) {
+		t.Fatal("MTP prompt snapshot is not MTP-ready")
+	}
+	bad := append([]byte(nil), mtp...)
+	bad[0] ^= 0xff
+	if MTPPrefixSnapshotReady(bad) {
+		t.Fatal("corrupted MTP snapshot reported as MTP-ready")
+	}
+	if err := rt.session.RestoreAt([]byte("YQ4M"), 1); err == nil {
+		t.Fatal("truncated MTP snapshot restored")
+	}
+}

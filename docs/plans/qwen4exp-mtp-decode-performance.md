@@ -8,28 +8,40 @@ gates. The current single-request numbers and protocol are recorded in
 
 Implementation status (2026-12-17): all work packages are implemented and
 measured. Work package 3.1 adds the small-batch packed-span verify routes, the
-selected-expert MoE route, and the rows 2..5 multi-row pair fusion. Work package
-3.2 adds the batched K/V-only rebuild, device checkpoints, and device draft
-token chaining; `EnableGraph` additionally captures the qwen4exp draft step and
-replays it through the device token slot and the ABI 36 `DYNAMIC_ADVANCE`
-position update, with fallback to the plain draft plans. The post-cycle draft
-state now matches a fresh prompt replay (the pending hidden row is the target
-row before the last emitted token, and the next draft position is
-`base.pos + len(emit) - 1`), which `TestQwen4MTPCycleStateMatchesCPU` pins.
-Work package 3.3's adaptive controller uses measured cycle wall time/emitted
-tokens for long-context depth-2 probes, and aligned F16 selection now shares
-staged keys across strips of two or more rows; the packed four-query QSA
-attention tile remains the maximum query packing because a wider workgroup
-exceeds the measured 198 VGPR / 30,152 B LDS budget. Work package 3.4 wires the
-loop into the engine and adds an opt-in per-request serving contract
-(`MTPSequence`/`MTPBackend`, `Request.MTP`, a per-session checkpoint/draft-state
-byte budget, and the `yuuka-server --mtp-draft`/`--mtp-checkpoint-mb` flags);
-MTP serving requests prefill fresh and bypass prefix-cache lookup, while their
-prompt snapshot remains available to plain requests. Work package 3.5 records
-the route attribution, A/B measurements, and rejected experiments in the
-GSQ-RCO benchmark document. Remaining limitations are the rows 2..5 bound on
-`GEMV_PAIR`, the fresh-prefill rule for MTP serving requests, and one MTP band
-per scheduler decode opportunity for greedy requests.
+selected-expert MoE route, and the multi-row pair fusion. The packed-span
+multi-row single route keeps its two-to-five-row window, while the pair route
+covers verify rows 2..16: rows 2..5 use the packed-span pair kernel and rows
+6..16 use a multi-row streaming pair tile that mirrors `lm_head_kernel`'s
+shared staging and per-channel accumulation order, so the pair stays bitwise
+equal to the separate `AddLMHeadAt` submissions. The planner keeps the
+shared-expert SwiGLU pair and beta/alpha pair for every verify row block. Work
+package 3.2 adds the batched
+K/V-only rebuild, device checkpoints, and device draft token chaining;
+`EnableGraph` additionally captures the qwen4exp draft step and replays it
+through the device token slot and the ABI 36 `DYNAMIC_ADVANCE` position update,
+with fallback to the plain draft plans. The post-cycle draft state now matches
+a fresh prompt replay (the pending hidden row is the target row before the last
+emitted token, and the next draft position is `base.pos + len(emit) - 1`),
+which `TestQwen4MTPCycleStateMatchesCPU` pins. Work package 3.3's adaptive
+controller uses measured cycle wall time/emitted tokens for long-context
+depth-2 probes, and aligned F16 selection shares staged keys across strips of
+two or more rows; the packed four-query QSA attention tile remains the maximum
+query packing because a wider workgroup exceeds the measured 198 VGPR /
+30,152 B LDS budget. Work package 3.4 wires the loop into the engine and adds
+an opt-in per-request serving contract (`MTPSequence`/`MTPBackend`,
+`Request.MTP`, a per-session checkpoint/draft-state byte budget, and the
+`yuuka-server --mtp-draft`/`--mtp-checkpoint-mb` flags). MTP serving requests
+now reuse prefix-cache entries that carry the MTP prompt snapshot: the manager
+copies the last cached block before writing the draft KV row at position-1,
+exact prompt hits resume decode from the cached anchor, partial prefix hits
+resume the draft boundary and prefill only the suffix, and plain-only snapshots
+make the MTP lookup miss and prefill fresh. Plain requests can still restore
+the embedded YQ4S state from an MTP entry and ignore its draft sidecar. Work
+package 3.5 records the route attribution, A/B measurements, and rejected
+experiments in the GSQ-RCO benchmark document. MTP serving keeps one
+verification band per scheduler decode opportunity so stop/cancellation
+handling and other sequences interleave per band; the scheduler loop immediately
+offers the next decode opportunity.
 
 ## 1. Measured baseline and attribution
 
@@ -182,7 +194,7 @@ of falling back to generic batched GEMV and scalar grouped MoE.
   unless its greedy token equivalence and existing native tests pass.
 - Optimize grouped MoE verification over the union counts. Evaluate typed
   grouped-WS, int8 MMQ, and F16 routes against the current F32 grouped path at
-  rows 2..5, including per-codebook IQ behavior. Optimize the selected-expert
+  rows 2..16, including per-codebook IQ behavior. Optimize the selected-expert
   multi-row form as an alternative only if it beats the grouped union.
 - Remove the `mode == prefillAllLogits` blanket exclusion from fast MoE only
   through an explicit numerically gated verify option; record the effect on
@@ -298,7 +310,12 @@ Acceptance:
   trips and measured within noise of the direct chain.
 - Per-session MTP checkpoints grow with recurrent state and draft KV. Serving
   admission now budgets the checkpoint and draft-state bytes through
-  `MTPBackend.MTPSessionBytes` and `Options.MTPCheckpointBudgetBytes`; MTP
-  requests bypass prefix-cache lookup so the draft KV starts from the exact
-  prompt boundary, and their prompt snapshots remain insertable for later plain
-  requests.
+  `MTPBackend.MTPSessionBytes` and `Options.MTPCheckpointBudgetBytes`. An MTP
+  prompt snapshot wraps the YQ4S state with the draft position, last prompt
+  token, and two pending target hidden rows, adding a small fixed sidecar to an
+  MTP-created prefix entry. MTP requests reuse only entries whose sidecar is
+  present (`MTPBackend.MTPPrefixReady`), copy the last cached block so the draft
+  KV row at position-1 stays private, and resume exact or suffix prompts; an
+  entry last written by a plain request has no draft state and causes an MTP
+  miss/fresh prefill. Plain requests restore the embedded YQ4S state from an MTP
+  entry and ignore the draft fields.

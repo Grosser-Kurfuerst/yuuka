@@ -123,8 +123,9 @@ download per chain, and runs the two-to-sixteen-row verify block on a dedicated
 small-batch route:
 packed-span multi-row projections for every streaming-aligned dense shape, fused
 hyper-connection norm/injection, the selected-expert MoE route with a multi-row
-selected router, the packed-span multi-row pair (rows 2..5) for shared-expert
-SwiGLU and beta/alpha, and the packed four-query QSA tile past the selection
+selected router, the multi-row pair (packed-span for rows 2..5 and the
+streaming-tile pair form for rows 6..16) for shared-expert SwiGLU and
+beta/alpha, and the packed four-query QSA tile past the selection
 budget. With `Options.EnableGraph`, the draft step is also captured as a HIP
 Graph whose embedding reads the device token slot and whose trailing ABI 36
 `DYNAMIC_ADVANCE` op increments the device position per replay, with fallback
@@ -137,11 +138,14 @@ so prompt logits match plain prefill. `Qwen4Runtime` implements
 loop, with `SpeculativeOptions.DisableMTP` keeping the prompt-lookup fallback;
 `Options.MTPAdaptiveDepth` backs off from depth 4 on the acceptance gate and
 probes depth 2 at long contexts using measured cycle rates. The serving layer
-adds `MTPSequence`/`MTPBackend`, `Request.MTP`, and
-`Options.MTPCheckpointBudgetBytes`: a greedy MTP request reserves its
-per-session checkpoint/draft-state bytes before admission, prefills fresh (and
-bypasses prefix lookup), and runs one verification band per scheduler decode
-opportunity; `yuuka-server --mtp-draft` and `--mtp-checkpoint-mb` enable it.
+adds `MTPSequence` (`SnapshotMTP`)/`MTPBackend` (`MTPPrefixReady`),
+`Request.MTP`, and `Options.MTPCheckpointBudgetBytes`: a greedy MTP request
+reserves its per-session checkpoint/draft-state bytes before admission, reuses
+only MTP-ready prefix entries (copying the last cached block so the draft KV row
+at position-1 stays private and resuming exact or suffix prompts; plain-only
+snapshots miss and prefill fresh), and runs one verification band per scheduler
+decode opportunity; `yuuka-server --mtp-draft` and `--mtp-checkpoint-mb` enable
+it.
 `Options.DisableVerifyStreaming`, `Options.DisableMoEVerifySelected`,
 `Options.MoEVerifySelected`, and `Options.DisableQSAPacked` remain the A/B
 switches; the `YUUKA_QWEN4_MTP_PROFILE=1` diagnostic splits verify, draft, and

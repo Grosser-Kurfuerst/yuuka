@@ -93,6 +93,8 @@ func (q *qwen4GPUSequence) Decode(token int32) ([]float32, error) {
 
 func (q *qwen4GPUSequence) Snapshot() ([]byte, error) { return q.session.Snapshot() }
 
+func (q *qwen4GPUSequence) SnapshotMTP() ([]byte, error) { return q.session.SnapshotMTP() }
+
 func (q *qwen4GPUSequence) Close() error { return q.session.Close() }
 
 func (q *qwen4GPUSequence) MTPAvailable() bool { return q.session.MTPAvailable() }
@@ -117,6 +119,12 @@ func (b *Qwen4ExpGPUBackend) MTPAvailable() bool { return b.model.HasMTP() }
 
 // MTPSessionBytes returns the per-session MTP checkpoint and draft-state budget.
 func (b *Qwen4ExpGPUBackend) MTPSessionBytes() uint64 { return b.model.MTPSessionBytes() }
+
+// MTPPrefixReady reports whether state is a qwen4exp MTP prompt snapshot with
+// the draft state needed to resume an MTP request from a cached prefix.
+func (b *Qwen4ExpGPUBackend) MTPPrefixReady(state []byte) bool {
+	return gpu.MTPPrefixSnapshotReady(state)
+}
 
 // GPUModel exposes the shared model for diagnostics and tests.
 func (b *Qwen4ExpGPUBackend) GPUModel() *gpu.Qwen4Model { return b.model }

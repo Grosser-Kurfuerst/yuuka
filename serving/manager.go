@@ -306,14 +306,32 @@ func (m *Manager) build(req Request, maxTokens int, started time.Time) (*managed
 	cached := 0
 	var state []byte
 	var logits []float32
-	if m.cache != nil && req.MTP == nil {
-		if match := m.cache.Lookup(req.Prompt); match != nil {
-			var ok bool
-			cached, state, logits, ok = m.applyPrefix(table, match)
-			if !ok {
-				cached = 0
-				state = nil
-				logits = nil
+	if m.cache != nil {
+		if req.MTP == nil {
+			if match := m.cache.Lookup(req.Prompt); match != nil {
+				var ok bool
+				cached, state, logits, ok = m.applyPrefix(table, match, false)
+				if !ok {
+					cached = 0
+					state = nil
+					logits = nil
+				}
+			}
+		} else if m.mtpBackend != nil {
+			if match := m.cache.Lookup(req.Prompt); match != nil {
+				if m.mtpBackend.MTPPrefixReady(match.State) {
+					var ok bool
+					// MTP resume writes the draft KV row at position-1, so the
+					// last cached block must be private even when it is full.
+					cached, state, logits, ok = m.applyPrefix(table, match, true)
+					if !ok {
+						cached = 0
+						state = nil
+						logits = nil
+					}
+				} else {
+					match.Release(m.alloc)
+				}
 			}
 		}
 	}
@@ -357,9 +375,11 @@ func (m *Manager) build(req Request, maxTokens int, started time.Time) (*managed
 
 // applyPrefix transfers a cache match into the table. Full blocks are shared;
 // a partial trailing block is copied so the request can write past the cached
-// prompt without corrupting the cache. On failure every match reference is
-// released and the table is unchanged.
-func (m *Manager) applyPrefix(table *memory.Table, match *memory.Match) (int, []byte, []float32, bool) {
+// prompt without corrupting the cache. When copyLast is set, the last full
+// block is also copied so an MTP resume can write the draft KV row at
+// position-1. On failure every match reference is released and the table is
+// unchanged.
+func (m *Manager) applyPrefix(table *memory.Table, match *memory.Match, copyLast bool) (int, []byte, []float32, bool) {
 	blocks := match.TakeBlocks()
 	logits, valid := deserializeLogits(match.Logits, m.backend.VocabSize())
 	bs := m.backend.BlockSize()
@@ -369,49 +389,58 @@ func (m *Manager) applyPrefix(table *memory.Table, match *memory.Match) (int, []
 	if partial {
 		expected++
 	}
-	fail := func() (int, []byte, []float32, bool) {
+	if !valid || len(match.Tokens) == 0 || len(blocks) != expected {
 		for _, id := range blocks {
 			_ = m.alloc.Release(id)
 		}
 		return 0, nil, nil, false
 	}
-	if !valid || len(match.Tokens) == 0 || len(blocks) != expected {
-		return fail()
-	}
-	var copyID int = -1
+	copyIndex := -1
 	if partial {
+		copyIndex = full
+	} else if copyLast && full > 0 {
+		copyIndex = full - 1
+	}
+	var copyID = -1
+	if copyIndex >= 0 {
 		id, err := m.alloc.Acquire()
 		if err != nil {
-			return fail()
+			for _, block := range blocks {
+				_ = m.alloc.Release(block)
+			}
+			return 0, nil, nil, false
 		}
-		if err := m.backend.CopyBlock(id, blocks[full]); err != nil {
+		if err := m.backend.CopyBlock(id, blocks[copyIndex]); err != nil {
 			_ = m.alloc.Release(id)
-			return fail()
+			for _, block := range blocks {
+				_ = m.alloc.Release(block)
+			}
+			return 0, nil, nil, false
 		}
 		copyID = id
 	}
-	if full > 0 {
-		if err := table.Share(blocks[:full]); err != nil {
-			if copyID >= 0 {
-				_ = m.alloc.Release(copyID)
-			}
-			// Share validated the whole slice before appending, so no block was
-			// transferred.
-			for _, id := range blocks {
-				_ = m.alloc.Release(id)
-			}
-			return 0, nil, nil, false
-		}
+	shared := make([]int, 0, len(blocks)+1)
+	if copyIndex >= 0 {
+		shared = append(shared, blocks[:copyIndex]...)
+		shared = append(shared, copyID)
+	} else {
+		shared = append(shared, blocks...)
 	}
-	if partial {
-		if err := table.Share([]int{copyID}); err != nil {
+	if err := table.Share(shared); err != nil {
+		if copyID >= 0 {
 			_ = m.alloc.Release(copyID)
-			for _, id := range blocks[full:] {
-				_ = m.alloc.Release(id)
-			}
-			return 0, nil, nil, false
 		}
-		_ = m.alloc.Release(blocks[full])
+		// Share validated the whole slice before appending, so no block was
+		// transferred.
+		for _, id := range blocks {
+			_ = m.alloc.Release(id)
+		}
+		return 0, nil, nil, false
+	}
+	if copyID >= 0 {
+		for _, id := range blocks[copyIndex:] {
+			_ = m.alloc.Release(id)
+		}
 	}
 	return len(match.Tokens), match.State, logits, true
 }

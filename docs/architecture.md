@@ -150,14 +150,20 @@ and prefix-cache references, and `Sequence.Close` releases only per-request
 execution resources.
 
 `serving.MTPSequence` is the optional greedy speculative extension:
-`MTPAvailable`, incremental `PrefillMTPStep(tokens, final)`, and one-cycle
-`MTPDecodeCycle(ctx, anchor, limit)` return an accepted band and the next
-anchor. `serving.MTPBackend` reports `MTPAvailable` and the per-session
-checkpoint/draft-state `MTPSessionBytes`; `serving.Request.MTP` opts a request
-in, and `serving.Options.MTPCheckpointBudgetBytes` bounds the aggregate
-reserved bytes before scheduler admission. Non-greedy requests, non-MTP
-backends, and zero budgets fail explicitly; MTP requests prefill fresh and
-bypass prefix-cache lookup.
+`MTPAvailable`, incremental `PrefillMTPStep(tokens, final)`, one-cycle
+`MTPDecodeCycle(ctx, anchor, limit)`, and `SnapshotMTP()` for the
+prompt-boundary draft state (draft position, last prompt token, and pending
+target hidden rows) wrapped around the YQ4S session snapshot.
+`serving.MTPBackend` reports `MTPAvailable`, `MTPSessionBytes` (the per-session
+checkpoint/draft-state device bytes), and `MTPPrefixReady(state)` to mark
+MTP-carrying prefix entries; `serving.Request.MTP` opts a request in, and
+`serving.Options.MTPCheckpointBudgetBytes` bounds the aggregate reserved bytes
+before scheduler admission. Non-greedy requests, non-MTP backends, and zero
+budgets fail explicitly. MTP prefix lookup accepts only MTP-ready entries,
+copies the last cached block before writing draft KV at position-1, resumes
+exact and suffix prompts, and misses to a fresh prefill when the cached entry
+has no draft sidecar; plain requests restore the embedded YQ4S state from an
+MTP entry and ignore the draft fields.
 
 **HIP plan and operator contract.** The Go/HIP seam is the C ABI in
 `backend/hip/bridge/yuuka_hip.h`, wrapped by

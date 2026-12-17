@@ -356,10 +356,11 @@ with a streaming-aligned input uses the packed-span multi-row matvec, including
 the narrow hyper-connection, router, shared-expert, and narrow recurrent
 projections that otherwise take the scalar batched GEMV; the all-logits output
 head uses the same streaming head; and the hyper-connection norm fuses the
-Q8_0/BF16 injection. The rows 2..5 shared-expert gate/up and beta/alpha pairs
-use the packed-span multi-row pair form, which is bitwise equal to the separate
-streaming matvecs (the shared pair also fuses the SwiGLU product);
-`Options.NoPairFusion` restores the split launches. `Options.DisableVerifyStreaming`
+Q8_0/BF16 injection. The rows 2..16 shared-expert gate/up and beta/alpha pairs
+use the multi-row pair form (packed-span for rows 2..5, multi-row streaming
+tile pair for rows 6..16), which is bitwise equal to the separate streaming
+matvecs (the shared pair also fuses the SwiGLU product); `Options.NoPairFusion`
+restores the split launches. `Options.DisableVerifyStreaming`
 restores the tier-1 dense routes for A/B measurement. The routed experts take
 the selected-expert multi-row route with a multi-row selected router on the
 production fast route; `Options.DisableMoEVerifySelected` restores the grouped
@@ -425,9 +426,19 @@ The serving layer exposes an opt-in per-request speculative contract for
   one cycle's emitted tokens are delivered in order with stop handling applied
   per token. Cancellation is checked before the cycle and per emitted token;
   stopping mid-band closes the session and releases its KV blocks and
-  checkpoint budget. An MTP request prefills fresh and bypasses prefix-cache
-  lookup so the draft KV matches the exact prompt boundary; its prompt
-  snapshot can still be inserted and reused by later plain requests.
+  checkpoint budget.
+- MTP prefix reuse is explicit and self-describing. `MTPSequence.SnapshotMTP`
+  wraps the prompt-boundary YQ4S state with the draft position, last prompt
+  token, and the two pending target hidden rows; `MTPBackend.MTPPrefixReady`
+  identifies entries carrying that sidecar. On an MTP lookup the manager uses
+  only an MTP-ready match (a plain snapshot causes a miss and fresh prefill),
+  copies the last cached block even when it is full so the draft KV row written
+  at position-1 is private, and resumes the session: an exact full-prompt hit
+  starts decode from the cached anchor, and a shorter prefix resumes the draft
+  boundary and prefills only the suffix. The resulting prompt snapshot is
+  inserted for later MTP and plain requests; a plain request restores the
+  embedded YQ4S state and ignores the draft sidecar, and its own snapshot is
+  plain-only.
 - `yuuka-server --mtp-draft N` attaches `Request.MTP` to greedy requests when
   the loaded HIP `qwen4exp` model has an MTP block; non-greedy server requests
   keep the plain decode path. `--mtp-checkpoint-mb` must be positive when MTP

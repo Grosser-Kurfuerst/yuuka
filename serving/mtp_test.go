@@ -22,10 +22,19 @@ type fakeMTPBackend struct {
 	bytes     uint64
 }
 
+const fakeMTPSnapshotMagic = "FMTP"
+
 func (b *fakeMTPBackend) MTPAvailable() bool      { return b.available }
 func (b *fakeMTPBackend) MTPSessionBytes() uint64 { return b.bytes }
 
+func (b *fakeMTPBackend) MTPPrefixReady(state []byte) bool {
+	return b.available && strings.HasPrefix(string(state), fakeMTPSnapshotMagic)
+}
+
 func (b *fakeMTPBackend) NewSession(table *memory.Table, capacity, position int, state []byte) (Sequence, error) {
+	if strings.HasPrefix(string(state), fakeMTPSnapshotMagic) {
+		state = state[len(fakeMTPSnapshotMagic):]
+	}
 	seq, err := b.Backend.NewSession(table, capacity, position, state)
 	if err != nil {
 		return nil, err
@@ -39,6 +48,14 @@ type fakeMTPSequence struct {
 }
 
 func (s *fakeMTPSequence) MTPAvailable() bool { return s.available }
+
+func (s *fakeMTPSequence) SnapshotMTP() ([]byte, error) {
+	snapshot, err := s.Snapshot()
+	if err != nil {
+		return nil, err
+	}
+	return append([]byte(fakeMTPSnapshotMagic), snapshot...), nil
+}
 
 func (s *fakeMTPSequence) PrefillMTPStep(tokens []int32, final bool) ([]float32, error) {
 	return s.Sequence.Prefill(tokens, final)
@@ -144,11 +161,24 @@ func TestServingMTPMatchesPlain(t *testing.T) {
 				if !slices.Equal(result.Tokens, plain.Tokens) {
 					t.Fatalf("%s tokens %v, plain %v", tc.name, result.Tokens, plain.Tokens)
 				}
-				if prefix && result.PrefixCacheHit {
-					t.Fatalf("%s MTP request used a prefix hit", tc.name)
+				if !prefix && result.PrefixCacheHit {
+					t.Fatalf("%s MTP request used a prefix hit without a cache", tc.name)
 				}
 			}
 			if prefix {
+				// A plain snapshot has no draft state, so the first MTP request
+				// misses and inserts an MTP-ready prompt entry; later MTP
+				// requests reuse that entry and still match the plain tokens.
+				reused, err := manager.Generate(context.Background(), Request{
+					Prompt: prompt, MaxTokens: 7, Sampler: samplerFor(t, h.tok.VocabSize()), IgnoreEOS: true,
+					MTP: &MTPOptions{MaxDraft: 2},
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !reused.PrefixCacheHit || reused.PrefixTokens != len(prompt) || !slices.Equal(reused.Tokens, plain.Tokens) {
+					t.Fatalf("reused MTP result = %+v, want full prefix hit", reused)
+				}
 				cached, err := manager.Generate(context.Background(), Request{
 					Prompt: prompt, MaxTokens: 7, Sampler: samplerFor(t, h.tok.VocabSize()), IgnoreEOS: true,
 				})
@@ -169,6 +199,82 @@ func TestServingMTPMatchesPlain(t *testing.T) {
 				qwen4ServingReleased(t, manager)
 			}
 		})
+	}
+}
+
+func TestServingMTPPrefixSuffix(t *testing.T) {
+	h := newTinyHarness(t)
+	manager := newMTPTestManager(t, h, newFakeMTPBackend(t, h, true, 1024), 4096, true, scheduler.Config{})
+	if err := manager.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	base := h.prompt(t, "Hello world")
+	long := h.prompt(t, "Hello world, the capital of France is")
+	plainBase, err := manager.Generate(context.Background(), Request{
+		Prompt: base, MaxTokens: 5, Sampler: samplerFor(t, h.tok.VocabSize()), IgnoreEOS: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The plain prompt cached a YQ4S snapshot without draft state, so the first
+	// MTP request prefills fresh and replaces it with an MTP-ready snapshot.
+	mtpBase, err := manager.Generate(context.Background(), Request{
+		Prompt: base, MaxTokens: 5, Sampler: samplerFor(t, h.tok.VocabSize()), IgnoreEOS: true,
+		MTP: &MTPOptions{MaxDraft: 2},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if mtpBase.PrefixCacheHit || !slices.Equal(mtpBase.Tokens, plainBase.Tokens) {
+		t.Fatalf("first MTP base = %+v, plain %+v", mtpBase, plainBase)
+	}
+	// A longer MTP prompt hits the cached base prefix, resumes the draft state
+	// at the boundary, and prefills only the suffix.
+	mtpLong, err := manager.Generate(context.Background(), Request{
+		Prompt: long, MaxTokens: 5, Sampler: samplerFor(t, h.tok.VocabSize()), IgnoreEOS: true,
+		MTP: &MTPOptions{MaxDraft: 2},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !mtpLong.PrefixCacheHit || mtpLong.PrefixTokens != len(base) {
+		t.Fatalf("MTP suffix hit = %+v, want prefix %d", mtpLong, len(base))
+	}
+	// Compare against a fresh plain manager so the suffix result cannot inherit
+	// the resumed draft state.
+	fresh := newMTPTestManager(t, h, newFakeMTPBackend(t, h, true, 1024), 4096, false, scheduler.Config{})
+	if err := fresh.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	plainLong, err := fresh.Generate(context.Background(), Request{
+		Prompt: long, MaxTokens: 5, Sampler: samplerFor(t, h.tok.VocabSize()), IgnoreEOS: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(mtpLong.Tokens, plainLong.Tokens) {
+		t.Fatalf("MTP suffix tokens %v, fresh plain %v", mtpLong.Tokens, plainLong.Tokens)
+	}
+	// A plain request can restore the MTP envelope too, ignoring the draft
+	// sidecar while reusing the target KV and snapshot.
+	plainCached, err := manager.Generate(context.Background(), Request{
+		Prompt: long, MaxTokens: 5, Sampler: samplerFor(t, h.tok.VocabSize()), IgnoreEOS: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !plainCached.PrefixCacheHit || !slices.Equal(plainCached.Tokens, plainLong.Tokens) {
+		t.Fatalf("plain envelope reuse = %+v, want prefix hit and %v", plainCached, plainLong.Tokens)
+	}
+	if err := fresh.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := manager.Close(); err != nil {
+		t.Fatal(err)
+	}
+	stats := manager.Metrics()
+	if stats.KV.Used != 0 || stats.KV.Shared != 0 || stats.Scheduler.Active != 0 || stats.Prefix.Entries != 0 {
+		t.Fatalf("prefix MTP suffix cleanup left resources: %+v", stats)
 	}
 }
 

@@ -136,6 +136,30 @@ func (t *generationTask) PrefillOnce(ctx context.Context, budget int) (scheduler
 	if t.initialPending {
 		// The complete prompt was served from the prefix cache.
 		t.initialPending = false
+		if t.mtp != nil {
+			if len(t.initial) != t.tok.VocabSize() {
+				t.failure = fmt.Errorf("logits have %d entries, want %d", len(t.initial), t.tok.VocabSize())
+				return stats, true, t.failure
+			}
+			// As after a fresh MTP prompt prefill, the first token is emitted by
+			// the first verification cycle; sampling here only fixes the anchor.
+			sampleStart := time.Now()
+			anchor, err := t.sampler.Sample(t.initial)
+			elapsed := time.Since(sampleStart)
+			t.sampling += elapsed
+			stats.SamplingTime = elapsed
+			if err != nil {
+				t.failure = err
+				return stats, true, t.failure
+			}
+			if _, stop := t.stops[anchor]; stop {
+				t.finish("stop")
+				return stats, true, t.failure
+			}
+			t.mtpAnchor = anchor
+			t.mtpHasAnchor = true
+			return stats, true, nil
+		}
 		elapsed, err := t.sampleAndEmit(t.initial)
 		t.sampling += elapsed
 		stats.SamplingTime = elapsed
@@ -218,7 +242,12 @@ func (t *generationTask) PrefillOnce(ctx context.Context, budget int) (scheduler
 }
 
 func (t *generationTask) capturePromptPrefix(logits []float32) {
-	if snapshot, err := t.seq.Snapshot(); err == nil {
+	if t.mtp != nil {
+		if snapshot, err := t.mtp.SnapshotMTP(); err == nil {
+			t.promptState = snapshot
+			t.snapshotOK = true
+		}
+	} else if snapshot, err := t.seq.Snapshot(); err == nil {
 		t.promptState = snapshot
 		t.snapshotOK = true
 	}

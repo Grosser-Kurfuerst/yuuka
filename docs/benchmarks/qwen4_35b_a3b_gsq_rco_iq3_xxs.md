@@ -742,6 +742,71 @@ full `ctest --test-dir build --output-on-failure` (30/30),
 `TestRealQwen4MTPMatchesGreedy`, and
 `TestRealQwen4MTPGPUServingMatchesPlain` pass.
 
+## MTP follow-up 4: full verify-row pair range and MTP prefix reuse (2026-12-17)
+
+Follow-up on the same checkpoint, PLE shard, host, and protocol. Changes on
+this tree:
+
+- The multi-row pair now covers verify rows 2..16 instead of 2..5. Rows 2..5
+  keep the packed-span pair kernel; rows 6..16 use `lm_head_pair_rows_kernel`,
+  a two-matrix form of the multi-row streaming tile with the same shared
+  activation staging, 256-value K steps, 128-value halves, per-channel
+  accumulation order, and warp reduction as the separate `LM_HEAD`
+  submissions. It uses two channels per warp so both matrices' accumulators
+  stay within the single-matrix register budget. The qwen4exp verify planner
+  drops the five-row gate on the shared-expert SwiGLU and beta/alpha pairs,
+  `GEMV_PAIR` validation accepts rows 1..16 and rejects 17, and
+  `TestDenseFormatsVerifyRows` checks rows 5, 6, 10, 11, and 16 against the
+  CPU dot product and bitwise against separate `LM_HEAD` submissions.
+  `TestQwen4MTPVerifyRouteTable` also pins the eight-row verify plan's pair
+  routes. The single-matrix `LM_HEAD` route keeps its existing two-to-five-row
+  packed-span window and sixteen-row streaming tile, preserving the
+  weight-staged prefill bitwise contract (`hip_lm_head_ws_correctness`). Default
+  MTP depths 2..4 still take the unchanged two-to-five-row path.
+- Serving MTP now reuses prefix-cache entries that carry the prompt-boundary
+  draft state. `MTPSequence.SnapshotMTP` wraps the YQ4S snapshot with the draft
+  position, last prompt token, and the two pending target hidden rows, and
+  `MTPBackend.MTPPrefixReady` identifies that envelope. On an MTP lookup the
+  manager accepts only MTP-ready matches (an entry last written by a plain
+  request has no draft state and makes the MTP lookup miss to a fresh prefill),
+  copies the last cached block even when it is full so the draft KV row written
+  at position-1 stays private, and resumes the session: an exact prompt hit
+  starts decode from the cached anchor, and a shorter prefix resumes the draft
+  boundary and prefills only the suffix. Plain requests can restore the embedded
+  YQ4S state from an MTP entry and ignore the draft sidecar. Tests add
+  `TestServingMTPPrefixSuffix`, `TestQwen4MTPGPUServingPrefixReuse`,
+  `TestQwen4MTPPrefixSnapshotReadiness`, and real-checkpoint prefix/suffix
+  parity in `TestRealQwen4MTPGPUServingMatchesPlain`; the prefix-block copy is
+  exercised by both partial and block-aligned prompts.
+- One verification band per scheduler decode opportunity remains the interleaving
+  contract for greedy MTP serving, so stop/cancellation handling runs per band
+  and other sequences interleave; the scheduler loop immediately offers the next
+  decode opportunity.
+
+Real-checkpoint serving prefix gate (single diagnostic run, prompt 128 and
+suffix prompt 160 sharing that prefix, 8 generated tokens, F16 KV, greedy,
+fast prefill; all comparisons also matched plain greedy tokens):
+
+| Request | Prefix hit | Prefill | Decode | Tokens |
+| --- | --- | ---: | ---: | ---: |
+| Plain, prompt 128 | no | 149.37 ms | 136.39 ms | 8 |
+| MTP depth 4, prompt 128 | no | 123.41 ms | 89.75 ms | 8 |
+| MTP depth 4, prompt 128 again | yes, 128 tokens | 0 s | not logged | 8 |
+| MTP depth 4, prompt 160 | yes, 128-token prefix | 171.07 ms | — | 8 match fresh plain |
+
+The exact prompt hit removes the MTP prompt prefill from the request prefill
+time and matches both plain and fresh-MTP tokens. The cold 160-token suffix
+request includes first-time plan construction for the suffix row count and the
+boundary draft row, so its single prefill number is a correctness diagnostic
+rather than a TTFT benchmark claim.
+
+Verification on this tree: `gofmt -l`, `go build ./...`, `go build -tags hip
+./...`, `go vet ./...`, `go vet -tags hip ./...`, `go test ./...`, `go test
+-race ./...`, `go test -tags hip -short ./engine/gpu ./backend/hip ./serving`,
+full `ctest --test-dir build --output-on-failure` (30/30),
+`TestRealQwen4MTPMatchesGreedy`, and
+`TestRealQwen4MTPGPUServingMatchesPlain` pass.
+
 ## Decisions and rejected routes
 
 - **Selected:** the wide F16 WMMA dense route decodes Q4_K, Q5_K, Q6_K, and

@@ -118,6 +118,11 @@ func (s *Qwen4Session) prefillMTPStepLocked(tokens []int32, final bool) ([]float
 	}
 	rowFloats := int(m.width.hc)
 	rowBytes := uint64(rowFloats) * 4
+	if s.mtpPrefixResume {
+		if err := s.resumeMTPPrefixLocked(); err != nil {
+			return nil, err
+		}
+	}
 	if !s.mtpPromptStarted {
 		if s.position != 0 {
 			return nil, fmt.Errorf("gpu: MTP prefill requires a fresh session at position 0, got %d", s.position)
@@ -249,9 +254,9 @@ func (s *Qwen4Session) prefillMTPStepLocked(tokens []int32, final bool) ([]float
 // token, emitting at most limit accepted tokens. It is the serving-friendly
 // form of the MTP loop: the caller keeps the anchor returned by the previous
 // cycle, and the session retains the target checkpoint, draft KV, and pending
-// hidden rows on device between cycles. The caller must have completed a fresh
-// MTP prompt with PrefillMTPStep(final=true). A cycle that fails needs a Reset
-// before reuse.
+// hidden rows on device between cycles. The caller must have completed an MTP
+// prompt with PrefillMTPStep(final=true), either fresh or restored from an MTP
+// prefix snapshot. A cycle that fails needs a Reset before reuse.
 func (s *Qwen4Session) MTPDecodeCycle(ctx context.Context, anchor int32, limit int) ([]int32, int, int, int32, error) {
 	m := s.model
 	m.stepMu.Lock()
@@ -281,6 +286,7 @@ func (s *Qwen4Session) MTPDecodeCycle(ctx context.Context, anchor int32, limit i
 		s.failed = err
 		return nil, 0, 0, 0, err
 	}
+	s.mtpPrefixResume = false
 	if !s.mtpDecodePrepared {
 		if err := m.device.UploadFloats(s.mtpPendingDev, s.mtpPending); err != nil {
 			s.failed = err

@@ -147,7 +147,9 @@ Real-model tests are opt-in and cover:
   2/3/4 sweep plus adaptive diverse prompt, and the adaptive depth controller
   (`TestRealQwen4MTPMatchesGreedy`, production fast prefill by default and the
   tier-1 arm with `YUUKA_QWEN4_FAST_NUMERICS=0`), and the opt-in real serving
-  MTP comparison (`TestRealQwen4MTPGPUServingMatchesPlain`); the tiny fixtures
+  MTP comparison covering a fresh prompt, an exact prefix hit, and a suffix
+  prompt sharing the cached prefix (`TestRealQwen4MTPGPUServingMatchesPlain`);
+  the tiny fixtures
   cover the batched MTP
   draft-KV prefill at chunk and one-row tails
   (`TestQwen4MTPPrefillChunksMatchCPU`), plain-prefill logit parity of the MTP
@@ -157,18 +159,23 @@ Real-model tests are opt-in and cover:
   device token/position chaining and its upload-failure fallback
   (`TestQwen4MTPDraftGraphMatchesDirect`, `TestQwen4MTPDraftGraphFallback`),
   the incremental serving prefill/cycle contract
-  (`TestQwen4MTPIncrementalCycleMatchesDecode`), and the post-cycle draft state
-  against a fresh CPU replay (`TestQwen4MTPCycleStateMatchesCPU`), while the
+  (`TestQwen4MTPIncrementalCycleMatchesDecode`), the post-cycle draft state
+  against a fresh CPU replay (`TestQwen4MTPCycleStateMatchesCPU`), and the
+  prompt-boundary MTP prefix snapshot readiness/restore checks
+  (`TestQwen4MTPPrefixSnapshotReadiness`), while the
   native `hip_hc_correctness` suite checks the `HC_CONCAT` layout and validation
   and `hip_plan_validation` plus `TestGraphDynamicAdvance` cover the ABI 36
   `DYNAMIC_ADVANCE` op. The small-batch verify
   route is pinned by `TestSelectVerifyStreamingPath`,
-  `TestSelectQwen4VerifyRoutePath`, and `TestQwen4MTPVerifyRouteTable`; the
+  `TestSelectQwen4VerifyRoutePath`, and `TestQwen4MTPVerifyRouteTable` (which
+  also checks the eight-row verify plan keeps the pair fusion); the
   native small-row cases cover the multi-row packed-span LM head
   (`hip_prefill_blas_bf16`), the multi-row selected MoE route and four-row down
   tile (`hip_moe_correctness`, `hip_iq_moe_correctness`,
   `hip_plan_validation`), the multi-row pair bitwise equality and row-block
-  validation (`TestDenseFormats` `pair_rows`, `hip_plan_validation`), and the
+  validation (`TestDenseFormats` `pair_rows`, `TestDenseFormatsVerifyRows` for
+  rows 5/6/10/11/16 pair forms, `hip_plan_validation` allowing rows 1..16 and
+  rejecting 17), and the
   small-row fused hyper-connection norm/inject (`hip_hc_correctness`). The
   adaptive controller's acceptance gate, depth-4 probe hold, context-gated
   depth-2 probe, and measured cycle-rate comparison are pinned by
@@ -178,11 +185,15 @@ Real-model tests are opt-in and cover:
   `TestSpeculativeMTPCapacityLimits` tests and the tiny-GPU
   `TestQwen4MTPEngineMatchesGreedy`; serving MTP is covered by the fake-backend
   manager/task tests (`TestServingMTPMatchesPlain`,
+  `TestServingMTPPrefixSuffix`,
   `TestServingMTPInterleavedAndSmallBudget`,
   `TestServingMTPValidationAndCancellation`) and the HIP tiny-fixture tests
   (`TestQwen4MTPGPUServingMatchesPlain`,
   `TestQwen4MTPGPUServingPrefixAndBudget`,
-  `TestQwen4MTPGPUServingCancellationAndSampler`); the compact MoE router's
+  `TestQwen4MTPGPUServingPrefixReuse`,
+  `TestQwen4MTPGPUServingCancellationAndSampler`), plus the real-checkpoint
+  prefix/suffix parity in `TestRealQwen4MTPGPUServingMatchesPlain`; the compact
+  MoE router's
   ascending, replay-identical assignment order is pinned by
   `hip_moe_correctness`;
 - chunked prefill, including partial final chunks and decode after prefill;
@@ -394,8 +405,10 @@ Serving tests are split by layer:
   with balanced allocator counters, and repeated cycles with zero residual
   blocks. The MTP serving contract adds greedy-only rejection, aggregate
   checkpoint budget admission (`serving.ErrMTPCapacity`) and reservation
-  release, interleaved requests, prefix bypass and snapshot reuse, cancellation
-  cleanup, and a real-checkpoint parity gate on the HIP backend.
+  release, interleaved requests, MTP prefix snapshot reuse (exact prompt and
+  suffix, with plain-only miss and full-block copy-on-hit), plain envelope
+  restore, cancellation cleanup, and a real-checkpoint parity gate on the HIP
+  backend.
 - **HTTP API:** streaming, errors, stop handling, cancellation, and request
   limits, using the deterministic tiny fixture so the tests do not depend on a
   real model.

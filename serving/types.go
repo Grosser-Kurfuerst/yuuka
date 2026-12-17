@@ -40,19 +40,31 @@ type MTPSequence interface {
 	MTPAvailable() bool
 	// PrefillMTPStep processes one prompt chunk. final reports whether this
 	// chunk ends the prompt and returns the session-owned last-token logits.
+	// After restoring an MTP prefix snapshot, the first call resumes the draft
+	// state at the cached boundary before processing the suffix chunk.
 	PrefillMTPStep(tokens []int32, final bool) ([]float32, error)
 	// MTPDecodeCycle verifies up to limit draft tokens from anchor and returns
 	// the emitted band, its draft/accept counts, and the next target anchor.
 	MTPDecodeCycle(ctx context.Context, anchor int32, limit int) (emitted []int32, drafted, accepted int, nextAnchor int32, err error)
+	// SnapshotMTP serializes the prompt-boundary state including the draft
+	// position, last prompt token, and pending target hidden rows so a later
+	// MTP request can resume from the cached prefix. It fails when the session
+	// is not at a completed MTP prompt.
+	SnapshotMTP() ([]byte, error)
 }
 
 // MTPBackend is the optional backend surface that reports draft-block
-// availability and the per-session checkpoint/draft-state bytes required for
-// admission budgeting. Its entry points must not allocate per request.
+// availability, MTP prefix-snapshot compatibility, and the per-session
+// checkpoint/draft-state bytes required for admission budgeting. Its entry
+// points must not allocate per request.
 type MTPBackend interface {
 	Backend
 	MTPAvailable() bool
 	MTPSessionBytes() uint64
+	// MTPPrefixReady reports whether state is a snapshot produced by
+	// MTPSequence.SnapshotMTP with the draft state needed to resume an MTP
+	// request. Plain snapshots return false and make the MTP lookup miss.
+	MTPPrefixReady(state []byte) bool
 }
 
 // Backend creates sequences over a shared model and KV pool. Implementations
@@ -76,8 +88,10 @@ type Backend interface {
 // MTPOptions requests greedy MTP speculative decoding for one request. It is
 // rejected when the request sampler is not greedy, the backend lacks an MTP
 // draft block, or the configured checkpoint budget cannot admit the session.
-// MTP requests bypass prefix-cache lookup and prefill the prompt fresh so the
-// draft KV matches the exact prompt boundary.
+// An MTP request reuses a prefix-cache entry only when that entry carries the
+// draft-state snapshot from an earlier MTP prompt; plain-only entries miss and
+// the request prefills fresh. The request's own prompt snapshot is insertable
+// and carries the draft state for later MTP requests.
 type MTPOptions struct {
 	// MaxDraft is the maximum number of candidate tokens per verification
 	// cycle. Values at or below zero select four; values above 16 are capped.
