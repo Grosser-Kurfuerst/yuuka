@@ -3,6 +3,8 @@
 package serving
 
 import (
+	"context"
+
 	"github.com/yuuka-ai/yuuka/engine/gpu"
 	"github.com/yuuka-ai/yuuka/gguf"
 	"github.com/yuuka-ai/yuuka/memory"
@@ -72,7 +74,36 @@ func (b *Qwen4ExpGPUBackend) NewSession(table *memory.Table, capacity, position 
 	if err != nil {
 		return nil, err
 	}
-	return &sessionSequence[*gpu.Qwen4Session]{session: s}, nil
+	return &qwen4GPUSequence{session: s}, nil
+}
+
+// qwen4GPUSequence implements Sequence and the optional greedy MTP
+// speculative surface for the qwen4exp HIP session.
+type qwen4GPUSequence struct {
+	session *gpu.Qwen4Session
+}
+
+func (q *qwen4GPUSequence) Prefill(tokens []int32, final bool) ([]float32, error) {
+	return q.session.Prefill(tokens, final)
+}
+
+func (q *qwen4GPUSequence) Decode(token int32) ([]float32, error) {
+	return q.session.Decode(token)
+}
+
+func (q *qwen4GPUSequence) Snapshot() ([]byte, error) { return q.session.Snapshot() }
+
+func (q *qwen4GPUSequence) Close() error { return q.session.Close() }
+
+func (q *qwen4GPUSequence) MTPAvailable() bool { return q.session.MTPAvailable() }
+
+func (q *qwen4GPUSequence) PrefillMTPStep(tokens []int32, final bool) ([]float32, error) {
+	return q.session.PrefillMTPStep(tokens, final)
+}
+
+func (q *qwen4GPUSequence) MTPDecodeCycle(ctx context.Context, anchor int32, limit int) (
+	[]int32, int, int, int32, error) {
+	return q.session.MTPDecodeCycle(ctx, anchor, limit)
 }
 
 // CopyBlock duplicates main K/V rows and compressed indexer keys for a page.
@@ -81,10 +112,18 @@ func (b *Qwen4ExpGPUBackend) CopyBlock(dst, src int) error { return b.model.Copy
 // Close releases the device model and KV pools.
 func (b *Qwen4ExpGPUBackend) Close() error { return b.model.Close() }
 
+// MTPAvailable reports whether the loaded qwen4exp model has a draft block.
+func (b *Qwen4ExpGPUBackend) MTPAvailable() bool { return b.model.HasMTP() }
+
+// MTPSessionBytes returns the per-session MTP checkpoint and draft-state budget.
+func (b *Qwen4ExpGPUBackend) MTPSessionBytes() uint64 { return b.model.MTPSessionBytes() }
+
 // GPUModel exposes the shared model for diagnostics and tests.
 func (b *Qwen4ExpGPUBackend) GPUModel() *gpu.Qwen4Model { return b.model }
 
 var (
-	_ Backend  = (*Qwen4ExpGPUBackend)(nil)
-	_ Sequence = (*sessionSequence[*gpu.Qwen4Session])(nil)
+	_ Backend     = (*Qwen4ExpGPUBackend)(nil)
+	_ MTPBackend  = (*Qwen4ExpGPUBackend)(nil)
+	_ Sequence    = (*qwen4GPUSequence)(nil)
+	_ MTPSequence = (*qwen4GPUSequence)(nil)
 )

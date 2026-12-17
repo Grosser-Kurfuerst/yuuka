@@ -17,6 +17,9 @@ var (
 	// ErrContextLength reports a prompt plus output budget beyond the configured
 	// context or KV capacity.
 	ErrContextLength = errors.New("serving: context length exceeded")
+	// ErrMTPCapacity reports that the MTP per-session checkpoint and draft-state
+	// budget cannot admit another request.
+	ErrMTPCapacity = errors.New("serving: MTP checkpoint budget exhausted")
 )
 
 // Manager owns the scheduler, allocator, prefix cache, and backend for one
@@ -29,6 +32,11 @@ type Manager struct {
 	sched   *scheduler.Scheduler
 	opts    Options
 	model   string
+
+	mtpBackend       MTPBackend
+	mtpSessionBytes  uint64
+	mtpMu            sync.Mutex
+	mtpReservedBytes uint64
 
 	mu        sync.Mutex
 	started   bool
@@ -66,6 +74,12 @@ func NewManager(backend Backend, tok *tokenizer.Tokenizer, opts Options) (*Manag
 		alloc:   backend.Allocator(),
 		opts:    opts,
 		model:   backend.ModelKey(),
+	}
+	if mb, ok := backend.(MTPBackend); ok && mb.MTPAvailable() {
+		if bytes := mb.MTPSessionBytes(); bytes > 0 {
+			m.mtpBackend = mb
+			m.mtpSessionBytes = bytes
+		}
 	}
 	if opts.PrefixEnabled {
 		m.cache = memory.NewPrefixCache(m.alloc, memory.PrefixConfig{
@@ -146,6 +160,36 @@ func (m *Manager) Shutdown(ctx context.Context) error {
 	return m.sched.Shutdown(ctx)
 }
 
+// reserveMTP reserves one MTP session's checkpoint and draft-state bytes
+// against the configured aggregate budget.
+func (m *Manager) reserveMTP() error {
+	if m.mtpBackend == nil || m.mtpSessionBytes == 0 {
+		return fmt.Errorf("serving: backend does not support MTP speculative decode")
+	}
+	budget := m.opts.MTPCheckpointBudgetBytes
+	if budget == 0 {
+		return fmt.Errorf("serving: MTP checkpoint budget is not configured")
+	}
+	m.mtpMu.Lock()
+	defer m.mtpMu.Unlock()
+	if m.mtpSessionBytes > budget || m.mtpReservedBytes > budget-m.mtpSessionBytes {
+		return fmt.Errorf("%w: need %d bytes, reserved %d of %d",
+			ErrMTPCapacity, m.mtpSessionBytes, m.mtpReservedBytes, budget)
+	}
+	m.mtpReservedBytes += m.mtpSessionBytes
+	return nil
+}
+
+func (m *Manager) releaseMTP() {
+	m.mtpMu.Lock()
+	if m.mtpSessionBytes <= m.mtpReservedBytes {
+		m.mtpReservedBytes -= m.mtpSessionBytes
+	} else {
+		m.mtpReservedBytes = 0
+	}
+	m.mtpMu.Unlock()
+}
+
 // CheckAdmission implements the scheduler budget. It is conservative: a
 // possible prefix-cache hit does not reduce the admission estimate.
 func (m *Manager) CheckAdmission(promptTokens, outputTokens int) error {
@@ -198,6 +242,21 @@ func (m *Manager) Generate(ctx context.Context, req Request) (*Result, error) {
 	req.MaxTokens = maxTokens
 	req.Sampler = sampler
 
+	if req.MTP != nil {
+		if !sampler.Greedy() {
+			return nil, fmt.Errorf("serving: MTP speculative decode requires greedy sampling")
+		}
+		if req.MTP.MaxDraft <= 0 {
+			req.MTP = &MTPOptions{MaxDraft: 4}
+		} else if req.MTP.MaxDraft > 16 {
+			req.MTP = &MTPOptions{MaxDraft: 16}
+		}
+		if err := m.reserveMTP(); err != nil {
+			return nil, err
+		}
+		defer m.releaseMTP()
+	}
+
 	var built *managedTask
 	sub := scheduler.Submission{
 		ID:           req.ID,
@@ -247,7 +306,7 @@ func (m *Manager) build(req Request, maxTokens int, started time.Time) (*managed
 	cached := 0
 	var state []byte
 	var logits []float32
-	if m.cache != nil {
+	if m.cache != nil && req.MTP == nil {
 		if match := m.cache.Lookup(req.Prompt); match != nil {
 			var ok bool
 			cached, state, logits, ok = m.applyPrefix(table, match)
@@ -273,8 +332,26 @@ func (m *Manager) build(req Request, maxTokens int, started time.Time) (*managed
 		table.Release()
 		return nil, err
 	}
+	var mtp MTPSequence
+	mtpMaxDraft := 0
+	if req.MTP != nil {
+		spec, ok := seq.(MTPSequence)
+		if !ok || !spec.MTPAvailable() {
+			_ = seq.Close()
+			table.Release()
+			return nil, fmt.Errorf("serving: backend sequence does not support MTP speculative decode")
+		}
+		mtp = spec
+		mtpMaxDraft = req.MTP.MaxDraft
+		if mtpMaxDraft <= 0 {
+			mtpMaxDraft = 4
+		} else if mtpMaxDraft > 16 {
+			mtpMaxDraft = 16
+		}
+	}
 	task := newGenerationTask(req.ID, req.Prompt, maxTokens, seq, req.Sampler, m.tok,
-		req.StopTokens, req.StopStrings, req.IgnoreEOS, m.cache != nil, logits, state, cached, req.Sink, started)
+		req.StopTokens, req.StopStrings, req.IgnoreEOS, m.cache != nil, logits, state, cached, req.Sink,
+		started, mtp, mtpMaxDraft)
 	return &managedTask{generationTask: task, manager: m, table: table}, nil
 }
 

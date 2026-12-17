@@ -146,14 +146,22 @@ Real-model tests are opt-in and cover:
   MTP loop at draft depths 2 and 3, a diverse-prompt partial-acceptance depth
   2/3/4 sweep plus adaptive diverse prompt, and the adaptive depth controller
   (`TestRealQwen4MTPMatchesGreedy`, production fast prefill by default and the
-  tier-1 arm with `YUUKA_QWEN4_FAST_NUMERICS=0`); the tiny fixtures cover the
-  batched MTP
+  tier-1 arm with `YUUKA_QWEN4_FAST_NUMERICS=0`), and the opt-in real serving
+  MTP comparison (`TestRealQwen4MTPGPUServingMatchesPlain`); the tiny fixtures
+  cover the batched MTP
   draft-KV prefill at chunk and one-row tails
   (`TestQwen4MTPPrefillChunksMatchCPU`), plain-prefill logit parity of the MTP
-  prompt target plan (`TestQwen4MTPPrefillLogitsMatchPlain`), and the device
+  prompt target plan (`TestQwen4MTPPrefillLogitsMatchPlain`), the device
   draft token chain against the synchronous draft path
-  (`TestQwen4MTPDraftChainMatchesSync`), while the native `hip_hc_correctness`
-  suite checks the `HC_CONCAT` layout and validation. The small-batch verify
+  (`TestQwen4MTPDraftChainMatchesSync`), the captured draft-step graph with
+  device token/position chaining and its upload-failure fallback
+  (`TestQwen4MTPDraftGraphMatchesDirect`, `TestQwen4MTPDraftGraphFallback`),
+  the incremental serving prefill/cycle contract
+  (`TestQwen4MTPIncrementalCycleMatchesDecode`), and the post-cycle draft state
+  against a fresh CPU replay (`TestQwen4MTPCycleStateMatchesCPU`), while the
+  native `hip_hc_correctness` suite checks the `HC_CONCAT` layout and validation
+  and `hip_plan_validation` plus `TestGraphDynamicAdvance` cover the ABI 36
+  `DYNAMIC_ADVANCE` op. The small-batch verify
   route is pinned by `TestSelectVerifyStreamingPath`,
   `TestSelectQwen4VerifyRoutePath`, and `TestQwen4MTPVerifyRouteTable`; the
   native small-row cases cover the multi-row packed-span LM head
@@ -168,8 +176,15 @@ Real-model tests are opt-in and cover:
   `TestSpeculativeMTPEmitsAndStops`,
   `TestSpeculativeDisableMTPFallsBackToLookup`, and
   `TestSpeculativeMTPCapacityLimits` tests and the tiny-GPU
-  `TestQwen4MTPEngineMatchesGreedy`; the compact MoE router's ascending,
-  replay-identical assignment order is pinned by `hip_moe_correctness`;
+  `TestQwen4MTPEngineMatchesGreedy`; serving MTP is covered by the fake-backend
+  manager/task tests (`TestServingMTPMatchesPlain`,
+  `TestServingMTPInterleavedAndSmallBudget`,
+  `TestServingMTPValidationAndCancellation`) and the HIP tiny-fixture tests
+  (`TestQwen4MTPGPUServingMatchesPlain`,
+  `TestQwen4MTPGPUServingPrefixAndBudget`,
+  `TestQwen4MTPGPUServingCancellationAndSampler`); the compact MoE router's
+  ascending, replay-identical assignment order is pinned by
+  `hip_moe_correctness`;
 - chunked prefill, including partial final chunks and decode after prefill;
 - the `qwen35moe` CPU reference and HIP decoder, including the routed and shared
   expert paths and the IQ codebooks;
@@ -352,13 +367,16 @@ reference. `TestRealQwen4ExpGPUPrefillFastNumerics` keeps the fast-route
 cosine/top-10/greedy/PPL gate at the raised row cap.
 `BenchmarkRealQwen4QSAUnion` reports both the two-row and four-row selection
 union ratios at the configured prefix; the four-row ratio is what the packed
-sparse QSA tile consumes. The two-row sparse tile it screened was measured
-slower and stays recorded as rejected. The native
+sparse QSA tile consumes. The two-row sparse attention tile it screened was
+measured slower and stays recorded as rejected. The native
 `hip_qsa_sparse_f16_exact` suite holds the four-query packed tile to the
 single-row tile: on a dense window at 1/64/65 query rows the two schedules
 agree bit for bit at one row and within 8e-9 at 64/65; with a truncated sparse
 selection the packed output is within 2e-6 of the single-row tile and within
-3e-6 of the host reference.
+3e-6 of the host reference. The native `hip_qsa_correctness` selector case also
+compares two-, three-, four-, 16-, 73-, and 512-row strips against the scalar
+scorer byte for byte, covering the two-row tiled selection path used by the
+depth-2/3 verify rows.
 
 ### 3.5 Serving tests
 
@@ -374,7 +392,10 @@ Serving tests are split by layer:
 - **serving:** concurrent requests versus isolated runs, full and partial prefix
   reuse versus a fresh run, cancellation and injected decode-failure cleanup
   with balanced allocator counters, and repeated cycles with zero residual
-  blocks.
+  blocks. The MTP serving contract adds greedy-only rejection, aggregate
+  checkpoint budget admission (`serving.ErrMTPCapacity`) and reservation
+  release, interleaved requests, prefix bypass and snapshot reuse, cancellation
+  cleanup, and a real-checkpoint parity gate on the HIP backend.
 - **HTTP API:** streaming, errors, stop handling, cancellation, and request
   limits, using the deterministic tiny fixture so the tests do not depend on a
   real model.

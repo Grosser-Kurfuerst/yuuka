@@ -96,8 +96,10 @@ for submissions up to 512 rows and the activation resident above that; the
 Q8_0/IQ4 int8 MMQ epilogue skips the absent minimum scale slot. The 8:1 sparse
 QSA group packs four query rows over the union of their selected blocks, with
 one workgroup per KV head; the single-row tile stays the fallback and the A/B
-arm (`Options.DisableQSAPacked`, ABI 30), and the packed two-row variant remains
-recorded as rejected.
+arm (`Options.DisableQSAPacked`, ABI 30), the packed two-row attention variant
+remains recorded as rejected, and aligned F16 selection shares its staged key
+tile across strips of two or more rows. A wider than four-query packed
+attention tile is rejected by the measured 198 VGPR / 30,152 B LDS budget.
 The `qwen4exp` fast prefill route also fuses the routed-expert reduce, the gated
 shared expert, the hyper-connection residual update, and the next mixer's
 norm/Q8_1/injection into one pass (`MOE_REDUCE_HC_COMBINE_Q8`, ABI 28), which is
@@ -114,21 +116,32 @@ is shared with the standalone convolution, so the fused and split routes are
 bit-identical; `Options.DisablePrefillSSMConv` keeps the split route.
 The `qwen4exp` MTP speculative decode loop keeps the target and draft indexer
 checkpoints on device, rebuilds the emitted draft KV with the batched
-key/value/indexer-key plan, chains draft tokens on the device through a token
-slot and per-step token array with one event wait and one download per chain,
-and runs the two-to-sixteen-row verify block on a dedicated small-batch route:
+key/value/indexer-key plan while restoring the next draft position and pending
+target hidden row to the fresh-prompt convention, chains draft tokens on the
+device through a token slot and per-step token array with one event wait and one
+download per chain, and runs the two-to-sixteen-row verify block on a dedicated
+small-batch route:
 packed-span multi-row projections for every streaming-aligned dense shape, fused
 hyper-connection norm/injection, the selected-expert MoE route with a multi-row
 selected router, the packed-span multi-row pair (rows 2..5) for shared-expert
 SwiGLU and beta/alpha, and the packed four-query QSA tile past the selection
-budget. The compact MoE router emits assignments in ascending routing-slot
+budget. With `Options.EnableGraph`, the draft step is also captured as a HIP
+Graph whose embedding reads the device token slot and whose trailing ABI 36
+`DYNAMIC_ADVANCE` op increments the device position per replay, with fallback
+to the plain draft plans on capture or parameter-upload failure. The compact MoE
+router emits assignments in ascending routing-slot
 order so the F16 WMMA expert route is deterministic across runs, and the MTP
 prompt target plan replays its final row through the plain-prefill cropped path
 so prompt logits match plain prefill. `Qwen4Runtime` implements
 `engine.MTPRuntime` so the engine's single-request `Generate` path uses this
 loop, with `SpeculativeOptions.DisableMTP` keeping the prompt-lookup fallback;
 `Options.MTPAdaptiveDepth` backs off from depth 4 on the acceptance gate and
-probes depth 2 at long contexts using measured cycle rates.
+probes depth 2 at long contexts using measured cycle rates. The serving layer
+adds `MTPSequence`/`MTPBackend`, `Request.MTP`, and
+`Options.MTPCheckpointBudgetBytes`: a greedy MTP request reserves its
+per-session checkpoint/draft-state bytes before admission, prefills fresh (and
+bypasses prefix lookup), and runs one verification band per scheduler decode
+opportunity; `yuuka-server --mtp-draft` and `--mtp-checkpoint-mb` enable it.
 `Options.DisableVerifyStreaming`, `Options.DisableMoEVerifySelected`,
 `Options.MoEVerifySelected`, and `Options.DisableQSAPacked` remain the A/B
 switches; the `YUUKA_QWEN4_MTP_PROFILE=1` diagnostic splits verify, draft, and

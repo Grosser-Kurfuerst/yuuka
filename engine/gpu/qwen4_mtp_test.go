@@ -273,6 +273,127 @@ func TestQwen4MTPDraftChainMatchesSync(t *testing.T) {
 	}
 }
 
+// TestQwen4MTPDraftGraphFallback checks that a graph parameter upload failure
+// retires the draft graph and continues through the plain draft plans with the
+// same greedy continuation.
+func TestQwen4MTPDraftGraphFallback(t *testing.T) {
+	qwen4RequireHIP(t)
+	reader, model := qwen4FusedMTPFixture(t)
+	tokens := []int32{5, 9, 3, 7, 11, 13, 17}
+	direct, err := NewQwen4RuntimeWithKVType(reader, model, 64, tensor.F32)
+	qwen4OK(t, err)
+	defer func() { qwen4OK(t, direct.Close()) }()
+	want, _, _, err := direct.session.MTPDecode(tokens, 8, 3)
+	qwen4OK(t, err)
+	graph, err := NewQwen4RuntimeWithOptions(reader, model, 64,
+		Options{PrefillChunk: 3, KVType: tensor.F32, KVTypeSet: true, EnableGraph: true, GraphMinSteps: 1},
+		Qwen4ExpOptions{})
+	qwen4OK(t, err)
+	defer func() { qwen4OK(t, graph.Close()) }()
+	got, _, _, err := graph.session.MTPDecode(tokens, 8, 3)
+	qwen4OK(t, err)
+	if !reflect.DeepEqual(got, want) || graph.session.mtpGraph == nil {
+		t.Fatalf("first graph decode tokens %v (graph active %v), want %v", got, graph.session.mtpGraph != nil, want)
+	}
+	qwen4OK(t, graph.session.dyn.Close())
+	got, _, _, err = graph.session.MTPDecode(tokens, 8, 3)
+	qwen4OK(t, err)
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("fallback tokens %v, want %v", got, want)
+	}
+	if graph.session.mtpGraph != nil {
+		t.Fatal("draft graph was not retired after parameter upload failure")
+	}
+}
+
+// TestQwen4MTPIncrementalCycleMatchesDecode checks the serving-facing
+// incremental prefill and one-cycle decode APIs against the full MTP loop on
+// the tiny fixture, including chunked prompt input.
+func TestQwen4MTPIncrementalCycleMatchesDecode(t *testing.T) {
+	qwen4RequireHIP(t)
+	reader, model := qwen4FusedMTPFixture(t)
+	tokens := []int32{5, 9, 3, 7, 11, 13, 17}
+	const n, maxDraft = 9, 3
+	direct, err := NewQwen4RuntimeWithKVType(reader, model, 64, tensor.F32)
+	qwen4OK(t, err)
+	defer func() { qwen4OK(t, direct.Close()) }()
+	want, draftedWant, acceptedWant, err := direct.session.MTPDecode(tokens, n, maxDraft)
+	qwen4OK(t, err)
+
+	cycle, err := NewQwen4RuntimeWithOptions(reader, model, 64,
+		Options{PrefillChunk: 3, KVType: tensor.F32, KVTypeSet: true}, Qwen4ExpOptions{})
+	qwen4OK(t, err)
+	defer func() { qwen4OK(t, cycle.Close()) }()
+	var logits []float32
+	for start := 0; start < len(tokens); {
+		size := min(2, len(tokens)-start)
+		final := start+size == len(tokens)
+		out, err := cycle.session.PrefillMTPStep(tokens[start:start+size], final)
+		qwen4OK(t, err)
+		if final {
+			logits = out
+		}
+		start += size
+	}
+	anchor := int32(qwen4Argmax(logits))
+	got := make([]int32, 0, n)
+	drafted, accepted := 0, 0
+	for len(got) < n {
+		limit := min(maxDraft, n-len(got))
+		emit, d, a, nextAnchor, err := cycle.session.MTPDecodeCycle(context.Background(), anchor, limit)
+		qwen4OK(t, err)
+		if len(emit) == 0 {
+			t.Fatal("MTP cycle emitted no tokens")
+		}
+		drafted += d
+		accepted += a
+		for _, tok := range emit {
+			if len(got) == n {
+				break
+			}
+			got = append(got, tok)
+		}
+		anchor = nextAnchor
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("incremental cycle tokens %v, want %v", got, want)
+	}
+	if drafted != draftedWant || accepted != acceptedWant {
+		t.Fatalf("incremental cycle drafted/accepted %d/%d, want %d/%d",
+			drafted, accepted, draftedWant, acceptedWant)
+	}
+}
+
+// TestQwen4MTPDraftGraphMatchesDirect checks that the captured draft-step
+// graph advances through the device token and position slots and emits the
+// same greedy continuation as the plain draft plans on the tiny fixture.
+func TestQwen4MTPDraftGraphMatchesDirect(t *testing.T) {
+	qwen4RequireHIP(t)
+	reader, model := qwen4FusedMTPFixture(t)
+	tokens := []int32{5, 9, 3, 7, 11, 13, 17}
+	direct, err := NewQwen4RuntimeWithOptions(reader, model, 64,
+		Options{PrefillChunk: 3, KVType: tensor.F32, KVTypeSet: true}, Qwen4ExpOptions{})
+	qwen4OK(t, err)
+	defer func() { qwen4OK(t, direct.Close()) }()
+	graph, err := NewQwen4RuntimeWithOptions(reader, model, 64,
+		Options{PrefillChunk: 3, KVType: tensor.F32, KVTypeSet: true, EnableGraph: true, GraphMinSteps: 1},
+		Qwen4ExpOptions{})
+	qwen4OK(t, err)
+	defer func() { qwen4OK(t, graph.Close()) }()
+	for _, maxDraft := range []int{1, 2, 3, 4} {
+		want, _, _, err := direct.session.MTPDecode(tokens, 8, maxDraft)
+		qwen4OK(t, err)
+		got, _, _, err := graph.session.MTPDecode(tokens, 8, maxDraft)
+		qwen4OK(t, err)
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("maxDraft %d: graph tokens %v, want %v", maxDraft, got, want)
+		}
+		if graph.session.mtpGraph == nil {
+			t.Fatalf("maxDraft %d: draft graph did not capture", maxDraft)
+		}
+	}
+}
+
 // TestQwen4MTPEngineMatchesGreedy runs the qwen4exp MTP path through the
 // engine Generate surface: the runtime's MTP block supplies drafts, the engine
 // streams the emitted tokens, and DisableMTP falls back to the generic

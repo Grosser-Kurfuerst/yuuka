@@ -623,9 +623,9 @@ Rejected or deferred in this follow-up:
   row block changed the verify arithmetic and collapsed draft acceptance (about
   21 tok/s in the earlier experiment); the streaming FP32 hyper-connection
   route stays.
-- **Deferred:** fixed-depth draft HIP Graph capture and server continuous
-  scheduling of MTP bands remain open as documented in the plan and
-  `docs/serving.md`.
+- **Deferred at the time:** fixed-depth draft HIP Graph capture and server
+  continuous scheduling of MTP bands; both are implemented in follow-up 3
+  below.
 
 Verification on this tree: `gofmt -l`, `go build ./...`, `go build -tags hip
 ./...`, `go vet ./...`, `go vet -tags hip ./...`, `go test ./...`, `go test
@@ -634,6 +634,113 @@ Verification on this tree: `gofmt -l`, `go build ./...`, `go build -tags hip
 `TestRealQwen4MTPMatchesGreedy` pass; the native plan validation also covers the
 multi-row pair row-block bounds and the dense format suite covers its bitwise
 equality.
+
+## MTP follow-up 3: draft graph, serving MTP, state correction, QSA selection (2026-12-17)
+
+Follow-up on the same checkpoint, PLE shard, host, and protocol (F16 KV,
+greedy, single GPU process; three benchmark repetitions per cell unless noted).
+Changes on this tree:
+
+- ABI 36 adds `DYNAMIC_ADVANCE` (`n[0]` position increment, no buffers), a
+  graph-only kernel that increments the device dynamic position slot while
+  leaving the token slot unchanged. With `Options.EnableGraph` the `qwen4exp`
+  draft step is captured once per session with the device token slot, the
+  position-dependent RoPE/QSA/KV-write kernels reading the device position, and
+  a trailing advance op. A draft chain of any depth replays the captured step
+  per token and updates the token/position slots on device; capture or
+  parameter-upload failure retires the draft graph and falls back to the plain
+  draft plans. The graph path is pinned by `TestQwen4MTPDraftGraphMatchesDirect`
+  and `TestQwen4MTPDraftGraphFallback`, with native ABI coverage in
+  `hip_plan_validation` (`TestGraphDynamicAdvance` covers the Go binding).
+- The post-verification draft state now matches a fresh prompt replay after
+  each emitted band: the pending draft hidden row is the target row before the
+  last emitted token (the old `targetPending` row for a one-token band) and the
+  next draft position is `base.pos + len(emit) - 1`. The previous rebuild left
+  the position and pending row one token ahead, which drifted draft positions
+  upward each cycle and reduced acceptance on diverse prompts;
+  `TestQwen4MTPCycleStateMatchesCPU` compares the next draft tokens against a
+  CPU prompt+emitted replay and `TestQwen4MTPIncrementalCycleMatchesDecode`
+  pins the incremental serving prefill/cycle contract.
+- The serving layer gains an opt-in per-request MTP contract:
+  `MTPSequence` (`MTPAvailable`, `PrefillMTPStep`, `MTPDecodeCycle`),
+  `MTPBackend` (`MTPSessionBytes`), `Request.MTP`, and
+  `Options.MTPCheckpointBudgetBytes`. Greedy MTP requests reserve their
+  per-session checkpoint and draft-state bytes before scheduler admission
+  (excess returns `serving.ErrMTPCapacity`/HTTP 503), interleave one
+  verification band per decode opportunity, prefill fresh and bypass
+  prefix-cache lookup, and release KV blocks and budget on completion or
+  cancellation. Non-greedy MTP requests, backends without a draft block, and
+  zero budgets fail explicitly. `yuuka-server --mtp-draft N` attaches MTP to
+  greedy requests when the HIP `qwen4exp` model has a draft block;
+  `--mtp-checkpoint-mb` (default 512) bounds aggregate checkpoint bytes.
+- Aligned F16 QSA selection now uses the tiled key-sharing path from strips of
+  two rows instead of four, so the depth-2/3 verify selection shares staged
+  compressed keys. `hip_qsa_correctness` compares two-, three-, four-, 16-, 73-,
+  and 512-row strips byte for byte against the scalar scorer. The attention
+  packed tile remains four queries: it uses 198 VGPRs and 30,152 B of LDS with
+  one block per CU, so a wider packed query tile is rejected by the register
+  budget.
+
+Draft-step Graph A/B at prompt 128, depth 4, 128 generated tokens (all
+repetitions accepted 128/128):
+
+| Arm | Prefill ms | Decode ms | Decode tok/s |
+| --- | ---: | ---: | ---: |
+| Graph off | 121.61-121.96 | 1416.61-1425.90 | 89.77-90.36 |
+| Graph on | 121.84-121.91 | 1416.40-1428.38 | 89.61-90.37 |
+
+The draft graph is within run-to-run noise end to end (the serial draft phase is
+not launch-bound), while removing per-token host token/position arguments and
+covering exact device chaining. It is opt-in through `--graph`/`EnableGraph`,
+matching the existing decode graph contract.
+
+Real-model MTP gate after the state correction (`TestRealQwen4MTPMatchesGreedy`,
+all 32/32 greedy token matches):
+
+| Prompt | Config | Prefill ms | Decode ms | Decode tok/s | Drafted / accepted |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 128 repetitive | depth 2, selected off | 123.1 | 583.0 | 54.89 | 32 / 32 |
+| 128 repetitive | depth 3, selected off | 121.8 | 462.1 | 69.25 | 32 / 32 |
+| 128 repetitive | depth 2, selected | 122.8 | 461.7 | 69.30 | 32 / 32 |
+| 128 repetitive | depth 3, selected | 121.5 | 381.9 | 83.79 | 32 / 32 |
+| 128 repetitive | adaptive maxDraft 4 | 121.8 | 351.2 | 91.13 | 32 / 32 |
+| 128 diverse | depth 2 | 132.9 | 832.8 | 38.42 | 37 / 22 (0.595) |
+| 128 diverse | depth 3 | 133.8 | 778.8 | 41.09 | 43 / 22 (0.512) |
+| 128 diverse | depth 4 | 135.4 | 884.7 | 36.17 | 49 / 21 (0.429) |
+| 128 diverse | adaptive maxDraft 4 | 134.9 | 775.5 | 41.26 | 44 / 22 |
+
+The diverse depth-4 acceptance rises from 0.377 to 0.429 and the adaptive cell
+from 38.68 to 41.26 tok/s against follow-up 2; repetitive cells remain at
+32/32 with the same throughput band.
+
+Real-model serving MTP benchmark
+(`BenchmarkRealQwen4GPUServingConcurrency`, prefix cache off, fast prefill,
+prompt 128, 64 generated tokens per request, one warmup request outside the
+measured batch):
+
+| Concurrency / requests | Arm | Measured wall ms | Aggregate tok/s | p50 TTFT ms | p50 latency ms |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 1 / 2 | Plain | 2705.55 | 47.31 | 122.75 | 1354.61 |
+| 1 / 2 | MTP depth 4 | 1667.99 | 76.74 | 174.39 | 835.33 |
+| 2 / 4 | Plain | 5488.87 | 46.64 | 256.89 | 2778.09 |
+| 2 / 4 | MTP depth 4 | 3335.03 | 76.76 | 341.42 | 1665.01 |
+
+MTP prefill adds the batched draft-KV build to TTFT (about 52-84 ms at this
+prompt) while cutting request latency by roughly 38-40% and lifting aggregate
+serving throughput about 1.62x at both concurrency cells. The opt-in real
+serving gate `TestRealQwen4MTPGPUServingMatchesPlain` matched all 8/8 greedy
+tokens on the same prompt (single run: plain decode 137.5 ms, MTP decode
+92.0 ms). Serving MTP tests also cover the non-MTP/greedy rejections, aggregate
+checkpoint budget rejection and release, interleaved requests, prefix bypass
+with snapshot reuse, and cancellation cleanup on the CPU fake backend and the
+HIP tiny fixture.
+
+Verification on this tree: `gofmt -l`, `go build ./...`, `go build -tags hip
+./...`, `go vet ./...`, `go vet -tags hip ./...`, `go test ./...`, `go test
+-race ./...`, `go test -tags hip -short ./engine/gpu ./backend/hip ./serving`,
+full `ctest --test-dir build --output-on-failure` (30/30),
+`TestRealQwen4MTPMatchesGreedy`, and
+`TestRealQwen4MTPGPUServingMatchesPlain` pass.
 
 ## Decisions and rejected routes
 

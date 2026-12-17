@@ -640,6 +640,7 @@ func TestClassifyErrorMapping(t *testing.T) {
 	}{
 		{scheduler.ErrQueueFull, http.StatusTooManyRequests, "server_overloaded"},
 		{scheduler.ErrCapacity, http.StatusServiceUnavailable, "insufficient_capacity"},
+		{serving.ErrMTPCapacity, http.StatusServiceUnavailable, "insufficient_capacity"},
 		{serving.ErrContextLength, http.StatusBadRequest, "context_length_exceeded"},
 		{context.DeadlineExceeded, http.StatusGatewayTimeout, "request_timeout"},
 		{context.Canceled, 499, "client_closed"},

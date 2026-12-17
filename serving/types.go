@@ -4,6 +4,7 @@
 package serving
 
 import (
+	"context"
 	"time"
 
 	"github.com/yuuka-ai/yuuka/engine"
@@ -26,6 +27,34 @@ type Sequence interface {
 	Close() error
 }
 
+// MTPSequence is the optional greedy speculative surface a backend sequence
+// can implement. PrefillMTPStep consumes one prompt chunk and, on the final
+// chunk, returns the last-token logits with the draft KV and pending hidden
+// rows ready. MTPDecodeCycle runs one verification cycle from the target
+// anchor token and leaves the session at the next cycle boundary; all emitted
+// tokens of the cycle are returned in order. The scheduler clock and stop
+// handling remain in serving, so one cycle is one scheduler decode opportunity.
+type MTPSequence interface {
+	Sequence
+	// MTPAvailable reports whether the underlying model loaded a draft block.
+	MTPAvailable() bool
+	// PrefillMTPStep processes one prompt chunk. final reports whether this
+	// chunk ends the prompt and returns the session-owned last-token logits.
+	PrefillMTPStep(tokens []int32, final bool) ([]float32, error)
+	// MTPDecodeCycle verifies up to limit draft tokens from anchor and returns
+	// the emitted band, its draft/accept counts, and the next target anchor.
+	MTPDecodeCycle(ctx context.Context, anchor int32, limit int) (emitted []int32, drafted, accepted int, nextAnchor int32, err error)
+}
+
+// MTPBackend is the optional backend surface that reports draft-block
+// availability and the per-session checkpoint/draft-state bytes required for
+// admission budgeting. Its entry points must not allocate per request.
+type MTPBackend interface {
+	Backend
+	MTPAvailable() bool
+	MTPSessionBytes() uint64
+}
+
 // Backend creates sequences over a shared model and KV pool. Implementations
 // must serialize model execution; the scheduler interleaves requests but does
 // not run steps concurrently.
@@ -42,6 +71,17 @@ type Backend interface {
 	// CopyBlock copies a complete KV block for private prefix ownership.
 	CopyBlock(dst, src int) error
 	Close() error
+}
+
+// MTPOptions requests greedy MTP speculative decoding for one request. It is
+// rejected when the request sampler is not greedy, the backend lacks an MTP
+// draft block, or the configured checkpoint budget cannot admit the session.
+// MTP requests bypass prefix-cache lookup and prefill the prompt fresh so the
+// draft KV matches the exact prompt boundary.
+type MTPOptions struct {
+	// MaxDraft is the maximum number of candidate tokens per verification
+	// cycle. Values at or below zero select four; values above 16 are capped.
+	MaxDraft int
 }
 
 // Request describes one generation request.
@@ -61,6 +101,8 @@ type Request struct {
 	// queue and before waiting for admission or completion. It may be nil. It
 	// runs on the Generate caller's goroutine and must not block indefinitely.
 	Submitted func()
+	// MTP requests greedy MTP speculative decoding when non-nil.
+	MTP *MTPOptions
 }
 
 // Result reports the terminal state and timings of one request.
@@ -89,7 +131,11 @@ type Options struct {
 	PrefixEnabled        bool
 	PrefixEntries        int
 	PrefixCapacityBlocks int
-	Scheduler            scheduler.Config
+	// MTPCheckpointBudgetBytes caps the aggregate per-session target
+	// checkpoint and draft-state bytes of concurrently admitted MTP requests.
+	// MTP requests require a positive budget and an MTPBackend.
+	MTPCheckpointBudgetBytes uint64
+	Scheduler                scheduler.Config
 }
 
 // Metrics combines scheduler, KV allocator, and prefix-cache views.

@@ -57,6 +57,7 @@ type server struct {
 	modelName   string
 	backend     string
 	graph       bool
+	mtpDraft    int
 	started     time.Time
 	requestSeq  atomic.Int64
 }
@@ -82,6 +83,8 @@ func main() {
 	prefixEntries := flag.Int("prefix-entries", 64, "maximum cached prefixes")
 	prefixBlocks := flag.Int("prefix-blocks", 0, "maximum blocks held by the prefix cache (0 = pool)")
 	graph := flag.Bool("graph", false, "enable HIP Graph decode replay with fallback")
+	mtpDraft := flag.Int("mtp-draft", 0, "greedy qwen4exp MTP draft tokens per request (0 disables)")
+	mtpCheckpointMB := flag.Int("mtp-checkpoint-mb", 512, "aggregate per-session MTP checkpoint and draft-state budget in MiB")
 	kvType := flag.String("kv-type", "f16", "KV cache format for qwen35, qwen35moe, and qwen4exp: f16, f32, or q8_0")
 	npuOpt := flag.Bool("npu", false, "diagnostic NPU probe; fall back to the GPU backend")
 	modelKey := flag.String("model-key", "", "override the prefix-cache model identity")
@@ -109,6 +112,15 @@ func main() {
 	}
 	if *queue < 0 {
 		log.Fatal("--max-queue must not be negative")
+	}
+	if *mtpDraft < 0 || *mtpDraft > 16 {
+		log.Fatal("--mtp-draft must be between 0 and 16")
+	}
+	if *mtpCheckpointMB < 0 {
+		log.Fatal("--mtp-checkpoint-mb must not be negative")
+	}
+	if *mtpDraft > 0 && *mtpCheckpointMB <= 0 {
+		log.Fatal("--mtp-checkpoint-mb must be positive when --mtp-draft is enabled")
 	}
 	kvFormat, err := memory.ParseKVFormat(*kvType)
 	if err != nil {
@@ -176,11 +188,19 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
+	if *mtpDraft > 0 {
+		mb, ok := backend.(serving.MTPBackend)
+		if !ok || !mb.MTPAvailable() || mb.MTPSessionBytes() == 0 {
+			_ = backend.Close()
+			log.Fatal("--mtp-draft requires a HIP qwen4exp model with an MTP draft block")
+		}
+	}
 	manager, err := serving.NewManager(backend, tok, serving.Options{
-		ContextSize:          *contextSize,
-		PrefixEnabled:        *prefixCache,
-		PrefixEntries:        *prefixEntries,
-		PrefixCapacityBlocks: *prefixBlocks,
+		ContextSize:              *contextSize,
+		PrefixEnabled:            *prefixCache,
+		PrefixEntries:            *prefixEntries,
+		PrefixCapacityBlocks:     *prefixBlocks,
+		MTPCheckpointBudgetBytes: uint64(*mtpCheckpointMB) << 20,
 		Scheduler: scheduler.Config{
 			MaxActive:       *concurrency,
 			MaxQueue:        *queue,
@@ -208,6 +228,7 @@ func main() {
 		modelName:   *modelName,
 		backend:     *backendName,
 		graph:       *graph,
+		mtpDraft:    *mtpDraft,
 		started:     time.Now(),
 	}
 	mux := http.NewServeMux()
@@ -228,9 +249,9 @@ func main() {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	log.Printf("yuuka-server listening on %s model=%s backend=%s context=%d blocks=%d block_size=%d concurrency=%d prefix_cache=%v graph=%v",
+	log.Printf("yuuka-server listening on %s model=%s backend=%s context=%d blocks=%d block_size=%d concurrency=%d prefix_cache=%v graph=%v mtp_draft=%d mtp_checkpoint_mb=%d",
 		*addr, *modelPath, *backendName, *contextSize, *kvBlocks, *blockSize,
-		*concurrency, *prefixCache, *graph)
+		*concurrency, *prefixCache, *graph, *mtpDraft, *mtpCheckpointMB)
 	serveErr := make(chan error, 1)
 	go func() { serveErr <- httpServer.ListenAndServe() }()
 	select {
@@ -635,6 +656,10 @@ func (s *server) handleChat(w http.ResponseWriter, r *http.Request) {
 		return nil
 	}
 
+	var mtp *serving.MTPOptions
+	if s.mtpDraft > 0 && sampler.Greedy() {
+		mtp = &serving.MTPOptions{MaxDraft: s.mtpDraft}
+	}
 	result, genErr := s.manager.Generate(r.Context(), serving.Request{
 		ID:          id,
 		Prompt:      ids,
@@ -644,6 +669,7 @@ func (s *server) handleChat(w http.ResponseWriter, r *http.Request) {
 		StopStrings: req.Stop,
 		Sink:        sink,
 		Submitted:   startStream,
+		MTP:         mtp,
 	})
 	if genErr != nil {
 		if stream && streamIsStarted() {
@@ -766,6 +792,8 @@ func classifyError(err error) (code, message string, status int) {
 	switch {
 	case errors.Is(err, scheduler.ErrQueueFull):
 		return "server_overloaded", "the request queue is full", http.StatusTooManyRequests
+	case errors.Is(err, serving.ErrMTPCapacity):
+		return "insufficient_capacity", err.Error(), http.StatusServiceUnavailable
 	case errors.Is(err, scheduler.ErrCapacity), errors.Is(err, scheduler.ErrClosed):
 		return "insufficient_capacity", err.Error(), http.StatusServiceUnavailable
 	case errors.Is(err, serving.ErrContextLength):

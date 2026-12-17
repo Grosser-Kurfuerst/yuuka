@@ -116,7 +116,9 @@ Admission policy:
 | `--prefix-cache` | true | Enable prompt prefix caching |
 | `--prefix-entries` | 64 | Maximum cached prompt prefixes |
 | `--prefix-blocks` | 0 (pool bound) | Maximum blocks held by the prefix cache |
-| `--graph` | false | Enable HIP Graph capture/replay with fallback |
+| `--graph` | false | Enable HIP Graph capture/replay with fallback, including the qwen4exp draft step |
+| `--mtp-draft` | 0 | Greedy qwen4exp MTP draft tokens per request (0 disables) |
+| `--mtp-checkpoint-mb` | 512 | Aggregate per-session MTP checkpoint and draft-state budget in MiB |
 | `--kv-type` | f16 | Main KV storage format, one of f16, f32, and q8_0 |
 | `--model-key` | file SHA-256 | Override the prefix-cache model identity |
 
@@ -260,7 +262,12 @@ Behavior:
   for the session lifetime.
 - Kernel arguments do not change between replays. A small device buffer supplies
   the current token and position; it is uploaded on the same stream before the
-  graph launch.
+  graph launch. The qwen4exp MTP draft step is a second captured graph on a
+  `qwen4exp` session: its embedding reads the device token slot, and its
+  trailing `DYNAMIC_ADVANCE` op increments the device position slot after each
+  replay (ABI 36), so a draft chain of any depth replays graph nodes without a
+  per-token host update. A parameter-upload or first-launch failure retires the
+  draft graph and falls back to the plain draft plans.
 - Before replay the runtime verifies that the session is open, the position is
   inside capacity, the block table covers the next position, and the dynamic
   buffer is valid.
@@ -320,12 +327,20 @@ argmax per row instead of a full logit row. Draft tokens also chain on the
 device: each step's argmax is copied on the stream into the next step's token
 slot and into a per-step token array, consecutive draft steps queue without a
 host wait or download, and one completion event plus one int32 download finish
-the whole chain. After verification the draft KV for the emitted rows is
-rebuilt by one batched key/value/indexer-key submission of the MTP prefill plan
-instead of a full draft-block run per emitted token. A partial acceptance
-restores the device checkpoint and replays only the accepted prefix. The
-checkpoint is a measured trade: it beats the host snapshot at every measured
-context, but it is per-session storage and grows with the recurrent state.
+the whole chain. With `Options.EnableGraph` the draft step also captures into a
+HIP Graph that reads the device token and position slots and runs a trailing
+`DYNAMIC_ADVANCE` position update, so a chain of any depth replays the captured
+step per token; capture, parameter-upload, or first-launch failure falls back
+to the plain draft plans. After verification the draft KV for the emitted rows
+is rebuilt by one batched key/value/indexer-key submission of the MTP prefill
+plan instead of a full draft-block run per emitted token. The rebuilt state
+keeps the next draft position at `base.pos + len(emit) - 1` and the pending
+hidden row at the target row before the last emitted token (the old
+`targetPending` for a one-token band), matching a fresh prompt replay; a partial
+acceptance restores the device checkpoint and replays only the accepted
+prefix. The checkpoint is a measured trade: it beats the host snapshot at every
+measured context, but it is per-session storage and grows with the recurrent
+state.
 
 The compact MoE router emits each expert's assignments in ascending routing-slot
 order, so repeated prefill runs of a prompt are deterministic; the MTP prompt
@@ -390,12 +405,40 @@ to the remaining context before entering the MTP loop; a cancelled request does
 not start the prefill. `MTPDecodeEmit` exposes the same context/callback
 contract on a session.
 
-The continuous server scheduler still uses one-token decode for each request
-and does not schedule MTP bands. Per-request MTP would need a speculative task
-surface in `serving` that verifies a row block while interleaving other
-sequences, plus admission budgeting for per-session target checkpoints and draft
-KV state; until that contract exists, `yuuka-server` keeps the non-MTP path and
-MTP is available through the single-request engine and CLI paths.
+The serving layer exposes an opt-in per-request speculative contract for
+`qwen4exp`:
+- `serving.MTPSequence` adds `MTPAvailable`, incremental `PrefillMTPStep`, and
+  one-cycle `MTPDecodeCycle` methods. `MTPBackend` reports draft-block
+  availability and `MTPSessionBytes`, the per-session checkpoint and
+  draft-state byte requirement. The qwen4exp HIP backend and sequence implement
+  both.
+- `serving.Request.MTP` with `MTPOptions.MaxDraft` requests greedy MTP for one
+  request. A non-greedy sampler, a backend without an MTP draft block, or a
+  zero/unconfigured checkpoint budget fails explicitly. `MTPBackend` bytes are
+  reserved before scheduler admission against
+  `Options.MTPCheckpointBudgetBytes` and released when the request completes;
+  exceeding the aggregate budget returns `serving.ErrMTPCapacity` (HTTP 503
+  `insufficient_capacity` on the server).
+- `PrefillMTPStep` processes scheduler prefill chunks in order and builds the
+  draft KV for each chunk; `MTPDecodeCycle` runs one verification band per
+  scheduler decode opportunity, so other sequences interleave between bands and
+  one cycle's emitted tokens are delivered in order with stop handling applied
+  per token. Cancellation is checked before the cycle and per emitted token;
+  stopping mid-band closes the session and releases its KV blocks and
+  checkpoint budget. An MTP request prefills fresh and bypasses prefix-cache
+  lookup so the draft KV matches the exact prompt boundary; its prompt
+  snapshot can still be inserted and reused by later plain requests.
+- `yuuka-server --mtp-draft N` attaches `Request.MTP` to greedy requests when
+  the loaded HIP `qwen4exp` model has an MTP block; non-greedy server requests
+  keep the plain decode path. `--mtp-checkpoint-mb` must be positive when MTP
+  is enabled and defaults to 512 MiB, which admits five sessions of the
+  measured ~93 MiB checkpoint state before accounting overhead. The server
+  rejects startup with `--mtp-draft` when the backend or model lacks an MTP
+  block.
+- MTP is available through `yuuka-server`, the single-request engine, and the
+  CLI paths. The continuous scheduler still uses one-token decode for requests
+  without MTP (including non-greedy requests); fused mixed-shape multi-request
+  batching remains outside the first release.
 
 ### 9.2 HTTP
 

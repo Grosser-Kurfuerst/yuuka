@@ -149,6 +149,16 @@ backend adapters implement them, and the scheduler sees no device detail. A
 and prefix-cache references, and `Sequence.Close` releases only per-request
 execution resources.
 
+`serving.MTPSequence` is the optional greedy speculative extension:
+`MTPAvailable`, incremental `PrefillMTPStep(tokens, final)`, and one-cycle
+`MTPDecodeCycle(ctx, anchor, limit)` return an accepted band and the next
+anchor. `serving.MTPBackend` reports `MTPAvailable` and the per-session
+checkpoint/draft-state `MTPSessionBytes`; `serving.Request.MTP` opts a request
+in, and `serving.Options.MTPCheckpointBudgetBytes` bounds the aggregate
+reserved bytes before scheduler admission. Non-greedy requests, non-MTP
+backends, and zero budgets fail explicitly; MTP requests prefill fresh and
+bypass prefix-cache lookup.
+
 **HIP plan and operator contract.** The Go/HIP seam is the C ABI in
 `backend/hip/bridge/yuuka_hip.h`, wrapped by
 `backend/hip`. It exports opaque `yuuka_device`, `yuuka_buffer`, `yuuka_stream`,
@@ -288,9 +298,17 @@ and falls back to prompt-lookup drafting only when the block is absent or
 SwiGLU and beta/alpha projections with the packed-span multi-row pair, and
 `Options.MTPAdaptiveDepth` chooses the draft depth from the acceptance history
 and measured cycle wall time, probing depth 2 at long contexts with low
-depth-3 acceptance. The server scheduler still uses one-token decode and does
-not schedule MTP bands. The `mmproj` vision projector remains outside the
-runtime.
+depth-3 acceptance. With `Options.EnableGraph`, the draft step is captured as a
+second per-session graph that reads the device token/position slots and runs the
+ABI 36 `DYNAMIC_ADVANCE` op after its argmax, so a draft chain of any depth
+replays without host position arguments; capture or first-launch failure retires
+the graph and falls back to the plain draft plans. The post-verification draft
+state matches a fresh prompt replay (position `base.pos + len(emit) - 1` and the
+preceding target hidden row). The serving manager/backend expose the opt-in
+per-request MTP contract and checkpoint budget described above, so the
+continuous scheduler runs one verification band per decode opportunity for
+greedy MTP requests while interleaving other sequences; non-MTP requests keep
+one-token decode. The `mmproj` vision projector remains outside the runtime.
 
 One `qwen4exp` prefill submission covers at most `qwen4FastPrefillRowCap`
 rows, which is 2048 on gfx1151. Any plan with at least
@@ -399,6 +417,10 @@ Event -> Go completion -> sampling/streaming
   normalized token embeddings and shifted `[rows,streams,hidden]` target
   hidden rows. It lets MTP prefill write draft KV in row blocks instead of one
   full draft-block step per prompt token.
+- ABI 36 adds `DYNAMIC_ADVANCE`, the graph-only device update of the dynamic
+  position slot by `n[0]` with no buffer slots. The MTP draft-step graph uses it
+  to chain position updates without host scalar arguments; direct execution
+  without the graph parameter buffer is rejected.
 ABI 17 lets a prefill HC norm write a packed BF16 copy alongside its FP32
 output. ABI 19 lets both HC norm forms accumulate the four-channel injection
 gate from the exact FP32 normalized registers into a caller-owned ping-pong

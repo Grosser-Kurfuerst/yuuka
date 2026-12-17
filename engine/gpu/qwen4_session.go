@@ -41,6 +41,9 @@ type Qwen4Session struct {
 	plan, tracePlan          *hip.Plan
 	mtpPlan                  *hip.Plan
 	mtpChainPlan             *hip.Plan
+	mtpGraphPlan             *hip.Plan
+	mtpGraph                 *hip.Graph
+	mtpGraphTried            bool
 	mtpSrc                   *hip.Buffer
 	mtpPrevDev               *hip.Buffer
 	mtpPendingDev            *hip.Buffer
@@ -57,6 +60,9 @@ type Qwen4Session struct {
 	mtpCkptPos               int
 	mtpCkptMTPPos            int
 	mtpPos                   int
+	mtpPromptStarted         bool
+	mtpReady                 bool
+	mtpDecodePrepared        bool
 	mtpNextn                 []float32
 	mtpPending               []float32
 	mtpTargetPending         []float32
@@ -224,6 +230,11 @@ func (s *Qwen4Session) initState() error {
 		}
 	}
 	return nil
+}
+
+// MTPAvailable reports whether this session's model loaded an MTP draft block.
+func (s *Qwen4Session) MTPAvailable() bool {
+	return s.model != nil && s.model.HasMTP()
 }
 
 // Capacity returns the logical token capacity of the session.
@@ -702,7 +713,11 @@ func (s *Qwen4Session) release() error {
 		err = errors.Join(err, s.graph.Close())
 		s.graph = nil
 	}
-	for _, p := range []*hip.Plan{s.tracePlan, s.plan, s.mtpPlan, s.mtpChainPlan} {
+	if s.mtpGraph != nil {
+		err = errors.Join(err, s.mtpGraph.Close())
+		s.mtpGraph = nil
+	}
+	for _, p := range []*hip.Plan{s.tracePlan, s.plan, s.mtpPlan, s.mtpChainPlan, s.mtpGraphPlan} {
 		if p != nil {
 			err = errors.Join(err, p.Close())
 		}
@@ -801,6 +816,7 @@ func (s *Qwen4Session) restore(data []byte, position int) error {
 		}
 	}
 	s.position, s.mtpPos, s.failed = position, position, nil
+	s.mtpPromptStarted, s.mtpReady, s.mtpDecodePrepared = false, false, false
 	return nil
 }
 
@@ -833,5 +849,6 @@ func (s *Qwen4Session) reset() error {
 		s.plePrev[i] = -1
 	}
 	s.position, s.mtpPos, s.decodeSteps, s.failed = 0, 0, 0, nil
+	s.mtpPromptStarted, s.mtpReady, s.mtpDecodePrepared = false, false, false
 	return nil
 }

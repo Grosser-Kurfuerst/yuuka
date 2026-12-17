@@ -118,7 +118,7 @@ func BenchmarkRealQwen4GPUPrefixTTFT(b *testing.B) {
 // mixed concurrency batch. Environment overrides: YUUKA_QWEN4_SERVING_PROMPT,
 // YUUKA_QWEN4_SERVING_DECODE, YUUKA_QWEN4_SERVING_CONCURRENCY,
 // YUUKA_QWEN4_SERVING_REQUESTS, YUUKA_QWEN4_SERVING_GRAPH=1,
-// YUUKA_QWEN4_SERVING_EXACT=1.
+// YUUKA_QWEN4_SERVING_EXACT=1, YUUKA_QWEN4_SERVING_MTP=<max drafts>.
 func BenchmarkRealQwen4GPUServingConcurrency(b *testing.B) {
 	b.StopTimer()
 	path := os.Getenv("YUUKA_TEST_QWEN4_MODEL")
@@ -172,14 +172,26 @@ func BenchmarkRealQwen4GPUServingConcurrency(b *testing.B) {
 	blocks := ((contextSize + blockSize - 1) / blockSize) * concurrency
 	graph := os.Getenv("YUUKA_QWEN4_SERVING_GRAPH") == "1"
 	exact := os.Getenv("YUUKA_QWEN4_SERVING_EXACT") == "1"
+	mtpDraft := envInt("YUUKA_QWEN4_SERVING_MTP", 0)
+	if mtpDraft < 0 || mtpDraft > 16 {
+		b.Fatal("YUUKA_QWEN4_SERVING_MTP must be between 0 and 16")
+	}
 	backend, err := NewQwen4ExpGPUBackendWithOptions(reader, model, "qwen4-serving-concurrency", gpu.Options{
 		Blocks: blocks, BlockSize: blockSize, PrefillChunk: chunk,
 		EnableGraph: graph, GraphMinSteps: 1,
 		KVType: tensor.F16, KVTypeSet: true,
 	}, gpu.Qwen4ExpOptions{PrefillFastNumerics: !exact})
 	require(err)
+	var mtpBudget uint64
+	if mtpDraft > 0 {
+		if !backend.MTPAvailable() || backend.MTPSessionBytes() == 0 {
+			b.Fatal("YUUKA_QWEN4_SERVING_MTP requires a qwen4exp model with an MTP draft block")
+		}
+		mtpBudget = backend.MTPSessionBytes() * uint64(concurrency+1)
+	}
 	manager, err := NewManager(backend, tok, Options{
 		ContextSize: contextSize, PrefixEnabled: false, PrefixEntries: 1,
+		MTPCheckpointBudgetBytes: mtpBudget,
 		Scheduler: scheduler.Config{
 			MaxActive: concurrency, MaxQueue: concurrency * 2, MaxBatch: concurrency,
 			PrefillChunk: chunk, PrefillPerCycle: 1, DecodePerCycle: concurrency,
@@ -207,10 +219,14 @@ func BenchmarkRealQwen4GPUServingConcurrency(b *testing.B) {
 				sem <- struct{}{}
 				defer func() { <-sem }()
 				start := time.Now()
-				out, err := manager.Generate(context.Background(), Request{
+				request := Request{
 					ID: fmt.Sprintf("bench-%d", index), Prompt: prompt,
 					MaxTokens: decodeTokens, IgnoreEOS: true,
-				})
+				}
+				if mtpDraft > 0 {
+					request.MTP = &MTPOptions{MaxDraft: mtpDraft}
+				}
+				out, err := manager.Generate(context.Background(), request)
 				if err != nil {
 					b.Errorf("request %d: %v", index, err)
 					return
@@ -236,8 +252,8 @@ func BenchmarkRealQwen4GPUServingConcurrency(b *testing.B) {
 	}
 	slices.Sort(latencies)
 	slices.Sort(ttfts)
-	b.Logf("yuuka-serving concurrency=%d requests=%d prompt=%d decode=%d graph=%v exact=%v wall_ms=%.2f aggregate_tok_s=%.2f p50_ttft_ms=%.2f p50_latency_ms=%.2f model_device_bytes=%d",
-		concurrency, requests, promptTokens, decodeTokens, graph, exact,
+	b.Logf("yuuka-serving concurrency=%d requests=%d prompt=%d decode=%d graph=%v exact=%v mtp_draft=%d wall_ms=%.2f aggregate_tok_s=%.2f p50_ttft_ms=%.2f p50_latency_ms=%.2f model_device_bytes=%d",
+		concurrency, requests, promptTokens, decodeTokens, graph, exact, mtpDraft,
 		float64(wall.Microseconds())/1000, float64(totalTokens)/wall.Seconds(),
 		float64(ttfts[len(ttfts)/2].Microseconds())/1000,
 		float64(latencies[len(latencies)/2].Microseconds())/1000,

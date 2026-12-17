@@ -6,16 +6,30 @@ gates. The current single-request numbers and protocol are recorded in
 [the GSQ-RCO benchmark](../benchmarks/qwen4_35b_a3b_gsq_rco_iq3_xxs.md) and
 [the Qwen4-35B-A3B benchmark](../benchmarks/qwen4_35b_a3b.md).
 
-Implementation status (2026-12-17): work packages 3.1 (small-batch packed-span
-verify routes, selected-expert MoE, multi-row pair fusion), 3.2 (batched K/V-only
-rebuild, device checkpoints, device draft token chaining), 3.4's engine
-integration and server decision, and 3.5's profile split are implemented and
-measured. Remaining: fixed-depth HIP Graph capture of the draft chain, sharing
-QSA selected blocks across verify rows beyond the packed four-query tile, and
-per-request server MTP behind a speculative serving contract. The adaptive
-controller in 3.3 now uses measured cycle wall time/emitted tokens for
-long-context depth-2 probes; rejected kernel routes are recorded in the GSQ-RCO
-benchmark document.
+Implementation status (2026-12-17): all work packages are implemented and
+measured. Work package 3.1 adds the small-batch packed-span verify routes, the
+selected-expert MoE route, and the rows 2..5 multi-row pair fusion. Work package
+3.2 adds the batched K/V-only rebuild, device checkpoints, and device draft
+token chaining; `EnableGraph` additionally captures the qwen4exp draft step and
+replays it through the device token slot and the ABI 36 `DYNAMIC_ADVANCE`
+position update, with fallback to the plain draft plans. The post-cycle draft
+state now matches a fresh prompt replay (the pending hidden row is the target
+row before the last emitted token, and the next draft position is
+`base.pos + len(emit) - 1`), which `TestQwen4MTPCycleStateMatchesCPU` pins.
+Work package 3.3's adaptive controller uses measured cycle wall time/emitted
+tokens for long-context depth-2 probes, and aligned F16 selection now shares
+staged keys across strips of two or more rows; the packed four-query QSA
+attention tile remains the maximum query packing because a wider workgroup
+exceeds the measured 198 VGPR / 30,152 B LDS budget. Work package 3.4 wires the
+loop into the engine and adds an opt-in per-request serving contract
+(`MTPSequence`/`MTPBackend`, `Request.MTP`, a per-session checkpoint/draft-state
+byte budget, and the `yuuka-server --mtp-draft`/`--mtp-checkpoint-mb` flags);
+MTP serving requests prefill fresh and bypass prefix-cache lookup, while their
+prompt snapshot remains available to plain requests. Work package 3.5 records
+the route attribution, A/B measurements, and rejected experiments in the
+GSQ-RCO benchmark document. Remaining limitations are the rows 2..5 bound on
+`GEMV_PAIR`, the fresh-prefill rule for MTP serving requests, and one MTP band
+per scheduler decode opportunity for greedy requests.
 
 ## 1. Measured baseline and attribution
 
@@ -276,9 +290,15 @@ Acceptance:
 - The routed-expert union remains at least about 2.5x the single-token weight
   traffic at depth 4; target speedups must not assume dense-like amortization
   for MoE.
-- HIP Graph capture of variable-depth draft chains needs stable buffer
-  addresses and a device token/position path; the current plan API passes token
-  and position as host scalar arguments.
+- HIP Graph capture of variable-depth draft chains is resolved for the qwen4exp
+  draft step: the captured graph reads the token and position from device slots,
+  and `DYNAMIC_ADVANCE` increments the position per replay so any draft depth can
+  be chained without host scalar arguments. A whole-chain fixed-depth graph was
+  not needed because the per-step graph replay already removes the host round
+  trips and measured within noise of the direct chain.
 - Per-session MTP checkpoints grow with recurrent state and draft KV. Serving
-  concurrency must budget for them in admission rather than allocating per
-  request on demand.
+  admission now budgets the checkpoint and draft-state bytes through
+  `MTPBackend.MTPSessionBytes` and `Options.MTPCheckpointBudgetBytes`; MTP
+  requests bypass prefix-cache lookup so the draft KV starts from the exact
+  prompt boundary, and their prompt snapshots remain insertable for later plain
+  requests.

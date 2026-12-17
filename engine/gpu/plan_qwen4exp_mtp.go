@@ -24,6 +24,23 @@ func (m *Qwen4Model) buildMTPChainPlan(s *Qwen4Session) (*hip.Plan, error) {
 	return m.buildMTPPlanMode(s, true)
 }
 
+// buildMTPGraphPlan builds the host-token draft step plus the device position
+// advance used by captured draft-chain graphs. Under graph capture the
+// embedding reads the dynamic token slot and RoPE, QSA, and the paged KV write
+// read the dynamic position slot. The advance op increments that position at
+// the end of each replay so consecutive graph launches chain the draft state
+// without a host update.
+func (m *Qwen4Model) buildMTPGraphPlan(s *Qwen4Session) (*hip.Plan, error) {
+	p, err := m.buildMTPPlanMode(s, false)
+	if err != nil {
+		return nil, err
+	}
+	if err := p.AddDynamicAdvance(1); err != nil {
+		return nil, errors.Join(err, p.Close())
+	}
+	return p, nil
+}
+
 // buildMTPPlanMode builds the single-row MTP draft step. The plan reads the
 // draft token from its plan input, or from the device mtpTokenIn buffer when
 // deviceToken is set, and the target hidden state from act.hNextn, then runs

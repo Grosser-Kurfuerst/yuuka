@@ -55,6 +55,11 @@ type generationTask struct {
 	initialHit     bool
 	initialPending bool
 	prefixTokens   int
+
+	mtp          MTPSequence
+	mtpMaxDraft  int
+	mtpAnchor    int32
+	mtpHasAnchor bool
 }
 
 func newGenerationTask(
@@ -73,6 +78,8 @@ func newGenerationTask(
 	initialPosition int,
 	sink func(int32, string) error,
 	started time.Time,
+	mtp MTPSequence,
+	mtpMaxDraft int,
 ) *generationTask {
 	if started.IsZero() {
 		started = time.Now()
@@ -95,6 +102,8 @@ func newGenerationTask(
 		capturePrefix: capturePrefix,
 		initialHit:    initialPosition > 0,
 		prefixTokens:  initialPosition,
+		mtp:           mtp,
+		mtpMaxDraft:   mtpMaxDraft,
 	}
 	if initialPosition == len(prompt) {
 		task.promptDone = true
@@ -145,7 +154,13 @@ func (t *generationTask) PrefillOnce(ctx context.Context, budget int) (scheduler
 	n := min(budget, remaining)
 	final := n == remaining
 	start := time.Now()
-	logits, err := t.seq.Prefill(t.prompt[t.promptOffset:t.promptOffset+n], final)
+	var logits []float32
+	var err error
+	if t.mtp != nil {
+		logits, err = t.mtp.PrefillMTPStep(t.prompt[t.promptOffset:t.promptOffset+n], final)
+	} else {
+		logits, err = t.seq.Prefill(t.prompt[t.promptOffset:t.promptOffset+n], final)
+	}
 	elapsed := time.Since(start)
 	t.prefill += elapsed
 	stats.PrefillTime = elapsed
@@ -159,6 +174,35 @@ func (t *generationTask) PrefillOnce(ctx context.Context, budget int) (scheduler
 		return stats, false, nil
 	}
 	t.promptDone = true
+	if t.mtp != nil {
+		if len(logits) != t.tok.VocabSize() {
+			t.failure = fmt.Errorf("logits have %d entries, want %d", len(logits), t.tok.VocabSize())
+			return stats, true, t.failure
+		}
+		// Greedy MTP emits the first token from the first verification cycle,
+		// where it is either the accepted first draft or the correction token.
+		// Sampling it here only establishes the anchor the verifier compares.
+		sampleStart := time.Now()
+		anchor, err := t.sampler.Sample(logits)
+		sampleElapsed := time.Since(sampleStart)
+		t.sampling += sampleElapsed
+		stats.SamplingTime = sampleElapsed
+		if t.capturePrefix {
+			// Preserve the prompt boundary before the next decode changes the state.
+			t.capturePromptPrefix(logits)
+		}
+		if err != nil {
+			t.failure = err
+			return stats, true, err
+		}
+		if _, stop := t.stops[anchor]; stop {
+			t.finish("stop")
+			return stats, true, t.failure
+		}
+		t.mtpAnchor = anchor
+		t.mtpHasAnchor = true
+		return stats, true, nil
+	}
 	sampleElapsed, err := t.sampleAndEmit(logits)
 	t.sampling += sampleElapsed
 	stats.SamplingTime = sampleElapsed
@@ -193,6 +237,9 @@ func (t *generationTask) DecodeOnce(ctx context.Context) (scheduler.StepStats, b
 	if t.finished {
 		return stats, true, nil
 	}
+	if t.mtp != nil {
+		return t.decodeMTPOnce(ctx)
+	}
 	if !t.hasPending {
 		t.failure = fmt.Errorf("decode step has no pending token")
 		return stats, false, t.failure
@@ -216,6 +263,81 @@ func (t *generationTask) DecodeOnce(ctx context.Context) (scheduler.StepStats, b
 		return stats, false, err
 	}
 	return stats, t.finished, t.failure
+}
+
+// decodeMTPOnce runs one greedy MTP verification cycle and processes every
+// emitted token through the same stop and streaming path as one-token decode.
+func (t *generationTask) decodeMTPOnce(ctx context.Context) (scheduler.StepStats, bool, error) {
+	var stats scheduler.StepStats
+	if err := ctx.Err(); err != nil {
+		return stats, false, err
+	}
+	if t.failure != nil {
+		return stats, false, t.failure
+	}
+	if t.finished {
+		return stats, true, nil
+	}
+	if !t.mtpHasAnchor {
+		t.failure = fmt.Errorf("MTP decode step has no anchor token")
+		return stats, false, t.failure
+	}
+	remaining := t.maxToken - len(t.generated)
+	if remaining <= 0 {
+		t.finish("length")
+		return stats, true, nil
+	}
+	limit := min(t.mtpMaxDraft, remaining)
+	start := time.Now()
+	emitted, _, _, nextAnchor, err := t.mtp.MTPDecodeCycle(ctx, t.mtpAnchor, limit)
+	elapsed := time.Since(start)
+	t.decode += elapsed
+	stats.DecodeTime = elapsed
+	if err != nil {
+		t.failure = err
+		return stats, false, err
+	}
+	if len(emitted) == 0 {
+		t.failure = fmt.Errorf("MTP decode cycle emitted no tokens")
+		return stats, false, t.failure
+	}
+	before := len(t.generated)
+	sampleStart := time.Now()
+	for _, token := range emitted {
+		if err := ctx.Err(); err != nil {
+			return stats, false, err
+		}
+		if _, stop := t.stops[token]; stop {
+			t.finish("stop")
+			break
+		}
+		if err := t.emit(token); err != nil {
+			t.failure = err
+			return stats, false, err
+		}
+		if t.firstAt.IsZero() {
+			t.firstAt = time.Now()
+		}
+		t.lastAt = time.Now()
+		if t.finished || len(t.generated) >= t.maxToken {
+			if !t.finished {
+				t.finish("length")
+			}
+			break
+		}
+	}
+	sampleElapsed := time.Since(sampleStart)
+	t.sampling += sampleElapsed
+	stats.SamplingTime = sampleElapsed
+	stats.OutputTokens = len(t.generated) - before
+	if t.failure != nil {
+		return stats, false, t.failure
+	}
+	if !t.finished {
+		t.mtpAnchor = nextAnchor
+		t.mtpHasAnchor = true
+	}
+	return stats, t.finished, nil
 }
 
 // sampleAndEmit selects a token, applies stop conditions, and streams the

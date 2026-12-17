@@ -796,6 +796,47 @@ func (m *Qwen4Model) Allocations() int {
 	return count
 }
 
+// HasMTP reports whether the loaded qwen4exp model carries a draft block.
+func (m *Qwen4Model) HasMTP() bool {
+	return m != nil && m.config != nil && m.config.MTPCompressRatio != 0 &&
+		m.config.NextNPredictLayers != 0
+}
+
+// MTPSessionBytes returns the per-session device bytes that MTP decode adds
+// over a plain decode session: the target checkpoint copy of the non-paged
+// state, the draft indexer-tail checkpoint, and the draft argmax/token/hidden
+// scratch. The session's paged draft KV uses the same block table and pool
+// allocation already budgeted for the request.
+func (m *Qwen4Model) MTPSessionBytes() uint64 {
+	if !m.HasMTP() {
+		return 0
+	}
+	codec, err := qwen4exp.NewSnapshotCodec(m.config)
+	if err != nil {
+		return 0
+	}
+	var state, tail uint64
+	for _, part := range codec.Parts() {
+		switch part.Kind {
+		case qwen4exp.SnapshotPLEHistory:
+			continue
+		case qwen4exp.SnapshotIndexerTail:
+			n := uint64(part.Size - 4)
+			state += n
+			if part.MTP {
+				tail = n
+			}
+		default:
+			state += uint64(part.Size)
+		}
+	}
+	bytes := state + tail
+	bytes += 3 * uint64(maxSpecDraft) * 4 // argmax, draft tokens, verify argmax
+	bytes += 4                            // device draft token slot
+	bytes += 4 * uint64(m.width.hc) * 4   // src, previous, pending, target hidden rows
+	return bytes
+}
+
 // VocabSize returns the model vocabulary size.
 func (m *Qwen4Model) VocabSize() int { return int(m.config.VocabSize) }
 

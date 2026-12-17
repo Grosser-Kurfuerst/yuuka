@@ -1,0 +1,348 @@
+package serving
+
+import (
+	"context"
+	"errors"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/yuuka-ai/yuuka/engine"
+	"github.com/yuuka-ai/yuuka/memory"
+	"github.com/yuuka-ai/yuuka/scheduler"
+)
+
+// fakeMTPBackend wraps a local backend with the optional speculative surface
+// so the serving task/manager MTP contract is covered without a HIP device.
+type fakeMTPBackend struct {
+	Backend
+	available bool
+	bytes     uint64
+}
+
+func (b *fakeMTPBackend) MTPAvailable() bool      { return b.available }
+func (b *fakeMTPBackend) MTPSessionBytes() uint64 { return b.bytes }
+
+func (b *fakeMTPBackend) NewSession(table *memory.Table, capacity, position int, state []byte) (Sequence, error) {
+	seq, err := b.Backend.NewSession(table, capacity, position, state)
+	if err != nil {
+		return nil, err
+	}
+	return &fakeMTPSequence{Sequence: seq, available: b.available}, nil
+}
+
+type fakeMTPSequence struct {
+	Sequence
+	available bool
+}
+
+func (s *fakeMTPSequence) MTPAvailable() bool { return s.available }
+
+func (s *fakeMTPSequence) PrefillMTPStep(tokens []int32, final bool) ([]float32, error) {
+	return s.Sequence.Prefill(tokens, final)
+}
+
+func (s *fakeMTPSequence) MTPDecodeCycle(ctx context.Context, anchor int32, limit int) (
+	[]int32, int, int, int32, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, 0, 0, 0, err
+	}
+	emit := make([]int32, 0, limit)
+	cur := anchor
+	for range limit {
+		emit = append(emit, cur)
+		logits, err := s.Decode(cur)
+		if err != nil {
+			return nil, 0, 0, 0, err
+		}
+		cur = int32(engine.Argmax(logits))
+	}
+	if limit == 0 {
+		return nil, 0, 0, cur, nil
+	}
+	return emit, limit, limit - 1, cur, nil
+}
+
+func newFakeMTPBackend(t *testing.T, h *tinyHarness, available bool, bytes uint64) Backend {
+	t.Helper()
+	base, err := NewQwen35Backend(h.model, "tiny-qwen35-mtp-test", 48, 8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &fakeMTPBackend{Backend: base, available: available, bytes: bytes}
+}
+
+func newMTPTestManager(t *testing.T, h *tinyHarness, backend Backend, budget uint64, prefix bool, cfg scheduler.Config) *Manager {
+	t.Helper()
+	if cfg.MaxActive == 0 {
+		cfg.MaxActive = 2
+	}
+	if cfg.MaxBatch == 0 {
+		cfg.MaxBatch = cfg.MaxActive
+	}
+	if cfg.PrefillChunk == 0 {
+		cfg.PrefillChunk = 4
+	}
+	if cfg.PrefillPerCycle == 0 {
+		cfg.PrefillPerCycle = 1
+	}
+	if cfg.DecodePerCycle == 0 {
+		cfg.DecodePerCycle = cfg.MaxActive
+	}
+	if cfg.RequestTimeout == 0 {
+		cfg.RequestTimeout = time.Minute
+	}
+	manager, err := NewManager(backend, h.tok, Options{
+		ContextSize: 96, PrefixEnabled: prefix, PrefixEntries: 8, PrefixCapacityBlocks: 48,
+		MTPCheckpointBudgetBytes: budget, Scheduler: cfg,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = manager.Close() })
+	return manager
+}
+
+func TestServingMTPMatchesPlain(t *testing.T) {
+	h := newTinyHarness(t)
+	prompt := h.prompt(t, "Hello world")
+	for _, prefix := range []bool{false, true} {
+		name := "cold"
+		if prefix {
+			name = "prefix"
+		}
+		t.Run(name, func(t *testing.T) {
+			manager := newMTPTestManager(t, h, newFakeMTPBackend(t, h, true, 1024), 4096, prefix, scheduler.Config{})
+			if err := manager.Start(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			plain, err := manager.Generate(context.Background(), Request{
+				Prompt: prompt, MaxTokens: 7, Sampler: samplerFor(t, h.tok.VocabSize()), IgnoreEOS: true,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(plain.Tokens) != 7 || plain.FinishReason != "length" {
+				t.Fatalf("plain output = %+v", plain)
+			}
+			for _, tc := range []struct {
+				name string
+				max  int
+			}{{"depth1", 1}, {"depth4", 4}, {"clip", 20}} {
+				result, err := manager.Generate(context.Background(), Request{
+					Prompt: prompt, MaxTokens: 7, Sampler: samplerFor(t, h.tok.VocabSize()), IgnoreEOS: true,
+					MTP: &MTPOptions{MaxDraft: tc.max},
+				})
+				if err != nil {
+					t.Fatalf("%s: %v", tc.name, err)
+				}
+				if len(result.Tokens) != 7 || result.FinishReason != "length" {
+					t.Fatalf("%s output = %+v", tc.name, result)
+				}
+				if !slices.Equal(result.Tokens, plain.Tokens) {
+					t.Fatalf("%s tokens %v, plain %v", tc.name, result.Tokens, plain.Tokens)
+				}
+				if prefix && result.PrefixCacheHit {
+					t.Fatalf("%s MTP request used a prefix hit", tc.name)
+				}
+			}
+			if prefix {
+				cached, err := manager.Generate(context.Background(), Request{
+					Prompt: prompt, MaxTokens: 7, Sampler: samplerFor(t, h.tok.VocabSize()), IgnoreEOS: true,
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !cached.PrefixCacheHit || !slices.Equal(cached.Tokens, plain.Tokens) {
+					t.Fatalf("cached plain result = %+v, want prefix hit", cached)
+				}
+				if err := manager.Close(); err != nil {
+					t.Fatal(err)
+				}
+				stats := manager.Metrics()
+				if stats.KV.Used != 0 || stats.KV.Shared != 0 || stats.Scheduler.Active != 0 || stats.Prefix.Entries != 0 {
+					t.Fatalf("prefix MTP cleanup left resources: %+v", stats)
+				}
+			} else {
+				qwen4ServingReleased(t, manager)
+			}
+		})
+	}
+}
+
+func TestServingMTPInterleavedAndSmallBudget(t *testing.T) {
+	h := newTinyHarness(t)
+	backend := newFakeMTPBackend(t, h, true, 1024)
+	manager := newMTPTestManager(t, h, backend, 2048, false, scheduler.Config{MaxActive: 2, MaxBatch: 2})
+	if err := manager.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	prompts := [][]int32{
+		h.prompt(t, "Hello world"),
+		h.prompt(t, "The capital of France is"),
+	}
+	want := make([][]int32, len(prompts))
+	for i, ids := range prompts {
+		result, err := manager.Generate(context.Background(), Request{
+			Prompt: ids, MaxTokens: 6, Sampler: samplerFor(t, h.tok.VocabSize()), IgnoreEOS: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		want[i] = append([]int32(nil), result.Tokens...)
+	}
+	// The exact one-session budget admits one active MTP request at a time per
+	// reservation, and the reservation is released after completion.
+	for i, ids := range prompts {
+		result, err := manager.Generate(context.Background(), Request{
+			Prompt: ids, MaxTokens: 6, Sampler: samplerFor(t, h.tok.VocabSize()), IgnoreEOS: true,
+			MTP: &MTPOptions{MaxDraft: 3},
+		})
+		if err != nil {
+			t.Fatalf("sequential MTP %d: %v", i, err)
+		}
+		if !slices.Equal(result.Tokens, want[i]) {
+			t.Fatalf("MTP %d tokens %v, want %v", i, result.Tokens, want[i])
+		}
+	}
+
+	// Two concurrent MTP requests interleave on the scheduler while both keep
+	// their own device/session state and match the isolated continuations.
+	type outcome struct {
+		tokens []int32
+		err    error
+	}
+	results := make(chan outcome, len(prompts))
+	var wg sync.WaitGroup
+	for _, ids := range prompts {
+		wg.Add(1)
+		go func(ids []int32) {
+			defer wg.Done()
+			result, err := manager.Generate(context.Background(), Request{
+				Prompt: ids, MaxTokens: 6, Sampler: samplerFor(t, h.tok.VocabSize()), IgnoreEOS: true,
+				MTP: &MTPOptions{MaxDraft: 2},
+			})
+			if err != nil {
+				results <- outcome{err: err}
+				return
+			}
+			results <- outcome{tokens: result.Tokens}
+		}(ids)
+	}
+	wg.Wait()
+	close(results)
+	matched := 0
+	for result := range results {
+		if result.err != nil {
+			t.Fatal(result.err)
+		}
+		found := false
+		for _, wantTokens := range want {
+			if slices.Equal(result.tokens, wantTokens) {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatalf("interleaved MTP tokens %v match no isolated continuation %v", result.tokens, want)
+		}
+		matched++
+	}
+	if matched != len(prompts) {
+		t.Fatalf("matched %d interleaved MTP results, want %d", matched, len(prompts))
+	}
+	if got := manager.Metrics().Scheduler.MaxActiveObserved; got < 2 {
+		t.Fatalf("interleaved MTP max active = %d, want 2", got)
+	}
+
+	// Concurrent MTP requests above the single-session budget must be rejected
+	// before allocating session state.
+	small := newMTPTestManager(t, h, newFakeMTPBackend(t, h, true, 1024), 1023, false, scheduler.Config{})
+	if err := small.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := small.Generate(context.Background(), Request{
+		Prompt: prompts[0], MaxTokens: 4, Sampler: samplerFor(t, h.tok.VocabSize()), IgnoreEOS: true,
+		MTP: &MTPOptions{MaxDraft: 2},
+	}); !errors.Is(err, ErrMTPCapacity) {
+		t.Fatalf("small budget error = %v, want ErrMTPCapacity", err)
+	}
+	if small.Metrics().KV.Used != 0 || small.Metrics().Scheduler.Active != 0 {
+		t.Fatalf("rejected MTP request left resources: %+v", small.Metrics())
+	}
+
+	zero := newMTPTestManager(t, h, newFakeMTPBackend(t, h, true, 1024), 0, false, scheduler.Config{})
+	if err := zero.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := zero.Generate(context.Background(), Request{
+		Prompt: prompts[0], MaxTokens: 4, Sampler: samplerFor(t, h.tok.VocabSize()), IgnoreEOS: true,
+		MTP: &MTPOptions{MaxDraft: 2},
+	}); err == nil || !strings.Contains(err.Error(), "budget") {
+		t.Fatalf("zero budget error = %v, want budget error", err)
+	}
+}
+
+func TestServingMTPValidationAndCancellation(t *testing.T) {
+	h := newTinyHarness(t)
+	prompt := h.prompt(t, "Hello world")
+	manager := newMTPTestManager(t, h, newFakeMTPBackend(t, h, true, 1024), 4096, false, scheduler.Config{})
+	if err := manager.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	nonGreedy, err := engine.NewSampler(engine.SamplerConfig{Temperature: 0.7, TopK: 10, Seed: 1}, h.tok.VocabSize())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := manager.Generate(context.Background(), Request{
+		Prompt: prompt, MaxTokens: 4, Sampler: nonGreedy, IgnoreEOS: true,
+		MTP: &MTPOptions{MaxDraft: 2},
+	}); err == nil || !strings.Contains(err.Error(), "greedy") {
+		t.Fatalf("non-greedy error = %v, want greedy rejection", err)
+	}
+
+	unavailable := newMTPTestManager(t, h, newFakeMTPBackend(t, h, false, 1024), 4096, false, scheduler.Config{})
+	if err := unavailable.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := unavailable.Generate(context.Background(), Request{
+		Prompt: prompt, MaxTokens: 4, Sampler: samplerFor(t, h.tok.VocabSize()), IgnoreEOS: true,
+		MTP: &MTPOptions{MaxDraft: 2},
+	}); err == nil || !strings.Contains(err.Error(), "does not support MTP") {
+		t.Fatalf("unavailable backend error = %v", err)
+	}
+	if unavailable.Metrics().KV.Used != 0 {
+		t.Fatalf("unavailable backend MTP request leaked blocks: %+v", unavailable.Metrics().KV)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var mu sync.Mutex
+	emitted := 0
+	_, err = manager.Generate(ctx, Request{
+		Prompt: prompt, MaxTokens: 20, Sampler: samplerFor(t, h.tok.VocabSize()), IgnoreEOS: true,
+		MTP: &MTPOptions{MaxDraft: 3},
+		Sink: func(int32, string) error {
+			mu.Lock()
+			emitted++
+			mu.Unlock()
+			cancel()
+			return nil
+		},
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled MTP error = %v, want context.Canceled", err)
+	}
+	deadline := time.Now().Add(time.Second)
+	for manager.Metrics().KV.Used != 0 {
+		if time.Now().After(deadline) {
+			t.Fatalf("cancelled MTP request leaked blocks: %+v", manager.Metrics().KV)
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if manager.Metrics().Scheduler.Active != 0 {
+		t.Fatalf("cancelled MTP request still active: %+v", manager.Metrics().Scheduler)
+	}
+}
