@@ -1063,7 +1063,7 @@ int main() {
         yuuka_buffer * packed = nullptr;
         yuuka_buffer * rows = nullptr;
         if (yuuka_buffer_alloc(device, 1u << 21, &packed) != YUUKA_OK ||
-            yuuka_buffer_alloc(device, 4096, &rows) != YUUKA_OK) {
+            yuuka_buffer_alloc(device, 1u << 16, &rows) != YUUKA_OK) {
             std::fprintf(stderr, "fused matvec buffers: %s\n", yuuka_last_error());
             ok = false;
         } else {
@@ -1099,14 +1099,19 @@ int main() {
             mixed.u[1] = YUUKA_DTYPE_Q6_K;
             ok = expect(yuuka_plan_add(plan, &mixed), YUUKA_ERR_UNSUPPORTED,
                         "GEMV_PAIR mixed dtypes") && ok;
-            // The multi-row pair serves the small verify block at 2..5 rows and
-            // rejects a row block outside that measured window.
+            // The multi-row pair serves the small verify block from 2..16
+            // rows (row blocks above five rows are launched in slices) and
+            // rejects a row block outside that range.
             yuuka_op multi = pair;
             multi.n[3] = 3;
             ok = expect(yuuka_plan_add(plan, &multi), YUUKA_OK,
                         "GEMV_PAIR multi-row valid") && ok;
+            yuuka_op multi16 = pair;
+            multi16.n[3] = 16;
+            ok = expect(yuuka_plan_add(plan, &multi16), YUUKA_OK,
+                        "GEMV_PAIR 16-row valid") && ok;
             yuuka_op multi_bad = pair;
-            multi_bad.n[3] = 6;
+            multi_bad.n[3] = 17;
             ok = expect(yuuka_plan_add(plan, &multi_bad), YUUKA_ERR_UNSUPPORTED,
                         "GEMV_PAIR multi-row above cap") && ok;
             // An unsupported input width is rejected before the kernel sees it.

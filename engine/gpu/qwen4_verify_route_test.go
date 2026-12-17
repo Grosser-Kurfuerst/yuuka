@@ -234,4 +234,32 @@ func TestQwen4MTPVerifyRouteTable(t *testing.T) {
 			t.Errorf("verify weight %q missing, want %v", key, want[key])
 		}
 	}
+
+	// A row block above five rows keeps the same pair fusion: the launcher
+	// switches to the multi-row streaming pair tile that matches the separate
+	// LM head arithmetic.
+	plan8, err := r.session.prefillPlan(8, prefillAllLogits, 0)
+	qwen4OK(t, err)
+	got8 := make(map[string]map[string]bool)
+	for _, op := range plan8.Ops() {
+		route := fmt.Sprintf("%s/%d", op.Name(), op.Route)
+		for slot := range op.Bufs {
+			if op.Roles[slot] != hip.RoleWeight {
+				continue
+			}
+			name := names[op.Bufs[slot]]
+			if name == "" {
+				continue
+			}
+			if got8[leaf(name)] == nil {
+				got8[leaf(name)] = make(map[string]bool)
+			}
+			got8[leaf(name)][route] = true
+		}
+	}
+	for _, key := range []string{"ffn_gate_shexp.weight", "ffn_up_shexp.weight", "ssm_beta.weight", "ssm_alpha.weight"} {
+		if !got8[key]["gemv_pair/0"] {
+			t.Errorf("8-row verify weight %q routes=%v, want gemv_pair/0", key, got8[key])
+		}
+	}
 }

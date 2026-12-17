@@ -501,7 +501,7 @@ func TestQwen4MTPDecodeMatchesGreedy(t *testing.T) {
 	rt, err := NewQwen4RuntimeWithKVType(reader, model, 64, tensor.F32)
 	qwen4OK(t, err)
 	defer func() { qwen4OK(t, rt.Close()) }()
-	for _, maxDraft := range []int{1, 2, 3} {
+	for _, maxDraft := range []int{1, 2, 3, 6} {
 		got, drafted, accepted, err := rt.session.MTPDecode(tokens, n, maxDraft)
 		qwen4OK(t, err)
 		if len(got) != n {

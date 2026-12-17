@@ -4,6 +4,7 @@ package hip
 
 import (
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"math"
 	"testing"
@@ -76,6 +77,123 @@ func poisonHIP(t *testing.T, dev *Device, out *Buffer, size int) {
 		poison[i] = float32(math.NaN())
 	}
 	mustHIP(t, dev.UploadFloats(out, poison))
+}
+
+// TestDenseFormatsVerifyRows covers the multi-row pair above the five-row
+// packed-span block: rows 6..16 use the multi-row streaming pair tile, both
+// single and pair outputs match the CPU dot product, and the pair forms stay
+// bitwise equal to the separate LM head submissions.
+func TestDenseFormatsVerifyRows(t *testing.T) {
+	dev := openTestDevice(t)
+	stream, err := dev.NewStream()
+	mustHIP(t, err)
+	defer stream.Close()
+	for _, tc := range []struct {
+		dtype tensor.DType
+		width int
+	}{
+		{tensor.BF16, 320},
+		{tensor.IQ4NL, 640},
+		{tensor.IQ4XS, 2560},
+	} {
+		t.Run(tc.dtype.String(), func(t *testing.T) {
+			const outputs = 19
+			nIn, nOut := int64(tc.width), int64(outputs)
+			packed, decoded := packedTestRows(t, tc.dtype, tc.width, outputs, 3)
+			packedB, decodedB := packedTestRows(t, tc.dtype, tc.width, outputs, 17)
+			weightA := testBuffer(t, dev, len(packed))
+			weightB := testBuffer(t, dev, len(packedB))
+			mustHIP(t, dev.Upload(weightA, packed))
+			mustHIP(t, dev.Upload(weightB, packedB))
+			for _, rows := range []int{5, 6, 10, 11, 16} {
+				t.Run(fmt.Sprintf("rows/%d", rows), func(t *testing.T) {
+					activations := make([]float32, rows*tc.width)
+					for i := range activations {
+						activations[i] = float32((i*5+i/17)%29-14) / 128
+					}
+					x := testBuffer(t, dev, len(activations)*4)
+					mustHIP(t, dev.UploadFloats(x, activations))
+					refA := make([]float32, rows*outputs)
+					refB := make([]float32, rows*outputs)
+					refSwiGLU := make([]float32, rows*outputs)
+					for r := range rows {
+						for n := range outputs {
+							var sumA, sumB float64
+							for k := range tc.width {
+								act := float64(activations[r*tc.width+k])
+								sumA += act * float64(decoded[n*tc.width+k])
+								sumB += act * float64(decodedB[n*tc.width+k])
+							}
+							a, b := float32(sumA), float32(sumB)
+							refA[r*outputs+n] = a
+							refB[r*outputs+n] = b
+							refSwiGLU[r*outputs+n] = a / (1 + float32(math.Exp(-float64(a)))) * b
+						}
+					}
+					var peak float32
+					for _, v := range append(append([]float32(nil), refA...), refB...) {
+						peak = max(peak, v, -v)
+					}
+					tol := max(1e-4, 1e-5*float64(peak))
+					gotA := testBuffer(t, dev, len(refA)*4)
+					gotB := testBuffer(t, dev, len(refA)*4)
+					gotSwiglu := testBuffer(t, dev, len(refA)*4)
+					run := func(add func(*Plan) error) {
+						t.Helper()
+						plan, err := dev.NewPlan()
+						mustHIP(t, err)
+						defer plan.Close()
+						mustHIP(t, add(plan))
+						mustHIP(t, plan.Execute(stream, 0, 0, true, nil))
+						mustHIP(t, stream.Synchronize())
+					}
+					mustHIP(t, dev.UploadFloats(gotA, make([]float32, len(refA))))
+					run(func(p *Plan) error {
+						return p.AddLMHeadAt(weightA, 0, x, 0, gotA, 0, nIn, nOut, int64(rows), tc.dtype)
+					})
+					checkHIPFloats(t, dev, gotA, refA, tol)
+					run(func(p *Plan) error {
+						return p.AddGemvPairRowsAt(weightA, 0, weightB, 0, x, 0, gotA, 0, gotB, 0,
+							nIn, nOut, nOut, int64(rows), tc.dtype, tc.dtype, PairWriteBoth)
+					})
+					checkHIPFloats(t, dev, gotA, refA, tol)
+					checkHIPFloats(t, dev, gotB, refB, tol)
+					// The pair form is bitwise equal to the separate single-matrix
+					// launches on the same row block.
+					sepA := testBuffer(t, dev, len(refA)*4)
+					sepB := testBuffer(t, dev, len(refA)*4)
+					run(func(p *Plan) error {
+						return errors.Join(
+							p.AddLMHeadAt(weightA, 0, x, 0, sepA, 0, nIn, nOut, int64(rows), tc.dtype),
+							p.AddLMHeadAt(weightB, 0, x, 0, sepB, 0, nIn, nOut, int64(rows), tc.dtype))
+					})
+					checkHIPFloats(t, dev, gotA, downloadFloats(t, dev, sepA, len(refA)), 0)
+					checkHIPFloats(t, dev, gotB, downloadFloats(t, dev, sepB, len(refB)), 0)
+					run(func(p *Plan) error {
+						return p.AddGemvPairRowsAt(weightA, 0, weightB, 0, x, 0, gotSwiglu, 0, nil, 0,
+							nIn, nOut, nOut, int64(rows), tc.dtype, tc.dtype, PairSwiglu)
+					})
+					checkHIPFloats(t, dev, gotSwiglu, refSwiGLU, tol)
+					sepSwiglu := testBuffer(t, dev, len(refA)*4)
+					run(func(p *Plan) error {
+						return errors.Join(
+							p.AddLMHeadAt(weightA, 0, x, 0, sepA, 0, nIn, nOut, int64(rows), tc.dtype),
+							p.AddLMHeadAt(weightB, 0, x, 0, sepB, 0, nIn, nOut, int64(rows), tc.dtype),
+							p.AddSiluMul(sepA, sepB, sepSwiglu, int64(len(refA))),
+						)
+					})
+					checkHIPFloats(t, dev, gotSwiglu, downloadFloats(t, dev, sepSwiglu, len(refA)), 0)
+				})
+			}
+		})
+	}
+}
+
+func downloadFloats(t *testing.T, dev *Device, buf *Buffer, n int) []float32 {
+	t.Helper()
+	out := make([]float32, n)
+	mustHIP(t, dev.DownloadFloats(out, buf))
+	return out
 }
 
 func TestDenseFormats(t *testing.T) {

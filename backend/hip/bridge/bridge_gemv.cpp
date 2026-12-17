@@ -284,9 +284,9 @@ yuuka_status validate_gemv_pair_plan_op(const yuuka_op & op) {
     if (epilogue > 1) {
         return fail(YUUKA_ERR_INVALID_ARGUMENT, "unknown gemv pair epilogue %u", epilogue);
     }
-    if (rows != 1 && (rows < 2 || rows > 5)) {
+    if (rows < 1 || rows > 16) {
         return fail(YUUKA_ERR_UNSUPPORTED,
-                    "gemv pair row block %llu is outside 1 or 2..5",
+                    "gemv pair row block %llu is outside 1..16",
                     static_cast<unsigned long long>(rows));
     }
     for (int i = 0; i < 4; ++i) {

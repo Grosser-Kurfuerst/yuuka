@@ -191,15 +191,17 @@ func (p *Plan) AddGemvPairAt(a *Buffer, aOff uint64, b *Buffer, bOff uint64, x *
 	return p.add(op)
 }
 
-// AddGemvPairRowsAt appends two multi-row packed-span matvecs over the same
-// activation row block as a single launch. rows must be in 2..5, both weight
-// matrices must share one dtype, and the buffers are row-major [rows,nIn] and
-// [rows,nOut]. With PairSwiglu the first output receives silu(A*x)*(B*x) and
-// the second output may be nil; with PairWriteBoth both outputs are written.
-// The per-matrix arithmetic matches the separate AddLMHeadAt submissions.
+// AddGemvPairRowsAt appends two multi-row matvecs over the same activation row
+// block as a single launch. rows must be in 2..16, both weight matrices must
+// share one dtype, and the buffers are row-major [rows,nIn] and [rows,nOut].
+// Rows 2..5 use the packed-span pair kernel; rows 6..16 use the multi-row
+// streaming pair tile, which mirrors the separate LM head accumulation order.
+// With PairSwiglu the first output receives silu(A*x)*(B*x) and the second
+// output may be nil; with PairWriteBoth both outputs are written. The
+// per-matrix arithmetic matches the separate AddLMHeadAt submissions.
 func (p *Plan) AddGemvPairRowsAt(a *Buffer, aOff uint64, b *Buffer, bOff uint64, x *Buffer, xOff uint64, outA *Buffer, outAOff uint64, outB *Buffer, outBOff uint64, nIn, nOutA, nOutB, rows int64, dtypeA, dtypeB tensor.DType, epilogue int) error {
-	if rows < 2 || rows > 5 {
-		return fmt.Errorf("hip: gemv pair row block %d is outside 2..5", rows)
+	if rows < 2 || rows > MaxLMHeadRows {
+		return fmt.Errorf("hip: gemv pair row block %d is outside 2..%d", rows, MaxLMHeadRows)
 	}
 	if dtypeA != dtypeB {
 		return fmt.Errorf("hip: multi-row gemv pair needs one dtype, got %s and %s", dtypeA, dtypeB)

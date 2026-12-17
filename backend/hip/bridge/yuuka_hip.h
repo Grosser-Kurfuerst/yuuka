@@ -732,9 +732,11 @@ YUUKA_API yuuka_status yuuka_gemv_batch(yuuka_stream * stream, yuuka_buffer * ou
  *                        the same activation row in one launch, which is the
  *                        decode counterpart of GEMM_SWIGLU and the projection
  *                        merge of the decode plan. rows is zero or one for the
- *                        single-row decode form, and 2..5 for the packed-span
- *                        multi-row verify form with row-major [rows,n_in] and
- *                        [rows,n_out] buffers. Epilogue 0 writes both rows;
+ *                        single-row decode form, and 2..16 for the multi-row
+ *                        verify form with row-major [rows,n_in] and
+ *                        [rows,n_out] buffers. Rows 2..5 use the packed-span
+ *                        pair kernel and rows 6..16 the multi-row streaming
+ *                        pair tile. Epilogue 0 writes both rows;
  *                        epilogue 1 requires n_out_a == n_out_b and writes
  *                        silu(A x) * (B x) into out A with buf4 unused. u[1] must
  *                        equal u[0]: a mixed-dtype pair is rejected, because a

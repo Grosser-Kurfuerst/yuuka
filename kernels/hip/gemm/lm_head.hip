@@ -482,6 +482,166 @@ void launch_gemv_row_multi_pair_dtype(float * out0, float * out1, const float * 
     }
 }
 
+// lm_head_pair_rows_kernel is the two-matrix counterpart of lm_head_kernel's
+// multi-row streaming tile. It keeps the same shared activation staging, K-half
+// mapping, per-channel accumulation order, and warp reduction as the separate
+// single-matrix submission, while two channels per warp leave the two matrices'
+// accumulators within the single-matrix register budget. The result is bitwise
+// equal to two AddLMHeadAt submissions over the same row block.
+template <uint32_t DType, int MaxRows, bool kSwiglu>
+__global__ void lm_head_pair_rows_kernel(
+    float * out0, float * out1, const float * x, const uint8_t * w0,
+    const uint8_t * w1, int64_t n_in, int64_t n_out0, int64_t n_out1,
+    int64_t rows, int64_t row_bytes) {
+    extern __shared__ __align__(16) float xs[];
+    constexpr int kPairChans = 2;
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    const int64_t ch0 =
+        (static_cast<int64_t>(blockIdx.x) * kWarpsPerBlock + warp) * kPairChans;
+    const bool active0 = ch0 < n_out0;
+    const bool active1 = ch0 < n_out1;
+    const int j0 = 4 * lane;
+    const int64_t steps = (n_in + kStepK - 1) / kStepK;
+    const uint8_t * base0 = active0 ? w0 + ch0 * row_bytes : w0;
+    const uint8_t * base1 = active1 ? w1 + ch0 * row_bytes : w1;
+
+    float acc0[kPairChans][MaxRows];
+    float acc1[kPairChans][MaxRows];
+    #pragma unroll
+    for (int c = 0; c < kPairChans; ++c) {
+        #pragma unroll
+        for (int m = 0; m < MaxRows; ++m) {
+            acc0[c][m] = 0.0f;
+            acc1[c][m] = 0.0f;
+        }
+    }
+
+    for (int64_t step = 0; step < steps; ++step) {
+        for (int64_t m = 0; m < rows; ++m) {
+            const float * src = x + m * n_in + step * kStepK;
+            for (int idx = static_cast<int>(threadIdx.x); idx < kStepK;
+                 idx += kThreads) {
+                xs[m * kStepK + idx] = step * kStepK + idx < n_in ? src[idx] : 0.0f;
+            }
+        }
+        __syncthreads();
+        #pragma unroll
+        for (int half = 0; half < kStepK / 128; ++half) {
+            const int base_j = half * 128 + j0;
+            if (step * kStepK + base_j >= n_in) {
+                continue;
+            }
+            float wv0[kPairChans][4];
+            float wv1[kPairChans][4];
+            if (active0) {
+                #pragma unroll
+                for (int c = 0; c < kPairChans; ++c) {
+                    if (ch0 + c >= n_out0) {
+                        break;
+                    }
+                    decode_span4<DType>(base0 + c * row_bytes,
+                                        step * kStepK + base_j, wv0[c]);
+                }
+            }
+            if (active1) {
+                #pragma unroll
+                for (int c = 0; c < kPairChans; ++c) {
+                    if (ch0 + c >= n_out1) {
+                        break;
+                    }
+                    decode_span4<DType>(base1 + c * row_bytes,
+                                        step * kStepK + base_j, wv1[c]);
+                }
+            }
+            #pragma unroll
+            for (int m = 0; m < MaxRows; ++m) {
+                if (m >= rows) {
+                    continue;
+                }
+                const float4 xv = *reinterpret_cast<const float4 *>(
+                    xs + m * kStepK + base_j);
+                if (active0) {
+                    #pragma unroll
+                    for (int c = 0; c < kPairChans; ++c) {
+                        if (ch0 + c >= n_out0) {
+                            break;
+                        }
+                        acc0[c][m] = fmaf(wv0[c][0], xv.x, acc0[c][m]);
+                        acc0[c][m] = fmaf(wv0[c][1], xv.y, acc0[c][m]);
+                        acc0[c][m] = fmaf(wv0[c][2], xv.z, acc0[c][m]);
+                        acc0[c][m] = fmaf(wv0[c][3], xv.w, acc0[c][m]);
+                    }
+                }
+                if (active1) {
+                    #pragma unroll
+                    for (int c = 0; c < kPairChans; ++c) {
+                        if (ch0 + c >= n_out1) {
+                            break;
+                        }
+                        acc1[c][m] = fmaf(wv1[c][0], xv.x, acc1[c][m]);
+                        acc1[c][m] = fmaf(wv1[c][1], xv.y, acc1[c][m]);
+                        acc1[c][m] = fmaf(wv1[c][2], xv.z, acc1[c][m]);
+                        acc1[c][m] = fmaf(wv1[c][3], xv.w, acc1[c][m]);
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    #pragma unroll
+    for (int c = 0; c < kPairChans; ++c) {
+        const bool ok0 = ch0 + c < n_out0;
+        const bool ok1 = ch0 + c < n_out1;
+        if (!ok0 && !ok1) {
+            break;
+        }
+        #pragma unroll
+        for (int m = 0; m < MaxRows; ++m) {
+            if (m >= rows) {
+                continue;
+            }
+            const float total0 = ok0 ? warp_reduce_sum(acc0[c][m]) : 0.0f;
+            const float total1 = ok1 ? warp_reduce_sum(acc1[c][m]) : 0.0f;
+            if (lane != 0) {
+                continue;
+            }
+            if (ok0) {
+                const int64_t idx = m * n_out0 + ch0 + c;
+                out0[idx] = kSwiglu ? (total0 / (1.0f + expf(-total0))) * total1
+                                    : total0;
+            }
+            if (!kSwiglu && ok1) {
+                const int64_t idx = m * n_out1 + ch0 + c;
+                out1[idx] = total1;
+            }
+        }
+    }
+}
+
+template <uint32_t DType, bool kSwiglu>
+void launch_lm_head_pair_rows_tile(float * out0, float * out1, const float * x,
+                                   const uint8_t * w0, const uint8_t * w1,
+                                   int64_t n_in, int64_t n_out0, int64_t n_out1,
+                                   int64_t row_bytes, int64_t rows,
+                                   hipStream_t stream) {
+    constexpr int kPairChans = 2;
+    const int64_t widest = n_out0 > n_out1 ? n_out0 : n_out1;
+    const unsigned blocks = static_cast<unsigned>(
+        (widest + kWarpsPerBlock * kPairChans - 1) / (kWarpsPerBlock * kPairChans));
+    const size_t shared = static_cast<size_t>(rows) * kStepK * sizeof(float);
+    if (rows <= 8) {
+        lm_head_pair_rows_kernel<DType, 8, kSwiglu>
+            <<<blocks, kThreads, shared, stream>>>(out0, out1, x, w0, w1, n_in,
+                                                   n_out0, n_out1, rows, row_bytes);
+    } else {
+        lm_head_pair_rows_kernel<DType, kMaxRows, kSwiglu>
+            <<<blocks, kThreads, shared, stream>>>(out0, out1, x, w0, w1, n_in,
+                                                   n_out0, n_out1, rows, row_bytes);
+    }
+}
+
 template <uint32_t DType>
 void launch_lm_head_tile(float * out, const float * x, const uint8_t * w,
                          const float * res, int64_t n_in, int64_t n_out, int64_t rows,
@@ -710,7 +870,7 @@ void launch_lm_head_pair_rows_f32out(float * out0, float * out1, const float * x
                                      uint64_t n_out0, uint64_t n_out1, uint64_t rows,
                                      uint32_t dtype, int swiglu, hipStream_t stream) {
     const bool dense_k = dtype == YUUKA_DTYPE_BF16 || dtype == YUUKA_DTYPE_IQ4_NL;
-    if (n_in == 0 || n_out0 == 0 || n_out1 == 0 || rows < 2 || rows > 5 ||
+    if (n_in == 0 || n_out0 == 0 || n_out1 == 0 || rows < 2 || rows > 16 ||
         n_in % (dense_k ? 32 : kStepK) != 0 || n_in % 16 != 0) {
         return;
     }
@@ -726,6 +886,80 @@ void launch_lm_head_pair_rows_f32out(float * out0, float * out1, const float * x
     const auto rb = static_cast<int64_t>(row_bytes);
     const int m = static_cast<int>(rows);
     const bool sigmoid = swiglu != 0;
+    if (rows > 5) {
+        // Larger verify blocks use the multi-row streaming tile arithmetic so
+        // the pair stays bitwise equal to the separate LM head submissions; the
+        // weight-staged prefill contract also pins that 16-row arithmetic.
+        switch (dtype) {
+            case YUUKA_DTYPE_F32:
+                sigmoid ? launch_lm_head_pair_rows_tile<YUUKA_DTYPE_F32, true>(
+                              out0, out1, x, w0b, w1b, in, o0, o1, rb, static_cast<int64_t>(rows), stream)
+                        : launch_lm_head_pair_rows_tile<YUUKA_DTYPE_F32, false>(
+                              out0, out1, x, w0b, w1b, in, o0, o1, rb, static_cast<int64_t>(rows), stream);
+                break;
+            case YUUKA_DTYPE_F16:
+                sigmoid ? launch_lm_head_pair_rows_tile<YUUKA_DTYPE_F16, true>(
+                              out0, out1, x, w0b, w1b, in, o0, o1, rb, static_cast<int64_t>(rows), stream)
+                        : launch_lm_head_pair_rows_tile<YUUKA_DTYPE_F16, false>(
+                              out0, out1, x, w0b, w1b, in, o0, o1, rb, static_cast<int64_t>(rows), stream);
+                break;
+            case YUUKA_DTYPE_BF16:
+                sigmoid ? launch_lm_head_pair_rows_tile<YUUKA_DTYPE_BF16, true>(
+                              out0, out1, x, w0b, w1b, in, o0, o1, rb, static_cast<int64_t>(rows), stream)
+                        : launch_lm_head_pair_rows_tile<YUUKA_DTYPE_BF16, false>(
+                              out0, out1, x, w0b, w1b, in, o0, o1, rb, static_cast<int64_t>(rows), stream);
+                break;
+            case YUUKA_DTYPE_IQ4_NL:
+                sigmoid ? launch_lm_head_pair_rows_tile<YUUKA_DTYPE_IQ4_NL, true>(
+                              out0, out1, x, w0b, w1b, in, o0, o1, rb, static_cast<int64_t>(rows), stream)
+                        : launch_lm_head_pair_rows_tile<YUUKA_DTYPE_IQ4_NL, false>(
+                              out0, out1, x, w0b, w1b, in, o0, o1, rb, static_cast<int64_t>(rows), stream);
+                break;
+            case YUUKA_DTYPE_IQ4_XS:
+                sigmoid ? launch_lm_head_pair_rows_tile<YUUKA_DTYPE_IQ4_XS, true>(
+                              out0, out1, x, w0b, w1b, in, o0, o1, rb, static_cast<int64_t>(rows), stream)
+                        : launch_lm_head_pair_rows_tile<YUUKA_DTYPE_IQ4_XS, false>(
+                              out0, out1, x, w0b, w1b, in, o0, o1, rb, static_cast<int64_t>(rows), stream);
+                break;
+            case YUUKA_DTYPE_Q4_0:
+                sigmoid ? launch_lm_head_pair_rows_tile<YUUKA_DTYPE_Q4_0, true>(
+                              out0, out1, x, w0b, w1b, in, o0, o1, rb, static_cast<int64_t>(rows), stream)
+                        : launch_lm_head_pair_rows_tile<YUUKA_DTYPE_Q4_0, false>(
+                              out0, out1, x, w0b, w1b, in, o0, o1, rb, static_cast<int64_t>(rows), stream);
+                break;
+            case YUUKA_DTYPE_Q5_0:
+                sigmoid ? launch_lm_head_pair_rows_tile<YUUKA_DTYPE_Q5_0, true>(
+                              out0, out1, x, w0b, w1b, in, o0, o1, rb, static_cast<int64_t>(rows), stream)
+                        : launch_lm_head_pair_rows_tile<YUUKA_DTYPE_Q5_0, false>(
+                              out0, out1, x, w0b, w1b, in, o0, o1, rb, static_cast<int64_t>(rows), stream);
+                break;
+            case YUUKA_DTYPE_Q8_0:
+                sigmoid ? launch_lm_head_pair_rows_tile<YUUKA_DTYPE_Q8_0, true>(
+                              out0, out1, x, w0b, w1b, in, o0, o1, rb, static_cast<int64_t>(rows), stream)
+                        : launch_lm_head_pair_rows_tile<YUUKA_DTYPE_Q8_0, false>(
+                              out0, out1, x, w0b, w1b, in, o0, o1, rb, static_cast<int64_t>(rows), stream);
+                break;
+            case YUUKA_DTYPE_Q4_K:
+                sigmoid ? launch_lm_head_pair_rows_tile<YUUKA_DTYPE_Q4_K, true>(
+                              out0, out1, x, w0b, w1b, in, o0, o1, rb, static_cast<int64_t>(rows), stream)
+                        : launch_lm_head_pair_rows_tile<YUUKA_DTYPE_Q4_K, false>(
+                              out0, out1, x, w0b, w1b, in, o0, o1, rb, static_cast<int64_t>(rows), stream);
+                break;
+            case YUUKA_DTYPE_Q5_K:
+                sigmoid ? launch_lm_head_pair_rows_tile<YUUKA_DTYPE_Q5_K, true>(
+                              out0, out1, x, w0b, w1b, in, o0, o1, rb, static_cast<int64_t>(rows), stream)
+                        : launch_lm_head_pair_rows_tile<YUUKA_DTYPE_Q5_K, false>(
+                              out0, out1, x, w0b, w1b, in, o0, o1, rb, static_cast<int64_t>(rows), stream);
+                break;
+            default:
+                sigmoid ? launch_lm_head_pair_rows_tile<YUUKA_DTYPE_Q6_K, true>(
+                              out0, out1, x, w0b, w1b, in, o0, o1, rb, static_cast<int64_t>(rows), stream)
+                        : launch_lm_head_pair_rows_tile<YUUKA_DTYPE_Q6_K, false>(
+                              out0, out1, x, w0b, w1b, in, o0, o1, rb, static_cast<int64_t>(rows), stream);
+                break;
+        }
+        return;
+    }
     switch (dtype) {
         case YUUKA_DTYPE_F32:
             launch_gemv_row_multi_pair_dtype<YUUKA_DTYPE_F32>(

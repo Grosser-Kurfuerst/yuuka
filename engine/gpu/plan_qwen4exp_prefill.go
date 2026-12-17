@@ -549,7 +549,7 @@ func (m *Qwen4Model) addQwen4PrefillGDN(p *hip.Plan, s *Qwen4Session, layer int,
 			betaW.dtype == tensor.Q6_K || betaW.dtype == tensor.IQ4XS) &&
 		c.HiddenSize%32 == 0 && c.HiddenSize%pairTrait.DenseKAlign == 0 &&
 		c.SSMTimeStepRank%16 == 0
-	verifyPair := m.verifyStreamingRows(rows) && !m.opts.NoPairFusion && rows <= 5 && arch == "gfx1151" &&
+	verifyPair := m.verifyStreamingRows(rows) && !m.opts.NoPairFusion && arch == "gfx1151" &&
 		betaW.dtype == alphaW.dtype &&
 		hip.SelectVerifyStreamingPath(betaW.dtype, rows, c.HiddenSize, c.SSMTimeStepRank) &&
 		c.HiddenSize%16 == 0

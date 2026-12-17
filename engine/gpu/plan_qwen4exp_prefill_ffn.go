@@ -283,7 +283,7 @@ func (m *Qwen4Model) addQwen4PrefillMoE(p *hip.Plan, a *qwen4Activations, layer 
 		if m.fastPrefill(rows) && !m.opts.NoPairFusion && shGate.dtype == shUp.dtype &&
 			m.selectQwen4PrefillPath(shGate.dtype, rows, h, shared) == hip.PrefillWMMA {
 			err = p.AddGemmSwigluAt(shGate.buf, 0, shUp.buf, 0, pf.subIn, 0, pf.sharedGate, 0, h, shared, rows, shGate.dtype)
-		} else if m.verifyStreamingRows(rows) && !m.opts.NoPairFusion && rows <= 5 &&
+		} else if m.verifyStreamingRows(rows) && !m.opts.NoPairFusion &&
 			shGate.dtype == shUp.dtype &&
 			hip.SelectVerifyStreamingPath(shGate.dtype, rows, h, shared) {
 			err = p.AddGemvPairRowsAt(shGate.buf, 0, shUp.buf, 0, pf.subIn, 0,
@@ -513,7 +513,7 @@ func (m *Qwen4Model) addQwen4VerifyMoESelected(p *hip.Plan, a *qwen4Activations,
 	shared := c.SharedFFNSize
 	shGate := m.prefillWeight(prefix + "ffn_gate_shexp.weight")
 	shUp := m.prefillWeight(prefix + "ffn_up_shexp.weight")
-	if !m.opts.NoPairFusion && rows <= 5 && shGate.dtype == shUp.dtype &&
+	if !m.opts.NoPairFusion && shGate.dtype == shUp.dtype &&
 		m.verifyStreamingRows(rows) &&
 		hip.SelectVerifyStreamingPath(shGate.dtype, rows, h, shared) {
 		if err := p.AddGemvPairRowsAt(shGate.buf, 0, shUp.buf, 0, pf.subIn, 0,

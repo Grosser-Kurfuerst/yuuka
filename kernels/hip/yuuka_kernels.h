@@ -201,10 +201,11 @@ void launch_lm_head_pair_f32out(float * out0, float * out1, const float * x,
                                 const void * w0, const void * w1, uint64_t n_in,
                                 uint64_t n_out0, uint64_t n_out1, uint32_t dtype,
                                 int swiglu, hipStream_t stream);
-// launch_lm_head_pair_rows_f32out runs the packed-span multi-row pair over
-// rows in 2..5 activation rows, sharing the activation loads across both
-// matrices and keeping the per-matrix accumulation order of the separate
-// single-matrix path.
+// launch_lm_head_pair_rows_f32out runs the multi-row pair over rows in 2..16
+// activation rows, sharing activation loads across both matrices and keeping
+// the per-matrix accumulation order of the separate single-matrix path. Rows
+// 2..5 use the packed-span pair; rows 6..16 use the multi-row streaming tile
+// arithmetic so they stay bitwise equal to separate AddLMHeadAt submissions.
 void launch_lm_head_pair_rows_f32out(float * out0, float * out1, const float * x,
                                      const void * w0, const void * w1, uint64_t n_in,
                                      uint64_t n_out0, uint64_t n_out1, uint64_t rows,
@@ -468,8 +469,8 @@ void launch_embedding_dynamic_f32(float * out, const void * weights,
 bool gemv_row_available(uint32_t dtype, uint64_t n_in);
 // gemv_row_multi_available reports whether the packed-span multi-row form
 // (rows 2..5) serves a dtype and width. It shares the dtype set above and
-// accepts any width that is a whole number of 16-value lane spans, so a
-// small verify batch keeps the packed-span mapping on 256-value projections.
+// accepts any width that is a whole number of 16-value lane spans, so a small
+// verify batch keeps the packed-span mapping on 256-value projections.
 bool gemv_row_multi_available(uint32_t dtype, uint64_t n_in);
 void launch_gemv_row_f32out(float * out, const float * x, const void * w,
                             const float * res, uint64_t n_in, uint64_t n_out,
