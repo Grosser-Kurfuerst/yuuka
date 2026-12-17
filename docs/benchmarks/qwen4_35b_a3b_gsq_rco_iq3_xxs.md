@@ -540,6 +540,101 @@ Verification on this tree: `gofmt -l`, `go build ./...`, `go build -tags hip
 `TestRealQwen4MTPMatchesGreedy` (repetitive prompt depths 2/3/adaptive plus the
 diverse prompt depths 2/3/4) pass.
 
+## MTP follow-up 2: verify pair fusion and timing-aware adaptive depth (2026-12-17)
+
+Second follow-up on the same checkpoint, PLE shard, host, and protocol (F16 KV,
+greedy, single GPU process; the benchmark loop runs three repetitions per
+cell). Changes on this tree:
+
+- The packed-span multi-row streaming matvec gains a two-matrix form
+  (`GEMV_PAIR` with the row block in `n[3]`, rows 2..5). One warp owns an output
+  row, decodes both weight matrices, and reuses each activation span across
+  both matrices and all verify rows. The per-matrix accumulation and warp
+  reduction order is unchanged, so the output is bitwise equal to the separate
+  streaming matvecs; `TestDenseFormats` pins both the two-output and SwiGLU
+  epilogues against separate `LM_HEAD` + `SILU_MUL` submissions. The verify
+  shared-expert gate/up takes the SwiGLU form (the separate `silu_mul` launch is
+  gone) and the `ssm_beta`/`ssm_alpha` pair takes the two-output form.
+  `Options.NoPairFusion` restores the separate calls for A/B measurement.
+- `Options.MTPAdaptiveDepth` now observes each cycle's wall time and emitted
+  tokens for the chosen depth, in addition to the accepted/drafted ratio. The
+  production route still starts at depth 4 and backs off to depth 3 at the
+  acceptance gate; at contexts of at least 1024 tokens with persistently low
+  depth-3 acceptance it probes depth 2 for four cycles and keeps depth 2 only
+  when its measured emitted-token rate beats depth 3 by the recorded margin.
+  This uses the measured verify-row cost at the current context and the
+  sequence's acceptance history instead of a fixed context prior.
+- The verify profile key now reports the activation row block of `GEMV_PAIR`
+  from `n[3]` instead of mislabeling the second output width as rows.
+
+Verify attribution at prompt 128, depth 4, 16 generated tokens
+(`YUUKA_QWEN4_MTP_PROFILE=1`; diagnostic event timings, not release results):
+
+| Arm | Verify total | `ffn_gate_shexp` + `ffn_up_shexp` + `silu_mul` | `ssm_beta` + `ssm_alpha` | ops |
+| --- | ---: | ---: | ---: | ---: |
+| Pair fusion off | 36.84-38.16 ms | 0.563-0.585 + 0.551-0.572 + 0.213-0.228 ms | 0.247-0.256 + 0.237-0.246 ms | 1198 |
+| Pair fusion on | 36.03-36.19 ms | 0.785-0.806 ms (fused pair) | 0.395-0.398 ms (fused pair) | 1088 |
+
+MTP decode at prompt 128, depth 4, 128 generated tokens (the production fast
+route; all repetitions accepted 128/128 drafts):
+
+| Arm | Prefill ms | Decode ms | Decode tok/s |
+| --- | ---: | ---: | ---: |
+| Pair fusion off | 120.96-121.27, first-touch 154.46 | 1425.11-1430.95 | 89.45-89.82 |
+| Pair fusion on | 122.10-122.31, first-touch 154.51 | 1416.11-1426.67 | 89.72-90.39 |
+
+The pair fusion lowers the verify attribution by about 0.7-1.0 ms per cycle and
+the end-to-end cell by about 0.3 tok/s at the median (within run-to-run spread;
+the attribution is the clearer signal). `TestRealQwen4MTPMatchesGreedy` on the
+same tree reports the following cells (all 32/32 greedy matches):
+
+| Prompt | Config | Prefill ms | Decode ms | Decode tok/s | Drafted / accepted |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 128 repetitive | depth 2, selected off | 124.7 | 582.9 | 54.89 | 32 / 32 |
+| 128 repetitive | depth 3, selected off | 121.4 | 462.2 | 69.24 | 32 / 32 |
+| 128 repetitive | depth 2, selected | 123.1 | 462.8 | 69.14 | 32 / 32 |
+| 128 repetitive | depth 3, selected | 121.9 | 381.9 | 83.79 | 32 / 32 |
+| 128 repetitive | adaptive maxDraft 4 | 121.8 | 351.0 | 91.17 | 32 / 32 |
+| 128 diverse | depth 2 | 133.8 | 820.9 | 38.98 | 39 / 21 (0.538) |
+| 128 diverse | depth 3 | 134.1 | 762.0 | 41.99 | 43 / 22 (0.512) |
+| 128 diverse | depth 4 | 133.7 | 907.8 | 35.25 | 53 / 20 (0.377) |
+| 128 diverse | adaptive maxDraft 4 | 133.6 | 827.4 | 38.68 | 47 / 21 |
+
+The diverse adaptive cell backs off from depth 4 to depth 3 after the gate and
+therefore stays above the fixed depth-4 cell but below the fixed depth-3 cell
+because the first four cycles still run at depth 4; at a short context the
+controller keeps depth 3 rather than probing depth 2.
+
+Rejected or deferred in this follow-up:
+
+- **Rejected:** deduplicating repeated experts inside the multi-row selected
+  MoE kernels (`MOE_GATE_UP_SELECTED` / `MOE_DOWN_SELECTED` union mode with
+  four-slot buckets). The union kernel keeps the per-slot accumulation order
+  bitwise, but its extra accumulators and activation tiles cut occupancy and
+  active-block count: verify attribution rose to 39.6-40.4 ms from 36.75 ms
+  (selected gate/up 6.26-6.65 ms from 6.17 ms; selected down 6.04-6.63 ms from
+  4.12 ms). The per-slot selected route stays.
+- **Rejected:** an output-row tile (2-4 output rows per warp) in
+  `gemv_row_multi`. It preserves the gap's small verify improvement on some
+  dense shapes but leaves the Q6_K output head at 2.30-2.36 ms against 2.35 ms
+  and the verify total within noise (36.1-36.3 ms against 36.75 ms); the added
+  register pressure and reduced grid count are not worth the route complexity.
+- **Rejected:** enabling the fused int8/Q8 hyper-connection route on the verify
+  row block changed the verify arithmetic and collapsed draft acceptance (about
+  21 tok/s in the earlier experiment); the streaming FP32 hyper-connection
+  route stays.
+- **Deferred:** fixed-depth draft HIP Graph capture and server continuous
+  scheduling of MTP bands remain open as documented in the plan and
+  `docs/serving.md`.
+
+Verification on this tree: `gofmt -l`, `go build ./...`, `go build -tags hip
+./...`, `go vet ./...`, `go vet -tags hip ./...`, `go test ./...`, `go test
+-race ./...`, `go test -tags hip -short ./engine/gpu ./backend/hip`, full
+`ctest --test-dir build --output-on-failure` (30/30), and
+`TestRealQwen4MTPMatchesGreedy` pass; the native plan validation also covers the
+multi-row pair row-block bounds and the dense format suite covers its bitwise
+equality.
+
 ## Decisions and rejected routes
 
 - **Selected:** the wide F16 WMMA dense route decodes Q4_K, Q5_K, Q6_K, and

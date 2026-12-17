@@ -3,9 +3,11 @@ package engine
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -338,6 +340,100 @@ func TestSpeculativeMTPEmitsAndStops(t *testing.T) {
 		})
 		if err != boom {
 			t.Fatalf("error = %v, want %v", err, boom)
+		}
+	})
+}
+
+func TestSpeculativeMTPCapacityLimits(t *testing.T) {
+	base := tinySpecEngine(t)
+	defer base.Close()
+	tokens := []int32{3, 4, 5}
+	run := func(t *testing.T, prompt []int32, maxTokens int, ctx context.Context) (*GenerateResult, *scriptedMTPRuntime, error) {
+		t.Helper()
+		rt := &scriptedMTPRuntime{hasMTP: true, tokens: tokens}
+		runner, err := NewWithRuntime(rt, base.Tokenizer, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer runner.Close()
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		result, err := runner.Generate(ctx, prompt, GenerateOptions{
+			MaxTokens:   maxTokens,
+			IgnoreEOS:   true,
+			Speculative: &SpeculativeOptions{MaxDraft: 4},
+		})
+		return result, rt, err
+	}
+
+	t.Run("prompt exceeds context", func(t *testing.T) {
+		prompt := make([]int32, 33)
+		for i := range prompt {
+			prompt[i] = 1
+		}
+		_, rt, err := run(t, prompt, 4, nil)
+		if err == nil || !strings.Contains(err.Error(), "exceeds context capacity") {
+			t.Fatalf("error = %v, want context capacity error", err)
+		}
+		if rt.mtpCalls != 0 {
+			t.Fatalf("MTP calls = %d, want 0 after capacity rejection", rt.mtpCalls)
+		}
+	})
+
+	t.Run("prompt fills context", func(t *testing.T) {
+		prompt := make([]int32, 32)
+		for i := range prompt {
+			prompt[i] = 1
+		}
+		_, rt, err := run(t, prompt, 4, nil)
+		if err == nil || !strings.Contains(err.Error(), "no context space remains") {
+			t.Fatalf("error = %v, want no-context-space error", err)
+		}
+		if rt.mtpCalls != 0 {
+			t.Fatalf("MTP calls = %d, want 0 after full-capacity rejection", rt.mtpCalls)
+		}
+	})
+
+	t.Run("output budget clipped to context", func(t *testing.T) {
+		prompt := make([]int32, 30)
+		for i := range prompt {
+			prompt[i] = 1
+		}
+		result, rt, err := run(t, prompt, 10, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if result.OutputTokens != 2 || !reflect.DeepEqual(result.Tokens, tokens[:2]) {
+			t.Fatalf("output=%d tokens=%v, want 2/%v", result.OutputTokens, result.Tokens, tokens[:2])
+		}
+		if result.FinishReason != "length" {
+			t.Fatalf("finish=%q, want length", result.FinishReason)
+		}
+		if rt.mtpCalls != 1 {
+			t.Fatalf("MTP calls = %d, want 1", rt.mtpCalls)
+		}
+	})
+
+	t.Run("cancelled before prefill", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		_, rt, err := run(t, []int32{1, 2}, 4, ctx)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("error = %v, want context.Canceled", err)
+		}
+		if rt.mtpCalls != 0 {
+			t.Fatalf("MTP calls = %d, want 0 for a cancelled request", rt.mtpCalls)
+		}
+	})
+
+	t.Run("empty prompt rejected", func(t *testing.T) {
+		_, rt, err := run(t, nil, 4, nil)
+		if err == nil || !strings.Contains(err.Error(), "prompt is empty") {
+			t.Fatalf("error = %v, want empty-prompt error", err)
+		}
+		if rt.mtpCalls != 0 {
+			t.Fatalf("MTP calls = %d, want 0 for an empty prompt", rt.mtpCalls)
 		}
 	})
 }

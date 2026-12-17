@@ -1056,4 +1056,27 @@ func TestRealQwen4MTPMatchesGreedy(t *testing.T) {
 			float64(divPrefill.Microseconds())/1000, float64(divDecode.Microseconds())/1000,
 			float64(gen)/divDecode.Seconds())
 	}
+	// The adaptive controller must keep the greedy contract on the varied
+	// prompt while it backs off from the full draft depth.
+	if err := r.SetMTPAdaptiveDepth(true); err != nil {
+		t.Fatalf("enable adaptive depth for diverse prompt: %v", err)
+	}
+	adaptOut, adaptDrafted, adaptAccepted, adaptPrefill, adaptDecode, err :=
+		r.session.MTPDecodeTimed(diverseTokens, gen, 4)
+	qwen4OK(t, err)
+	if len(adaptOut) != gen {
+		t.Fatalf("diverse adaptive emitted %d tokens, want %d", len(adaptOut), gen)
+	}
+	for i := range plainDiverse {
+		if adaptOut[i] != plainDiverse[i] {
+			t.Fatalf("diverse adaptive token %d: MTP %d, greedy %d", i, adaptOut[i], plainDiverse[i])
+		}
+	}
+	t.Logf("diverse adaptive prompt=%d maxDraft=4: %d/%d tokens match greedy, drafted=%d accepted=%d prefill=%.1fms decode=%.1fms tok/s=%.2f",
+		len(diverseTokens), gen, gen, adaptDrafted, adaptAccepted,
+		float64(adaptPrefill.Microseconds())/1000, float64(adaptDecode.Microseconds())/1000,
+		float64(gen)/adaptDecode.Seconds())
+	if err := r.SetMTPAdaptiveDepth(false); err != nil {
+		t.Fatalf("disable adaptive depth after diverse prompt: %v", err)
+	}
 }

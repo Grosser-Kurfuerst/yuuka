@@ -144,9 +144,10 @@ Real-model tests are opt-in and cover:
 - the paged HIP executor, the KV formats, and long-context split-key attention;
 - speculative decoding against the plain greedy path, including the real-model
   MTP loop at draft depths 2 and 3, a diverse-prompt partial-acceptance depth
-  2/3/4 sweep, and the adaptive depth controller (`TestRealQwen4MTPMatchesGreedy`,
-  production fast prefill by default and the tier-1 arm with
-  `YUUKA_QWEN4_FAST_NUMERICS=0`); the tiny fixtures cover the batched MTP
+  2/3/4 sweep plus adaptive diverse prompt, and the adaptive depth controller
+  (`TestRealQwen4MTPMatchesGreedy`, production fast prefill by default and the
+  tier-1 arm with `YUUKA_QWEN4_FAST_NUMERICS=0`); the tiny fixtures cover the
+  batched MTP
   draft-KV prefill at chunk and one-row tails
   (`TestQwen4MTPPrefillChunksMatchCPU`), plain-prefill logit parity of the MTP
   prompt target plan (`TestQwen4MTPPrefillLogitsMatchPlain`), and the device
@@ -158,10 +159,15 @@ Real-model tests are opt-in and cover:
   native small-row cases cover the multi-row packed-span LM head
   (`hip_prefill_blas_bf16`), the multi-row selected MoE route and four-row down
   tile (`hip_moe_correctness`, `hip_iq_moe_correctness`,
-  `hip_plan_validation`), and the small-row fused hyper-connection norm/inject
-  (`hip_hc_correctness`). The engine MTP path is covered by the scripted
-  `TestSpeculativeMTPEmitsAndStops` and
-  `TestSpeculativeDisableMTPFallsBackToLookup` tests and the tiny-GPU
+  `hip_plan_validation`), the multi-row pair bitwise equality and row-block
+  validation (`TestDenseFormats` `pair_rows`, `hip_plan_validation`), and the
+  small-row fused hyper-connection norm/inject (`hip_hc_correctness`). The
+  adaptive controller's acceptance gate, depth-4 probe hold, context-gated
+  depth-2 probe, and measured cycle-rate comparison are pinned by
+  `TestQwen4MTPDepthController`. The engine MTP path is covered by the scripted
+  `TestSpeculativeMTPEmitsAndStops`,
+  `TestSpeculativeDisableMTPFallsBackToLookup`, and
+  `TestSpeculativeMTPCapacityLimits` tests and the tiny-GPU
   `TestQwen4MTPEngineMatchesGreedy`; the compact MoE router's ascending,
   replay-identical assignment order is pinned by `hip_moe_correctness`;
 - chunked prefill, including partial final chunks and decode after prefill;

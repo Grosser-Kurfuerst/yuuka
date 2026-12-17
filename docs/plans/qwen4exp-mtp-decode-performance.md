@@ -6,6 +6,17 @@ gates. The current single-request numbers and protocol are recorded in
 [the GSQ-RCO benchmark](../benchmarks/qwen4_35b_a3b_gsq_rco_iq3_xxs.md) and
 [the Qwen4-35B-A3B benchmark](../benchmarks/qwen4_35b_a3b.md).
 
+Implementation status (2026-12-17): work packages 3.1 (small-batch packed-span
+verify routes, selected-expert MoE, multi-row pair fusion), 3.2 (batched K/V-only
+rebuild, device checkpoints, device draft token chaining), 3.4's engine
+integration and server decision, and 3.5's profile split are implemented and
+measured. Remaining: fixed-depth HIP Graph capture of the draft chain, sharing
+QSA selected blocks across verify rows beyond the packed four-query tile, and
+per-request server MTP behind a speculative serving contract. The adaptive
+controller in 3.3 now uses measured cycle wall time/emitted tokens for
+long-context depth-2 probes; rejected kernel routes are recorded in the GSQ-RCO
+benchmark document.
+
 ## 1. Measured baseline and attribution
 
 Diagnostic run on 2026-12-17 at commit `7d5b90d` with the mixed-quantization

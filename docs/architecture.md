@@ -284,9 +284,13 @@ The runtime also runs an MTP speculative decode loop used by the engine and
 benchmark. `Qwen4Runtime` implements `engine.MTPRuntime`, so single-request
 `engine.Generate` with `GenerateOptions.Speculative` drafts with the MTP block
 and falls back to prompt-lookup drafting only when the block is absent or
-`SpeculativeOptions.DisableMTP` is set. The server scheduler still uses
-one-token decode and does not schedule MTP bands. The `mmproj` vision projector
-remains outside the runtime.
+`SpeculativeOptions.DisableMTP` is set. The verify block pairs the shared-expert
+SwiGLU and beta/alpha projections with the packed-span multi-row pair, and
+`Options.MTPAdaptiveDepth` chooses the draft depth from the acceptance history
+and measured cycle wall time, probing depth 2 at long contexts with low
+depth-3 acceptance. The server scheduler still uses one-token decode and does
+not schedule MTP bands. The `mmproj` vision projector remains outside the
+runtime.
 
 One `qwen4exp` prefill submission covers at most `qwen4FastPrefillRowCap`
 rows, which is 2048 on gfx1151. Any plan with at least

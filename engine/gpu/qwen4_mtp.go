@@ -608,6 +608,7 @@ func (s *Qwen4Session) mtpDecodeRunLocked(ctx context.Context, logits []float32,
 	adaptive := m.opts.MTPAdaptiveDepth && maxDraft > 1
 	depthCtl := newQwen4MTPDepth(maxDraft, s.position)
 	for len(out) < n {
+		cycleStart := time.Now()
 		if err := ctx.Err(); err != nil {
 			return out, drafted, accepted, err
 		}
@@ -771,8 +772,11 @@ func (s *Qwen4Session) mtpDecodeRunLocked(ctx context.Context, logits []float32,
 		anchor = nextAnchor
 		if adaptive {
 			// A chain clipped by the remaining budget does not say whether the
-			// next depth pays; only a full, depth-limited chain grows.
-			depthCtl.observe(a, len(drafts), len(drafts) == limit && limit < depthChosen)
+			// next depth pays; only a full, depth-limited chain supplies a
+			// sample. The cycle wall time includes the verify-row attention
+			// cost at the current context.
+			truncated := len(drafts) == limit && limit < depthChosen
+			depthCtl.observeCycle(len(drafts), a, len(emit), int64(time.Since(cycleStart)), truncated)
 		}
 		if onToken != nil {
 			for _, tok := range emit {

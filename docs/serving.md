@@ -341,18 +341,27 @@ with a streaming-aligned input uses the packed-span multi-row matvec, including
 the narrow hyper-connection, router, shared-expert, and narrow recurrent
 projections that otherwise take the scalar batched GEMV; the all-logits output
 head uses the same streaming head; and the hyper-connection norm fuses the
-Q8_0/BF16 injection. `Options.DisableVerifyStreaming` restores the tier-1 dense
-routes for A/B measurement. The routed experts take the selected-expert
-multi-row route with a multi-row selected router on the production fast route;
-`Options.DisableMoEVerifySelected` restores the grouped work-tile route and
-`Options.MoEVerifySelected` forces the selected route on the tier-1 path. The
-verify profile (`YUUKA_QWEN4_MTP_PROFILE=1`) reports separate verify, draft, and
-rebuild timings split by opcode, route, shape, row count, and projection.
+Q8_0/BF16 injection. The rows 2..5 shared-expert gate/up and beta/alpha pairs
+use the packed-span multi-row pair form, which is bitwise equal to the separate
+streaming matvecs (the shared pair also fuses the SwiGLU product);
+`Options.NoPairFusion` restores the split launches. `Options.DisableVerifyStreaming`
+restores the tier-1 dense routes for A/B measurement. The routed experts take
+the selected-expert multi-row route with a multi-row selected router on the
+production fast route; `Options.DisableMoEVerifySelected` restores the grouped
+work-tile route and `Options.MoEVerifySelected` forces the selected route on
+the tier-1 path. The verify profile (`YUUKA_QWEN4_MTP_PROFILE=1`) reports
+separate verify, draft, and rebuild timings split by opcode, route, shape, row
+count, and projection.
 
 `Options.MTPAdaptiveDepth` chooses the draft length from the recent
-accepted/drafted ratio. The production route starts at depth 4 at every
-recorded context (128..8192 prompt tokens) and backs off to depth 3 when the
-acceptance gate falls, probing depth 4 again after a bounded hold. It needs a
+accepted/drafted ratio and the measured cycle wall time and emitted tokens for
+each depth. The production route starts at depth 4 at every recorded context
+(128..8192 prompt tokens) and backs off to depth 3 when the acceptance gate
+falls, probing depth 4 again after a bounded hold. At contexts of at least 1024
+tokens with persistently low depth-3 acceptance it probes depth 2 for four
+cycles and keeps depth 2 only when its measured emitted-token rate beats depth
+3 by the recorded margin, so the choice follows the verify-row attention cost
+at the current context and the sequence's acceptance history. It needs a
 caller `maxDraft` of at least four to reach the deeper chain. The all-logits
 verify plan is cached per row count, so a depth change does not rebuild it.
 
@@ -376,8 +385,10 @@ existing `SpeculativeRuntime` fallback. Emitted tokens are streamed to the
 engine callback after each verification cycle; stop tokens, callback `ErrStop`,
 and cancellation are checked per token/cycle, a callback error aborts the
 request, and state after an early stop or cancellation is unspecified until the
-runtime resets. `MTPDecodeEmit` exposes the same context/callback contract on a
-session.
+runtime resets. The engine validates prompt capacity and clips the output budget
+to the remaining context before entering the MTP loop; a cancelled request does
+not start the prefill. `MTPDecodeEmit` exposes the same context/callback
+contract on a session.
 
 The continuous server scheduler still uses one-token decode for each request
 and does not schedule MTP bands. Per-request MTP would need a speculative task
