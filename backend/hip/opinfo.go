@@ -86,6 +86,7 @@ const (
 	OpHCNormQuantQ8         uint32 = uint32(C.YUUKA_OP_HC_NORM_QUANT_Q8)
 	OpMoEReduceHCCombineQ8  uint32 = uint32(C.YUUKA_OP_MOE_REDUCE_HC_COMBINE_Q8)
 	OpHCConcat              uint32 = uint32(C.YUUKA_OP_HC_CONCAT)
+	OpDynamicAdvance        uint32 = uint32(C.YUUKA_OP_DYNAMIC_ADVANCE)
 )
 
 // opFlagTail mirrors YUUKA_OP_FLAG_TAIL.
@@ -94,7 +95,7 @@ const opFlagTail = 0x1
 // MaxOpCode is the highest op code the bound ABI declares. The shadow covers
 // every code in 1..MaxOpCode, and opinfo_test.go fails when one of them has no
 // name or role.
-const MaxOpCode = OpHCConcat
+const MaxOpCode = OpDynamicAdvance
 
 // Route selectors from yuuka_route. A route is meaningful only on the opcode
 // that documents it; zero is always that opcode's generic route.
@@ -426,6 +427,8 @@ func baseOpName(code uint32) string {
 		return "moe_reduce_hc_combine_q8"
 	case OpHCConcat:
 		return "hc_concat"
+	case OpDynamicAdvance:
+		return "dynamic_advance"
 	case OpPrefillQ8Pair:
 		return "prefill_q8_0_pair"
 	default:
@@ -606,6 +609,9 @@ func opRoles(code, route uint32) [3]OpRole {
 	case OpArgmax:
 		// logits, token output, optional maximum-value output.
 		return [3]OpRole{RoleActivation, RoleOutput, RoleOutput}
+	case OpDynamicAdvance:
+		// Graph-only device position update; the op has no buffer slots.
+		return [3]OpRole{}
 	default:
 		return [3]OpRole{}
 	}

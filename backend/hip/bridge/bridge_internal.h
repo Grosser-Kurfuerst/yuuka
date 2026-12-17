@@ -137,6 +137,8 @@ yuuka_status dispatch_conv1d(const yuuka_op & op, const OpContext & ctx);
 yuuka_status dispatch_conv_l2norm(const yuuka_op & op, const OpContext & ctx);
 yuuka_status dispatch_copy(const yuuka_op & op, const OpContext & ctx);
 yuuka_status dispatch_dequant_f16(const yuuka_op & op, const OpContext & ctx);
+yuuka_status validate_dynamic_advance(const yuuka_op * op, bool gfx1151);
+yuuka_status dispatch_dynamic_advance(const yuuka_op & op, const OpContext & ctx);
 yuuka_status dispatch_embedding(const yuuka_op & op, const OpContext & ctx);
 yuuka_status dispatch_embedding_batch(const yuuka_op & op, const OpContext & ctx);
 yuuka_status dispatch_gated_rmsnorm(const yuuka_op & op, const OpContext & ctx);

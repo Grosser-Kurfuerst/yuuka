@@ -202,8 +202,8 @@ header:
   bridge reads with `hipGetLastError()` after the dispatch. A void launcher does
   not perform its own validation and does not return early.
 - `hipError_t` marks the routes that select their tile or handle inside the
-  launcher (QSA, hyper-connection, PLE, prefill attention). The bridge maps the
-  code through `hip_error()`.
+  launcher (QSA, hyper-connection, PLE, prefill attention, and the graph-only
+  dynamic position advance). The bridge maps the code through `hip_error()`.
 - `int` carries a `yuuka_status` value on the MoE routes and a rocBLAS status on
   the BLAS routes. The bridge reports those in their own status domain; they are
   not converted to `hipError_t` because the conversion would erase the reason.
@@ -829,7 +829,15 @@ faster on F16 rows and the flag moves the fast-route cosine. The op requires
 four streams, `hidden % 4 == 0`, `(hidden * streams) % 128 == 0`, and a row that
 fits the 56 KiB LDS stage.
 
-ABI 35 is the current version. It adds `HC_CONCAT` (n={hidden,streams,rows}):
+ABI 36 is the current version. It adds `DYNAMIC_ADVANCE` (n[0] is the position
+increment, no buffer slots): the graph-only `launch_dynamic_advance_f32` kernel
+adds the increment to `dynamic[1]` and leaves `dynamic[0]` (the token) alone.
+Direct plan execution without the captured graph's parameter buffer is rejected,
+and the operation is only meaningful inside replay. The qwen4exp MTP draft-step
+graph appends it after the argmax so each replay advances the draft position
+for the next token in the chain.
+
+ABI 35 adds `HC_CONCAT` (n={hidden,streams,rows}):
 buf0 is the FP32 `[rows,hidden]` normalized embedding, buf1 the FP32
 `[rows,streams,hidden]` normalized target hidden states, and buf2 the FP32
 `[rows*streams,2*hidden]` output whose row `r*streams+s` is `en[r]` followed by
@@ -998,9 +1006,10 @@ scores by lowest block ID. Attention consumes those selected blocks and the
 open tail, uses online softmax, and applies the sigmoid output gate. The indexer
 pool accepts FP32 or FP16 values, while the main KV pool also accepts Q8_0.
 Aligned multi-row F16 selection at four 128-wide indexer heads stages
-compressed keys in LDS and keeps each head's FP32 dot order. On gfx1151,
-four-token compression groups and strips of at least 32 rows use each
-wave's 32 lanes for 32 keys. The wave reuses those keys across four
+compressed keys in LDS and keeps each head's FP32 dot order; two or more rows
+in a strip already share the staged key tile (covering the depth-2 and depth-3
+verify row blocks as well as larger chunks). On gfx1151, four-token compression
+groups and strips of at least 32 rows use each wave's 32 lanes for 32 keys. The wave reuses those keys across four
 query rows and masks each row at its own causal boundary. Parallel
 radix histograms select the same score cutoff and ascending block IDs.
 On gfx1151 this F16 shape can use strips of up to 128 query rows when the
@@ -1050,8 +1059,12 @@ shape outside the packed contract and the A/B arm
 and single-row outputs agree bit for bit at one query row and within 8e-9 at
 64/65 rows (the native exactness test also covers four rows); on the sparse
 union the packed tile is within 2e-6 of the single-row tile and within 3e-6 of
-the host reference. The two-row packed tile measured earlier was slower and
-stays recorded as rejected.
+the host reference; the native selector test covers two- and three-row tiled
+selection as bit-identical to the scalar scorer. The two-row packed attention
+tile measured earlier was slower and stays recorded as rejected, and a wider
+than four-query packed attention tile is not implemented: the four-query kernel
+already uses 198 VGPRs and 30,152 B of LDS at one block per CU, so doubling the
+query panels would exceed the register budget.
 A chunk whose last row is the first to evict keeps the scalar route, and so
 does any shape outside those two groups. The scalar QSA kernel tiles keys but
 not query rows, so every row re-reads its selected window: before the
@@ -1068,7 +1081,10 @@ All PLE operations support graph replay. QSA replay is limited to one row and
 reads the device position from the graph parameters. Single-row QSA attention
 can also merge sixteen split-key softmax partials. The aligned F16 scalar
 path reads packed groups of four values while retaining its scalar dot and
-softmax arithmetic.
+softmax arithmetic. The graph-only `DYNAMIC_ADVANCE` operation increments the
+device position slot inside a captured graph and leaves the token slot
+unchanged, allowing the qwen4exp MTP draft step graph to replay a draft chain
+without host position updates.
 
 For last-logit prefill, the final QSA layer writes main KV and compressed
 indexer keys for the whole chunk. A non-final chunk ends there. A final

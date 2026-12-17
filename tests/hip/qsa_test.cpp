@@ -736,7 +736,7 @@ int main() {
             decode(f, sparse, {2052, 2053, 2054, 2055});
             for (int rows : {17, 64, 128, 512}) prefill_sparse_wmma(f, sparse, rows);
         }
-        for (int rows : {16, 73, 512}) select_tiled_f16(f, rows);
+        for (int rows : {2, 3, 4, 16, 73, 512}) select_tiled_f16(f, rows);
         // A different head count and width exercise the residual head tile and
         // the second K/output tile without relying on the default model shape.
         const AttentionFixture wide(f, 13, 1, 320, YUUKA_DTYPE_F32);

@@ -13,6 +13,12 @@ __global__ void add_f32_kernel(float * dst, const float * a, const float * b, ui
 // reduction replaces a candidate only on a strictly greater value, with a
 // lowest-index tie-break, so it matches a serial ascending scan: a tie keeps
 // the first index and a NaN never replaces a finite best.
+__global__ void dynamic_advance_kernel(int32_t * dynamic, uint32_t delta) {
+    if (threadIdx.x == 0 && blockIdx.x == 0) {
+        reinterpret_cast<uint32_t *>(dynamic)[1] += delta;
+    }
+}
+
 __global__ void argmax_f32_kernel(const float * logits, int32_t * tokens,
                                   float * values, int vocab) {
     const int row = blockIdx.x;
@@ -92,6 +98,15 @@ void launch_add_f32(float * dst, const float * a, const float * b, uint64_t n,
     constexpr unsigned threads = 256;
     const unsigned blocks = static_cast<unsigned>((n + threads - 1) / threads);
     add_f32_kernel<<<blocks, threads, 0, stream>>>(dst, a, b, n);
+}
+
+hipError_t launch_dynamic_advance_f32(int32_t * dynamic, uint32_t delta,
+                                      hipStream_t stream) {
+    if (dynamic == nullptr) {
+        return hipErrorInvalidValue;
+    }
+    dynamic_advance_kernel<<<1, 1, 0, stream>>>(dynamic, delta);
+    return hipGetLastError();
 }
 
 void launch_argmax_f32(const float * logits, int32_t * tokens, float * values,

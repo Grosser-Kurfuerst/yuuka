@@ -398,6 +398,11 @@ void launch_scale_f32(float * x, int64_t n, float scale, hipStream_t stream);
 // replaces a finite best.
 void launch_argmax_f32(const float * logits, int32_t * tokens, float * values,
                        int rows, int vocab, hipStream_t stream);
+// launch_dynamic_advance_f32 adds delta to the position slot dynamic[1] on the
+// device. The token slot dynamic[0] is unchanged. It is used inside captured
+// graphs to advance a fixed-shape draft chain without a host round trip.
+hipError_t launch_dynamic_advance_f32(int32_t * dynamic, uint32_t delta,
+                                      hipStream_t stream);
 void launch_rope_f32(float * data, int heads, int stride, int head_dim, int rot_dim,
                      int pos, float base, hipStream_t stream);
 void launch_rope_dynamic_f32(float * data, int heads, int stride, int head_dim,

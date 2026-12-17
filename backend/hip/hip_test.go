@@ -120,6 +120,65 @@ func TestCaptureGraphUnsupportedError(t *testing.T) {
 	}
 }
 
+func TestGraphDynamicAdvance(t *testing.T) {
+	dev := openTestDevice(t)
+	stream, err := dev.NewStream()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stream.Close()
+	event, err := dev.NewEvent()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer event.Close()
+	dynamic, err := dev.Alloc(8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dynamic.Close()
+	plan, err := dev.NewPlan()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer plan.Close()
+	if err := plan.AddDynamicAdvance(0); err == nil {
+		t.Fatal("zero advance delta was accepted")
+	}
+	if err := plan.AddDynamicAdvance(1); err != nil {
+		t.Fatal(err)
+	}
+	if err := plan.Execute(stream, 0, 0, true, event); !errors.Is(err, ErrUnsupported) {
+		t.Fatalf("direct dynamic advance error = %v, want ErrUnsupported", err)
+	}
+	graph, err := plan.CaptureGraph(stream, dynamic, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer graph.Close()
+	if err := dev.SetDynamic(stream, dynamic, 5, 7); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if err := graph.Replay(stream, event); err != nil {
+			t.Fatal(err)
+		}
+		if err := event.Wait(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	raw := make([]byte, 8)
+	if err := dev.Download(raw, dynamic); err != nil {
+		t.Fatal(err)
+	}
+	if token := binary.LittleEndian.Uint32(raw[0:]); token != 5 {
+		t.Fatalf("dynamic token = %d, want 5", token)
+	}
+	if position := binary.LittleEndian.Uint32(raw[4:]); position != 9 {
+		t.Fatalf("dynamic position = %d, want 9", position)
+	}
+}
+
 func TestPlanCopy(t *testing.T) {
 	dev := openTestDevice(t)
 	stream, err := dev.NewStream()

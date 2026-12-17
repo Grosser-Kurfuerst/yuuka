@@ -40,6 +40,18 @@ func (d *Device) NewPlan() (*Plan, error) {
 // runTail=false skips them.
 func (p *Plan) MarkTail() { p.tail = true }
 
+// AddDynamicAdvance appends a graph-only increment of the dynamic position
+// slot. It has no buffers; direct Execute without a graph parameter buffer is
+// rejected by the bridge. delta must be positive and fit in uint32.
+func (p *Plan) AddDynamicAdvance(delta uint32) error {
+	if delta == 0 {
+		return errors.New("hip: dynamic advance delta must be positive")
+	}
+	op := C.yuuka_op{code: C.YUUKA_OP_DYNAMIC_ADVANCE}
+	op.n[0] = C.uint64_t(delta)
+	return p.add(op)
+}
+
 func (p *Plan) add(op C.yuuka_op) error {
 	if p == nil || p.ptr == nil {
 		return errors.New("hip: plan is closed")

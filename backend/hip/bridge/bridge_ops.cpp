@@ -493,6 +493,36 @@ yuuka_status dispatch_scale(const yuuka_op & op, const OpContext & ctx) {
                 return YUUKA_OK;
 }
 
+yuuka_status validate_dynamic_advance(const yuuka_op * op, bool gfx1151) {
+    (void)gfx1151;
+    if (op->n[0] == 0 || op->n[0] > UINT32_MAX ||
+        (op->flags & ~YUUKA_OP_FLAG_TAIL) != 0) {
+        return fail(YUUKA_ERR_INVALID_ARGUMENT,
+                    "dynamic advance needs a nonzero uint32 delta and no extraneous flags");
+    }
+    for (int i = 0; i < YUUKA_OP_BUF_SLOTS; ++i) {
+        if (op->buf[i] != nullptr) {
+            return fail(YUUKA_ERR_INVALID_ARGUMENT,
+                        "dynamic advance has no buffer slots");
+        }
+    }
+    return YUUKA_OK;
+}
+
+yuuka_status dispatch_dynamic_advance(const yuuka_op & op, const OpContext & ctx) {
+    if (ctx.dynamic == nullptr) {
+        return fail(YUUKA_ERR_UNSUPPORTED,
+                    "dynamic advance requires a captured graph parameter buffer");
+    }
+    const hipError_t error = yuuka::launch_dynamic_advance_f32(
+        const_cast<int32_t *>(ctx.dynamic), static_cast<uint32_t>(op.n[0]),
+        ctx.owner->stream);
+    if (error != hipSuccess) {
+        return fail(YUUKA_ERR_DEVICE, "dynamic advance: %s", hip_error(error));
+    }
+    return YUUKA_OK;
+}
+
 yuuka_status dispatch_argmax(const yuuka_op & op, const OpContext & ctx) {
     const hipStream_t stream = ctx.owner->stream;
     yuuka_stream * owner = ctx.owner;

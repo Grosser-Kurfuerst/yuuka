@@ -26,6 +26,12 @@ func TestOpNameAndRolesCoverABI(t *testing.T) {
 			t.Errorf("op codes %d and %d share the name %q", other, code, name)
 		}
 		names[name] = code
+		if code == OpDynamicAdvance {
+			if roles := opRoles(code, 0); roles != [3]OpRole{} {
+				t.Errorf("bufferless op code %d (%s) has roles %v", code, name, roles)
+			}
+			continue
+		}
 		if roles := opRoles(code, 0); roles[0] == RoleUnused {
 			t.Errorf("op code %d (%s) has no recorded first-slot role", code, name)
 		}
@@ -44,6 +50,7 @@ func TestOpNameAndRolesCoverABI(t *testing.T) {
 		OpGemvPair:         "gemv_pair",
 		OpSiluMulQuantQ8_1: "silu_mul_quant_q8_1",
 		OpPrefillQ8Pair:    "prefill_q8_0_pair",
+		OpDynamicAdvance:   "dynamic_advance",
 	} {
 		if got := OpName(code); got != want {
 			t.Errorf("OpName(%d) = %q, want %q", code, got, want)

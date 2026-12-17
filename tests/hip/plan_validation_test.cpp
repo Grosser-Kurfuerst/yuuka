@@ -350,7 +350,7 @@ bool test_plan_path_guards(yuuka_device * device, yuuka_buffer * roomy) {
         yuuka_stream_destroy(stream);
         return false;
     }
-    for (uint32_t code : {0u, uint32_t(YUUKA_OP_HC_CONCAT) + 1}) {
+    for (uint32_t code : {0u, uint32_t(YUUKA_OP_DYNAMIC_ADVANCE) + 1}) {
         yuuka_op op = make_op(code, roomy);
         ok = expect(yuuka_plan_add(plan, &op), YUUKA_ERR_UNSUPPORTED,
                     code == 0 ? "opcode below range" : "opcode above range") && ok;
@@ -368,7 +368,7 @@ bool test_plan_path_guards(yuuka_device * device, yuuka_buffer * roomy) {
     }
     // Every enum value must own a descriptor row. An unregistered code is the
     // only path that reports "unknown op code" from plan_add.
-    for (uint32_t code = YUUKA_OP_GEMV; code <= YUUKA_OP_HC_CONCAT; ++code) {
+    for (uint32_t code = YUUKA_OP_GEMV; code <= YUUKA_OP_DYNAMIC_ADVANCE; ++code) {
         yuuka_plan * coverage = nullptr;
         if (yuuka_plan_create(device, &coverage) != YUUKA_OK) {
             std::fprintf(stderr, "descriptor coverage create: %s\n", yuuka_last_error());
@@ -434,7 +434,30 @@ bool test_every_opcode_rejection(yuuka_device * device) {
     int rejected_null = 0;
     int rejected_short = 0;
     int rejected_dtype = 0;
-    for (uint32_t code = YUUKA_OP_GEMV; code <= YUUKA_OP_HC_CONCAT; ++code) {
+    for (uint32_t code = YUUKA_OP_GEMV; code <= YUUKA_OP_DYNAMIC_ADVANCE; ++code) {
+        if (code == YUUKA_OP_DYNAMIC_ADVANCE) {
+            // The graph-only position update has no buffer slots; its own
+            // shape and flag admission is checked here.
+            yuuka_op advance{};
+            advance.code = code;
+            advance.n[0] = 1;
+            yuuka_plan * plan = nullptr;
+            if (yuuka_plan_create(device, &plan) != YUUKA_OK) return false;
+            if (yuuka_plan_add(plan, &advance) != YUUKA_OK) {
+                std::fprintf(stderr, "dynamic advance rejected a valid delta\n");
+                ok = false;
+            }
+            yuuka_plan_destroy(plan);
+            advance.n[0] = 0;
+            plan = nullptr;
+            if (yuuka_plan_create(device, &plan) != YUUKA_OK) return false;
+            if (yuuka_plan_add(plan, &advance) == YUUKA_OK) {
+                std::fprintf(stderr, "dynamic advance accepted a zero delta\n");
+                ok = false;
+            }
+            yuuka_plan_destroy(plan);
+            continue;
+        }
         bool free_dtype = false;
         for (uint32_t listed : dtype_free) free_dtype = free_dtype || listed == code;
         yuuka_op op{};
@@ -503,10 +526,72 @@ bool test_every_opcode_rejection(yuuka_device * device) {
                 "(%zu dtype-free)\n",
                 rejected_null, rejected_short, rejected_dtype,
                 sizeof(dtype_free) / sizeof(dtype_free[0]));
-    const int total = YUUKA_OP_HC_CONCAT - YUUKA_OP_GEMV + 1;
+    // One bufferless opcode (DYNAMIC_ADVANCE) is checked separately above.
+    const int total = YUUKA_OP_DYNAMIC_ADVANCE - YUUKA_OP_GEMV;
     ok = ok && rejected_null == total && rejected_short == total;
     yuuka_buffer_free(tiny);
     yuuka_buffer_free(roomy);
+    return ok;
+}
+
+bool test_dynamic_advance_graph(yuuka_device * device) {
+    yuuka_buffer * dynamic = nullptr;
+    yuuka_plan * plan = nullptr;
+    yuuka_stream * stream = nullptr;
+    yuuka_event * event = nullptr;
+    yuuka_graph * graph = nullptr;
+    const int32_t initial[2] = {5, 7};
+    bool ok = yuuka_buffer_alloc(device, 2 * sizeof(int32_t), &dynamic) == YUUKA_OK &&
+              yuuka_memcpy_h2d(dynamic, initial, sizeof(initial)) == YUUKA_OK &&
+              yuuka_plan_create(device, &plan) == YUUKA_OK &&
+              yuuka_stream_create(device, &stream) == YUUKA_OK &&
+              yuuka_event_create(device, &event) == YUUKA_OK;
+    if (!ok) {
+        std::fprintf(stderr, "dynamic advance setup: %s\n", yuuka_last_error());
+    } else {
+        yuuka_op op{};
+        op.code = YUUKA_OP_DYNAMIC_ADVANCE;
+        op.n[0] = 1;
+        ok = expect(yuuka_plan_add(plan, &op), YUUKA_OK, "dynamic advance valid delta") && ok;
+        yuuka_op bad = op;
+        bad.n[0] = 0;
+        ok = expect(yuuka_plan_add(plan, &bad), YUUKA_ERR_INVALID_ARGUMENT,
+                    "dynamic advance zero delta") && ok;
+        bad = op;
+        bad.flags = 0x80000000u;
+        ok = expect(yuuka_plan_add(plan, &bad), YUUKA_ERR_INVALID_ARGUMENT,
+                    "dynamic advance unknown flag") && ok;
+        ok = expect(yuuka_plan_execute(plan, stream, 0, 0, 1, event),
+                    YUUKA_ERR_UNSUPPORTED, "dynamic advance direct execution") && ok;
+        if (yuuka_graph_create(plan, stream, dynamic, 1, &graph) == YUUKA_OK) {
+            for (int replay = 0; replay < 2 && ok; ++replay) {
+                ok = expect(yuuka_graph_replay(graph, stream, event), YUUKA_OK,
+                            "dynamic advance replay") && ok;
+                ok = expect(yuuka_event_wait(event), YUUKA_OK,
+                            "dynamic advance wait") && ok;
+            }
+            if (ok) {
+                int32_t got[2] = {};
+                ok = expect(yuuka_memcpy_d2h(got, dynamic, sizeof(got)), YUUKA_OK,
+                            "dynamic advance download") && ok;
+                if (!ok) {
+                    // The failed expect already reported the transfer error.
+                } else if (got[0] != 5 || got[1] != 9) {
+                    std::fprintf(stderr, "dynamic advance left token=%d position=%d, want 5/9\n",
+                                 got[0], got[1]);
+                    ok = false;
+                }
+            }
+        } else {
+            std::fprintf(stderr, "dynamic advance graph capture: %s\n", yuuka_last_error());
+            ok = false;
+        }
+    }
+    if (graph != nullptr) yuuka_graph_destroy(graph);
+    if (event != nullptr) yuuka_event_destroy(event);
+    if (stream != nullptr) yuuka_stream_destroy(stream);
+    if (plan != nullptr) yuuka_plan_destroy(plan);
+    if (dynamic != nullptr) yuuka_buffer_free(dynamic);
     return ok;
 }
 
@@ -529,6 +614,7 @@ int main() {
 
     ok = test_plan_path_guards(device, roomy) && ok;
     ok = test_every_opcode_rejection(device) && ok;
+    ok = test_dynamic_advance_graph(device) && ok;
     if (yuuka_buffer_ptr(roomy) == nullptr) {
         std::fprintf(stderr, "yuuka_buffer_ptr returned null for a live buffer\n");
         ok = false;

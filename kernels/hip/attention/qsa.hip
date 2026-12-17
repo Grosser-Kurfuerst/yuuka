@@ -1299,8 +1299,11 @@ hipError_t launch_qsa_select(const float * queries, const void * pool, const int
         const int strip = std::min({strip_rows, window.rows - row, 65535});
         const int full = window.dynamic != nullptr ? window.capacity / window.ratio
             : (int64_t(window.position) + window.displacement + row + strip) / window.ratio;
+        // Two or more rows share the staged key tile, so the depth-2/3 verify
+        // blocks also reuse each compressed key across rows instead of taking
+        // the per-row scalar scorer.
         const bool tiled = window.dynamic == nullptr && window.dtype == YUUKA_DTYPE_F16 &&
-                dim == kScoreWidth && heads == 4 && strip >= 4 &&
+                dim == kScoreWidth && heads == 4 && strip >= 2 &&
                 unsigned((full - 1) / kScoreTileKeys + 1) <= UINT32_MAX / kThreads &&
                 (reinterpret_cast<uintptr_t>(pool) | reinterpret_cast<uintptr_t>(queries)) % 16 == 0;
         if (full > budget) {
