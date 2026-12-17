@@ -1,0 +1,495 @@
+# Qwen4exp GSQ-RCO prefill performance plan
+
+Status: working plan for raising single-request `qwen4exp` prefill throughput
+on the mixed-quantization `Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS` checkpoint toward
+3000 token/s on `gfx1151`. The measured baseline and protocol are owned by the
+[GSQ-RCO benchmark](../benchmarks/qwen4_35b_a3b_gsq_rco_iq3_xxs.md); the
+current route, fusion, and numerical contracts are owned by
+[docs/kernels.md](../kernels.md). This document records the optimization
+program, priority order, acceptance targets, and rejected routes. It does not
+change runtime behavior by itself.
+
+Primary target:
+
+- Model: `Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf` plus auxiliary
+  PLE shard `Qwen4-35B-A3B-ngram-Q8_0.gguf` (hashes in the GSQ-RCO report).
+- Workload: 2048-token prompt in one 2048-token fast-prefill chunk, F16 KV,
+  greedy sampling, single request, production fast route.
+- Baseline: p50 measured 2026-12-17 on the working tree after `d9d0675`,
+  one warmup and three timed repetitions: `0.986 s` (`2078 token/s`); the
+  best recorded cell in the GSQ-RCO report is `0.948 s` (`2161 token/s`).
+- Target: `<= 0.683 s` p50 (`3000 token/s`), a reduction of about `303 ms`
+  (`31%`) from the fresh attribution wall and `265 ms` (`28%`) from the
+  recorded best cell.
+
+Scope notes:
+
+- Short prompts are a different regime: the recorded 128-token cell is
+  weight-read bound (`1138 token/s`) and the 512-token cell is `1953 token/s`.
+  The first target is the 2048-token chunk; short prompts keep their existing
+  targets and must not regress.
+- Long prompts (8192 and above) additionally pay growing QSA attention cost;
+  the long-context target is a follow-up after the 2048-token cell. Raising
+  the fast-prefill row cap and long-context attention work are tracked below.
+- Tier-1 exact arithmetic remains the reproducibility oracle. Fast-route
+  numerical changes are admitted only by the GSQ fast-route gates and documented
+  cosine/PPL drift, never by weakening a test.
+
+## 1. Measured baseline and attribution
+
+Fresh attribution run on 2026-12-17 at the working tree after `d9d0675`:
+
+```bash
+MODEL="$HOME/llm/models/qwen4-35b-a3b-gsq-rco/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf"
+PLE="$HOME/llm/models/qwen4-35b-a3b-gsq-rco/Qwen4-35B-A3B-ngram-Q8_0.gguf"
+YUUKA_TEST_QWEN4_MODEL="$MODEL" YUUKA_TEST_QWEN4_SHARD="$PLE" \
+YUUKA_QWEN4_FAST_NUMERICS=1 YUUKA_QWEN4_PROFILE_ROWS=2048 \
+  go test -tags hip,profile -run '^$' -bench BenchmarkRealQwen4GPUAttribution \
+    -benchtime=1x -v ./engine/gpu
+```
+
+Device event time at 2048 rows (diagnostic attribution, not a release cell):
+`wall 997 ms`, summed event time `988 ms`.
+
+| Phase / bucket | Event ms | Share | Main contents and observation |
+| --- | ---: | ---: | --- |
+| Dense GEMM total | 338.6 | 34.3% | Wide F16 mixed attention/SSM projections ~235 ms; `hc_down` 40 ms; FP32 router 27.1 ms; shared experts 20 ms; BF16/int8 narrow projections ~16.5 ms |
+| MoE F16 experts | 239.6 | 24.2% | `moe_gate_up_f16` 156.9 ms + `moe_down_f16` 82.7 ms; GSQ uses IQ codebooks only; about 16–17 TFLOPS |
+| MoE routing | 43.1 | 4.4% | `moe_route`; 1.08 ms at 512 rows, 43.1 ms at 2048 rows (40x for 4x rows) |
+| HC up projection + read-mix | 66.0 | 6.7% | `hc_up_read_mix_q8`; about 10 TFLOPS |
+| Fused MoE reduce + HC combine | 63.3 | 6.4% | `moe_reduce_hc_combine_q8` |
+| HC write-combine | 27.6 | 2.8% | `hc_write_combine`; attention residual update |
+| HC norm/quant/inject | 12.0 | 1.2% | `hc_norm_quant_q8` |
+| Other HC ops | 4.8 | 0.5% | `hc_scale_silu`, `hc_norm`, `hc_replicate` |
+| Gated delta-net recurrent | 83.8 | 8.5% | `recurrent_chunk`, 30 layers |
+| QSA attention + select/indexer | 44.4 | 4.5% | `qsa_attention` 43.3 ms at prefix 0 |
+| Activation casts | 22.8 | 2.3% | `cast_f16` standalone launches |
+| Paired beta/alpha | 14.9 | 1.5% | `prefill_q8_0_pair` |
+| RMSNorm heads + RoPE | 13.0 | 1.3% | Separate batch kernels |
+| PLE | 5.7 | 0.6% | One PLE layer |
+| Other | ~10 | 1% | Embedding, quantization, small ops |
+
+Ceiling/roofline facts from the model reports: F16 WMMA issue ceiling
+55.06 TFLOPS, int8 WMMA issue 57.12 TOPS, VALU FP32 FMA 23.87 TFLOPS, DRAM read
+241.78 GB/s. The wide F16 dense route reaches about 22 TFLOPS on GSQ shapes
+(49% of the UD-cell reference 27 TFLOPS), routed F16 experts about 16–17
+TFLOPS (29% of ceiling), the router 3.2 TFLOPS (13% of VALU), and `hc_down`
+16.7 TOPS (29% of int8 ceiling).
+
+## 2. Reference observations from `../gufo`
+
+The sibling `gufo` reference checkout is useful as an independent design and
+measurement reference on the same `gfx1151` target. Its Qwen4 records:
+
+- `docs/models/qwen4-35b-a3b.md` and
+  `docs/internal/models/qwen4-35b-a3b/BENCHMARKS.md`: Qwen4-35B-A3B
+  `UD-Q4_K_XL` prefill at prompt 2048 is 3,306–3,336 token/s at depth 0,
+  3,166–3,280 at depth 8192, and 3,010–3,123 at depth 32768.
+- `docs/internal/models/qwen4-35b-a3b/EXPERIMENTS.md`: retained changes include
+  packed WMMA causal attention (+10% pp2048, +18% depth 8192), fused attention,
+  SSM+conv, HC down, and HC mix prefill GEMMs (+7%), Q5_K in the 128-row routed
+  down kernel (+15%), and ordering all 32 HC-up row tiles of a token tile
+  together (3306 to 3335–3423 across runs). The same file records rejected
+  changes that must not be repeated: UD-IQ4_XS support without a paired IQ
+  WMMA kernel (pp2048 -30%), and F16 HC down reading an F16 norm (pp -18%,
+  while the int8 tiled operand reached 26.4 TOP/s).
+- Gufo uses a wide prefill chunk of 14,208 tokens plus a 128-row tail
+  (`engine.cpp`), while yuuka currently caps the qwen4exp fast route at 2048
+  rows.
+
+Important qualification: gufo's 3306+ cell is measured on `UD-Q4_K_XL`
+(dense Q8_0, routed Q4_K/Q5_K/Q8_0) and its fast routed kernel does not cover
+yuuka's GSQ IQ codebooks. Gufo's own IQ4_XS rejection shows that an unpaired
+IQ route loses about 30% prefill. The 3300-class numbers are therefore design
+evidence and an upper-bound reference, not a performance claim for the GSQ
+checkpoint. The transferable mechanisms are:
+
+1. O(slots) expert scatter with 16-row padded buckets and precomputed
+   occupied-tile launch lists (`RoutedPadBoundsKernel`,
+   `RoutedScatterKernel`, `RoutedF16GEMMKernel`).
+2. Producer epilogues that emit all downstream activation formats at once
+   (FP32 + F16 + tiled Q8) instead of standalone cast/normalize/quantize
+   passes (`HcMixF16Gemm`, `HcCombineVec4Kernel`, `HcCombineMoeF16Kernel`,
+   `AttentionF16Gemm`).
+3. W8A8 blocked int8 WMMA with 16-token x 32-K tiled Q8 activations, 256-thread
+   eight-wave CTAs, two-stage register prefetch, grouped raster order, LDS
+   transposed 128-byte stores, and a tail kernel
+   (`W8A8BlockedWmmaGEMMKernel`); 26.4 TOP/s on the HC down shape.
+4. Dense F16 GEMM structure with one-stage register prefetch and
+   `sched_barrier`, swizzled LDS, transposed epilogue, register-resident SSM
+   weights with lane exchange, and row-group raster launch order
+   (`DenseF16GEMMKernel`).
+5. Packed query x GQA-head attention with union mask in LDS, next K/V tile
+   prefetch, transposed V in LDS, and `__launch_bounds__(256, 2)`
+   (`WmmaCausalAttentionKernel`).
+6. Row-split per-value-head DeltaNet prefill with a pipelined load window and
+   fused gates/epilogue (`GdnPrefillKernel`), and a side stream that overlaps
+   the Q8_0 shared expert with routed experts.
+
+Gufo is MIT-licensed. Its design and measurements may be consulted, but code
+must not be copied into yuuka without license review and attribution under
+[AGENTS.md](../../AGENTS.md), and Gufo's `qwen4exp_mmq` has its own vendor
+notice (`VENDOR.md`).
+
+## 3. Work packages
+
+Each package adds an A/B opt-out or forced-route switch following the existing
+planner-option pattern, keeps the tier-1 exact path unchanged, and records the
+attribution delta before the next package builds on it.
+
+### P1. Routing and router (highest return, low risk)
+
+**P1.1 Replace the per-expert serial scatter and improve MoE tile scheduling**
+
+- Problem: `moe_route_scatter_kernel` in `kernels/hip/moe/moe.hip` assigns one
+  thread per expert and scans all `rows*used` ids sequentially. At 2048 rows
+  the 64 KiB ids array misses the small cache; `moe_route` grows from 1.08 ms
+  at 512 rows to 43.1 ms at 2048 rows.
+- Change:
+  - Replace the scatter with an O(slots) deterministic pass: either a
+    coalesced warp-per-expert ballot/popcount scan, or a block-histogram rank
+    plus scatter. Preserve ascending `(row, slot)` order initially because the
+    F16 WMMA expert route is not row-placement invariant; if P4 makes the IQ
+    route row-independent, an atomic scatter like gufo's can be evaluated.
+  - Add 16-row padded expert buckets with padding rows marked `-1`, and a
+    compact list of occupied `(expert, token-tile)` descriptors so no block is
+    launched for an empty bucket or an empty expert.
+  - Launch one block per `(expert, token tile, output-channel tile)` instead of
+    having one `(expert, channel tile)` CTA loop over all its assignment tiles
+    serially. Keep blocks of one token tile adjacent in dispatch order so they
+    share the gathered activation tile through L2.
+- Files: `kernels/hip/moe/moe.hip`, `backend/hip/hip_plan_moe.go`,
+  `backend/hip/bridge/bridge_moe.cpp`, `engine/gpu/qwen4_prefill.go`,
+  `engine/gpu/plan_qwen4exp_prefill_ffn.go`.
+- Acceptance target: `moe_route` 43.1 -> <= 8 ms; repeated prefill logits
+  bit-identical; `TestRealQwen4MTPMatchesGreedy` diverse cells and native
+  tile-invariance tests pass; an A/B switch restores the current scatter/tile
+  builder for measurement.
+
+**P1.2 Router FP32 GEMM tile**
+
+- Problem: the measured router tile is 64 tokens x 64 channels with 16x16
+  threads; at 2048 rows it reads the 16 MiB activation four times and the
+  2 MiB weight 32 times (about 128 MB per layer, near 185 GB/s).
+- Change: enlarge the tile (64x128 or 128x128 with 512 threads) or use a
+  grouped raster/persistent row sweep that reuses the weight/activation block;
+  keep one ascending-K FP32 accumulator per output so the result stays
+  bit-identical to the current router and expert selections do not move.
+  Evaluate a BF16 split-precision WMMA router with an exact near-tie fallback
+  only after the tiled FP32 form is measured and only with an explicit route
+  flag; it is not part of the first landing.
+- Files: `kernels/hip/gemm/gemm.hip`, `engine/gpu/plan_qwen4exp_prefill_ffn.go`.
+- Acceptance target: router 27.1 -> 10–15 ms; router logits bit-identical on
+  the real checkpoint; all greedy gates unchanged.
+
+**P1.3 Optional top-k cleanup**
+
+- If `moe_route` remains visible after P1.1, compare the existing warp-per-row
+  top-k against a block-per-token form with shared probabilities (gufo's
+  `RouterTopKKernel` shape). Keep the current top-k arithmetic and tie-break.
+
+Estimated P1 total: **50–60 ms**.
+
+### P2. Multi-format producer epilogues and fused normalization
+
+The goal is to remove standalone activation passes and intermediate global
+round trips, following gufo's producer formats.
+
+**P2.1 HC mix multi-format epilogue**
+
+- Extend `hc_up_read_mix_q8_kernel` (or add an epilogue mode) so one pass
+  writes the FP32 mixed row and the F16 copy and the 16-token x 32-K tiled Q8
+  activation copy consumed by the following projections; fold inject partials
+  into the same pass where it is numerically identical.
+- This replaces the current separate `cast_f16` and `quantize_q8_1` work for
+  the mixer outputs (the standalone cast bucket is 22.8 ms across the model).
+- Files: `kernels/hip/gemm/wmma_gemm.hip`, `backend/hip/bridge/bridge_hc.cpp`,
+  `engine/gpu/plan_qwen4exp_prefill_hc.go`.
+- Acceptance target: bit-identical F16/Q8 conversion values against the
+  standalone cast/quantize paths; check all consumers see the same buffer and
+  prefix/checkpoint paths still work.
+
+**P2.2 Attention residual update + next HC norm/quant fusion**
+
+- Add a fused op for the attention residual update and the next mixer's
+  norm/quant/inject, analogous to the existing `MOE_REDUCE_HC_COMBINE_Q8`
+  without the routed reduce. Stage the updated 4-stream residual row in LDS
+  (32 KiB at hidden 2048) so the norm pass does not re-read 67 MB per layer
+  from global memory.
+- Targets the current `hc_write_combine` 27.6 ms + `hc_norm_quant_q8` 12.0 ms
+  pair, which is already near 230 GB/s.
+- Acceptance target: about 28–32 ms combined (10–12 ms saved), bit-identical
+  to the split kernels, verified by a native correctness case and the
+  real-model greedy/PPL gates.
+
+**P2.3 Attention projection epilogue fusion**
+
+- Add wide-F16 epilogue modes for QSA projections that perform the existing
+  RMSNorm-heads, RoPE, KV store, and indexer write operations on the tile
+  before storing. Follow gufo's `AttentionF16Gemm` structure (row tiles for
+  query/gate/key/value, grouped launch order sharing the activation tile) while
+  respecting yuuka's separate GGUF tensors and paged KV layout.
+- This removes the batch `rmsnorm_heads_batch`/`rope_batch`/KV-write passes
+  (about 13 ms plus traffic) and avoids materializing intermediate FP32 Q/K/V.
+- Acceptance target: bit-identical to the split operators (same norm reduction
+  order and RoPE arithmetic); `hip_qsa_correctness` and the real-model
+  fast-vs-exact gates pass.
+
+**P2.4 Shared-expert SwiGLU format output**
+
+- Let the shared-expert gate/up pair write the SwiGLU result directly in the
+  F16 or tiled Q8 layout consumed by the down projection, skipping the
+  separate `silu_mul` and quantize pass. Use the same tiled layout as P3.
+
+Estimated P2 total: **30–45 ms**.
+
+### P3. W8A8 tiled Q8 WMMA for Q8_0 shapes
+
+Adopt gufo's W8A8 operand layout and pipeline for the Q8_0 projections that
+already use int8 MMQ (HC down, shared expert, narrow attention projections):
+
+- Activation layout: 16 tokens x one 32-value K block, codes in WMMA fragment
+  order (two 256-byte halves for the 16 tokens), followed by 16 per-token
+  scales (576 bytes per tile). Producer epilogues (P2) write this layout
+  directly.
+- Kernel: 256 threads (8 waves), `BM=128 x BN=128` with `BK=2` or `4`;
+  for `8192 -> 256` HC down use `BM=32 x BN=128 x BK=8` and fuse
+  `HcScaledSilu` plus F16 output. Load the next stage into registers one stage
+  ahead, use the `sched_barrier` pattern, swizzled LDS, a grouped 2D raster,
+  and an LDS-transposed epilogue with 128-byte stores; add the short-tail
+  kernel.
+- `hc_down` target: 40 -> <= 25 ms (16.7 -> >= 26 TOPS on this shape).
+  Shared expert target: 20 -> <= 15 ms.
+- Do not switch HC down to an F16 norm: gufo measured 18% slower and yuuka's
+  existing route is already int8.
+- For dense Q4_K/Q5_K/Q6_K/IQ4_XS shapes, do not blindly enable
+  `--prefill-reencode-q8`: the existing 128-token cell was slower, and a full
+  GSQ Q8 prefill copy would add roughly 30+ GiB of residency and about 2.5x
+  weight traffic for IQ3_S/Q4_K weights. First A/B a single shape or a
+  prefill-only dense/expert subset at 2048 rows with admission accounting; keep
+  the re-encode option off unless the real-model gain and memory cost are
+  recorded.
+
+Estimated P3 total: **15–25 ms** (HC down plus shared expert; re-encode is a
+separate go/no-go experiment).
+
+### P4. MoE F16 IQ expert kernel structural upgrade
+
+GSQ routed experts are IQ2_XXS/IQ2_XS/IQ2_S/IQ3_XXS/IQ3_S/IQ1_M; gufo's
+paired F16 kernel only covers Q4_K/Q5_K/Q8_0/Q5_1. The existing yuuka F16 IQ
+codebook route is the differentiator and must be optimized directly:
+
+- Apply the P1.1 padded-bucket/tile-list grid so only occupied
+  `(expert, token tile, channel tile)` blocks launch; keep all row blocks of a
+  tile adjacent for L2 activation sharing.
+- Add one-stage register prefetch for both packed weight spans and gather
+  activations (weight decoding stays on the IQ codebook span path); evaluate
+  double-buffered activation LDS with StepK32 to keep static LDS under 48 KiB.
+- Evaluate the 512-thread wide-output CTA variant (gate/up 128+128 channels per
+  CTA, down 256 channels per CTA) that shares one activation stage across twice
+  the output channels; this halves activation gathers and CTA count while
+  keeping per-wave accumulator count and K order unchanged.
+- Investigate IQ decode cost with a focused probe before changing codebooks:
+  measure `decode_iq_span8_words` stall/instruction share, block-header hoist,
+  and whether a codebook LUT staged in LDS helps. Do not change the decode
+  arithmetic unless the fast-route gates pass.
+- Keep the kernel's per-row K accumulation order and run
+  `hip_moe_f16_tile_invariance` over all nine instantiated IQ codebooks. A
+  row-independent output is a stretch goal that would also permit gufo-style
+  nondeterministic scatter; until then keep deterministic assignment order.
+- Optional go/no-go experiment: a faster host conversion to a Q8_0 prefill
+  copy for IQ experts (the existing `ReencodePrefillQ8` path is pure Go and
+  off by default). The extra 30+ GiB and 2.5x weight traffic must be justified
+  by a measured 2048-row gain before adoption.
+
+Targets: gate/up 156.9 -> <= 110 ms and down 82.7 -> <= 60 ms (45–90 ms
+saved; first milestone 15–25%).
+
+### P5. Dense wide F16, HC up, attention, and GDN structure
+
+**P5.1 Wide F16 dense kernel structure**
+
+- Add one-stage register prefetch with `sched_barrier` to
+  `gemm_wmma_wide_kernel`, keeping the existing F16 activation cache and fused
+  SSM convolution contract. Compare LDS-transpose epilogue with 128-byte
+  contiguous stores against the current direct fragment stores.
+- Evaluate gufo's register-resident SSM weight route (weights stay in registers
+  across the K loop, only activations in LDS, lane exchange supplies the other
+  half) for the fused-convolution shapes; keep the existing LDS form as the
+  A/B arm and bit-exactness oracle.
+- Evaluate the 256-channel x 256-token, StepK32, 512-thread tile variant as a
+  separate A/B after the prefetch change; require VGPR/LDS resource checks and
+  tile-invariance validation.
+- Apply grouped row-tile raster order to the wide projections, matching the
+  measured locality win from gufo's HC-up launch order.
+
+**P5.2 HC up/read-mix retile**
+
+- Evaluate 32 row tiles per token-tile launch order (the current grid is
+  channel-fastest), a wider 512-thread CTA covering 64 hidden channels x four
+  streams with two token waves, and folding `hc_scale_silu` into the input
+  stage. Preserve the four-stream shuffles and per-row arithmetic.
+- Target: 66.0 -> 45–50 ms.
+
+**P5.3 Packed attention**
+
+- Compare the existing four-query QSA tile against gufo's packed query x GQA
+  head tile with union mask in LDS, next K/V tile prefetch, transposed V in
+  LDS, and two blocks per CU occupancy (`__launch_bounds__(256, 2)`).
+- Target: `qsa_attention` 43.3 ms at prefix 0 improved by 10–25%; the long-context
+  depth-2048/8192 cells must not regress and are the main reason to do this.
+
+**P5.4 Gated delta-net prefill comparison**
+
+- A/B yuuka's chunkwise WY recurrence (`recurrent_chunk`) against a
+  Gufo-style per-value-head row-split pipelined recurrence with fused gates and
+  epilogue. Require identical tier-1 gates or a documented fast-route-only
+  admission; keep the chunk route as fallback.
+- Target: 83.8 ms improved by 10–20% if the measured kernel wins.
+
+**P5.5 Prefill chunk cap and long context**
+
+- Evaluate raising `qwen4FastPrefillRowCap` above 2048 (with scratch admission
+  and plan caching) after the 2048-row target is met. Gufo's 14,208+128 wide
+  pass and its depth-8192/32768 results show that larger passes plus attention
+  reuse are needed to hold 3000-class throughput at long depth.
+- Acceptance: no regression at 2048, correct UMA admission/resize checks, and
+  full attribution at 8192 and 32768 before changing the default cap.
+
+**P5.6 Optional shared-expert side-stream overlap**
+
+- Evaluate overlapping the Q8_0 shared expert with routed experts on a second
+  HIP stream (fork/join events, graph-capture compatibility, no Go pointer
+  lifetime changes), as gufo's `DefaultMoeFfn` does. Expected hidden time is at
+  most the shared-expert cell (~15–20 ms) and may be lower under memory
+  contention.
+
+Estimated P5 total: **35–75 ms** (dense/HC 25–50, attention 5–15, GDN 5–15,
+overlap 0–15; alternatives are not additive unless each passes its gate).
+
+### P6. Minor projections and cleanup
+
+- `prefill_q8_0_pair`: 14.9 ms for two 2048->32 projections. Evaluate
+  combining beta/alpha into a wider-output paired kernel (64 outputs) or a
+  kernel with more row waves while preserving the K16 accumulation order and
+  F16 rounding; target <= 8–9 ms.
+- Fused MoE F16 output is available (`PrefillMoEOutF16`). The current tree
+  measured down 82.6 -> 73.6 ms but reduce 63.2 -> 65.4 ms (net ~7 ms) because
+  of unpack overhead; only retain it if a vectorized half-read reduce raises the
+  net gain to >= 10 ms and the fast-route gates pass.
+- Fold `hc_scale_silu` into the HC up stage if P5.2 does not already remove it.
+
+Estimated P6 total: **5–10 ms**.
+
+## 4. Priority and expected milestones
+
+The estimates below are planning ranges, not benchmark claims; every package
+must land behind an A/B switch and be measured with the protocol in section 5.
+
+| Milestone | Packages | Estimate from fresh 988 ms | tok/s at 2048 |
+| --- | --- | ---: | ---: |
+| M0 | Baseline/reproducibility harness | 988 ms | 2078 (record best 2161) |
+| M1 | P1 routing scatter + router tile | ~930 ms | ~2200 |
+| M2 | P2 producer epilogues + P3 HC W8A8 | ~885 ms | ~2310 |
+| M3 | P4 MoE IQ kernel structure | ~810–830 ms | ~2470–2530 |
+| M4 | P5 dense/HC/attention/GDN + P6 pair | ~720–760 ms | ~2700–2850 |
+| M5 | Stretch: IQ LDS/prefetch, dense register/256 tile, attention packing, GDN, chunk cap | **~680–710 ms** | **~2880–3010** |
+
+Implication: the conservative portfolio reaches about 2.6–2.8k; clearing 3000
+requires most of P4/P5's upper estimates, fixed clocks/power, and likely the
+M5 stretch items. The plan treats **<= 750 ms (2730 token/s)** as the first
+hard acceptance gate and **<= 683 ms (3000 token/s)** as the stretch target,
+with every intermediate route recorded in the GSQ report.
+
+## 5. Validation and measurement protocol
+
+For every package:
+
+1. Run formatting, build, and static checks:
+   `gofmt`, `go build ./...`, `go build -tags hip ./...`, `go vet ./...`,
+   `go vet -tags hip ./...`.
+2. Run focused native tests and the full `ctest --test-dir build
+   --output-on-failure`: at minimum `hip_moe_f16_tile_invariance`,
+   `hip_gemm_f16_tile_invariance`, `hip_hc_correctness`,
+   `hip_plan_validation`, `hip_qsa_correctness`, `hip_iq_moe_correctness`,
+   `hip_iq_moe_mmq_correctness`, and `hip_ssm_conv_f16_exact` when touched.
+3. Run `go test ./...`, `go test -race ./...`, and the HIP Go tier
+   `go test -tags hip -short ./engine/gpu ./backend/hip`.
+4. Run the real-model GSQ gates with both `YUUKA_TEST_QWEN4_MODEL` and
+   `YUUKA_TEST_QWEN4_SHARD`: `TestRealQwen4ExpGSQCPUPrefill`,
+   `TestRealQwen4ExpGPUPrefillFastNumerics`, repeated prefill determinism on
+   the same prompt, and `TestRealQwen4MTPMatchesGreedy` when routing or MoE
+   changes.
+5. Record the attribution at 2048 rows with the command in section 1 and the
+   real wall cell:
+
+   ```bash
+   /tmp/opencode/yuuka-hip bench --model "$MODEL" --shard "$PLE" \
+     --backend hip --prompt-tokens 2048 --decode-tokens 8 \
+     --warmup 1 --reps 3 --chunk-size 2048 --ctx 2176
+   ```
+
+6. Fix one GPU process, the power profile, and clock observations; record the
+   starting clock/thermal state. Run alternating baseline/candidate repetitions
+   because the current run-to-run spread between the fresh `0.986 s` and the
+   recorded `0.948 s` is already about 4%. Attribution event sums are diagnostic
+   and must not replace wall medians.
+7. Keep the existing tolerances and gates; a new fast route may keep the
+   recorded unmet 0.999 cosine criterion only with the same top-10, greedy
+   continuation, and teacher-forced PPL evidence, and must not reduce those
+   results. Update `docs/kernels.md`, the owning model report, and the route
+   metadata in the same change.
+
+## 6. Risks, open decisions, and rejected routes
+
+Open decisions to resolve before or during implementation:
+
+- Target prompt length: the 3000 target is defined for the 2048-token chunk.
+  Confirm whether long-context 8192/32768 needs its own milestone after M4;
+  short 128/512 prompts are weight-bound and are not expected to reach 3000
+  under this plan.
+- Fast-route numerical budget: P2/P3 format fusions and P4/P5 kernel changes
+  should be bit-identical where possible; any move to F16 expert rows, BF16
+  router, or re-encoded Q8 prefill requires a documented diverse-gate result
+  first.
+- Resource limits: 512-thread MoE/dense variants must fit gfx1151 VGPR/LDS
+  limits without spilling; record `hipFuncGetAttributes` / resource output
+  before keeping a tile. LDS is capped at 48 KiB static for the selected wide
+  forms; use dynamic opt-in only with measured occupancy.
+- Multi-stream overlap in P5.6 must fit the existing explicit stream/event/lifetime
+  contract and graph capture; it is opt-in until measured.
+- A full GSQ Q8 prefill re-encode adds large resident memory and conversion
+  time; it stays off unless a bounded per-shape A/B proves a gain that pays for
+  the admission cost.
+
+Rejected or do not repeat:
+
+- F16 HC down projection reading an F16 norm: gufo measured pp2048 -18%; keep
+  the int8 tiled HC-down operand and only improve its layout/kernel.
+- Treating IQ codebooks as unsupported/int8-only: gufo measured pp2048 -30%
+  for UD-IQ4_XS without a paired IQ WMMA kernel; improve the existing F16 IQ
+  codebook route instead.
+- `RmsNormCachedKernel` variants, wrapping the attention epilogue token loop,
+  shrinking the sparse attention union-word list, or re-encoding a whole model
+  without a memory/perf A/B: all are recorded rejections in gufo's Qwen4
+  experiment log and are not part of this plan.
+- Dense int8 MMQ direct-shape table extension on GSQ shapes was measured
+  neutral (107.6 vs 109.0 ms dense at 512 rows) in the GSQ report; do not
+  revisit without a different kernel structure.
+- Our MoE F16 row placement is currently order-sensitive; do not switch to
+  nondeterministic atomic scatter until the kernel passes a row-placement
+  invariance test, otherwise repeated prefill can flip greedy tokens.
+
+## 7. Reproduction references
+
+- Baseline protocol and model hashes:
+  [qwen4_35b_a3b_gsq_rco_iq3_xxs.md](../benchmarks/qwen4_35b_a3b_gsq_rco_iq3_xxs.md).
+- Route and kernel contracts: [docs/kernels.md](../kernels.md).
+- Benchmark protocol and metadata requirements: [docs/testing.md](../testing.md).
+- Reference checkpoint and experiments in the sibling checkout:
+  `../gufo/docs/models/qwen4-35b-a3b.md`,
+  `../gufo/docs/internal/models/qwen4-35b-a3b/BENCHMARKS.md`,
+  `../gufo/docs/internal/models/qwen4-35b-a3b/EXPERIMENTS.md`,
+  `../gufo/src/families/qwen/qwen4exp_engine/rocm/kernels_gemm.hip.cpp`,
+  `kernels_attention.hip.cpp`, `kernels_gdn.hip.cpp`,
+  `executor_layers.cpp`, and `engine.cpp`.

@@ -343,10 +343,9 @@ Against the direct 50.23 tok/s decode cell, greedy acceptance is 1.114x.
 
 ## Small-batch MTP decode (2026-12-17)
 
-Work on the `qwen4exp` MTP decode gap described in
-[docs/plans/qwen4exp-mtp-decode-performance.md](../plans/qwen4exp-mtp-decode-performance.md),
-measured on the same GSQ-RCO checkpoint, PLE shard, and host as the sections
-above, on the working tree after `1d6a055`. Protocol is unchanged (F16 KV, greedy,
+Work on the `qwen4exp` MTP decode gap, measured on the same GSQ-RCO
+checkpoint, PLE shard, and host as the sections above, on the working tree
+after `1d6a055`. Protocol is unchanged (F16 KV, greedy,
 single GPU process, three benchmark repetitions per cell; the first repetition
 carries first-touch weight loading, so the prefill medians include it). The MTP
 prompt stream is the same repeated sentence; context `128` cells generate 128
