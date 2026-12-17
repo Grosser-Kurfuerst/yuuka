@@ -549,6 +549,10 @@ func (m *Qwen4Model) addQwen4PrefillGDN(p *hip.Plan, s *Qwen4Session, layer int,
 			betaW.dtype == tensor.Q6_K || betaW.dtype == tensor.IQ4XS) &&
 		c.HiddenSize%32 == 0 && c.HiddenSize%pairTrait.DenseKAlign == 0 &&
 		c.SSMTimeStepRank%16 == 0
+	verifyPair := m.verifyStreamingRows(rows) && !m.opts.NoPairFusion && rows <= 5 && arch == "gfx1151" &&
+		betaW.dtype == alphaW.dtype &&
+		hip.SelectVerifyStreamingPath(betaW.dtype, rows, c.HiddenSize, c.SSMTimeStepRank) &&
+		c.HiddenSize%16 == 0
 	qkvProj := qwen4Projection{name: prefix + "attn_qkv.weight", out: pf.qkv, width: w.conv}
 	var fusedConv bool
 	if m.qwen4PrefillSSMConvEligible(rows, m.prefillWeight(prefix+"attn_qkv.weight").dtype, c.HiddenSize, w.conv) {
@@ -563,7 +567,7 @@ func (m *Qwen4Model) addQwen4PrefillGDN(p *hip.Plan, s *Qwen4Session, layer int,
 		qkvProj,
 		{name: prefix + "attn_gate.weight", out: pf.z, width: c.SSMInnerSize},
 	}
-	if !pair {
+	if !pair && !verifyPair {
 		projections = append(projections,
 			qwen4Projection{name: prefix + "ssm_beta.weight", out: pf.beta, width: c.SSMTimeStepRank},
 			qwen4Projection{name: prefix + "ssm_alpha.weight", out: pf.alpha, width: c.SSMTimeStepRank})
@@ -575,6 +579,12 @@ func (m *Qwen4Model) addQwen4PrefillGDN(p *hip.Plan, s *Qwen4Session, layer int,
 		if err := p.AddPrefillNarrowPairAt(betaW.buf, 0, alphaW.buf, 0, pf.subIn, 0,
 			pf.beta, 0, pf.alpha, 0, c.HiddenSize, c.SSMTimeStepRank, rows, betaW.dtype); err != nil {
 			return fmt.Errorf("gpu: %s beta/alpha pair: %w", prefix, err)
+		}
+	} else if verifyPair {
+		if err := p.AddGemvPairRowsAt(betaW.buf, 0, alphaW.buf, 0, pf.subIn, 0,
+			pf.beta, 0, pf.alpha, 0, c.HiddenSize, c.SSMTimeStepRank, c.SSMTimeStepRank,
+			rows, betaW.dtype, alphaW.dtype, hip.PairWriteBoth); err != nil {
+			return fmt.Errorf("gpu: %s beta/alpha verify pair: %w", prefix, err)
 		}
 	}
 	var prepared *hip.Buffer

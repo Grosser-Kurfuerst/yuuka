@@ -201,6 +201,14 @@ void launch_lm_head_pair_f32out(float * out0, float * out1, const float * x,
                                 const void * w0, const void * w1, uint64_t n_in,
                                 uint64_t n_out0, uint64_t n_out1, uint32_t dtype,
                                 int swiglu, hipStream_t stream);
+// launch_lm_head_pair_rows_f32out runs the packed-span multi-row pair over
+// rows in 2..5 activation rows, sharing the activation loads across both
+// matrices and keeping the per-matrix accumulation order of the separate
+// single-matrix path.
+void launch_lm_head_pair_rows_f32out(float * out0, float * out1, const float * x,
+                                     const void * w0, const void * w1, uint64_t n_in,
+                                     uint64_t n_out0, uint64_t n_out1, uint64_t rows,
+                                     uint32_t dtype, int swiglu, hipStream_t stream);
 void launch_prefill_narrow_pair(float * out0, float * out1, const float * x,
                                 const void * w0, const void * w1, uint64_t n_in,
                                 uint64_t n_out, uint64_t rows, uint32_t dtype,

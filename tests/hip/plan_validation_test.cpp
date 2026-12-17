@@ -1013,6 +1013,16 @@ int main() {
             mixed.u[1] = YUUKA_DTYPE_Q6_K;
             ok = expect(yuuka_plan_add(plan, &mixed), YUUKA_ERR_UNSUPPORTED,
                         "GEMV_PAIR mixed dtypes") && ok;
+            // The multi-row pair serves the small verify block at 2..5 rows and
+            // rejects a row block outside that measured window.
+            yuuka_op multi = pair;
+            multi.n[3] = 3;
+            ok = expect(yuuka_plan_add(plan, &multi), YUUKA_OK,
+                        "GEMV_PAIR multi-row valid") && ok;
+            yuuka_op multi_bad = pair;
+            multi_bad.n[3] = 6;
+            ok = expect(yuuka_plan_add(plan, &multi_bad), YUUKA_ERR_UNSUPPORTED,
+                        "GEMV_PAIR multi-row above cap") && ok;
             // An unsupported input width is rejected before the kernel sees it.
             yuuka_op narrow_in = residual;
             narrow_in.n[0] = 192;

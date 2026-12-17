@@ -191,6 +191,60 @@ func (p *Plan) AddGemvPairAt(a *Buffer, aOff uint64, b *Buffer, bOff uint64, x *
 	return p.add(op)
 }
 
+// AddGemvPairRowsAt appends two multi-row packed-span matvecs over the same
+// activation row block as a single launch. rows must be in 2..5, both weight
+// matrices must share one dtype, and the buffers are row-major [rows,nIn] and
+// [rows,nOut]. With PairSwiglu the first output receives silu(A*x)*(B*x) and
+// the second output may be nil; with PairWriteBoth both outputs are written.
+// The per-matrix arithmetic matches the separate AddLMHeadAt submissions.
+func (p *Plan) AddGemvPairRowsAt(a *Buffer, aOff uint64, b *Buffer, bOff uint64, x *Buffer, xOff uint64, outA *Buffer, outAOff uint64, outB *Buffer, outBOff uint64, nIn, nOutA, nOutB, rows int64, dtypeA, dtypeB tensor.DType, epilogue int) error {
+	if rows < 2 || rows > 5 {
+		return fmt.Errorf("hip: gemv pair row block %d is outside 2..5", rows)
+	}
+	if dtypeA != dtypeB {
+		return fmt.Errorf("hip: multi-row gemv pair needs one dtype, got %s and %s", dtypeA, dtypeB)
+	}
+	if err := p.check(a, b, x, outA); err != nil {
+		return err
+	}
+	if outB == nil {
+		if epilogue != PairSwiglu {
+			return errors.New("hip: a gemv pair that writes both rows needs both outputs")
+		}
+	} else if err := p.check(outB); err != nil {
+		return err
+	}
+	if epilogue != PairWriteBoth && epilogue != PairSwiglu {
+		return fmt.Errorf("hip: unknown gemv pair epilogue %d", epilogue)
+	}
+	if epilogue == PairSwiglu && nOutA != nOutB {
+		return errors.New("hip: a gemv swiglu pair needs equal output widths")
+	}
+	op := C.yuuka_op{code: C.YUUKA_OP_GEMV_PAIR}
+	op.buf[0] = a.ptr
+	op.buf[1] = b.ptr
+	op.buf[2] = x.ptr
+	op.buf[3] = outA.ptr
+	if outB != nil {
+		op.buf[4] = outB.ptr
+	}
+	op.off[0] = C.uint64_t(aOff)
+	op.off[1] = C.uint64_t(bOff)
+	op.off[2] = C.uint64_t(xOff)
+	op.off[3] = C.uint64_t(outAOff)
+	if outB != nil {
+		op.off[4] = C.uint64_t(outBOff)
+	}
+	op.n[0] = C.uint64_t(nIn)
+	op.n[1] = C.uint64_t(nOutA)
+	op.n[2] = C.uint64_t(nOutB)
+	op.n[3] = C.uint64_t(rows)
+	op.u[0] = C.uint32_t(dtypeA)
+	op.u[1] = C.uint32_t(dtypeB)
+	op.u[2] = C.uint32_t(epilogue)
+	return p.add(op)
+}
+
 // AddGemmPathAt appends a GEMM with an explicit implementation path and byte
 // offsets. GemmAuto, GemmWMMA, and GemmF16 are accepted here; the rocBLAS route
 // is appended with AddGemmBlasAt because it needs an FP16 output scratch, and the

@@ -279,9 +279,15 @@ yuuka_status validate_gemv_residual_plan_op(const yuuka_op & op) {
 yuuka_status validate_gemv_pair_plan_op(const yuuka_op & op) {
     const uint64_t n_out_a = op.n[1];
     const uint64_t n_out_b = op.n[2];
+    const uint64_t rows = op.n[3] == 0 ? 1 : op.n[3];
     const uint32_t epilogue = op.u[2];
     if (epilogue > 1) {
         return fail(YUUKA_ERR_INVALID_ARGUMENT, "unknown gemv pair epilogue %u", epilogue);
+    }
+    if (rows != 1 && (rows < 2 || rows > 5)) {
+        return fail(YUUKA_ERR_UNSUPPORTED,
+                    "gemv pair row block %llu is outside 1 or 2..5",
+                    static_cast<unsigned long long>(rows));
     }
     for (int i = 0; i < 4; ++i) {
         if (op.buf[i] == nullptr) {
@@ -300,6 +306,11 @@ yuuka_status validate_gemv_pair_plan_op(const yuuka_op & op) {
         return fail(YUUKA_ERR_UNSUPPORTED, "unsupported gemv pair dtype %u or input"
                                           " width %llu",
                     op.u[0], static_cast<unsigned long long>(n_in));
+    }
+    if (rows > 1 && n_in % 16 != 0) {
+        return fail(YUUKA_ERR_UNSUPPORTED,
+                    "multi-row gemv pair input width %llu is not a multiple of 16",
+                    static_cast<unsigned long long>(n_in));
     }
     if (op.u[1] != 0 && op.u[1] != op.u[0]) {
         return fail(YUUKA_ERR_UNSUPPORTED,
@@ -324,9 +335,12 @@ yuuka_status validate_gemv_pair_plan_op(const yuuka_op & op) {
     if (!checked_row_bytes(n_in, op.u[0], &row_bytes) ||
         __builtin_mul_overflow(row_bytes, n_out_a, &weight_bytes_a) ||
         __builtin_mul_overflow(row_bytes, n_out_b, &weight_bytes_b) ||
-        __builtin_mul_overflow(n_in, uint64_t(sizeof(float)), &input_bytes) ||
-        __builtin_mul_overflow(n_out_a, uint64_t(sizeof(float)), &output_bytes_a) ||
-        __builtin_mul_overflow(n_out_b, uint64_t(sizeof(float)), &output_bytes_b)) {
+        __builtin_mul_overflow(n_in, rows, &input_bytes) ||
+        __builtin_mul_overflow(input_bytes, uint64_t(sizeof(float)), &input_bytes) ||
+        __builtin_mul_overflow(n_out_a, rows, &output_bytes_a) ||
+        __builtin_mul_overflow(output_bytes_a, uint64_t(sizeof(float)), &output_bytes_a) ||
+        __builtin_mul_overflow(n_out_b, rows, &output_bytes_b) ||
+        __builtin_mul_overflow(output_bytes_b, uint64_t(sizeof(float)), &output_bytes_b)) {
         return fail(YUUKA_ERR_INVALID_ARGUMENT, "gemv pair dimensions overflow");
     }
     if (!buffer_range_ok(op.buf[0], op.off[0], weight_bytes_a) ||
@@ -750,6 +764,13 @@ yuuka_status dispatch_gemv_pair(const yuuka_op & op, const OpContext & ctx) {
     (void)position;
     (void)dynamic;
     (void)op;
+    if (op.n[3] > 1) {
+        yuuka::launch_lm_head_pair_rows_f32out(
+            op_ptr<float>(op, 3), op_ptr<float>(op, 4), op_ptr<const float>(op, 2),
+            op_ptr<const void>(op, 0), op_ptr<const void>(op, 1), op.n[0],
+            op.n[1], op.n[2], op.n[3], op.u[0], int(op.u[2]), stream);
+        return YUUKA_OK;
+    }
     yuuka::launch_lm_head_pair_f32out(op_ptr<float>(op, 3),
                                                   op_ptr<float>(op, 4),
                                                   op_ptr<const float>(op, 2),

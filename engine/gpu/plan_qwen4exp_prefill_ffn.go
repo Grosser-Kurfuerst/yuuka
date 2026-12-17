@@ -283,6 +283,12 @@ func (m *Qwen4Model) addQwen4PrefillMoE(p *hip.Plan, a *qwen4Activations, layer 
 		if m.fastPrefill(rows) && !m.opts.NoPairFusion && shGate.dtype == shUp.dtype &&
 			m.selectQwen4PrefillPath(shGate.dtype, rows, h, shared) == hip.PrefillWMMA {
 			err = p.AddGemmSwigluAt(shGate.buf, 0, shUp.buf, 0, pf.subIn, 0, pf.sharedGate, 0, h, shared, rows, shGate.dtype)
+		} else if m.verifyStreamingRows(rows) && !m.opts.NoPairFusion && rows <= 5 &&
+			shGate.dtype == shUp.dtype &&
+			hip.SelectVerifyStreamingPath(shGate.dtype, rows, h, shared) {
+			err = p.AddGemvPairRowsAt(shGate.buf, 0, shUp.buf, 0, pf.subIn, 0,
+				pf.sharedGate, 0, nil, 0, h, shared, shared, rows,
+				shGate.dtype, shUp.dtype, hip.PairSwiglu)
 		} else {
 			subInQ8Ready = m.qwen4SharedQuantizesSubIn(rows, h, shared, shGate.dtype, shUp.dtype)
 			err = errors.Join(
@@ -505,7 +511,17 @@ func (m *Qwen4Model) addQwen4VerifyMoESelected(p *hip.Plan, a *qwen4Activations,
 		return err
 	}
 	shared := c.SharedFFNSize
-	if err := errors.Join(
+	shGate := m.prefillWeight(prefix + "ffn_gate_shexp.weight")
+	shUp := m.prefillWeight(prefix + "ffn_up_shexp.weight")
+	if !m.opts.NoPairFusion && rows <= 5 && shGate.dtype == shUp.dtype &&
+		m.verifyStreamingRows(rows) &&
+		hip.SelectVerifyStreamingPath(shGate.dtype, rows, h, shared) {
+		if err := p.AddGemvPairRowsAt(shGate.buf, 0, shUp.buf, 0, pf.subIn, 0,
+			pf.sharedGate, 0, nil, 0, h, shared, shared, rows,
+			shGate.dtype, shUp.dtype, hip.PairSwiglu); err != nil {
+			return err
+		}
+	} else if err := errors.Join(
 		m.addQwen4Projections(p, pf.subIn, 0, h, rows, false,
 			qwen4Projection{name: prefix + "ffn_gate_shexp.weight", out: pf.sharedGate, width: shared},
 			qwen4Projection{name: prefix + "ffn_up_shexp.weight", out: pf.sharedUp, width: shared}),

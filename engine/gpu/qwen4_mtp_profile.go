@@ -90,12 +90,23 @@ func qwen4VerifyProfileKey(info hip.OpInfo, names map[uintptr]string) string {
 		}
 	}
 	dtype, _ := qwen4VerifyProfileDType(info.Code, info.U[0])
+	rows := info.N[2]
+	// GEMV_PAIR carries the second output width in n[2] and the activation row
+	// block in n[3] (zero on the single-row form), so read the row count from
+	// there instead of misreporting the second matrix width as rows.
+	if info.Code == hip.OpGemvPair {
+		if info.N[3] > 0 {
+			rows = info.N[3]
+		} else {
+			rows = 1
+		}
+	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "op=%s route=%d", hip.OpRouteName(info.Code, info.Route), info.Route)
 	if dtype != "" {
 		fmt.Fprintf(&b, " dtype=%s", dtype)
 	}
-	fmt.Fprintf(&b, " shape=%d->%d rows=%d weight=%s", info.N[0], info.N[1], info.N[2], weight)
+	fmt.Fprintf(&b, " shape=%d->%d rows=%d weight=%s", info.N[0], info.N[1], rows, weight)
 	return b.String()
 }
 

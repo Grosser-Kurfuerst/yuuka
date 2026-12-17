@@ -351,6 +351,137 @@ void launch_gemv_row_multi(float * out, const float * x, const uint8_t * w,
         out, x, w, n_in, n_out, row_bytes);
 }
 
+// gemv_row_multi_pair_kernel is the two-matrix form of the packed-span
+// multi-row matvec. Each lane decodes one span of both weight rows and reuses
+// the activation values across both matrices, keeping the exact per-matrix
+// accumulation and reduction order of gemv_row_multi_kernel. kSwiglu writes
+// silu(out0) * out1 into out0 instead of writing both rows.
+template <uint32_t DType, int kM, bool kSwiglu>
+__global__ void gemv_row_multi_pair_kernel(
+    float * out0, float * out1, const float * x, const uint8_t * w0,
+    const uint8_t * w1, int64_t n_in, int64_t n_out0, int64_t n_out1,
+    int64_t row_bytes) {
+    constexpr int kRowWarps = 4;
+    constexpr int kSpanValues = 16;
+    constexpr int kStepValues = 32 * kSpanValues;
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    const int64_t row = static_cast<int64_t>(blockIdx.x) * kRowWarps + warp;
+    const int64_t widest = n_out0 > n_out1 ? n_out0 : n_out1;
+    if (row >= widest) {
+        return;
+    }
+    const int64_t steps = (n_in + kStepValues - 1) / kStepValues;
+    float acc0[kM], acc1[kM];
+    #pragma unroll
+    for (int m = 0; m < kM; ++m) {
+        acc0[m] = 0.0f;
+        acc1[m] = 0.0f;
+    }
+    for (int64_t step = 0; step < steps; ++step) {
+        const int64_t k = step * kStepValues + lane * kSpanValues;
+        if (k >= n_in) {
+            continue;
+        }
+        float wv0[kSpanValues], wv1[kSpanValues];
+        if (row < n_out0) {
+            decode_span16<DType>(w0 + row * row_bytes, k, wv0);
+        }
+        if (row < n_out1) {
+            decode_span16<DType>(w1 + row * row_bytes, k, wv1);
+        }
+        #pragma unroll
+        for (int m = 0; m < kM; ++m) {
+            float xv[kSpanValues];
+            #pragma unroll
+            for (int i = 0; i < kSpanValues / 4; ++i) {
+                const float4 v = __ldg(reinterpret_cast<const float4 *>(
+                    x + static_cast<int64_t>(m) * n_in + k + 4 * i));
+                xv[4 * i + 0] = v.x;
+                xv[4 * i + 1] = v.y;
+                xv[4 * i + 2] = v.z;
+                xv[4 * i + 3] = v.w;
+            }
+            if (row < n_out0) {
+                #pragma unroll
+                for (int i = 0; i < kSpanValues; ++i) {
+                    acc0[m] = fmaf(wv0[i], xv[i], acc0[m]);
+                }
+            }
+            if (row < n_out1) {
+                #pragma unroll
+                for (int i = 0; i < kSpanValues; ++i) {
+                    acc1[m] = fmaf(wv1[i], xv[i], acc1[m]);
+                }
+            }
+        }
+    }
+    #pragma unroll
+    for (int m = 0; m < kM; ++m) {
+        const float total0 = warp_reduce_sum(acc0[m]);
+        const float total1 = warp_reduce_sum(acc1[m]);
+        if (lane == 0) {
+            if (row < n_out0) {
+                out0[static_cast<int64_t>(m) * n_out0 + row] =
+                    kSwiglu ? (total0 / (1.0f + expf(-total0))) * total1 : total0;
+            }
+            if (!kSwiglu && row < n_out1) {
+                out1[static_cast<int64_t>(m) * n_out1 + row] = total1;
+            }
+        }
+    }
+}
+
+template <uint32_t DType, int kM>
+void launch_gemv_row_multi_pair_rows(float * out0, float * out1, const float * x,
+                                     const uint8_t * w0, const uint8_t * w1,
+                                     int64_t n_in, int64_t n_out0, int64_t n_out1,
+                                     int64_t row_bytes, bool swiglu,
+                                     hipStream_t stream) {
+    constexpr int kRowWarps = 4;
+    const int64_t widest = n_out0 > n_out1 ? n_out0 : n_out1;
+    const unsigned blocks = static_cast<unsigned>((widest + kRowWarps - 1) / kRowWarps);
+    if (swiglu) {
+        gemv_row_multi_pair_kernel<DType, kM, true><<<blocks, 32 * kRowWarps, 0, stream>>>(
+            out0, out1, x, w0, w1, n_in, n_out0, n_out1, row_bytes);
+    } else {
+        gemv_row_multi_pair_kernel<DType, kM, false><<<blocks, 32 * kRowWarps, 0, stream>>>(
+            out0, out1, x, w0, w1, n_in, n_out0, n_out1, row_bytes);
+    }
+}
+
+template <uint32_t DType>
+void launch_gemv_row_multi_pair_dtype(float * out0, float * out1, const float * x,
+                                      const uint8_t * w0, const uint8_t * w1,
+                                      int64_t n_in, int64_t n_out0, int64_t n_out1,
+                                      int64_t row_bytes, int rows, bool swiglu,
+                                      hipStream_t stream) {
+    switch (rows) {
+        case 2:
+            launch_gemv_row_multi_pair_rows<DType, 2>(out0, out1, x, w0, w1, n_in,
+                                                      n_out0, n_out1, row_bytes,
+                                                      swiglu, stream);
+            break;
+        case 3:
+            launch_gemv_row_multi_pair_rows<DType, 3>(out0, out1, x, w0, w1, n_in,
+                                                      n_out0, n_out1, row_bytes,
+                                                      swiglu, stream);
+            break;
+        case 4:
+            launch_gemv_row_multi_pair_rows<DType, 4>(out0, out1, x, w0, w1, n_in,
+                                                      n_out0, n_out1, row_bytes,
+                                                      swiglu, stream);
+            break;
+        case 5:
+            launch_gemv_row_multi_pair_rows<DType, 5>(out0, out1, x, w0, w1, n_in,
+                                                      n_out0, n_out1, row_bytes,
+                                                      swiglu, stream);
+            break;
+        default:
+            break;
+    }
+}
+
 template <uint32_t DType>
 void launch_lm_head_tile(float * out, const float * x, const uint8_t * w,
                          const float * res, int64_t n_in, int64_t n_out, int64_t rows,
@@ -572,6 +703,75 @@ void launch_lm_head_f32out(float * out, const float * x, const void * w,
                            uint32_t dtype, hipStream_t stream) {
     launch_lm_head_residual_f32out(out, x, w, nullptr, n_in, n_out, rows, dtype,
                                    stream);
+}
+
+void launch_lm_head_pair_rows_f32out(float * out0, float * out1, const float * x,
+                                     const void * w0, const void * w1, uint64_t n_in,
+                                     uint64_t n_out0, uint64_t n_out1, uint64_t rows,
+                                     uint32_t dtype, int swiglu, hipStream_t stream) {
+    const bool dense_k = dtype == YUUKA_DTYPE_BF16 || dtype == YUUKA_DTYPE_IQ4_NL;
+    if (n_in == 0 || n_out0 == 0 || n_out1 == 0 || rows < 2 || rows > 5 ||
+        n_in % (dense_k ? 32 : kStepK) != 0 || n_in % 16 != 0) {
+        return;
+    }
+    const uint64_t row_bytes = yuuka_packed_row_bytes(dtype, n_in);
+    if (row_bytes == 0) {
+        return;
+    }
+    const auto * w0b = static_cast<const uint8_t *>(w0);
+    const auto * w1b = static_cast<const uint8_t *>(w1);
+    const auto in = static_cast<int64_t>(n_in);
+    const auto o0 = static_cast<int64_t>(n_out0);
+    const auto o1 = static_cast<int64_t>(n_out1);
+    const auto rb = static_cast<int64_t>(row_bytes);
+    const int m = static_cast<int>(rows);
+    const bool sigmoid = swiglu != 0;
+    switch (dtype) {
+        case YUUKA_DTYPE_F32:
+            launch_gemv_row_multi_pair_dtype<YUUKA_DTYPE_F32>(
+                out0, out1, x, w0b, w1b, in, o0, o1, rb, m, sigmoid, stream);
+            break;
+        case YUUKA_DTYPE_F16:
+            launch_gemv_row_multi_pair_dtype<YUUKA_DTYPE_F16>(
+                out0, out1, x, w0b, w1b, in, o0, o1, rb, m, sigmoid, stream);
+            break;
+        case YUUKA_DTYPE_BF16:
+            launch_gemv_row_multi_pair_dtype<YUUKA_DTYPE_BF16>(
+                out0, out1, x, w0b, w1b, in, o0, o1, rb, m, sigmoid, stream);
+            break;
+        case YUUKA_DTYPE_IQ4_NL:
+            launch_gemv_row_multi_pair_dtype<YUUKA_DTYPE_IQ4_NL>(
+                out0, out1, x, w0b, w1b, in, o0, o1, rb, m, sigmoid, stream);
+            break;
+        case YUUKA_DTYPE_IQ4_XS:
+            launch_gemv_row_multi_pair_dtype<YUUKA_DTYPE_IQ4_XS>(
+                out0, out1, x, w0b, w1b, in, o0, o1, rb, m, sigmoid, stream);
+            break;
+        case YUUKA_DTYPE_Q4_0:
+            launch_gemv_row_multi_pair_dtype<YUUKA_DTYPE_Q4_0>(
+                out0, out1, x, w0b, w1b, in, o0, o1, rb, m, sigmoid, stream);
+            break;
+        case YUUKA_DTYPE_Q5_0:
+            launch_gemv_row_multi_pair_dtype<YUUKA_DTYPE_Q5_0>(
+                out0, out1, x, w0b, w1b, in, o0, o1, rb, m, sigmoid, stream);
+            break;
+        case YUUKA_DTYPE_Q8_0:
+            launch_gemv_row_multi_pair_dtype<YUUKA_DTYPE_Q8_0>(
+                out0, out1, x, w0b, w1b, in, o0, o1, rb, m, sigmoid, stream);
+            break;
+        case YUUKA_DTYPE_Q4_K:
+            launch_gemv_row_multi_pair_dtype<YUUKA_DTYPE_Q4_K>(
+                out0, out1, x, w0b, w1b, in, o0, o1, rb, m, sigmoid, stream);
+            break;
+        case YUUKA_DTYPE_Q5_K:
+            launch_gemv_row_multi_pair_dtype<YUUKA_DTYPE_Q5_K>(
+                out0, out1, x, w0b, w1b, in, o0, o1, rb, m, sigmoid, stream);
+            break;
+        default:
+            launch_gemv_row_multi_pair_dtype<YUUKA_DTYPE_Q6_K>(
+                out0, out1, x, w0b, w1b, in, o0, o1, rb, m, sigmoid, stream);
+            break;
+    }
 }
 
 void launch_lm_head_pair_f32out(float * out0, float * out1, const float * x,

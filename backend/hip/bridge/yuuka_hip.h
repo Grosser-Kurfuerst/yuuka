@@ -718,11 +718,14 @@ YUUKA_API yuuka_status yuuka_gemv_batch(yuuka_stream * stream, yuuka_buffer * ou
  *                        out may alias the residual row.
  *   GEMV_PAIR:           buf0 weights A, buf1 weights B, buf2 FP32 x,
  *                        buf3 FP32 out A, buf4 FP32 out B;
- *                        n={n_in,n_out_a,n_out_b}; u[0]=dtype (both matrices),
- *                        u[2]=epilogue. Both matrices are walked over the same
- *                        activation row in one launch, which is the decode
- *                        counterpart of GEMM_SWIGLU and the projection merge of
- *                        the decode plan. Epilogue 0 writes both rows;
+ *                        n={n_in,n_out_a,n_out_b,rows}; u[0]=dtype (both
+ *                        matrices), u[2]=epilogue. Both matrices are walked over
+ *                        the same activation row in one launch, which is the
+ *                        decode counterpart of GEMM_SWIGLU and the projection
+ *                        merge of the decode plan. rows is zero or one for the
+ *                        single-row decode form, and 2..5 for the packed-span
+ *                        multi-row verify form with row-major [rows,n_in] and
+ *                        [rows,n_out] buffers. Epilogue 0 writes both rows;
  *                        epilogue 1 requires n_out_a == n_out_b and writes
  *                        silu(A x) * (B x) into out A with buf4 unused. u[1] must
  *                        equal u[0]: a mixed-dtype pair is rejected, because a

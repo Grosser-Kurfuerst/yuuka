@@ -140,21 +140,24 @@ func TestQwen4MTPVerifyRouteTable(t *testing.T) {
 	got := make(map[string]map[string]bool)
 	info := plan.Ops()
 	for _, op := range info {
-		weight := "-"
-		for slot := range op.Bufs {
-			if op.Roles[slot] != hip.RoleWeight {
-				continue
-			}
-			if name := names[op.Bufs[slot]]; name != "" {
-				weight = leaf(name)
-				break
-			}
-		}
 		route := fmt.Sprintf("%s/%d", op.Name(), op.Route)
-		if got[weight] == nil {
-			got[weight] = make(map[string]bool)
+		weights := make([]string, 0, len(op.Bufs))
+		for slot := range op.Bufs {
+			if op.Roles[slot] == hip.RoleWeight {
+				if name := names[op.Bufs[slot]]; name != "" {
+					weights = append(weights, leaf(name))
+				}
+			}
 		}
-		got[weight][route] = true
+		if len(weights) == 0 {
+			weights = append(weights, "-")
+		}
+		for _, weight := range weights {
+			if got[weight] == nil {
+				got[weight] = make(map[string]bool)
+			}
+			got[weight][route] = true
+		}
 	}
 	want := map[string][]string{
 		"-": {
@@ -162,7 +165,7 @@ func TestQwen4MTPVerifyRouteTable(t *testing.T) {
 			"hc_write_combine/0", "kv_write_batch_paged/3", "moe_reduce_add/0",
 			"moe_route_selected/1", "ple_conv_add/0", "ple_dequant/0",
 			"ple_gate_mul/0", "qsa_attention/0", "qsa_select/0",
-			"recurrent_chunk/0", "rope_batch/1", "silu_mul/0",
+			"recurrent_chunk/0", "rope_batch/1",
 		},
 		"attn_gate.weight":      {"lm_head/0"},
 		"attn_k.weight":         {"lm_head/0"},
@@ -176,8 +179,8 @@ func TestQwen4MTPVerifyRouteTable(t *testing.T) {
 		"ffn_down_shexp.weight": {"lm_head/0"},
 		"ffn_gate_exps.weight":  {"moe_gate_up_selected/5"},
 		"ffn_gate_inp.weight":   {"lm_head/0"},
-		"ffn_gate_shexp.weight": {"lm_head/0"},
-		"ffn_up_shexp.weight":   {"lm_head/0"},
+		"ffn_gate_shexp.weight": {"gemv_pair/0"},
+		"ffn_up_shexp.weight":   {"gemv_pair/0"},
 		"hc_attn_down.weight":   {"lm_head/0"},
 		"hc_attn_norm.weight":   {"hc_norm/0"},
 		"hc_attn_up.weight":     {"gemv_batch/1"},
@@ -197,8 +200,8 @@ func TestQwen4MTPVerifyRouteTable(t *testing.T) {
 		"ple_norm_key.weight":   {"hc_norm/0"},
 		"ple_norm_query.weight": {"hc_norm/0"},
 		"ple_value.weight":      {"lm_head/0"},
-		"ssm_alpha.weight":      {"lm_head/0"},
-		"ssm_beta.weight":       {"lm_head/0"},
+		"ssm_alpha.weight":      {"gemv_pair/0"},
+		"ssm_beta.weight":       {"gemv_pair/0"},
 		"ssm_out.weight":        {"gemv_batch/1"},
 		"token_embd.weight":     {"embedding_batch/1"},
 	}

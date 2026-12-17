@@ -173,6 +173,53 @@ func TestDenseFormats(t *testing.T) {
 				}, 0, ref[:outputs], 1e-4)
 				checkHIPFloats(t, dev, aux, refB, 1e-4)
 			})
+			t.Run("pair_rows", func(t *testing.T) {
+				// The multi-row pair must be bitwise equal to the separate
+				// multi-row streaming matvecs, both with and without the fused
+				// SwiGLU epilogue.
+				packedB, _ := packedTestRows(t, tc.dtype, tc.width, outputs, 17)
+				weightB := testBuffer(t, dev, len(packedB))
+				mustHIP(t, dev.Upload(weightB, packedB))
+				refA := make([]float32, len(ref))
+				refB := make([]float32, len(ref))
+				refSwiglu := make([]float32, len(ref))
+				gotA := testBuffer(t, dev, len(ref)*4)
+				gotB := testBuffer(t, dev, len(ref)*4)
+				gotSwiglu := testBuffer(t, dev, len(ref)*4)
+				separatePlan, err := dev.NewPlan()
+				mustHIP(t, err)
+				mustHIP(t, separatePlan.AddLMHeadAt(w, 0, x, 0, gotA, 0, k, n, rows, tc.dtype))
+				mustHIP(t, separatePlan.AddLMHeadAt(weightB, 0, x, 0, gotB, 0, k, n, rows, tc.dtype))
+				mustHIP(t, separatePlan.AddSiluMul(gotA, gotB, gotSwiglu, int64(len(ref))))
+				mustHIP(t, separatePlan.Execute(stream, 0, 0, true, nil))
+				mustHIP(t, stream.Synchronize())
+				mustHIP(t, separatePlan.Close())
+				mustHIP(t, dev.DownloadFloats(refA, gotA))
+				mustHIP(t, dev.DownloadFloats(refB, gotB))
+				mustHIP(t, dev.DownloadFloats(refSwiglu, gotSwiglu))
+
+				runPair := func(t *testing.T, add func(*Plan) error) {
+					t.Helper()
+					plan, err := dev.NewPlan()
+					mustHIP(t, err)
+					defer plan.Close()
+					mustHIP(t, add(plan))
+					mustHIP(t, plan.Execute(stream, 0, 0, true, nil))
+					mustHIP(t, stream.Synchronize())
+				}
+				poisonHIP(t, dev, gotA, len(ref))
+				poisonHIP(t, dev, gotB, len(ref))
+				runPair(t, func(p *Plan) error {
+					return p.AddGemvPairRowsAt(w, 0, weightB, 0, x, 0, gotA, 0, gotB, 0, k, n, n, rows, tc.dtype, tc.dtype, PairWriteBoth)
+				})
+				checkHIPFloats(t, dev, gotA, refA, 0)
+				checkHIPFloats(t, dev, gotB, refB, 0)
+				poisonHIP(t, dev, gotSwiglu, len(ref))
+				runPair(t, func(p *Plan) error {
+					return p.AddGemvPairRowsAt(w, 0, weightB, 0, x, 0, gotSwiglu, 0, nil, 0, k, n, n, rows, tc.dtype, tc.dtype, PairSwiglu)
+				})
+				checkHIPFloats(t, dev, gotSwiglu, refSwiglu, 0)
+			})
 			t.Run("embedding", func(t *testing.T) {
 				run(t, func(p *Plan) error { return p.AddEmbedding(w, out, k, rowBytes, tc.dtype) },
 					7, decoded[7*tc.width:][:tc.width], 1e-5)

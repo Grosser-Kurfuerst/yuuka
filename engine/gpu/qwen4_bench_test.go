@@ -1045,6 +1045,7 @@ func BenchmarkRealQwen4GPUMTP(b *testing.B) {
 	tokens = tokens[:promptLen]
 	r, err := NewQwen4RuntimeWithOptions(reader, model, promptLen+gen+64, Options{
 		PrefillChunk: chunk,
+		NoPairFusion: os.Getenv("YUUKA_QWEN4_NO_PAIR_FUSION") == "1",
 	}, Qwen4ExpOptions{
 		// The benchmark measures the production qwen4exp route by default; set
 		// YUUKA_QWEN4_FAST_NUMERICS=0 to measure the tier-1 prefill route.

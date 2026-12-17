@@ -423,6 +423,18 @@ beta/alpha matrices and is gated behind `Options.PrefillFastNumerics` (and
 `NoPairFusion`/`ForceDecodeGemv` for A/B) so the tier-1 exact-output contract
 keeps its per-row matvecs.
 
+The small verify row block (rows 2..5) extends the packed-span multi-row
+matvec to a two-matrix form: one warp owns an output row, decodes both weight
+matrices' spans with `decode_span16`, and reuses each activation span across
+both matrices and all verify rows. The per-matrix accumulation and warp
+reduction order matches the separate `AddLMHeadAt` calls, so the two-output and
+SwiGLU epilogues are bitwise equal to the split paths; `TestDenseFormats` pins
+both against separate `LM_HEAD` + `SILU_MUL` submissions. The verify planner
+uses the SwiGLU pair for the shared-expert gate/up and the two-output pair for
+`ssm_beta`/`ssm_alpha` when `NoPairFusion` is off. The operation is the
+`GEMV_PAIR` record with the row block in `n[3]` (zero or one for the single-row
+decode form) and is validated to rows 2..5.
+
 The FP32 MoE router takes the 64-row by 64-channel tiled GEMM for every fast
 submission of at least 64 rows; its final partial 64-row block pads the input
 rows with zeros instead of falling back to the row-blocked GEMV. The tile keeps
@@ -1100,7 +1112,7 @@ dispatch benefits.
 | Stage | Fused form |
 | --- | --- |
 | Decode projection | Matvec plus residual add |
-| Decode pair | Two matvecs over one activation row, either two outputs or the SwiGLU product; the narrow recurrent pair uses the same form and is fast-route gated in qwen4exp |
+| Decode pair | Two matvecs over one activation row, either two outputs or the SwiGLU product; the narrow recurrent pair uses the same form and is fast-route gated in qwen4exp; the rows 2..5 verify block takes the packed-span multi-row pair for shared-expert SwiGLU and beta/alpha |
 | Prefill FFN | gate + up + SwiGLU in one kernel, including the short-chunk form |
 | Prefill FFN, MMQ | SwiGLU plus Q8_1 quantization of the product |
 | Qwen4 routed experts, MMQ | Grouped gate/up, SwiGLU, and Q8_1 output for eligible 16- and 32-assignment tiles |
