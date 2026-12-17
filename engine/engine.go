@@ -67,6 +67,25 @@ type GenerateResult struct {
 	AcceptedDraft int
 }
 
+// MTPRuntime is the additional execution surface for exact greedy speculative
+// decoding with a runtime's built-in multi-token-prediction draft block.
+// Generate prefers this surface when the runtime has an MTP block and the
+// caller did not set SpeculativeOptions.DisableMTP; runtimes without one keep
+// the prompt-lookup draft path through SpeculativeRuntime.
+type MTPRuntime interface {
+	Runtime
+	// HasMTP reports whether this runtime loaded a usable draft block.
+	HasMTP() bool
+	// GenerateMTP resets the runtime, prefills prompt, and runs exact greedy
+	// MTP speculative decoding for at most maxTokens emitted tokens. emit is
+	// called for each accepted token in order; stop=true ends generation after
+	// that token and a non-nil error aborts. It returns the proposed and
+	// accepted draft counts and the prefill duration. State after an early stop,
+	// cancellation, or error is unspecified until Reset.
+	GenerateMTP(ctx context.Context, prompt []int32, maxTokens, maxDraft int,
+		emit func(token int32) (stop bool, err error)) (drafted, accepted int, prefill time.Duration, err error)
+}
+
 // SpeculativeRuntime is the additional execution surface required for exact
 // greedy speculative decoding. It exposes per-position logits and a rollback
 // point for partially accepted draft blocks.

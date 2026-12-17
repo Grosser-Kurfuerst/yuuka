@@ -399,6 +399,43 @@ func (m *Qwen4Model) buildPrefillPlan(s *Qwen4Session, rows int, mode prefillOut
 			}
 			continue
 		}
+		if lastQSA && mode == prefillLastLogitFullFFN && m.config.MTPCompressRatio != 0 &&
+			!m.disableLastLayerCrop {
+			// The MTP prompt plan needs full-row last-layer hidden states for the
+			// draft KV and the same cropped last-row arithmetic that plain
+			// Prefill uses for its logits. Run the full block to populate
+			// hNextnBatch, restore the last row's pre-FFN inputs, and replay the
+			// final row through the single-row cropped branch so greedy token
+			// selection matches plain prefill exactly.
+			pf := &m.prefill
+			if pf.mtpTailResidual == nil || pf.mtpTailSubOut == nil || pf.mtpTailInject == nil {
+				return nil, fmt.Errorf("gpu: qwen4exp MTP prompt tail buffers are missing")
+			}
+			rowFloats := int64(m.width.hc)
+			subOff := uint64(n-1) * uint64(c.HiddenSize) * 4
+			injectOff := uint64(n-1) * uint64(c.HCCount) * 4
+			if err := errors.Join(
+				p.AddCopyAt(pf.mtpTailResidual, 0, pf.residual, lastRes, rowFloats),
+				p.AddCopyAt(pf.mtpTailSubOut, 0, pf.subOut, subOff, int64(c.HiddenSize)),
+				p.AddCopyAt(pf.mtpTailInject, 0, activeInject, injectOff, int64(c.HCCount)),
+			); err != nil {
+				return nil, fmt.Errorf("gpu: qwen4exp MTP prompt tail save: %w", err)
+			}
+			if _, _, err := m.addQwen4PrefillFFN(p, i, prefix, n, 0, "", "", activeInject, mode, false); err != nil {
+				return nil, err
+			}
+			if err := errors.Join(
+				p.AddCopyAt(pf.residual, lastRes, pf.mtpTailResidual, 0, rowFloats),
+				p.AddCopyAt(pf.subOut, subOff, pf.mtpTailSubOut, 0, int64(c.HiddenSize)),
+				p.AddCopyAt(activeInject, injectOff, pf.mtpTailInject, 0, int64(c.HCCount)),
+			); err != nil {
+				return nil, fmt.Errorf("gpu: qwen4exp MTP prompt tail restore: %w", err)
+			}
+			if _, _, err := m.addQwen4PrefillFFN(p, i, prefix, 1, uint64(n-1), "", "", activeInject, mode, false); err != nil {
+				return nil, err
+			}
+			continue
+		}
 		var nextNorm, nextAttn string
 		if i+1 < len(c.CompressRatios) && s.pleConv[i+1] == nil {
 			nextAttn = fmt.Sprintf("blk.%d.hc_attn_", i+1)

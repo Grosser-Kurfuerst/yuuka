@@ -3,9 +3,11 @@
 package gpu
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"math"
+	"time"
 
 	"github.com/yuuka-ai/yuuka/backend/hip"
 	"github.com/yuuka-ai/yuuka/engine"
@@ -26,6 +28,7 @@ type Qwen4Runtime struct {
 
 var _ engine.Runtime = (*Qwen4Runtime)(nil)
 var _ engine.SpeculativeRuntime = (*Qwen4Runtime)(nil)
+var _ engine.MTPRuntime = (*Qwen4Runtime)(nil)
 
 // NewQwen4Runtime opens a single request with the default F16 KV format.
 func NewQwen4Runtime(reader *gguf.Reader, model *qwen4exp.Model, capacity int) (*Qwen4Runtime, error) {
@@ -139,6 +142,20 @@ func (r *Qwen4Runtime) Step(token int32) ([]float32, error) { return r.session.D
 // ForwardTrace returns last-token logits and each layer's residual streams.
 func (r *Qwen4Runtime) ForwardTrace(tokens []int32) ([]float32, [][]float32, error) {
 	return r.session.ForwardTrace(tokens)
+}
+
+// HasMTP reports whether the loaded qwen4exp model carries an MTP draft block.
+func (r *Qwen4Runtime) HasMTP() bool {
+	return r.model != nil && r.model.config.MTPCompressRatio != 0 &&
+		r.model.config.NextNPredictLayers != 0
+}
+
+// GenerateMTP runs the session's device-resident MTP speculative decode loop
+// and delivers accepted tokens to emit. It resets the runtime before prefill.
+func (r *Qwen4Runtime) GenerateMTP(ctx context.Context, prompt []int32, maxTokens, maxDraft int,
+	emit func(int32) (bool, error)) (int, int, time.Duration, error) {
+	drafted, accepted, prefill, _, err := r.session.MTPDecodeEmit(ctx, prompt, maxTokens, maxDraft, emit)
+	return drafted, accepted, prefill, err
 }
 
 // ProfileStep advances one token and reports per-operation device timings.

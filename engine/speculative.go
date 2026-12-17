@@ -9,15 +9,20 @@ import (
 	"github.com/yuuka-ai/yuuka/tokenizer/stream"
 )
 
-// SpeculativeOptions controls exact greedy speculative decoding. Draft tokens
-// come from prompt-lookup n-grams over the request history; no separate draft
-// model is required.
+// SpeculativeOptions controls exact greedy speculative decoding. Runtimes with
+// a built-in multi-token-prediction draft block draft with that block; other
+// runtimes draft with prompt-lookup n-grams over the request history.
 type SpeculativeOptions struct {
 	// MaxDraft is the maximum number of candidate tokens per verification
 	// block. Values above 16 are capped by the HIP runtime.
 	MaxDraft int
-	// MinMatch is the shortest history suffix used to seed a candidate.
+	// MinMatch is the shortest history suffix used to seed a prompt-lookup
+	// candidate.
 	MinMatch int
+	// DisableMTP keeps the prompt-lookup n-gram path on a runtime that has an
+	// MTP draft block. It exists for A/B measurement; production leaves it
+	// false.
+	DisableMTP bool
 }
 
 func (o *SpeculativeOptions) normalize() {
@@ -68,8 +73,12 @@ func lookupDraft(history []int32, maxDraft, minMatch int) []int32 {
 }
 
 func (e *Engine) generateSpeculative(ctx context.Context, prompt []int32, opts GenerateOptions) (*GenerateResult, error) {
+	so := *opts.Speculative
+	so.normalize()
+	mtp, hasMTP := e.Runtime.(MTPRuntime)
+	useMTP := hasMTP && mtp.HasMTP() && !so.DisableMTP
 	rt, ok := e.Runtime.(SpeculativeRuntime)
-	if !ok {
+	if !useMTP && !ok {
 		return nil, fmt.Errorf("speculative decoding is not supported by this runtime")
 	}
 	if !e.Sampler.Greedy() {
@@ -81,11 +90,11 @@ func (e *Engine) generateSpeculative(ctx context.Context, prompt []int32, opts G
 	if opts.MaxTokens <= 0 {
 		return nil, fmt.Errorf("max tokens must be positive")
 	}
-	if len(prompt) > rt.Capacity() {
+	if len(prompt) > e.Runtime.Capacity() {
 		return nil, fmt.Errorf("prompt length %d exceeds context capacity %d",
-			len(prompt), rt.Capacity())
+			len(prompt), e.Runtime.Capacity())
 	}
-	remaining := rt.Capacity() - len(prompt)
+	remaining := e.Runtime.Capacity() - len(prompt)
 	if opts.MaxTokens > remaining {
 		opts.MaxTokens = remaining
 	}
@@ -95,8 +104,9 @@ func (e *Engine) generateSpeculative(ctx context.Context, prompt []int32, opts G
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	so := *opts.Speculative
-	so.normalize()
+	if useMTP {
+		return e.generateMTP(ctx, prompt, opts, mtp, so)
+	}
 
 	rt.Reset()
 	result := &GenerateResult{PromptTokens: len(prompt)}
@@ -250,6 +260,96 @@ func (e *Engine) generateSpeculative(ctx context.Context, prompt []int32, opts G
 	}
 	result.Text = text.Text()
 	result.OutputTokens = len(result.Tokens)
+	if result.OutputTokens > 1 && !firstTokenAt.IsZero() {
+		result.DecodeTime = time.Since(firstTokenAt)
+		if result.DecodeTime > 0 {
+			result.DecodeTokensPS = float64(result.OutputTokens-1) / result.DecodeTime.Seconds()
+		}
+	}
+	return result, nil
+}
+
+// generateMTP drives the runtime's device-resident MTP speculative loop while
+// keeping tokenizer streaming, stop handling, callbacks, and cancellation in
+// the engine. The session commits a whole verification block before emitting
+// its tokens, so a stop token or callback error ends generation after the
+// tokens already passed to emit; the runtime resets before its next request.
+func (e *Engine) generateMTP(ctx context.Context, prompt []int32, opts GenerateOptions,
+	rt MTPRuntime, so SpeculativeOptions) (*GenerateResult, error) {
+	started := time.Now()
+	result := &GenerateResult{PromptTokens: len(prompt)}
+	stops := StopSet(opts.StopTokens, e.Tokenizer.EOSToken(), opts.IgnoreEOS)
+	text := &stream.Decoder{}
+	result.Tokens = make([]int32, 0, opts.MaxTokens)
+	firstTokenAt := time.Time{}
+	result.FinishReason = "length"
+	stopped := false
+
+	emit := func(token int32) (bool, error) {
+		if err := ctx.Err(); err != nil {
+			result.FinishReason = "cancelled"
+			return true, nil
+		}
+		if _, stop := stops[token]; stop {
+			result.FinishReason = "stop"
+			stopped = true
+			return true, nil
+		}
+		piece, err := e.Tokenizer.DecodeToken(token)
+		if err != nil {
+			return false, err
+		}
+		delta := text.Feed(piece)
+		if firstTokenAt.IsZero() {
+			firstTokenAt = time.Now()
+			result.TimeToFirst = firstTokenAt.Sub(started)
+		}
+		result.Tokens = append(result.Tokens, token)
+		if delta != "" && opts.OnToken != nil {
+			if err := opts.OnToken(token, delta); err != nil {
+				if errors.Is(err, ErrStop) {
+					result.FinishReason = "stop"
+					stopped = true
+					return true, nil
+				}
+				return false, err
+			}
+		}
+		if len(result.Tokens) >= opts.MaxTokens {
+			return true, nil
+		}
+		return false, nil
+	}
+	drafted, accepted, prefill, err := rt.GenerateMTP(ctx, prompt, opts.MaxTokens, so.MaxDraft, emit)
+	result.DraftTokens = drafted
+	result.AcceptedDraft = accepted
+	result.PrefillTime = prefill
+	if prefill > 0 {
+		result.PromptTokensPS = float64(len(prompt)) / prefill.Seconds()
+	}
+	if err != nil {
+		if ctx.Err() != nil && (errors.Is(err, ctx.Err()) ||
+			errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
+			result.FinishReason = "cancelled"
+		} else {
+			return nil, err
+		}
+	}
+	if delta := text.Flush(); delta != "" && opts.OnToken != nil {
+		if err := opts.OnToken(-1, delta); err != nil {
+			if errors.Is(err, ErrStop) {
+				result.FinishReason = "stop"
+				stopped = true
+			} else {
+				return nil, err
+			}
+		}
+	}
+	result.Text = text.Text()
+	result.OutputTokens = len(result.Tokens)
+	if stopped {
+		result.FinishReason = "stop"
+	}
 	if result.OutputTokens > 1 && !firstTokenAt.IsZero() {
 		result.DecodeTime = time.Since(firstTokenAt)
 		if result.DecodeTime > 0 {

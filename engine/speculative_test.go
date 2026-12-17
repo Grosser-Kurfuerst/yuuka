@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"testing"
+	"time"
 
 	"github.com/yuuka-ai/yuuka/gguf"
 	"github.com/yuuka-ai/yuuka/model/qwen35"
@@ -102,6 +103,70 @@ func (r *scriptedSpecRuntime) Capacity() int  { return 32 }
 func (r *scriptedSpecRuntime) VocabSize() int { return 16 }
 func (r *scriptedSpecRuntime) Close() error   { return nil }
 
+// scriptedMTPRuntime is an MTPRuntime stub that emits a fixed token sequence so
+// the engine's MTP path, stop handling, cancellation, and callback errors are
+// tested without model weights.
+type scriptedMTPRuntime struct {
+	hasMTP   bool
+	tokens   []int32
+	drafted  int
+	accepted int
+	mtpCalls int
+	calls    int
+	after    func()
+	emitErr  error
+}
+
+func (r *scriptedMTPRuntime) Reset() {}
+func (r *scriptedMTPRuntime) Forward([]int32) ([]float32, error) {
+	return nil, fmt.Errorf("scripted MTP runtime has no plain prefill")
+}
+func (r *scriptedMTPRuntime) Step(int32) ([]float32, error) {
+	return nil, fmt.Errorf("scripted MTP runtime has no plain decode")
+}
+func (r *scriptedMTPRuntime) Capacity() int  { return 32 }
+func (r *scriptedMTPRuntime) VocabSize() int { return 16 }
+func (r *scriptedMTPRuntime) Close() error   { return nil }
+func (r *scriptedMTPRuntime) HasMTP() bool   { return r.hasMTP }
+func (r *scriptedMTPRuntime) GenerateMTP(ctx context.Context, prompt []int32, maxTokens, maxDraft int,
+	emit func(int32) (bool, error)) (int, int, time.Duration, error) {
+	r.mtpCalls++
+	for _, token := range r.tokens {
+		if r.calls >= maxTokens {
+			break
+		}
+		if err := ctx.Err(); err != nil {
+			return r.drafted, r.accepted, time.Millisecond, err
+		}
+		stop, err := emit(token)
+		r.calls++
+		if err != nil {
+			return r.drafted, r.accepted, time.Millisecond, err
+		}
+		if stop {
+			break
+		}
+		if r.after != nil {
+			r.after()
+		}
+	}
+	return r.drafted, r.accepted, time.Millisecond, r.emitErr
+}
+
+// scriptedDualRuntime implements both draft surfaces so the DisableMTP fallback
+// can be tested against the scripted lookup runtime.
+type scriptedDualRuntime struct {
+	*scriptedSpecRuntime
+	mtpCalls int
+}
+
+func (r *scriptedDualRuntime) HasMTP() bool { return true }
+func (r *scriptedDualRuntime) GenerateMTP(ctx context.Context, prompt []int32, maxTokens, maxDraft int,
+	emit func(int32) (bool, error)) (int, int, time.Duration, error) {
+	r.mtpCalls++
+	return 0, 0, 0, fmt.Errorf("scripted MTP path must be disabled")
+}
+
 func TestSpeculativePartialAcceptanceMatchesGreedy(t *testing.T) {
 	base := tinySpecEngine(t)
 	defer base.Close()
@@ -135,6 +200,174 @@ func TestSpeculativePartialAcceptanceMatchesGreedy(t *testing.T) {
 	if speculative.DraftTokens != 2 || speculative.AcceptedDraft != 1 {
 		t.Fatalf("draft/accepted = %d/%d, want 2/1",
 			speculative.DraftTokens, speculative.AcceptedDraft)
+	}
+}
+
+func TestSpeculativeMTPEmitsAndStops(t *testing.T) {
+	base := tinySpecEngine(t)
+	defer base.Close()
+	prompt := []int32{1, 2, 3}
+	tokens := []int32{3, 4, 5, 6, 7}
+
+	t.Run("length", func(t *testing.T) {
+		rt := &scriptedMTPRuntime{hasMTP: true, tokens: tokens, drafted: 6, accepted: 4}
+		runner, err := NewWithRuntime(rt, base.Tokenizer, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer runner.Close()
+		var streamed []int32
+		result, err := runner.Generate(context.Background(), prompt, GenerateOptions{
+			MaxTokens:   3,
+			IgnoreEOS:   true,
+			Speculative: &SpeculativeOptions{MaxDraft: 4, MinMatch: 2},
+			OnToken: func(token int32, _ string) error {
+				streamed = append(streamed, token)
+				return nil
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(result.Tokens, tokens[:3]) {
+			t.Fatalf("tokens %v, want %v", result.Tokens, tokens[:3])
+		}
+		if !reflect.DeepEqual(streamed, result.Tokens) {
+			t.Fatalf("streamed %v, want %v", streamed, result.Tokens)
+		}
+		if result.OutputTokens != 3 || result.FinishReason != "length" {
+			t.Fatalf("output=%d finish=%q, want 3/length", result.OutputTokens, result.FinishReason)
+		}
+		if result.DraftTokens != 6 || result.AcceptedDraft != 4 {
+			t.Fatalf("draft/accepted = %d/%d, want 6/4", result.DraftTokens, result.AcceptedDraft)
+		}
+		if result.PrefillTime != time.Millisecond {
+			t.Fatalf("prefill = %v, want %v", result.PrefillTime, time.Millisecond)
+		}
+		if rt.mtpCalls != 1 {
+			t.Fatalf("MTP calls = %d, want 1", rt.mtpCalls)
+		}
+	})
+
+	t.Run("stop token", func(t *testing.T) {
+		rt := &scriptedMTPRuntime{hasMTP: true, tokens: tokens}
+		runner, err := NewWithRuntime(rt, base.Tokenizer, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer runner.Close()
+		result, err := runner.Generate(context.Background(), prompt, GenerateOptions{
+			MaxTokens:   5,
+			IgnoreEOS:   true,
+			StopTokens:  []int32{5},
+			Speculative: &SpeculativeOptions{MaxDraft: 4},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(result.Tokens, []int32{3, 4}) {
+			t.Fatalf("tokens %v, want [3 4]", result.Tokens)
+		}
+		if result.FinishReason != "stop" || result.OutputTokens != 2 {
+			t.Fatalf("finish=%q output=%d, want stop/2", result.FinishReason, result.OutputTokens)
+		}
+	})
+
+	t.Run("callback stop", func(t *testing.T) {
+		rt := &scriptedMTPRuntime{hasMTP: true, tokens: tokens}
+		runner, err := NewWithRuntime(rt, base.Tokenizer, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer runner.Close()
+		result, err := runner.Generate(context.Background(), prompt, GenerateOptions{
+			MaxTokens:   5,
+			IgnoreEOS:   true,
+			Speculative: &SpeculativeOptions{MaxDraft: 4},
+			OnToken: func(token int32, _ string) error {
+				if token == 4 {
+					return ErrStop
+				}
+				return nil
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(result.Tokens, []int32{3, 4}) || result.FinishReason != "stop" {
+			t.Fatalf("tokens=%v finish=%q, want [3 4]/stop", result.Tokens, result.FinishReason)
+		}
+	})
+
+	t.Run("cancel after first token", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		rt := &scriptedMTPRuntime{hasMTP: true, tokens: tokens, after: cancel}
+		runner, err := NewWithRuntime(rt, base.Tokenizer, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer runner.Close()
+		result, err := runner.Generate(ctx, prompt, GenerateOptions{
+			MaxTokens:   5,
+			IgnoreEOS:   true,
+			Speculative: &SpeculativeOptions{MaxDraft: 4},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(result.Tokens, []int32{3}) || result.FinishReason != "cancelled" {
+			t.Fatalf("tokens=%v finish=%q, want [3]/cancelled", result.Tokens, result.FinishReason)
+		}
+	})
+
+	t.Run("callback error", func(t *testing.T) {
+		rt := &scriptedMTPRuntime{hasMTP: true, tokens: tokens}
+		runner, err := NewWithRuntime(rt, base.Tokenizer, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer runner.Close()
+		boom := fmt.Errorf("sink failed")
+		_, err = runner.Generate(context.Background(), prompt, GenerateOptions{
+			MaxTokens:   5,
+			IgnoreEOS:   true,
+			Speculative: &SpeculativeOptions{MaxDraft: 4},
+			OnToken: func(int32, string) error {
+				return boom
+			},
+		})
+		if err != boom {
+			t.Fatalf("error = %v, want %v", err, boom)
+		}
+	})
+}
+
+func TestSpeculativeDisableMTPFallsBackToLookup(t *testing.T) {
+	base := tinySpecEngine(t)
+	defer base.Close()
+	rt := &scriptedDualRuntime{scriptedSpecRuntime: &scriptedSpecRuntime{}}
+	runner, err := NewWithRuntime(rt, base.Tokenizer, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer runner.Close()
+	result, err := runner.Generate(context.Background(), []int32{1, 2, 3, 1, 2}, GenerateOptions{
+		MaxTokens: 4,
+		IgnoreEOS: true,
+		Speculative: &SpeculativeOptions{
+			MaxDraft:   2,
+			MinMatch:   2,
+			DisableMTP: true,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rt.mtpCalls != 0 {
+		t.Fatalf("MTP calls = %d, want 0 with DisableMTP", rt.mtpCalls)
+	}
+	if result.DraftTokens != 2 || result.AcceptedDraft != 1 {
+		t.Fatalf("draft/accepted = %d/%d, want 2/1", result.DraftTokens, result.AcceptedDraft)
 	}
 }
 

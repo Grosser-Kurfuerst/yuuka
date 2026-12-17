@@ -112,8 +112,14 @@ type Runtime interface {
 `engine` owns this interface; `engine/cpu` (the CPU reference runtime) and the
 HIP runtime implement it, and `engine.SpeculativeRuntime` extends it with
 per-position logits plus snapshot/restore for exact greedy speculative
-decoding. The runtime owns model execution state; the engine owns sampling,
-stop handling, timings, and text streaming.
+decoding. `engine.MTPRuntime` is the optional built-in draft surface:
+`HasMTP` reports whether the runtime loaded a draft block and `GenerateMTP`
+resets, prefills, and runs the greedy MTP loop while delivering accepted tokens
+to a callback with per-cycle stop and cancellation checks; `Qwen4Runtime`
+implements it, and `engine.Generate` falls back to `SpeculativeRuntime`
+prompt-lookup drafting when the block is absent or `SpeculativeOptions.DisableMTP`
+is set. The runtime owns model execution state; the engine owns sampling, stop
+handling, timings, and text streaming.
 
 **Serving contracts (`serving.Backend`, `serving.Sequence`).** `serving`
 defines the contracts its scheduler consumes:
@@ -274,9 +280,13 @@ batched prefill plan (`HC_CONCAT` interleaves the normalized token embedding
 and shifted target hidden rows, then `eh_proj`, the attention hyper-connection
 mix, and the K/V/indexer-key writes run per row block); the draft queries,
 attention output, FFN, MoE, and head are skipped because prefill discards them.
-The runtime also runs an MTP speculative decode loop used by the benchmark. The
-engine's text path still drafts with n-gram lookup rather than MTP; the
-`mmproj` vision projector remains outside the runtime.
+The runtime also runs an MTP speculative decode loop used by the engine and
+benchmark. `Qwen4Runtime` implements `engine.MTPRuntime`, so single-request
+`engine.Generate` with `GenerateOptions.Speculative` drafts with the MTP block
+and falls back to prompt-lookup drafting only when the block is absent or
+`SpeculativeOptions.DisableMTP` is set. The server scheduler still uses
+one-token decode and does not schedule MTP bands. The `mmproj` vision projector
+remains outside the runtime.
 
 One `qwen4exp` prefill submission covers at most `qwen4FastPrefillRowCap`
 rows, which is 2048 on gfx1151. Any plan with at least

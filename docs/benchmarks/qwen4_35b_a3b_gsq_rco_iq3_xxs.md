@@ -490,6 +490,56 @@ YUUKA_QWEN4_MTP_PROFILE=1 \
     -benchtime=1x -v ./engine/gpu
 ```
 
+## MTP follow-up: deterministic routing, token chaining, engine loop (2026-12-17)
+
+Follow-up on the same checkpoint, PLE shard, host, and protocol (F16 KV, greedy,
+single GPU process). The changes on this tree:
+
+- The compact MoE router now emits one expert's assignments in ascending
+  routing-slot order (one thread per expert instead of the atomic scatter).
+  The F16 WMMA expert route is not bit-invariant to row placement inside a
+  tile: repeated fast-prefill runs of the same prompt previously differed by up
+  to 2.6 in logits and flipped greedy tokens on a diverse prompt. After the
+  ordered scatter, repeated plain prefill logits are identical (max diff 0), and
+  `TestRealQwen4MTPMatchesGreedy` matches plain greedy on the diverse prompt at
+  depths 2, 3, and 4. Plain fast prefill at prompt 128 measures 115.7-116.0 ms,
+  and MTP prefill 121.7-121.9 ms (5.2-5.4% overhead, within the recorded 5-6%
+  band); the previous MTP prefill was 118.3 ms.
+- The MTP prompt target plan keeps full-row last-layer FFN hidden states for the
+  draft KV, then restores the final row's pre-FFN residual/attention output/gates
+  and replays the plain-prefill cropped single-row path. Plain-prefill and
+  MTP-prefill logits are bit-identical (max diff 0) for both fast and tier-1
+  routes (`TestQwen4MTPPrefillLogitsMatchPlain` also covers chunked prompts).
+- Draft tokens chain on the device: each draft step's argmax is copied on the
+  stream into the next step's token slot and a per-step token array, consecutive
+  steps queue without host waits, and one event wait plus one int32 download
+  finish the chain. Prompt 128, depth 4, 128 generated tokens measures decode
+  1423.7-1425.0 ms, 89.82-89.91 tok/s, 128/128 accepted (89.63 tok/s before this
+  follow-up; the draft head remains mostly weight bandwidth).
+- `engine.MTPRuntime` (`HasMTP`, `GenerateMTP`) is implemented by
+  `Qwen4Runtime`; `engine.Generate` with `Speculative` now runs the MTP loop and
+  falls back to prompt-lookup drafting for runtimes without a block or with
+  `SpeculativeOptions.DisableMTP`. Accepted tokens are delivered after each
+  verification cycle with stop/cancellation checks; the continuous server
+  scheduler remains one-token decode.
+
+Diverse prompt partial-acceptance sweep (`TestRealQwen4MTPMatchesGreedy`, 128
+prompt tokens, 32 generated tokens, depth 4 on the production fast route; all
+cells match plain greedy 32/32):
+
+| Depth | Drafted | Accepted | Ratio | Prefill ms | Decode ms | Decode tok/s |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 2 | 39 | 21 | 0.538 | 133.9 | 872.1 | 36.69 |
+| 3 | 43 | 22 | 0.512 | 134.4 | 793.8 | 40.31 |
+| 4 | 53 | 20 | 0.377 | 134.6 | 955.5 | 33.49 |
+
+Verification on this tree: `gofmt -l`, `go build ./...`, `go build -tags hip
+./...`, `go vet ./...`, `go vet -tags hip ./...`, `go test ./...`, `go test
+-race ./...`, `go test -tags hip -short ./engine/gpu ./backend/hip`, the native
+`ctest` suite including the compact-route ascending-order/replay check, and
+`TestRealQwen4MTPMatchesGreedy` (repetitive prompt depths 2/3/adaptive plus the
+diverse prompt depths 2/3/4) pass.
+
 ## Decisions and rejected routes
 
 - **Selected:** the wide F16 WMMA dense route decodes Q4_K, Q5_K, Q6_K, and

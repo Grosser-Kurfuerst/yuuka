@@ -25,6 +25,9 @@ type qwen4PrefillBuffers struct {
 	sharedQ8, sharedDS                 *hip.Buffer
 	hcInjectAlt, hcLowRankBF16         *hip.Buffer
 	hcNormScales                       *hip.Buffer
+	mtpTailResidual                    *hip.Buffer
+	mtpTailSubOut                      *hip.Buffer
+	mtpTailInject                      *hip.Buffer
 	pleStagedAlt                       *hip.Buffer
 	hNextnBatch                        *hip.Buffer
 	mtpSource, mtpConcat               *hip.Buffer
@@ -103,6 +106,13 @@ func (m *Qwen4Model) prefillSpecs(rows int) []bufferSpec {
 	floats(c.HiddenSize, &p.subIn, &p.subOut)
 	if c.MTPCompressRatio != 0 {
 		floats(w.hc, &p.hNextnBatch)
+		// The MTP prompt target plan runs the last layer's FFN for the whole
+		// chunk for draft hidden states, then replays the final row through the
+		// plain-prefill cropped path. These buffers hold the final row's
+		// pre-FFN residual, attention output, and gates across that pass.
+		add(&p.mtpTailResidual, uint64(w.hc)*4)
+		add(&p.mtpTailSubOut, uint64(c.HiddenSize)*4)
+		add(&p.mtpTailInject, uint64(c.HCCount)*4)
 		mtpRows := min(r, qwen4MTPPrefillBlockRows)
 		add(&p.mtpSource, uint64(mtpRows)*uint64(w.hc)*4)
 		add(&p.mtpConcat, uint64(mtpRows)*uint64(c.HCCount)*uint64(2*c.HiddenSize)*4)

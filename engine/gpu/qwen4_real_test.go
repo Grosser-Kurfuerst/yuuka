@@ -1002,4 +1002,58 @@ func TestRealQwen4MTPMatchesGreedy(t *testing.T) {
 	t.Logf("adaptive maxDraft=4: %d/%d tokens match greedy, drafted=%d accepted=%d prefill=%.1fms decode=%.1fms tok/s=%.2f",
 		gen, gen, drafted, accepted, float64(prefill.Microseconds())/1000,
 		float64(decode.Microseconds())/1000, float64(gen)/decode.Seconds())
+
+	// A varied prompt exercises partial acceptance: the repetitive stream above
+	// accepts every draft, while this prompt measures a realistic ratio and
+	// checks that the greedy continuation still matches plain decode.
+	const diverseText = "The committee reviewed three proposals on Tuesday afternoon. " +
+		"First, the harbor authority described a plan to raise the eastern seawall by " +
+		"forty centimeters before the autumn storms arrive. Second, a local bakery " +
+		"proposed converting the abandoned tram depot into a shared kitchen; the " +
+		"budget included new ovens, ventilation ducts, and a small delivery van. " +
+		"Finally, two engineers presented measurements from a solar array on the " +
+		"museum roof, noting that output dropped sharply whenever clouds passed " +
+		"overhead. After a lengthy discussion about permits and drainage, the chair " +
+		"asked each group to return next month with revised cost estimates, a " +
+		"schedule of milestones, and letters of support from nearby residents. " +
+		"The minutes were recorded carefully, and the meeting adjourned at 6:42 p.m."
+	diverseTokens, err := tok.Encode(diverseText)
+	qwen4OK(t, err)
+	if len(diverseTokens) > promptLen {
+		diverseTokens = diverseTokens[:promptLen]
+	}
+	if len(diverseTokens) < 2 {
+		t.Fatalf("diverse prompt encoded to %d tokens", len(diverseTokens))
+	}
+	if err := r.SetMTPAdaptiveDepth(false); err != nil {
+		t.Fatalf("disable adaptive depth: %v", err)
+	}
+	qwen4OK(t, r.session.Reset())
+	divLogits, err := r.session.Prefill(diverseTokens, true)
+	qwen4OK(t, err)
+	plainDiverse := make([]int32, gen)
+	for i := range plainDiverse {
+		plainDiverse[i] = int32(qwen4Argmax(divLogits))
+		divLogits, err = r.session.Decode(plainDiverse[i])
+		qwen4OK(t, err)
+	}
+	for _, depth := range []int{2, 3, 4} {
+		divOut, divDrafted, divAccepted, divPrefill, divDecode, err :=
+			r.session.MTPDecodeTimed(diverseTokens, gen, depth)
+		qwen4OK(t, err)
+		if len(divOut) != gen {
+			t.Fatalf("diverse prompt depth %d emitted %d tokens, want %d", depth, len(divOut), gen)
+		}
+		for i := range plainDiverse {
+			if divOut[i] != plainDiverse[i] {
+				t.Fatalf("diverse prompt depth %d token %d: MTP %d, greedy %d",
+					depth, i, divOut[i], plainDiverse[i])
+			}
+		}
+		t.Logf("diverse prompt=%d depth %d: %d/%d tokens match greedy, drafted=%d accepted=%d ratio=%.3f prefill=%.1fms decode=%.1fms tok/s=%.2f",
+			len(diverseTokens), depth, gen, gen, divDrafted, divAccepted,
+			float64(divAccepted)/float64(max(divDrafted, 1)),
+			float64(divPrefill.Microseconds())/1000, float64(divDecode.Microseconds())/1000,
+			float64(gen)/divDecode.Seconds())
+	}
 }

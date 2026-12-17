@@ -114,15 +114,22 @@ is shared with the standalone convolution, so the fused and split routes are
 bit-identical; `Options.DisablePrefillSSMConv` keeps the split route.
 The `qwen4exp` MTP speculative decode loop keeps the target and draft indexer
 checkpoints on device, rebuilds the emitted draft KV with the batched
-key/value/indexer-key plan, and runs the two-to-sixteen-row verify block on a
-dedicated small-batch route: packed-span multi-row projections for every
-streaming-aligned dense shape, fused hyper-connection norm/injection, the
-selected-expert MoE route with a multi-row selected router, and the packed
-four-query QSA tile past the selection budget. `Options.DisableVerifyStreaming`,
-`Options.DisableMoEVerifySelected`, `Options.MoEVerifySelected`, and
-`Options.DisableQSAPacked` remain the A/B switches; the
-`YUUKA_QWEN4_MTP_PROFILE=1` diagnostic splits verify, draft, and rebuild
-attribution by opcode, route, shape, row count, and projection.
+key/value/indexer-key plan, chains draft tokens on the device through a token
+slot and per-step token array with one event wait and one download per chain,
+and runs the two-to-sixteen-row verify block on a dedicated small-batch route:
+packed-span multi-row projections for every streaming-aligned dense shape, fused
+hyper-connection norm/injection, the selected-expert MoE route with a multi-row
+selected router, and the packed four-query QSA tile past the selection budget.
+The compact MoE router emits assignments in ascending routing-slot order so the
+F16 WMMA expert route is deterministic across runs, and the MTP prompt target
+plan replays its final row through the plain-prefill cropped path so prompt
+logits match plain prefill. `Qwen4Runtime` implements `engine.MTPRuntime` so the
+engine's single-request `Generate` path uses this loop, with
+`SpeculativeOptions.DisableMTP` keeping the prompt-lookup fallback.
+`Options.DisableVerifyStreaming`, `Options.DisableMoEVerifySelected`,
+`Options.MoEVerifySelected`, and `Options.DisableQSAPacked` remain the A/B
+switches; the `YUUKA_QWEN4_MTP_PROFILE=1` diagnostic splits verify, draft, and
+rebuild attribution by opcode, route, shape, row count, and projection.
 
 Not yet implemented: model architectures other than `qwen35`, `qwen35moe`, and
 `qwen4exp`; NPU execution (the probe is diagnostic); quantization presets

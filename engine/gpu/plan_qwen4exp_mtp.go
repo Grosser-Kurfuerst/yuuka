@@ -9,12 +9,28 @@ import (
 	"github.com/yuuka-ai/yuuka/backend/hip"
 )
 
-// buildMTPPlan builds the single-row MTP draft step. The plan reads the draft
-// token from its plan input and the target hidden state from act.hNextn, then
-// runs the bound draft block at the plan position so its own KV and indexer
-// track advance. The h_nextn copy runs before MarkTail so it is available even
-// when the head is skipped.
-func (m *Qwen4Model) buildMTPPlan(s *Qwen4Session) (_ *hip.Plan, err error) {
+// buildMTPPlan builds the single-row MTP draft step using the host token
+// passed to Plan.Execute.
+func (m *Qwen4Model) buildMTPPlan(s *Qwen4Session) (*hip.Plan, error) {
+	return m.buildMTPPlanMode(s, false)
+}
+
+// buildMTPChainPlan builds the draft step whose embedding reads the token from
+// the device mtpTokenIn buffer. The MTP decode loop queues consecutive steps
+// with this plan, copying each step's device argmax into the next step's input
+// slot so the draft chain needs neither a host token round trip nor a host
+// synchronization between steps.
+func (m *Qwen4Model) buildMTPChainPlan(s *Qwen4Session) (*hip.Plan, error) {
+	return m.buildMTPPlanMode(s, true)
+}
+
+// buildMTPPlanMode builds the single-row MTP draft step. The plan reads the
+// draft token from its plan input, or from the device mtpTokenIn buffer when
+// deviceToken is set, and the target hidden state from act.hNextn, then runs
+// the bound draft block at the plan position so its own KV and indexer track
+// advance. The h_nextn copy runs before MarkTail so it is available even when
+// the head is skipped.
+func (m *Qwen4Model) buildMTPPlanMode(s *Qwen4Session, deviceToken bool) (_ *hip.Plan, err error) {
 	if m.config.MTPCompressRatio == 0 || m.config.NextNPredictLayers == 0 {
 		return nil, fmt.Errorf("gpu: qwen4exp model has no MTP draft block")
 	}
@@ -37,8 +53,15 @@ func (m *Qwen4Model) buildMTPPlan(s *Qwen4Session) (_ *hip.Plan, err error) {
 	if err != nil {
 		return nil, err
 	}
+	var embedErr error
+	if deviceToken {
+		embedErr = p.AddEmbeddingBatchAt(emb.buf, a.mtpEmb, s.mtpTokenIn, 0, 1,
+			hidden, int64(rowBytes), c.VocabSize, emb.dtype)
+	} else {
+		embedErr = p.AddEmbedding(emb.buf, a.mtpEmb, hidden, int64(rowBytes), emb.dtype)
+	}
 	if err := errors.Join(
-		p.AddEmbedding(emb.buf, a.mtpEmb, hidden, int64(rowBytes), emb.dtype),
+		embedErr,
 		p.AddRMSNorm(a.mtpEmb, m.weights[prefix+"nextn.enorm.weight"].buf, a.mtpENorm, hidden, eps),
 		p.AddHCNormAt(s.mtpSrc, m.weights[prefix+"nextn.hnorm.weight"].buf, a.mtpHNorm,
 			0, 0, 0, hidden, hc, 1, eps),

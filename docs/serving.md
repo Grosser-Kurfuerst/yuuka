@@ -316,13 +316,24 @@ is copied into a per-session device checkpoint (about 93 MiB for the 30
 recurrent layers) instead of the former host round trip, the draft indexer-tail
 checkpoint is also kept on device, and the draft hidden chain is a
 device-to-device copy per step. The draft head and verify return one int32
-argmax per row instead of a full logit row. After verification the draft KV for
-the emitted rows is rebuilt by one batched key/value/indexer-key submission of
-the MTP prefill plan instead of a full draft-block run per emitted token. A
-partial acceptance restores the device checkpoint and replays only the accepted
-prefix. The checkpoint is a measured trade: it beats the host snapshot at every
-measured context, but it is per-session storage and grows with the recurrent
-state.
+argmax per row instead of a full logit row. Draft tokens also chain on the
+device: each step's argmax is copied on the stream into the next step's token
+slot and into a per-step token array, consecutive draft steps queue without a
+host wait or download, and one completion event plus one int32 download finish
+the whole chain. After verification the draft KV for the emitted rows is
+rebuilt by one batched key/value/indexer-key submission of the MTP prefill plan
+instead of a full draft-block run per emitted token. A partial acceptance
+restores the device checkpoint and replays only the accepted prefix. The
+checkpoint is a measured trade: it beats the host snapshot at every measured
+context, but it is per-session storage and grows with the recurrent state.
+
+The compact MoE router emits each expert's assignments in ascending routing-slot
+order, so repeated prefill runs of a prompt are deterministic; the MTP prompt
+target plan produces the same last-token logits as plain prefill by running the
+last layer's full FFN for the draft hidden rows and replaying the final row
+through the plain-prefill cropped single-row path. The emitted tokens are
+therefore exactly the plain greedy continuation on the production fast route as
+well as tier 1.
 
 The small-batch verify plan (rows 2..`maxSpecDraft`) takes a dedicated route
 that does not depend on the 128-row fast-prefill floor. Every dense projection
@@ -353,6 +364,27 @@ queries, attention output, FFN, MoE, and head are skipped because prefill
 discards them. The rolling target hidden row and pending draft rows stay in
 device buffers, so a chunked prompt runs with one synchronization per draft-KV
 block instead of one synchronization and full draft-block step per token.
+
+`engine.MTPRuntime` is the optional engine surface for the built-in loop:
+`HasMTP` reports whether the runtime loaded a draft block and `GenerateMTP`
+resets, prefills, and runs the greedy MTP loop while delivering accepted tokens
+to a callback. `Qwen4Runtime` implements it, so `engine.Generate` with
+`GenerateOptions.Speculative` uses the MTP loop instead of prompt-lookup n-gram
+drafting when the block is present. `SpeculativeOptions.DisableMTP` keeps the
+lookup path for A/B measurement, and runtimes without an MTP block keep the
+existing `SpeculativeRuntime` fallback. Emitted tokens are streamed to the
+engine callback after each verification cycle; stop tokens, callback `ErrStop`,
+and cancellation are checked per token/cycle, a callback error aborts the
+request, and state after an early stop or cancellation is unspecified until the
+runtime resets. `MTPDecodeEmit` exposes the same context/callback contract on a
+session.
+
+The continuous server scheduler still uses one-token decode for each request
+and does not schedule MTP bands. Per-request MTP would need a speculative task
+surface in `serving` that verifies a row block while interleaving other
+sequences, plus admission budgeting for per-session target checkpoints and draft
+KV state; until that contract exists, `yuuka-server` keeps the non-MTP path and
+MTP is available through the single-request engine and CLI paths.
 
 ### 9.2 HTTP
 

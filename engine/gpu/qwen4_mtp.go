@@ -3,6 +3,7 @@
 package gpu
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"math"
@@ -161,6 +162,119 @@ func (s *Qwen4Session) prefillMTPLocked(tokens []int32, maxDraft int) ([]float32
 	s.mtpPos = needed
 	s.mtpLastToken = tokens[len(tokens)-1]
 	return s.logits, nil
+}
+
+// mtpDraftChainLocked queues limit draft steps on the model stream without a
+// host synchronization between steps. Step 0 uses the host mtpLastToken and the
+// pending hidden row; later steps read the previous step's device argmax from
+// mtpTokenIn and the previous draft hidden from act.hNextnOut. Every proposed
+// token is copied into mtpDraftTokens, and the checkpoint after step 0 is saved
+// on the stream before the later steps advance the draft state. One event wait
+// and one token download finish the chain.
+func (s *Qwen4Session) mtpDraftChainLocked(limit int) ([]int32, *qwen4MTPCheckpoint, error) {
+	m := s.model
+	if limit <= 0 || limit > maxSpecDraft {
+		return nil, nil, fmt.Errorf("gpu: invalid MTP draft chain length %d", limit)
+	}
+	if s.closed {
+		return nil, nil, fmt.Errorf("gpu: qwen4exp session is closed")
+	}
+	if s.failed != nil {
+		return nil, nil, fmt.Errorf("gpu: qwen4exp session needs reset or restore: %w", s.failed)
+	}
+	pos := s.mtpPos
+	token := s.mtpLastToken
+	if token < 0 || int64(token) >= m.config.VocabSize || pos < 0 || pos >= s.capacity {
+		return nil, nil, fmt.Errorf("gpu: invalid MTP token %d or position %d", token, pos)
+	}
+	if err := s.ensureMTPBuffersLocked(); err != nil {
+		s.failed = err
+		return nil, nil, err
+	}
+	if s.mtpPlan == nil {
+		plan, err := m.buildMTPPlan(s)
+		if err != nil {
+			return nil, nil, err
+		}
+		s.mtpPlan = plan
+		s.mtpNextn = make([]float32, m.width.hc)
+	}
+	if s.mtpChainPlan == nil {
+		plan, err := m.buildMTPChainPlan(s)
+		if err != nil {
+			return nil, nil, err
+		}
+		s.mtpChainPlan = plan
+	}
+	fail := func(err error) ([]int32, *qwen4MTPCheckpoint, error) {
+		s.failed = errors.Join(err, m.stream.Synchronize())
+		return nil, nil, s.failed
+	}
+	rowBytes := uint64(m.width.hc) * 4
+	if err := m.device.CopyBuffer(m.stream, s.mtpSrc, 0, s.mtpPendingDev, 0, rowBytes, nil); err != nil {
+		return fail(err)
+	}
+	if err := s.mtpPlan.Execute(m.stream, token, uint32(pos), true, nil); err != nil {
+		return fail(err)
+	}
+	var step0Event *hip.Event
+	if limit == 1 {
+		step0Event = m.event
+	}
+	if err := m.device.CopyBuffer(m.stream, s.mtpDraftTokens, 0, s.mtpArgmax, 0, 4, step0Event); err != nil {
+		return fail(err)
+	}
+	if limit > 1 {
+		if err := m.device.CopyBuffer(m.stream, s.mtpTokenIn, 0, s.mtpArgmax, 0, 4, nil); err != nil {
+			return fail(err)
+		}
+	}
+	s.mtpPos = pos + 1
+	base, err := s.saveMTPCheckpointLocked()
+	if err != nil {
+		return nil, nil, err
+	}
+	draftPos := s.mtpPos
+	for k := 1; k < limit; k++ {
+		if err := m.device.CopyBuffer(m.stream, s.mtpSrc, 0, m.act.hNextnOut, 0, rowBytes, nil); err != nil {
+			return fail(err)
+		}
+		if err := s.mtpChainPlan.Execute(m.stream, 0, uint32(draftPos), true, nil); err != nil {
+			return fail(err)
+		}
+		next := k+1 < limit
+		if next {
+			if err := m.device.CopyBuffer(m.stream, s.mtpTokenIn, 0, s.mtpArgmax, 0, 4, nil); err != nil {
+				return fail(err)
+			}
+		}
+		var copyEvent *hip.Event
+		if !next {
+			copyEvent = m.event
+		}
+		if err := m.device.CopyBuffer(m.stream, s.mtpDraftTokens, uint64(k)*4,
+			s.mtpArgmax, 0, 4, copyEvent); err != nil {
+			return fail(err)
+		}
+		draftPos++
+	}
+	if err := m.event.Wait(); err != nil {
+		s.failed = err
+		return nil, nil, err
+	}
+	s.mtpPos = draftPos
+	drafts := make([]int32, limit)
+	if err := m.device.DownloadInt32At(drafts, s.mtpDraftTokens, 0); err != nil {
+		s.failed = err
+		return nil, nil, err
+	}
+	for _, tok := range drafts {
+		if tok < 0 || int64(tok) >= m.config.VocabSize {
+			s.failed = fmt.Errorf("gpu: MTP draft argmax %d out of range", tok)
+			return nil, nil, s.failed
+		}
+	}
+	return drafts, base, nil
 }
 
 // mtpDraftLocked proposes up to max tokens from the current draft state.
@@ -420,7 +534,54 @@ func (s *Qwen4Session) MTPDecodeTimed(prompt []int32, n, maxDraft int) ([]int32,
 	return out, drafted, accepted, prefill, time.Since(start), err
 }
 
+// MTPDecodeEmit is MTPDecode with per-token delivery and context checks. It
+// resets the session, prefills the prompt with its MTP draft KV, and runs the
+// same greedy speculative loop. emit receives every accepted token in order;
+// returning stop=true ends the loop after that token and a non-nil error aborts
+// it. The returned drafted and accepted counts cover the completed verification
+// cycles. State after an early stop is valid only until the next Reset.
+func (s *Qwen4Session) MTPDecodeEmit(ctx context.Context, prompt []int32, n, maxDraft int,
+	emit func(int32) (bool, error)) (drafted, accepted int, prefill, decode time.Duration, err error) {
+	m := s.model
+	m.stepMu.Lock()
+	defer m.stepMu.Unlock()
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if maxDraft <= 0 {
+		maxDraft = 1
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, 0, 0, 0, err
+	}
+	if err := s.reset(); err != nil {
+		return 0, 0, 0, 0, err
+	}
+	start := time.Now()
+	logits, err := s.prefillMTPLocked(prompt, maxDraft)
+	prefill = time.Since(start)
+	if err != nil {
+		return 0, 0, prefill, 0, err
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, 0, prefill, 0, err
+	}
+	start = time.Now()
+	_, drafted, accepted, err = s.mtpDecodeRunLocked(ctx, logits, n, maxDraft, emit)
+	decode = time.Since(start)
+	return drafted, accepted, prefill, decode, err
+}
+
 func (s *Qwen4Session) mtpDecodeLocked(logits []float32, n, maxDraft int) ([]int32, int, int, error) {
+	out, drafted, accepted, err := s.mtpDecodeRunLocked(context.Background(), logits, n, maxDraft, nil)
+	if err != nil {
+		return nil, drafted, accepted, err
+	}
+	return out, drafted, accepted, nil
+}
+
+func (s *Qwen4Session) mtpDecodeRunLocked(ctx context.Context, logits []float32, n, maxDraft int,
+	onToken func(int32) (bool, error)) ([]int32, int, int, error) {
 	m := s.model
 	out := make([]int32, 0, n)
 	drafted, accepted := 0, 0
@@ -447,6 +608,9 @@ func (s *Qwen4Session) mtpDecodeLocked(logits []float32, n, maxDraft int) ([]int
 	adaptive := m.opts.MTPAdaptiveDepth && maxDraft > 1
 	depthCtl := newQwen4MTPDepth(maxDraft, s.position)
 	for len(out) < n {
+		if err := ctx.Err(); err != nil {
+			return out, drafted, accepted, err
+		}
 		remaining := n - len(out)
 		limit := min(maxDraft, remaining)
 		if adaptive {
@@ -454,35 +618,45 @@ func (s *Qwen4Session) mtpDecodeLocked(logits []float32, n, maxDraft int) ([]int
 		}
 		depthChosen := depthCtl.depth
 		ts := time.Now()
-		firstToken, err := s.mtpStepDraftTokenLocked(s.mtpLastToken, s.mtpPos, s.mtpPendingDev, 0)
-		if err != nil {
-			return nil, drafted, accepted, err
-		}
-		drafts := make([]int32, 1, limit)
-		drafts[0] = firstToken
-		token := drafts[0]
-		// Checkpoint after the first step: its draft KV at the last committed
-		// position is reused by the rebuild, so only the emitted rows are built.
-		base, err := s.saveMTPCheckpointLocked()
-		if err != nil {
-			return nil, drafted, accepted, err
-		}
-		draftPos := s.mtpPos
-		for len(drafts) < limit {
-			draftProfile := profile && !profiledDraft && len(drafts) == 1
-			if draftProfile {
-				profiledDraft = true
-			}
-			tok, draftOps, err := s.mtpStepDraftTokenRunLocked(token, draftPos, m.act.hNextnOut, 0, draftProfile)
+		var drafts []int32
+		var base *qwen4MTPCheckpoint
+		if profile {
+			firstToken, err := s.mtpStepDraftTokenLocked(s.mtpLastToken, s.mtpPos, s.mtpPendingDev, 0)
 			if err != nil {
 				return nil, drafted, accepted, err
 			}
-			if draftProfile {
-				printQwen4MTPProfile(os.Stderr, s, "draft", 1, draftOps, s.mtpPlan)
+			drafts = make([]int32, 1, limit)
+			drafts[0] = firstToken
+			token := drafts[0]
+			// Checkpoint after the first step: its draft KV at the last committed
+			// position is reused by the rebuild, so only the emitted rows are built.
+			base, err = s.saveMTPCheckpointLocked()
+			if err != nil {
+				return nil, drafted, accepted, err
 			}
-			drafts = append(drafts, tok)
-			token = tok
-			draftPos++
+			draftPos := s.mtpPos
+			for len(drafts) < limit {
+				draftProfile := !profiledDraft && len(drafts) == 1
+				if draftProfile {
+					profiledDraft = true
+				}
+				tok, draftOps, err := s.mtpStepDraftTokenRunLocked(token, draftPos, m.act.hNextnOut, 0, draftProfile)
+				if err != nil {
+					return nil, drafted, accepted, err
+				}
+				if draftProfile {
+					printQwen4MTPProfile(os.Stderr, s, "draft", 1, draftOps, s.mtpPlan)
+				}
+				drafts = append(drafts, tok)
+				token = tok
+				draftPos++
+			}
+		} else {
+			var err error
+			drafts, base, err = s.mtpDraftChainLocked(limit)
+			if err != nil {
+				return nil, drafted, accepted, err
+			}
 		}
 		tDraft += time.Since(ts)
 		ts = time.Now()
@@ -599,6 +773,17 @@ func (s *Qwen4Session) mtpDecodeLocked(logits []float32, n, maxDraft int) ([]int
 			// A chain clipped by the remaining budget does not say whether the
 			// next depth pays; only a full, depth-limited chain grows.
 			depthCtl.observe(a, len(drafts), len(drafts) == limit && limit < depthChosen)
+		}
+		if onToken != nil {
+			for _, tok := range emit {
+				stop, err := onToken(tok)
+				if err != nil {
+					return out, drafted, accepted, err
+				}
+				if stop {
+					return out, drafted, accepted, nil
+				}
+			}
 		}
 	}
 	if err := errors.Join(

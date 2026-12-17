@@ -3,12 +3,16 @@
 package gpu
 
 import (
+	"context"
 	"math"
+	"reflect"
 	"testing"
 
+	"github.com/yuuka-ai/yuuka/engine"
 	"github.com/yuuka-ai/yuuka/memory"
 	"github.com/yuuka-ai/yuuka/model/qwen4exp"
 	"github.com/yuuka-ai/yuuka/tensor"
+	"github.com/yuuka-ai/yuuka/tokenizer"
 )
 
 // TestQwen4FusedMTPHeadMatchesCPU checks the device MTP draft step against the
@@ -205,6 +209,149 @@ func TestQwen4MTPPrefillChunksMatchCPU(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestQwen4MTPPrefillLogitsMatchPlain checks that the MTP prompt prefill
+// produces the same last-token logits as plain prefill on the same prompt,
+// including chunked prompts whose final chunk takes the split last-layer path.
+func TestQwen4MTPPrefillLogitsMatchPlain(t *testing.T) {
+	qwen4RequireHIP(t)
+	reader, model := qwen4FusedMTPFixture(t)
+	tokens := []int32{5, 9, 3, 7, 11, 13, 17}
+	for _, chunk := range []int{2, 3, 7} {
+		rt, err := NewQwen4RuntimeWithOptions(reader, model, 64,
+			Options{PrefillChunk: chunk, KVType: tensor.F32, KVTypeSet: true}, Qwen4ExpOptions{})
+		qwen4OK(t, err)
+		qwen4OK(t, rt.session.Reset())
+		plain, err := rt.session.Prefill(tokens, true)
+		qwen4OK(t, err)
+		want := append([]float32(nil), plain...)
+		qwen4OK(t, rt.session.Reset())
+		got, err := rt.session.PrefillMTP(tokens, 3)
+		qwen4OK(t, err)
+		qwen4Compare(t, got, want, 1e-5)
+		qwen4OK(t, rt.Close())
+	}
+}
+
+// TestQwen4MTPDraftChainMatchesSync checks that the device token chain proposes
+// the same tokens as the synchronous host-token draft path on the tiny fixture.
+func TestQwen4MTPDraftChainMatchesSync(t *testing.T) {
+	qwen4RequireHIP(t)
+	reader, model := qwen4FusedMTPFixture(t)
+	tokens := []int32{5, 9, 3, 7, 11}
+	for _, maxDraft := range []int{1, 2, 3} {
+		chain, err := NewQwen4RuntimeWithKVType(reader, model, 64, tensor.F32)
+		qwen4OK(t, err)
+		if _, err := chain.session.PrefillMTP(tokens, maxDraft); err != nil {
+			t.Fatal(err)
+		}
+		qwen4OK(t, chain.model.device.UploadFloats(chain.session.mtpPendingDev, chain.session.mtpPending))
+		chain.session.model.stepMu.Lock()
+		got, _, err := chain.session.mtpDraftChainLocked(maxDraft)
+		chain.session.model.stepMu.Unlock()
+		qwen4OK(t, err)
+		qwen4OK(t, chain.Close())
+
+		sync, err := NewQwen4RuntimeWithKVType(reader, model, 64, tensor.F32)
+		qwen4OK(t, err)
+		if _, err := sync.session.PrefillMTP(tokens, maxDraft); err != nil {
+			t.Fatal(err)
+		}
+		want, err := sync.session.MTPDraft(maxDraft)
+		qwen4OK(t, err)
+		qwen4OK(t, sync.Close())
+		if len(got) != len(want) {
+			t.Fatalf("maxDraft %d: draft lengths %d and %d", maxDraft, len(got), len(want))
+		}
+		for i := range want {
+			if got[i] != want[i] {
+				t.Fatalf("maxDraft %d draft %d: chain %d, sync %d", maxDraft, i, got[i], want[i])
+			}
+		}
+	}
+}
+
+// TestQwen4MTPEngineMatchesGreedy runs the qwen4exp MTP path through the
+// engine Generate surface: the runtime's MTP block supplies drafts, the engine
+// streams the emitted tokens, and DisableMTP falls back to the generic
+// prompt-lookup verifier.
+func TestQwen4MTPEngineMatchesGreedy(t *testing.T) {
+	qwen4RequireHIP(t)
+	reader, model := qwen4FusedMTPFixture(t)
+	tok, err := tokenizer.NewFromGGUF(reader)
+	qwen4OK(t, err)
+	rt, err := NewQwen4RuntimeWithKVType(reader, model, 64, tensor.F32)
+	qwen4OK(t, err)
+	defer func() { qwen4OK(t, rt.Close()) }()
+	if !rt.HasMTP() {
+		t.Fatal("fused MTP fixture reports no draft block")
+	}
+	runner, err := engine.NewWithRuntime(rt, tok, nil)
+	qwen4OK(t, err)
+	defer func() { qwen4OK(t, runner.Close()) }()
+	prompt := []int32{5, 9, 3, 7, 11}
+	baseline, err := runner.Generate(context.Background(), prompt, engine.GenerateOptions{
+		MaxTokens: 6,
+		IgnoreEOS: true,
+	})
+	qwen4OK(t, err)
+	mtp, err := runner.Generate(context.Background(), prompt, engine.GenerateOptions{
+		MaxTokens:   6,
+		IgnoreEOS:   true,
+		Speculative: &engine.SpeculativeOptions{MaxDraft: 3},
+	})
+	qwen4OK(t, err)
+	if !reflect.DeepEqual(mtp.Tokens, baseline.Tokens) {
+		t.Fatalf("MTP tokens %v, want %v", mtp.Tokens, baseline.Tokens)
+	}
+	if mtp.OutputTokens != 6 || mtp.FinishReason != "length" {
+		t.Fatalf("MTP output=%d finish=%q, want 6/length", mtp.OutputTokens, mtp.FinishReason)
+	}
+	if mtp.DraftTokens == 0 || mtp.PrefillTime <= 0 {
+		t.Fatalf("MTP reported draft=%d prefill=%v", mtp.DraftTokens, mtp.PrefillTime)
+	}
+	fallback, err := runner.Generate(context.Background(), prompt, engine.GenerateOptions{
+		MaxTokens: 6,
+		IgnoreEOS: true,
+		Speculative: &engine.SpeculativeOptions{
+			MaxDraft:   2,
+			MinMatch:   2,
+			DisableMTP: true,
+		},
+	})
+	qwen4OK(t, err)
+	if !reflect.DeepEqual(fallback.Tokens, baseline.Tokens) {
+		t.Fatalf("lookup fallback tokens %v, want %v", fallback.Tokens, baseline.Tokens)
+	}
+	stopAt := -1
+	for i, token := range baseline.Tokens {
+		seen := false
+		for _, earlier := range baseline.Tokens[:i] {
+			if earlier == token {
+				seen = true
+				break
+			}
+		}
+		if !seen {
+			stopAt = i
+			break
+		}
+	}
+	if stopAt < 0 {
+		t.Fatal("baseline continuation has no distinct token to stop on")
+	}
+	stopped, err := runner.Generate(context.Background(), prompt, engine.GenerateOptions{
+		MaxTokens:   6,
+		IgnoreEOS:   true,
+		StopTokens:  []int32{baseline.Tokens[stopAt]},
+		Speculative: &engine.SpeculativeOptions{MaxDraft: 3},
+	})
+	qwen4OK(t, err)
+	if !reflect.DeepEqual(stopped.Tokens, baseline.Tokens[:stopAt]) || stopped.FinishReason != "stop" {
+		t.Fatalf("MTP stop tokens=%v finish=%q, want %v/stop",
+			stopped.Tokens, stopped.FinishReason, baseline.Tokens[:stopAt])
 	}
 }
 

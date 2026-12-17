@@ -40,12 +40,15 @@ type Qwen4Session struct {
 	qsaSelTrace              []*hip.Buffer
 	plan, tracePlan          *hip.Plan
 	mtpPlan                  *hip.Plan
+	mtpChainPlan             *hip.Plan
 	mtpSrc                   *hip.Buffer
 	mtpPrevDev               *hip.Buffer
 	mtpPendingDev            *hip.Buffer
 	mtpTargetDev             *hip.Buffer
 	mtpDraftTail             *hip.Buffer
 	mtpArgmax                *hip.Buffer
+	mtpTokenIn               *hip.Buffer
+	mtpDraftTokens           *hip.Buffer
 	verifyArgmax             *hip.Buffer
 	mtpCkpt                  *hip.Buffer
 	mtpSavePlan              *hip.Plan
@@ -407,6 +410,18 @@ func (s *Qwen4Session) ensureMTPBuffersLocked() error {
 	if s.mtpArgmax, err = s.alloc(argmaxBytes); err != nil {
 		return err
 	}
+	// The device draft chain passes each step's chosen token to the next
+	// step's embedding through mtpTokenIn and keeps every proposed token in
+	// mtpDraftTokens until one host download after the chain finishes.
+	if s.mtpTokenIn, err = s.alloc(4); err != nil {
+		return err
+	}
+	if err := m.device.Memset(m.stream, s.mtpTokenIn, 0, 4); err != nil {
+		return errors.Join(err, m.stream.Synchronize())
+	}
+	if s.mtpDraftTokens, err = s.alloc(argmaxBytes); err != nil {
+		return err
+	}
 	if s.verifyArgmax, err = s.alloc(argmaxBytes); err != nil {
 		return err
 	}
@@ -687,7 +702,7 @@ func (s *Qwen4Session) release() error {
 		err = errors.Join(err, s.graph.Close())
 		s.graph = nil
 	}
-	for _, p := range []*hip.Plan{s.tracePlan, s.plan, s.mtpPlan} {
+	for _, p := range []*hip.Plan{s.tracePlan, s.plan, s.mtpPlan, s.mtpChainPlan} {
 		if p != nil {
 			err = errors.Join(err, p.Close())
 		}
