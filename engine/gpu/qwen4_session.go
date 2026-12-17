@@ -44,6 +44,7 @@ type Qwen4Session struct {
 	mtpPrevDev               *hip.Buffer
 	mtpPendingDev            *hip.Buffer
 	mtpTargetDev             *hip.Buffer
+	mtpDraftTail             *hip.Buffer
 	mtpArgmax                *hip.Buffer
 	verifyArgmax             *hip.Buffer
 	mtpCkpt                  *hip.Buffer
@@ -409,6 +410,14 @@ func (s *Qwen4Session) ensureMTPBuffersLocked() error {
 	if s.verifyArgmax, err = s.alloc(argmaxBytes); err != nil {
 		return err
 	}
+	// The draft indexer tail checkpoint is kept on the device so a cycle rollback
+	// copies it on the model stream instead of stalling on a host round trip.
+	block := int(m.config.BlockCount)
+	if tail := s.idxTail[block]; tail != nil {
+		if s.mtpDraftTail, err = s.alloc(tail.Bytes()); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -510,50 +519,66 @@ func (s *Qwen4Session) mtpStepPreparedLocked(token int32, pos int, wantLogits, d
 // the head. It transfers four bytes instead of a full logit row; the draft
 // hidden stays on the device.
 func (s *Qwen4Session) mtpStepDraftTokenLocked(token int32, pos int, src *hip.Buffer, srcOff uint64) (int32, error) {
+	tok, _, err := s.mtpStepDraftTokenRunLocked(token, pos, src, srcOff, false)
+	return tok, err
+}
+
+// mtpStepDraftTokenRunLocked is mtpStepDraftTokenLocked with optional per-op
+// timing for the diagnostic profile.
+func (s *Qwen4Session) mtpStepDraftTokenRunLocked(token int32, pos int, src *hip.Buffer, srcOff uint64, profile bool) (int32, []hip.OpTime, error) {
 	m := s.model
 	if s.closed {
-		return 0, fmt.Errorf("gpu: qwen4exp session is closed")
+		return 0, nil, fmt.Errorf("gpu: qwen4exp session is closed")
 	}
 	if s.failed != nil {
-		return 0, fmt.Errorf("gpu: qwen4exp session needs reset or restore: %w", s.failed)
+		return 0, nil, fmt.Errorf("gpu: qwen4exp session needs reset or restore: %w", s.failed)
 	}
 	if token < 0 || int64(token) >= m.config.VocabSize || pos < 0 || pos >= s.capacity {
-		return 0, fmt.Errorf("gpu: invalid MTP token %d or position %d", token, pos)
+		return 0, nil, fmt.Errorf("gpu: invalid MTP token %d or position %d", token, pos)
 	}
 	if err := s.ensureMTPBuffersLocked(); err != nil {
 		s.failed = err
-		return 0, err
+		return 0, nil, err
 	}
 	if src != s.mtpSrc || srcOff != 0 {
 		bytes := uint64(m.width.hc) * 4
 		if err := m.device.CopyBuffer(m.stream, s.mtpSrc, 0, src, srcOff, bytes, nil); err != nil {
 			s.failed = errors.Join(err, m.stream.Synchronize())
-			return 0, s.failed
+			return 0, nil, s.failed
 		}
 	}
 	if s.mtpPlan == nil {
 		plan, err := m.buildMTPPlan(s)
 		if err != nil {
-			return 0, err
+			return 0, nil, err
 		}
 		s.mtpPlan = plan
 		s.mtpNextn = make([]float32, m.width.hc)
 	}
-	if err := s.mtpPlan.Execute(m.stream, token, uint32(pos), true, m.event); err != nil {
-		s.failed = errors.Join(err, m.stream.Synchronize())
-		return 0, s.failed
+	var ops []hip.OpTime
+	var err error
+	if profile {
+		ops, err = s.mtpPlan.ExecuteProfiled(m.stream, token, uint32(pos), true, m.event)
+		if err == nil {
+			err = m.event.Wait()
+		}
+	} else {
+		err = s.mtpPlan.Execute(m.stream, token, uint32(pos), true, m.event)
+		if err == nil {
+			err = m.event.Wait()
+		}
 	}
-	if err := m.event.Wait(); err != nil {
-		s.failed = err
-		return 0, err
+	if err != nil {
+		s.failed = errors.Join(err, m.stream.Synchronize())
+		return 0, nil, s.failed
 	}
 	s.mtpPos = pos + 1
 	var raw [4]byte
 	if err := m.device.Download(raw[:], s.mtpArgmax); err != nil {
 		s.failed = err
-		return 0, err
+		return 0, nil, err
 	}
-	return int32(binary.LittleEndian.Uint32(raw[:])), nil
+	return int32(binary.LittleEndian.Uint32(raw[:])), ops, nil
 }
 
 // HNextn returns the target trunk residual captured by the last decode step.

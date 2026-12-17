@@ -341,6 +341,155 @@ production fast-prefill default in the benchmark, the same cell measured
 118.42-162.92 ms (median 120.21 ms) and decode 2.288-2.329 s (median 2.288 s).
 Against the direct 50.23 tok/s decode cell, greedy acceptance is 1.114x.
 
+## Small-batch MTP decode (2026-12-17)
+
+Work on the `qwen4exp` MTP decode gap described in
+[docs/plans/qwen4exp-mtp-decode-performance.md](../plans/qwen4exp-mtp-decode-performance.md),
+measured on the same GSQ-RCO checkpoint, PLE shard, and host as the sections
+above, on the working tree after `1d6a055`. Protocol is unchanged (F16 KV, greedy,
+single GPU process, three benchmark repetitions per cell; the first repetition
+carries first-touch weight loading, so the prefill medians include it). The MTP
+prompt stream is the same repeated sentence; context `128` cells generate 128
+tokens and `512`/`2048`/`8192` cells 64 tokens.
+
+Route changes on this tree:
+
+- The two-to-sixteen-row all-logits verify plan takes a dedicated small-batch
+  route independent of the 128-row fast-prefill floor: every dense projection
+  with a streaming-aligned input uses the packed-span multi-row matvec
+  (`gemv_row_multi` now accepts any multiple-of-sixteen K width and clamps a
+  partial last step, so the 256-value hyper-connection up projection also takes
+  it), the router and all-logits output head use the streaming head, and the
+  hyper-connection norm fuses its Q8_0/BF16 injection. The tier-1 and
+  non-verify routes are unchanged. `Options.DisableVerifyStreaming` is the A/B
+  opt-out.
+- The routed experts take the selected-expert multi-row route by default on the
+  production fast route, with a multi-row selected router (`MOE_ROUTE` route
+  `SELECTED`, one warp per row and no assignment bins) and a four-output-row
+  warp tile in the selected down kernel. `Options.DisableMoEVerifySelected`
+  restores the grouped work-tile route; `Options.MoEVerifySelected` forces the
+  selected route on the tier-1 path. The grouped work-tile path remains the
+  prefill route. A four-row gate/up warp tile measured slightly slower and was
+  left at one row per warp; an eight-row down tile and the WMMA narrow pair for
+  beta/alpha also measured slower and were rejected (beta/alpha pair 1.60 ms
+  against 0.49 ms for the split streaming projections at four rows).
+- After verification, draft KV for the emitted rows is rebuilt with one batched
+  K/V-only draft plan submission instead of one full draft-block run per emitted
+  token, and the draft indexer-tail checkpoint is copied on device instead of
+  downloaded/uploaded. The draft `eh_proj` uses the packed-span multi-row
+  matvec, and the large-vocabulary device argmax uses 1024 threads (the 1024
+  thread path was already exercised by the native argmax test at vocab 151936).
+- `Options.MTPAdaptiveDepth` now starts at depth 4 at every recorded context
+  (128, 512, 2048, and 8192) because depth 4 measured ahead on the production
+  route at all four; the acceptance gate still backs off to depth 3 and probes
+  again after the hold.
+- The four-query packed QSA tile also serves the small verify row block once the
+  visible window exceeds the selection budget (`Fast` is set for the verify
+  fast tier and `DisableQSAPacked` stays the opt-out). At prompt 2056 the
+  four-row `qsa_attention` bucket fell from 15.5 ms scalar to 5.6 ms packed and
+  the verify total from 51.0 to 41.4 ms; the MTP greedy gate still matched
+  16/16 tokens at prompt 2056 with chunk 2048.
+- `YUUKA_QWEN4_MTP_PROFILE=1` now prints the verify, draft-step, and rebuild
+  attributions split by opcode, route, shape, row count, and weight leaf, and
+  prints across the top-level buckets instead of truncating at eight.
+
+Diagnostic cycle attribution at prompt 128, depth 4, from the profile hook
+(per cycle; these are attribution timings, not release results):
+
+| Phase | Before (ms) | After (ms) |
+| --- | ---: | ---: |
+| Target verify (40 layers, 4 rows) | 50.9 | 36.9 |
+| Draft (4 serial steps) | ~11.6 | ~10.4 |
+| Draft KV rebuild | ~2.9 | ~0.45 |
+| Target checkpoint snapshot | 0.3 | 0.06 |
+
+Verify attribution after the change at rows 4, prompt 128 (top buckets):
+`moe_down_selected` 3.13 ms (IQ3_S 8.5%), `moe_gate_up_selected` 2.88 ms
+(IQ3_S 7.8%), `lm_head` output head 2.32 ms (Q6_K, 2048->248320), the remaining
+streaming dense projections occupy the `lm_head` bucket by shape, and
+`recurrent_chunk` 1.21 ms and `qsa_attention` 1.14 ms are the largest non-matmul
+buckets. At prompt 2048 the first four-row verify cycle still sits at the
+selection-budget boundary and takes the scalar sparse kernel: the verify total
+is 51.0 ms and `qsa_attention` alone is 15.5 ms (30.4%). Once the visible
+window exceeds the budget (prompt 2056) the packed four-query tile serves the
+verify block and `qsa_attention` falls to 5.6 ms with a 41.4 ms verify total;
+at 512 the verify total is 37.1 ms and `qsa_attention` 1.65 ms. The draft step
+profile at prompt 128 totals 2.67 ms and is dominated by the single-row Q6_K
+output head (1.79 ms, 58.7%), with the device argmax second (measured 0.35 ms
+with 256 threads before the 1024-thread change; the combined draft phase fell
+from ~11.6 to ~10.4 ms per cycle).
+
+MTP decode sweep (production fast route; `vs plain` uses the direct 50.23 tok/s
+prompt-128 decode cell from the re-measurement above):
+
+| Context | Config | Decode tokens | Prefill ms | Decode ms | Decode tok/s | vs plain | accepted / drafted |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 128 | MTP depth 2 | 128 | 118.72 | 1892.04 | 67.65 | 1.35x | 128 / 128 |
+| 128 | MTP depth 3 | 128 | 119.01 | 1539.58 | 83.14 | 1.65x | 128 / 128 |
+| 128 | MTP depth 4 | 128 | 119.22 | 1428.16 | 89.63 | 1.78x | 128 / 128 |
+| 128 | MTP adaptive (max 4) | 128 | 119.07 | 1427.67 | 89.66 | 1.78x | 128 / 128 |
+| 512 | MTP depth 4 | 64 | 276.28 | 715.32 | 89.47 | — | 64 / 64 |
+| 512 | MTP adaptive (max 4) | 64 | 284.43 | 723.72 | 88.43 | — | 64 / 64 |
+| 2048 | MTP depth 3 | 64 | 1063.70 | 890.79 | 71.85 | — | 64 / 64 |
+| 2048 | MTP depth 4 | 64 | 1065.29 | 804.37 | 79.57 | — | 64 / 64 |
+| 2048 | MTP adaptive (max 4) | 64 | 1064.00 | 803.83 | 79.62 | — | 64 / 64 |
+| 8192 | MTP depth 3 | 64 | 4551.80 | 974.99 | 65.64 | — | 64 / 64 |
+| 8192 | MTP depth 4 | 64 | 4559.20 | 873.09 | 73.30 | — | 64 / 64 |
+
+The previous record on this checkpoint for prompt 128 depth 4 was 54.17 tok/s
+(2362.96 ms decode, 124/132 accepted) and 55.94 tok/s after the batched
+prefill fix; the current depth-4 cell is 89.63 tok/s at 128, with 128/128
+accepted on the repetitive stream, and depth 4 also leads at 512, 2048, and
+8192 prompt tokens. The MTP prefill stays within 6-55 ms of plain prefill
+(118-119 ms at 128, 274-276 ms at 512, 1056-1083 ms at 2048, and 4.51-4.56 s at
+8192).
+
+Route A/B at prompt 128, depth 4, 128 generated tokens (same model/protocol,
+one option arm per run):
+
+| Arm | Prefill ms | Decode ms | Decode tok/s | accepted / drafted |
+| --- | ---: | ---: | ---: | ---: |
+| Default (verify streaming + selected MoE) | 119.22 | 1428.16 | 89.63 | 128 / 128 |
+| `YUUKA_QWEN4_MOE_VERIFY_SELECTED=0` (grouped MoE) | 119.31 | 1655.45 | 77.32 | 128 / 128 |
+| `YUUKA_QWEN4_DISABLE_VERIFY_STREAMING=1` (tier-1 dense) | 118.83 | 1643.92 | 77.86 | 128 / 128 |
+| Both A/B arms off (old verify routes) | 119.08 | 1863.19 | 68.70 | 128 / 128 |
+
+Correctness on this tree:
+
+- `TestRealQwen4MTPMatchesGreedy` passes at prompt 128 with the production fast
+  route: selected off (grouped) depths 2 and 3 and selected on depths 2 and 3
+  each returned 32/32 greedy tokens with 32/32 accepted; adaptive maxDraft 4
+  returned 32/32 greedy tokens with 32/32 accepted. The tiny MTP tests
+  (`TestQwen4FusedMTPHeadMatchesCPU`, `TestQwen4MTPDraftMatchesCPU`,
+  `TestQwen4MTPPrefillChunksMatchCPU`, `TestQwen4MTPDecodeMatchesGreedy`) pass,
+  including partial-acceptance rollback on the tiny fixture.
+- `TestSelectVerifyStreamingPath`, `TestSelectQwen4VerifyRoutePath`, and
+  `TestQwen4MTPVerifyRouteTable` pin the small-row route predicate and the
+  current four-row verify route table.
+- Native `hip_prefill_blas_bf16` adds small-row LM head cells for BF16, IQ4_NL,
+  and IQ4_XS at K=256 (four rows) and K=768 (three rows); `hip_hc_correctness`
+  covers four-row fused hyper-connection norm/inject; `hip_iq_moe_correctness`
+  covers one- and four-row grouped/selected IQ pipelines; `hip_moe_correctness`
+  covers the multi-row selected router; `hip_plan_validation` covers the
+  multi-row selected router dimensions; `hip_argmax_correctness` covers the
+  1024-thread large-vocabulary path (vocab 151936, four rows).
+
+Reproduction:
+
+```bash
+MODEL="$HOME/llm/models/qwen4-35b-a3b-gsq-rco/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf"
+PLE="$HOME/llm/models/qwen4-35b-a3b-gsq-rco/Qwen4-35B-A3B-ngram-Q8_0.gguf"
+YUUKA_TEST_QWEN4_MODEL="$MODEL" YUUKA_TEST_QWEN4_SHARD="$PLE" \
+YUUKA_QWEN4_MTP_PROMPT=128 YUUKA_QWEN4_MTP_DECODE=128 YUUKA_QWEN4_MTP_DRAFT=4 \
+  go test -tags 'hip profile' -run '^$' -bench BenchmarkRealQwen4GPUMTP \
+    -benchtime=1x -v ./engine/gpu
+YUUKA_TEST_QWEN4_MODEL="$MODEL" YUUKA_TEST_QWEN4_SHARD="$PLE" \
+YUUKA_QWEN4_MTP_PROMPT=128 YUUKA_QWEN4_MTP_DECODE=16 YUUKA_QWEN4_MTP_DRAFT=4 \
+YUUKA_QWEN4_MTP_PROFILE=1 \
+  go test -tags 'hip profile' -run '^$' -bench BenchmarkRealQwen4GPUMTP \
+    -benchtime=1x -v ./engine/gpu
+```
+
 ## Decisions and rejected routes
 
 - **Selected:** the wide F16 WMMA dense route decodes Q4_K, Q5_K, Q6_K, and

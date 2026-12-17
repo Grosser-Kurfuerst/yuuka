@@ -313,23 +313,37 @@ a draft error only costs speed.
 
 The cycle keeps its state on the device. The target's non-paged sequence state
 is copied into a per-session device checkpoint (about 93 MiB for the 30
-recurrent layers) instead of the former host round trip, the draft hidden chain
-is a device-to-device copy per step, and the draft head and verify return one
-int32 argmax per row instead of a full logit row. A partial acceptance restores
-the device checkpoint and replays only the accepted prefix. The checkpoint is a
-measured trade: it beats the host snapshot at every measured context, but it is
-per-session storage and grows with the recurrent state.
+recurrent layers) instead of the former host round trip, the draft indexer-tail
+checkpoint is also kept on device, and the draft hidden chain is a
+device-to-device copy per step. The draft head and verify return one int32
+argmax per row instead of a full logit row. After verification the draft KV for
+the emitted rows is rebuilt by one batched key/value/indexer-key submission of
+the MTP prefill plan instead of a full draft-block run per emitted token. A
+partial acceptance restores the device checkpoint and replays only the accepted
+prefix. The checkpoint is a measured trade: it beats the host snapshot at every
+measured context, but it is per-session storage and grows with the recurrent
+state.
 
-The verify route uses the grouped work-tile experts. `Options.MoEVerifySelected`
-routes the verify through the selected-expert kernels with rows greater than
-one; it is token-identical but measured slower, so it stays an A/B toggle
-rather than the default.
+The small-batch verify plan (rows 2..`maxSpecDraft`) takes a dedicated route
+that does not depend on the 128-row fast-prefill floor. Every dense projection
+with a streaming-aligned input uses the packed-span multi-row matvec, including
+the narrow hyper-connection, router, shared-expert, and narrow recurrent
+projections that otherwise take the scalar batched GEMV; the all-logits output
+head uses the same streaming head; and the hyper-connection norm fuses the
+Q8_0/BF16 injection. `Options.DisableVerifyStreaming` restores the tier-1 dense
+routes for A/B measurement. The routed experts take the selected-expert
+multi-row route with a multi-row selected router on the production fast route;
+`Options.DisableMoEVerifySelected` restores the grouped work-tile route and
+`Options.MoEVerifySelected` forces the selected route on the tier-1 path. The
+verify profile (`YUUKA_QWEN4_MTP_PROFILE=1`) reports separate verify, draft, and
+rebuild timings split by opcode, route, shape, row count, and projection.
 
-`Options.MTPAdaptiveDepth` chooses the draft length from a measured context
-prior (depth 4 below 1024 prompt tokens, depth 3 above) and the recent
-accepted/drafted ratio. It needs a caller `maxDraft` of at least four to reach
-the deeper chain. The all-logits verify plan is cached per row count, so a depth
-change does not rebuild it.
+`Options.MTPAdaptiveDepth` chooses the draft length from the recent
+accepted/drafted ratio. The production route starts at depth 4 at every
+recorded context (128..8192 prompt tokens) and backs off to depth 3 when the
+acceptance gate falls, probing depth 4 again after a bounded hold. It needs a
+caller `maxDraft` of at least four to reach the deeper chain. The all-logits
+verify plan is cached per row count, so a depth change does not rebuild it.
 
 MTP prefill builds prompt-side draft KV in batched submissions of at most 512
 rows. The target hidden rows are shifted on the device (row 0 uses the previous

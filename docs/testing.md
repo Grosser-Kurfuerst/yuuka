@@ -148,7 +148,14 @@ Real-model tests are opt-in and cover:
   tier-1 arm with `YUUKA_QWEN4_FAST_NUMERICS=0`); the tiny fixtures cover the
   batched MTP draft-KV prefill at chunk and one-row tails
   (`TestQwen4MTPPrefillChunksMatchCPU`) and the native `hip_hc_correctness`
-  suite checks the `HC_CONCAT` layout and validation;
+  suite checks the `HC_CONCAT` layout and validation. The small-batch verify
+  route is pinned by `TestSelectVerifyStreamingPath`,
+  `TestSelectQwen4VerifyRoutePath`, and `TestQwen4MTPVerifyRouteTable`; the
+  native small-row cases cover the multi-row packed-span LM head
+  (`hip_prefill_blas_bf16`), the multi-row selected MoE route and four-row down
+  tile (`hip_moe_correctness`, `hip_iq_moe_correctness`,
+  `hip_plan_validation`), and the small-row fused hyper-connection norm/inject
+  (`hip_hc_correctness`);
 - chunked prefill, including partial final chunks and decode after prefill;
 - the `qwen35moe` CPU reference and HIP decoder, including the routed and shared
   expert paths and the IQ codebooks;

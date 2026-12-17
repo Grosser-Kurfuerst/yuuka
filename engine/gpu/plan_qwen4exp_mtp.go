@@ -56,7 +56,14 @@ func (m *Qwen4Model) buildMTPPlan(s *Qwen4Session) (_ *hip.Plan, err error) {
 		}
 	}
 	eh := m.weights[prefix+"nextn.eh_proj.weight"]
-	if err := p.AddGemvBatchAt(eh.buf, 0, a.mtpConcat, 0, a.residual, 0, 2*hidden, hidden, hc, eh.dtype); err != nil {
+	if hip.SelectVerifyStreamingPath(eh.dtype, hc, 2*hidden, hidden) {
+		// The draft step's eh_proj is a four-row batch over one shared packed
+		// weight matrix; the packed-span streaming form reuses each decoded span
+		// across the hyper-connection streams instead of the scalar batched GEMV.
+		if err := p.AddLMHeadAt(eh.buf, 0, a.mtpConcat, 0, a.residual, 0, 2*hidden, hidden, hc, eh.dtype); err != nil {
+			return nil, fmt.Errorf("gpu: qwen4exp MTP eh_proj: %w", err)
+		}
+	} else if err := p.AddGemvBatchAt(eh.buf, 0, a.mtpConcat, 0, a.residual, 0, 2*hidden, hidden, hc, eh.dtype); err != nil {
 		return nil, fmt.Errorf("gpu: qwen4exp MTP eh_proj: %w", err)
 	}
 	if err := m.addQwen4HCMix(p, a, prefix+"hc_attn_", 1, 0, true, false); err != nil {

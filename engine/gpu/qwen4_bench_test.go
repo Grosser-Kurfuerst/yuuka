@@ -1048,9 +1048,11 @@ func BenchmarkRealQwen4GPUMTP(b *testing.B) {
 	}, Qwen4ExpOptions{
 		// The benchmark measures the production qwen4exp route by default; set
 		// YUUKA_QWEN4_FAST_NUMERICS=0 to measure the tier-1 prefill route.
-		PrefillFastNumerics: os.Getenv("YUUKA_QWEN4_FAST_NUMERICS") != "0",
-		MoEVerifySelected:   os.Getenv("YUUKA_QWEN4_MOE_VERIFY_SELECTED") == "1",
-		MTPAdaptiveDepth:    os.Getenv("YUUKA_QWEN4_MTP_ADAPTIVE") == "1",
+		PrefillFastNumerics:      os.Getenv("YUUKA_QWEN4_FAST_NUMERICS") != "0",
+		MoEVerifySelected:        os.Getenv("YUUKA_QWEN4_MOE_VERIFY_SELECTED") == "1",
+		DisableMoEVerifySelected: os.Getenv("YUUKA_QWEN4_MOE_VERIFY_SELECTED") == "0",
+		DisableVerifyStreaming:   os.Getenv("YUUKA_QWEN4_DISABLE_VERIFY_STREAMING") == "1",
+		MTPAdaptiveDepth:         os.Getenv("YUUKA_QWEN4_MTP_ADAPTIVE") == "1",
 	})
 	require(err)
 	defer func() { require(r.Close()) }()

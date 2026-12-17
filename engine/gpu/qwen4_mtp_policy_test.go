@@ -63,12 +63,17 @@ func TestQwen4MTPDepthController(t *testing.T) {
 		t.Fatalf("max-2 depth %d, want 2", l.depth)
 	}
 
-	// The context prior starts short prompts deep and long prompts at the floor.
+	// The production route starts at the deeper chain at every recorded
+	// context; a sequence that rejects the extra draft backs off through the
+	// acceptance gate and probes again after the hold.
 	if s := newQwen4MTPDepth(4, 512); s.depth != 4 {
 		t.Fatalf("512-context depth %d, want 4", s.depth)
 	}
-	if l := newQwen4MTPDepth(4, 2048); l.depth != qwen4MTPDepthFloor {
-		t.Fatalf("2048-context depth %d, want %d", l.depth, qwen4MTPDepthFloor)
+	if l := newQwen4MTPDepth(4, 2048); l.depth != 4 {
+		t.Fatalf("2048-context depth %d, want 4", l.depth)
+	}
+	if h := newQwen4MTPDepth(4, 8192); h.depth != 4 {
+		t.Fatalf("8192-context depth %d, want 4", h.depth)
 	}
 
 	// A chain clipped by the remaining budget supplies no sample.

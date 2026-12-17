@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"math"
 	"os"
-	"sort"
 	"time"
 
 	"github.com/yuuka-ai/yuuka/backend/hip"
@@ -254,34 +253,35 @@ type qwen4MTPCheckpoint struct {
 	pending       []float32
 	targetPending []float32
 	lastToken     int32
-	tail          []byte
 }
 
 func (s *Qwen4Session) saveMTPCheckpointLocked() (*qwen4MTPCheckpoint, error) {
 	block := int(s.model.config.BlockCount)
 	buf := s.idxTail[block]
-	if buf == nil {
+	if buf == nil || s.mtpDraftTail == nil {
 		return nil, fmt.Errorf("gpu: qwen4exp has no MTP indexer state")
 	}
-	tail := make([]byte, buf.Bytes())
-	if err := s.model.device.Download(tail, buf); err != nil {
-		s.failed = err
-		return nil, err
+	if err := s.model.device.CopyBuffer(s.model.stream, s.mtpDraftTail, 0, buf, 0, buf.Bytes(), nil); err != nil {
+		s.failed = errors.Join(err, s.model.stream.Synchronize())
+		return nil, s.failed
 	}
 	return &qwen4MTPCheckpoint{
 		pos:           s.mtpPos,
 		pending:       append([]float32(nil), s.mtpPending...),
 		targetPending: append([]float32(nil), s.mtpTargetPending...),
 		lastToken:     s.mtpLastToken,
-		tail:          tail,
 	}, nil
 }
 
 func (s *Qwen4Session) restoreMTPCheckpointLocked(cp *qwen4MTPCheckpoint) error {
 	block := int(s.model.config.BlockCount)
-	if err := s.model.device.Upload(s.idxTail[block], cp.tail); err != nil {
-		s.failed = err
-		return err
+	buf := s.idxTail[block]
+	if buf == nil || s.mtpDraftTail == nil {
+		return fmt.Errorf("gpu: qwen4exp has no MTP indexer state")
+	}
+	if err := s.model.device.CopyBuffer(s.model.stream, buf, 0, s.mtpDraftTail, 0, buf.Bytes(), nil); err != nil {
+		s.failed = errors.Join(err, s.model.stream.Synchronize())
+		return s.failed
 	}
 	s.mtpPos = cp.pos
 	copy(s.mtpPending, cp.pending)
@@ -427,6 +427,8 @@ func (s *Qwen4Session) mtpDecodeLocked(logits []float32, n, maxDraft int) ([]int
 	var tSnap, tDraft, tTargetSnap, tVerify, tRestore, tRebuild time.Duration
 	profile := os.Getenv("YUUKA_QWEN4_MTP_PROFILE") != ""
 	profiledVerify := false
+	profiledDraft := false
+	profiledRebuild := false
 	if err := s.ensureMTPBuffersLocked(); err != nil {
 		return nil, 0, 0, err
 	}
@@ -467,9 +469,16 @@ func (s *Qwen4Session) mtpDecodeLocked(logits []float32, n, maxDraft int) ([]int
 		}
 		draftPos := s.mtpPos
 		for len(drafts) < limit {
-			tok, err := s.mtpStepDraftTokenLocked(token, draftPos, m.act.hNextnOut, 0)
+			draftProfile := profile && !profiledDraft && len(drafts) == 1
+			if draftProfile {
+				profiledDraft = true
+			}
+			tok, draftOps, err := s.mtpStepDraftTokenRunLocked(token, draftPos, m.act.hNextnOut, 0, draftProfile)
 			if err != nil {
 				return nil, drafted, accepted, err
+			}
+			if draftProfile {
+				printQwen4MTPProfile(os.Stderr, s, "draft", 1, draftOps, s.mtpPlan)
 			}
 			drafts = append(drafts, tok)
 			token = tok
@@ -488,28 +497,7 @@ func (s *Qwen4Session) mtpDecodeLocked(logits []float32, n, maxDraft int) ([]int
 		}
 		if len(verifyOps) != 0 {
 			profiledVerify = true
-			var total uint64
-			bins := make(map[string]uint64)
-			for _, op := range verifyOps {
-				bins[hip.OpName(op.Code)] += op.Nanos
-				total += op.Nanos
-			}
-			type kv struct {
-				name string
-				ns   uint64
-			}
-			list := make([]kv, 0, len(bins))
-			for name, ns := range bins {
-				list = append(list, kv{name, ns})
-			}
-			sort.Slice(list, func(i, j int) bool { return list[i].ns > list[j].ns })
-			fmt.Fprintf(os.Stderr, "mtp-verify-profile total=%.1fms rows=%d\n", float64(total)/1e6, len(drafts))
-			for i, e := range list {
-				if i == 8 {
-					break
-				}
-				fmt.Fprintf(os.Stderr, "  %-24s %7.2fms %5.1f%%\n", e.name, float64(e.ns)/1e6, 100*float64(e.ns)/float64(total))
-			}
+			printQwen4VerifyProfile(os.Stderr, s, len(drafts), verifyOps, s.logitsPlans[len(drafts)])
 		}
 		tVerify += time.Since(ts)
 		a, correction := 0, int32(-1)
@@ -549,16 +537,24 @@ func (s *Qwen4Session) mtpDecodeLocked(logits []float32, n, maxDraft int) ([]int
 			return nil, drafted, accepted, err
 		}
 		// Rebuild the draft KV for the emitted rows from the target hidden rows
-		// that the verify (or replay) left on the device. The first row uses the
-		// pending hidden captured before the verify; later rows use row j-1.
+		// that the verify (or replay) left on the device with the batched K/V-only
+		// draft plan: the first row uses the pending hidden captured before the
+		// verify and later rows use row j-1. One batched submission replaces a
+		// full draft-block run and host wait per emitted token.
 		rowBytes := uint64(m.width.hc) * 4
-		for j, tok := range emit {
-			src, srcOff := s.mtpTargetDev, uint64(0)
-			if j > 0 {
-				src, srcOff = m.prefill.hNextnBatch, uint64(j-1)*rowBytes
-			}
-			if _, _, err := s.mtpStepCopyLocked(tok, base.pos+j, src, srcOff, false, false); err != nil {
-				return nil, drafted, accepted, err
+		if err := m.device.UploadInt32(m.prefill.tokens, emit); err != nil {
+			s.failed = err
+			return nil, drafted, accepted, err
+		}
+		if err := m.device.CopyBuffer(m.stream, m.prefill.mtpSource, 0, s.mtpTargetDev, 0, rowBytes, nil); err != nil {
+			s.failed = errors.Join(err, m.stream.Synchronize())
+			return nil, drafted, accepted, s.failed
+		}
+		for j := 1; j < len(emit); j++ {
+			if err := m.device.CopyBuffer(m.stream, m.prefill.mtpSource, uint64(j)*rowBytes,
+				m.prefill.hNextnBatch, uint64(j-1)*rowBytes, rowBytes, nil); err != nil {
+				s.failed = errors.Join(err, m.stream.Synchronize())
+				return nil, drafted, accepted, s.failed
 			}
 		}
 		lastOff := uint64(len(emit)-1) * rowBytes
@@ -568,6 +564,29 @@ func (s *Qwen4Session) mtpDecodeLocked(logits []float32, n, maxDraft int) ([]int
 		); err != nil {
 			s.failed = errors.Join(err, m.stream.Synchronize())
 			return nil, drafted, accepted, s.failed
+		}
+		rebuild, err := s.mtpPrefillPlan(len(emit))
+		if err != nil {
+			return nil, drafted, accepted, err
+		}
+		if profile && !profiledRebuild {
+			profiledRebuild = true
+			rebuildOps, err := rebuild.ExecuteProfiled(m.stream, 0, uint32(base.pos), false, m.event)
+			if err != nil {
+				s.failed = errors.Join(err, m.stream.Synchronize())
+				return nil, drafted, accepted, s.failed
+			}
+			if err := m.event.Wait(); err != nil {
+				s.failed = err
+				return nil, drafted, accepted, err
+			}
+			printQwen4MTPProfile(os.Stderr, s, "rebuild", len(emit), rebuildOps, rebuild)
+		} else if err := rebuild.Execute(m.stream, 0, uint32(base.pos), false, m.event); err != nil {
+			s.failed = errors.Join(err, m.stream.Synchronize())
+			return nil, drafted, accepted, s.failed
+		} else if err := m.event.Wait(); err != nil {
+			s.failed = err
+			return nil, drafted, accepted, err
 		}
 		s.mtpPos = base.pos + len(emit)
 		s.mtpLastToken = emit[len(emit)-1]

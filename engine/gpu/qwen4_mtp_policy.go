@@ -3,12 +3,13 @@
 package gpu
 
 // qwen4MTPDepth chooses between the measured working depths. The sweep in
-// docs/benchmarks/qwen4_35b_a3b.md puts depth 4 ahead at 128 and 512 tokens and
-// depth 3 ahead at 2048. The verify pays for every proposed row, so the
-// controller watches the recent accepted/drafted ratio and keeps depth 4 only
-// while it stays above a gate; otherwise it backs off to the measured floor
-// (depth 3) and probes the deeper chain again after a bounded interval. Below a
-// caller maximum of four it keeps the deepest allowed depth.
+// docs/benchmarks/qwen4_35b_a3b.md puts depth 4 ahead at 128, 512, 2048, and
+// 8192 prompt tokens on the production route after the small-batch verify and
+// rebuild work, so the controller starts at depth 4 (bounded by the caller's
+// maximum) and watches the recent accepted/drafted ratio to back off to the
+// measured floor (depth 3) when a sequence rejects the extra draft. It probes
+// the deeper chain again after a bounded interval. Below a caller maximum of
+// four it keeps the deepest allowed depth.
 type qwen4MTPDepth struct {
 	depth     int
 	max       int
@@ -25,17 +26,14 @@ const (
 	qwen4MTPDepthFloor = 3
 	// qwen4MTPDepthGate is the recent accepted/drafted ratio below which the
 	// deeper chain loses more verify time than it returns. The measured cells
-	// average 0.95 at 128, 0.87 at 512, and 0.67 at 2048.
+	// average 0.95 at 128, 0.87 at 512, and 0.67 at 2048 in the earlier sweep;
+	// the production-route cells are recorded in the benchmark document.
 	qwen4MTPDepthGate = 0.75
 	// qwen4MTPDepthWindow is the number of cycles kept in the ratio.
 	qwen4MTPDepthWindow = 8
 	// qwen4MTPDepthSamples is the number of cycles required before the gate can
 	// drop the deeper chain.
 	qwen4MTPDepthSamples = 4
-	// qwen4MTPDepthShortContext is the prompt length below which the measured
-	// depth 4 is the better start. The sweep puts depth 4 ahead at 128 and 512
-	// and depth 3 ahead at 2048; the controller still adapts from this prior.
-	qwen4MTPDepthShortContext = 1024
 	// qwen4MTPDepthProbeWait is the number of depth-3 cycles before the deeper
 	// chain is probed again. It keeps a context that rejects the extra row from
 	// oscillating on every cycle.
@@ -43,16 +41,16 @@ const (
 )
 
 func newQwen4MTPDepth(max, context int) qwen4MTPDepth {
+	_ = context
 	if max < 1 {
 		max = 1
 	}
 	d := qwen4MTPDepth{max: max}
 	d.depth = min(qwen4MTPDepthFloor, max)
-	if max >= 4 && context < qwen4MTPDepthShortContext {
-		// Start at the deeper chain so its acceptance is measured immediately.
+	if max >= 4 {
+		// The deeper chain is the measured start at every recorded context; the
+		// acceptance gate backs it off when a sequence starts rejecting drafts.
 		d.depth = 4
-	} else {
-		d.probeWait = qwen4MTPDepthProbeWait
 	}
 	return d
 }

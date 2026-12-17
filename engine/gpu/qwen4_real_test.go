@@ -980,8 +980,8 @@ func TestRealQwen4MTPMatchesGreedy(t *testing.T) {
 	}
 
 	// Adaptive depth grows to 4 on predictable text and backs off otherwise.
-	if err := r.SetMoEVerifySelected(false); err != nil {
-		t.Fatalf("reset verify route: %v", err)
+	if err := r.SetMoEVerifySelected(true); err != nil {
+		t.Fatalf("enable verify route: %v", err)
 	}
 	if err := r.SetMTPAdaptiveDepth(true); err != nil {
 		t.Fatalf("enable adaptive depth: %v", err)
