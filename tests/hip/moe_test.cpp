@@ -857,6 +857,7 @@ void test_moe_compact(yuuka_test::Fixture & f) {
     int start = 0;
     for (int e = 0; e < experts; ++e) {
         if (offsets[e] != start) throw std::runtime_error("compact buckets are not contiguous");
+        int last_index = -1;
         for (int j = start; j < start + compact_counts[e]; ++j) {
             const int r = assign_rows[j];
             const int s = assign_slots[j];
@@ -867,11 +868,25 @@ void test_moe_compact(yuuka_test::Fixture & f) {
             if (seen[index] || expected_ids[index] != e || assign_weights[j] != compact_weights[index]) {
                 throw std::runtime_error("compact assignment does not match top-k route");
             }
+            // The deterministic scatter emits each bucket in ascending slot
+            // order so repeated runs keep the same compact layout.
+            if (index <= last_index) {
+                throw std::runtime_error("compact assignment order is not ascending");
+            }
+            last_index = index;
             seen[index] = true;
         }
         start += compact_counts[e];
     }
     if (start != slots) throw std::runtime_error("compact route omitted assignments");
+    route(compact);
+    const auto replay_rows = f.download<int32_t>(compact.rows, slots);
+    const auto replay_slots = f.download<int32_t>(compact.slots, slots);
+    const auto replay_weights = f.download<float>(compact.weights, slots);
+    if (replay_rows != assign_rows || replay_slots != assign_slots ||
+        replay_weights != assign_weights) {
+        throw std::runtime_error("compact route assignment order is not deterministic");
+    }
 
     for (const auto & codes : {
              std::pair{YUUKA_OP_MOE_GATE_UP, YUUKA_OP_MOE_DOWN},

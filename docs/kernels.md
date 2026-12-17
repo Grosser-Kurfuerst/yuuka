@@ -855,7 +855,14 @@ fused route is bit-identical.
 
 The grouped MoE router can write compact assignment arrays. Three stream-ordered
 passes count hits, compute exclusive bucket offsets, and scatter assignments.
-All grouped expert variants can consume the resulting counts and offsets.
+The scatter pass assigns one thread per expert and emits that expert's
+assignments in ascending routing-slot order, so the compact bucket layout is
+deterministic across runs. The F16 WMMA expert route is not bit-invariant to
+row placement inside a tile (the same values can differ in the last FP32 unit),
+so an atomic scatter order could change greedy tokens between runs; the ordered
+scatter removes that source of variation and the native route test pins the
+ascending order and replay equality. All grouped expert variants can consume
+the resulting counts and offsets.
 The shared-expert gate accepts F32 or BF16 weights and accumulates the gate
 dot product in FP32. The weighted expert reduction can overwrite its destination
 or accumulate into an existing residual.
@@ -946,7 +953,9 @@ The operand contract this route depends on was measured on gfx1151, not assumed:
 The route is bit-identical to the previous LDS weight-block form on every bucket
 shape the native tile-invariance test covers, because it keeps the same
 per-value decode arithmetic, the same ascending-K chain of K16 WMMAs, and the
-same epilogue. Two flags expose the alternatives:
+same epilogue. The compact router emits assignments in ascending routing-slot
+order so row placement inside a tile is fixed across runs and repeated prefill
+calls produce the same logits. Two flags expose the alternatives:
 
 - `YUUKA_OP_FLAG_MOE_F16_REFERENCE` runs the LDS weight-block reference route.
   It is the bit-exactness oracle of `hip_moe_f16_tile_invariance` and the A/B arm

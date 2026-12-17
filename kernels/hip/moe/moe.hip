@@ -195,8 +195,8 @@ __global__ void moe_route_kernel(const float * logits, int rows, int experts,
     }
 }
 
-// The inclusive scan of the counts supplies exclusive bucket starts and
-// releases counts for use as scatter cursors.
+// The inclusive scan of the counts supplies exclusive bucket starts and keeps
+// counts for the deterministic scatter.
 __global__ void moe_route_prefix_sum_kernel(int32_t * counts, int32_t * offsets,
                                             int experts) {
     __shared__ int32_t scan[1024];
@@ -212,21 +212,36 @@ __global__ void moe_route_prefix_sum_kernel(int32_t * counts, int32_t * offsets,
     }
     if (expert < experts) {
         offsets[expert] = scan[expert] - count;
-        counts[expert] = 0;
     }
 }
 
+// One thread owns one expert and emits its assignments in ascending slot order,
+// so the compact bucket layout is deterministic across runs. The F16 WMMA
+// expert route is not invariant to row placement inside a tile at the last
+// bit, and a run-to-run assignment permutation can flip greedy tokens on near
+// ties; keeping the slot order stable removes that source of variation.
 __global__ void moe_route_scatter_kernel(const int32_t * ids, const float * weights,
-                                          int32_t * counts, const int32_t * offsets,
+                                          const int32_t * counts, const int32_t * offsets,
                                           int32_t * assign_rows, int32_t * assign_slots,
-                                          float * assign_weights, int slots, int used) {
-    const int64_t idx = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (idx < slots) {
-        const int expert = ids[idx];
-        const int dst = offsets[expert] + atomicAdd(counts + expert, 1);
-        assign_rows[dst] = idx / used;
-        assign_slots[dst] = idx % used;
-        assign_weights[dst] = weights[idx];
+                                          float * assign_weights, int slots, int used,
+                                          int experts) {
+    const int stride = int(gridDim.x) * int(blockDim.x);
+    for (int expert = int(blockIdx.x) * int(blockDim.x) + int(threadIdx.x);
+         expert < experts; expert += stride) {
+        int dst = offsets[expert];
+        const int limit = dst + counts[expert];
+        if (dst >= limit) {
+            continue;
+        }
+        for (int idx = 0; idx < slots && dst < limit; ++idx) {
+            if (ids[idx] != expert) {
+                continue;
+            }
+            assign_rows[dst] = idx / used;
+            assign_slots[dst] = idx % used;
+            assign_weights[dst] = weights[idx];
+            ++dst;
+        }
     }
 }
 
@@ -1864,9 +1879,10 @@ int launch_moe_route(const float * logits, int rows, int experts, int used,
             return YUUKA_ERR_DEVICE;
         }
         const int slots = rows * used;
-        const unsigned blocks = (int64_t(slots) + kThreads - 1) / kThreads;
+        const unsigned blocks = static_cast<unsigned>((experts + kThreads - 1) / kThreads);
         moe_route_scatter_kernel<<<blocks, kThreads, 0, stream>>>(
-            ids, weights, counts, offsets, assign_rows, assign_slots, assign_weights, slots, used);
+            ids, weights, counts, offsets, assign_rows, assign_slots, assign_weights,
+            slots, used, experts);
         if (tiles != nullptr) {
             if (hipGetLastError() != hipSuccess) {
                 return YUUKA_ERR_DEVICE;
