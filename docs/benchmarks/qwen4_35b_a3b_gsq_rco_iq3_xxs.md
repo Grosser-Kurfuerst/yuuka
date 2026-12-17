@@ -807,6 +807,65 @@ full `ctest --test-dir build --output-on-failure` (30/30),
 `TestRealQwen4MTPMatchesGreedy`, and
 `TestRealQwen4MTPGPUServingMatchesPlain` pass.
 
+## Re-measurement after follow-up 4 (2026-12-17)
+
+Fresh benchmark run on the tree after `000e476` with the same checkpoint,
+PLE shard, host, environment, and protocol as the section above (F16 KV,
+greedy, production fast prefill, single GPU process; three timed repetitions
+per cell, median reported). The benchmark harness changes in this change make
+`BenchmarkRealQwen4GPUPrefixTTFT` shard-aware and add
+`YUUKA_QWEN4_SERVING_PREFIX=1` to the serving concurrency benchmark so the
+warmup request populates the prefix cache before the measured batch.
+
+Single-request MTP decode (`BenchmarkRealQwen4GPUMTP`, prompt 128, 128
+generated tokens; the first timed repetition carries first-touch prefill, so
+the warm prefill range is shown with the first-touch value in parentheses):
+
+| Depth | Prefill ms (warm; first-touch) | Decode ms | Decode tok/s | Drafted / accepted |
+| ---: | --- | ---: | ---: | ---: |
+| 2 | 121.89-122.30 (156.54) | 1871.15 | 68.41 | 128 / 128 |
+| 3 | 121.29-122.04 (155.84) | 1527.69 | 83.79 | 128 / 128 |
+| 4 | 121.34-121.41 (155.68) | 1414.16 | 90.51 | 128 / 128 |
+
+The depth-4 cell reproduces the recorded ~90 tok/s band (**90.25-90.58**
+across the three repetitions) with 128/128 acceptance; the new verify-row pair
+range does not affect the default depth-2..4 path.
+
+Serving concurrency with prefix cache off
+(`BenchmarkRealQwen4GPUServingConcurrency`, prompt 128, 64 generated tokens
+per request, one warmup request outside the measured batch):
+
+| Concurrency / requests | Arm | Wall ms | Aggregate tok/s | p50 TTFT ms | p50 latency ms |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 1 / 2 | Plain | 2752.22 | 46.51 | 123.06 | 1377.01 |
+| 1 / 2 | MTP depth 4 | 1692.69 | 75.62 | 175.73 | 846.35 |
+| 2 / 4 | Plain | 5499.12 | 46.55 | 257.73 | 2752.13 |
+| 2 / 4 | MTP depth 4 | 3386.56 | 75.59 | 347.43 | 1690.42 |
+
+Serving concurrency with `YUUKA_QWEN4_SERVING_PREFIX=1` (the warmup request
+populates the cache; every measured request reports a prefix hit):
+
+| Concurrency / requests | Arm | Wall ms | Aggregate tok/s | p50 TTFT ms | p50 latency ms |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 1 / 2 | Plain | 2517.13 | 50.85 | 6.46 | 1258.66 |
+| 1 / 2 | MTP depth 4 | 1552.90 | 82.43 | 76.14 | 778.72 |
+| 2 / 4 | Plain | 5030.88 | 50.89 | 44.60 | 2515.98 |
+| 2 / 4 | MTP depth 4 | 3111.20 | 82.28 | 151.20 | 1555.01 |
+
+MTP prefix reuse removes the fresh MTP prompt prefill from the request: at
+concurrency 1 aggregate serving output rises from 75.62 to 82.43 tok/s
+(+9.0%), p50 TTFT drops from 175.73 to 76.14 ms, and p50 latency drops from
+846.35 to 778.72 ms; at concurrency 2 aggregate output rises from 75.59 to
+82.28 tok/s (+8.8%), p50 TTFT drops from 347.43 to 151.20 ms, and p50 latency
+drops from 1690.42 to 1555.01 ms. The MTP exact-prompt prefix hit still runs
+the first verification band before emitting its first token, so its TTFT
+exceeds the plain cached-prompt TTFT by the verification cycle time.
+
+`BenchmarkRealQwen4GPUPrefixTTFT` (512 shared prompt tokens plus a 64-token
+suffix, 16 generated tokens, shard-aware run): cold p50 TTFT 2.7116 s
+(prefill 2.7073 s), cached p50 TTFT 312.99 ms (prefill 307.47 ms), with four
+prefix hits reported.
+
 ## Decisions and rejected routes
 
 - **Selected:** the wide F16 WMMA dense route decodes Q4_K, Q5_K, Q6_K, and

@@ -35,7 +35,11 @@ func BenchmarkRealQwen4GPUPrefixTTFT(b *testing.B) {
 			b.Fatal(err)
 		}
 	}
-	reader, err := gguf.Open(path)
+	var shards []string
+	if shard := os.Getenv("YUUKA_TEST_QWEN4_SHARD"); shard != "" {
+		shards = append(shards, shard)
+	}
+	reader, err := gguf.OpenWithShards(path, shards)
 	require(err)
 	defer func() { require(reader.Close()) }()
 	model, err := qwen4exp.Load(reader)
@@ -118,7 +122,9 @@ func BenchmarkRealQwen4GPUPrefixTTFT(b *testing.B) {
 // mixed concurrency batch. Environment overrides: YUUKA_QWEN4_SERVING_PROMPT,
 // YUUKA_QWEN4_SERVING_DECODE, YUUKA_QWEN4_SERVING_CONCURRENCY,
 // YUUKA_QWEN4_SERVING_REQUESTS, YUUKA_QWEN4_SERVING_GRAPH=1,
-// YUUKA_QWEN4_SERVING_EXACT=1, YUUKA_QWEN4_SERVING_MTP=<max drafts>.
+// YUUKA_QWEN4_SERVING_EXACT=1, YUUKA_QWEN4_SERVING_MTP=<max drafts>,
+// YUUKA_QWEN4_SERVING_PREFIX=1 (warmup populates the prefix cache before the
+// measured batch, so exact-prompt requests exercise plain or MTP prefix reuse).
 func BenchmarkRealQwen4GPUServingConcurrency(b *testing.B) {
 	b.StopTimer()
 	path := os.Getenv("YUUKA_TEST_QWEN4_MODEL")
@@ -172,6 +178,7 @@ func BenchmarkRealQwen4GPUServingConcurrency(b *testing.B) {
 	blocks := ((contextSize + blockSize - 1) / blockSize) * concurrency
 	graph := os.Getenv("YUUKA_QWEN4_SERVING_GRAPH") == "1"
 	exact := os.Getenv("YUUKA_QWEN4_SERVING_EXACT") == "1"
+	prefix := os.Getenv("YUUKA_QWEN4_SERVING_PREFIX") == "1"
 	mtpDraft := envInt("YUUKA_QWEN4_SERVING_MTP", 0)
 	if mtpDraft < 0 || mtpDraft > 16 {
 		b.Fatal("YUUKA_QWEN4_SERVING_MTP must be between 0 and 16")
@@ -190,7 +197,7 @@ func BenchmarkRealQwen4GPUServingConcurrency(b *testing.B) {
 		mtpBudget = backend.MTPSessionBytes() * uint64(concurrency+1)
 	}
 	manager, err := NewManager(backend, tok, Options{
-		ContextSize: contextSize, PrefixEnabled: false, PrefixEntries: 1,
+		ContextSize: contextSize, PrefixEnabled: prefix, PrefixEntries: 8,
 		MTPCheckpointBudgetBytes: mtpBudget,
 		Scheduler: scheduler.Config{
 			MaxActive: concurrency, MaxQueue: concurrency * 2, MaxBatch: concurrency,
@@ -206,6 +213,7 @@ func BenchmarkRealQwen4GPUServingConcurrency(b *testing.B) {
 	type result struct {
 		latency, ttft time.Duration
 		tokens        int
+		prefixHit     bool
 	}
 	run := func(count int) ([]result, time.Duration) {
 		results := make([]result, count)
@@ -231,7 +239,7 @@ func BenchmarkRealQwen4GPUServingConcurrency(b *testing.B) {
 					b.Errorf("request %d: %v", index, err)
 					return
 				}
-				results[index] = result{latency: time.Since(start), ttft: out.TimeToFirst, tokens: out.OutputTokens}
+				results[index] = result{latency: time.Since(start), ttft: out.TimeToFirst, tokens: out.OutputTokens, prefixHit: out.PrefixCacheHit}
 			}(i)
 		}
 		wg.Wait()
@@ -242,9 +250,13 @@ func BenchmarkRealQwen4GPUServingConcurrency(b *testing.B) {
 	latencies := make([]time.Duration, 0, requests)
 	ttfts := make([]time.Duration, 0, requests)
 	totalTokens := 0
+	prefixHits := 0
 	for _, r := range results {
 		if r.tokens == 0 {
 			b.Fatal("a measured request produced no tokens")
+		}
+		if r.prefixHit {
+			prefixHits++
 		}
 		totalTokens += r.tokens
 		latencies = append(latencies, r.latency)
@@ -252,8 +264,8 @@ func BenchmarkRealQwen4GPUServingConcurrency(b *testing.B) {
 	}
 	slices.Sort(latencies)
 	slices.Sort(ttfts)
-	b.Logf("yuuka-serving concurrency=%d requests=%d prompt=%d decode=%d graph=%v exact=%v mtp_draft=%d wall_ms=%.2f aggregate_tok_s=%.2f p50_ttft_ms=%.2f p50_latency_ms=%.2f model_device_bytes=%d",
-		concurrency, requests, promptTokens, decodeTokens, graph, exact, mtpDraft,
+	b.Logf("yuuka-serving concurrency=%d requests=%d prompt=%d decode=%d graph=%v exact=%v prefix=%v prefix_hits=%d mtp_draft=%d wall_ms=%.2f aggregate_tok_s=%.2f p50_ttft_ms=%.2f p50_latency_ms=%.2f model_device_bytes=%d",
+		concurrency, requests, promptTokens, decodeTokens, graph, exact, prefix, prefixHits, mtpDraft,
 		float64(wall.Microseconds())/1000, float64(totalTokens)/wall.Seconds(),
 		float64(ttfts[len(ttfts)/2].Microseconds())/1000,
 		float64(latencies[len(latencies)/2].Microseconds())/1000,
