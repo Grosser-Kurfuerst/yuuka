@@ -866,6 +866,58 @@ suffix, 16 generated tokens, shard-aware run): cold p50 TTFT 2.7116 s
 (prefill 2.7073 s), cached p50 TTFT 312.99 ms (prefill 307.47 ms), with four
 prefix hits reported.
 
+## Server-mode HTTP performance (2026-12-17)
+
+Real `yuuka-server` HTTP benchmark on the same checkpoint, PLE shard, host, and
+environment (F16 KV, HIP backend, greedy, production fast prefill). The binary
+was built with `go build -tags hip -o /tmp/opencode/yuuka-server
+./cmd/yuuka-server`. Each cell started one server with `--ctx 512
+--block-size 16 --prefill-chunk 128 --kv-type f16 --model-key
+qwen4-server-bench --mtp-checkpoint-mb 512`, plus `--mtp-draft 4` for MTP and
+`--prefix-cache=false` or `--prefix-cache=true`; `--max-concurrency` matched
+the cell. The request was non-streaming `POST /v1/chat/completions` with
+`temperature=0`, `top_k=40`, `top_p=1`, `seed=0`, `enable_thinking=false`,
+`max_tokens=64`, and a user message asking to output a repeated sentence
+verbatim. The rendered prompt had 137 tokens and every response produced all
+64 tokens with `finish_reason=length`; plain and MTP response text was
+identical across every cell and repetition (SHA-256 prefix
+`c98fd4ccc468db9e`). One warmup request ran outside the measured batch; three
+timed repetitions per cell (two requests at concurrency 1 and four requests at
+concurrency 2); medians are reported. `p50 TTFT` and `p50 latency` are the
+server-reported first-token time and external request time.
+
+| Concurrency / requests | Arm | Prefix | Wall ms | Aggregate tok/s | p50 TTFT ms | p50 latency ms | p50 decode ms |
+| ---: | --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 1 / 2 | Plain | off | 2907.75 | 44.02 | 201.49 | 1456.49 | 1246.79 |
+| 1 / 2 | MTP depth 4 | off | 1839.21 | 69.60 | 251.01 | 919.44 | 712.51 |
+| 2 / 4 | Plain | off | 5837.61 | 43.85 | 438.06 | 2917.81 | 1248.96 |
+| 2 / 4 | MTP depth 4 | off | 3713.18 | 68.94 | 466.71 | 1901.00 | 720.55 |
+| 1 / 2 | Plain | on (hit) | 2506.53 | 51.07 | 5.67 | 1259.94 | 1246.50 |
+| 1 / 2 | MTP depth 4 | on (hit) | 1437.49 | 89.04 | 51.07 | 719.54 | 712.33 |
+| 2 / 4 | Plain | on (hit) | 5046.12 | 50.73 | 43.23 | 2520.74 | 1249.11 |
+| 2 / 4 | MTP depth 4 | on (hit) | 2892.41 | 88.51 | 99.18 | 1450.04 | 720.03 |
+
+All prefix-on requests reported prefix hits. MTP cuts the cold-prompt request
+latency by about 37% and lifts aggregate output by about 58% at concurrency 1
+(44.02 to 69.60 tok/s) and 57% at concurrency 2 (43.85 to 68.94 tok/s), while
+adding about 28 ms to TTFT for the batched draft-KV prompt prefill and first
+verification band. MTP prefix reuse removes that prompt prefill: concurrency-1
+aggregate output rises from 69.60 to 89.04 tok/s (+27.9%) and p50 latency falls
+from 919.44 to 719.54 ms; concurrency-2 rises from 68.94 to 88.51 tok/s
+(+28.4%) and latency falls from 1901.00 to 1450.04 ms. The MTP cached-prompt
+TTFT remains above the plain cached-prompt TTFT because it includes the first
+verification band before emitting the first token.
+
+Server-mode MTP is workload-sensitive. On a general chat prompt (the same
+sentence repeated 11 times, 133 prompt tokens, `max_tokens=48`, prefix off,
+concurrency 1, requests 2), the model answers with a diverse explanation and
+MTP acceptance falls: plain measured 43.46 aggregate tok/s, 178.80 ms p50 TTFT,
+1112.33 ms p50 latency, and 928.18 ms p50 decode, while MTP measured 34.69
+aggregate tok/s, 251.06 ms p50 TTFT, 1385.58 ms p50 latency, and 1199.52 ms
+p50 decode; both returned identical greedy text. The repeat-verbatim workload
+above is the predictable-continuation case where the MTP draft pays off,
+matching the in-process repetitive/diverse prompt distinction.
+
 ## Decisions and rejected routes
 
 - **Selected:** the wide F16 WMMA dense route decodes Q4_K, Q5_K, Q6_K, and
