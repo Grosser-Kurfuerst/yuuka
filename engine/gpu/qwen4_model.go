@@ -117,8 +117,12 @@ type Qwen4Model struct {
 	prefillBLAS          bool
 	disableLastLayerCrop bool
 	rowLimit             int
-	moeDiag              *qwen4MoEDiag
-	prefillEvents        [2]*hip.Event
+	// planMode is the output mode of the prefill plan currently being built.
+	// Plan construction is serialized by the model lock; the verify route
+	// selector reads it to apply only to all-logits verify plans.
+	planMode      prefillOutput
+	moeDiag       *qwen4MoEDiag
+	prefillEvents [2]*hip.Event
 }
 
 // prefillTokens returns the token staging buffer of a prefill slot.
@@ -815,17 +819,19 @@ func (m *Qwen4Model) SetPackedHCDown(enabled bool) error {
 }
 
 // SetMoEVerifySelected selects the small-batch selected-expert verify route for
-// subsequent submissions. It is a measurement toggle: the grouped work-tile
-// route remains the default until the A/B in docs/benchmarks/qwen4_35b_a3b.md
-// records a faster, token-identical selected route.
+// subsequent submissions. Enabling it forces the selected route on the tier-1
+// path too; disabling it lists the grouped work-tile route for A/B measurement
+// even on the production fast route. It invalidates cached prefill plans.
 func (m *Qwen4Model) SetMoEVerifySelected(enabled bool) error {
 	m.stepMu.Lock()
 	defer m.stepMu.Unlock()
 	if m.closed {
 		return fmt.Errorf("gpu: qwen4exp model is closed")
 	}
-	if m.opts.MoEVerifySelected != enabled {
-		m.opts.MoEVerifySelected = enabled
+	moE, grouped := enabled, !enabled
+	if m.opts.MoEVerifySelected != moE || m.opts.DisableMoEVerifySelected != grouped {
+		m.opts.MoEVerifySelected = moE
+		m.opts.DisableMoEVerifySelected = grouped
 		m.prefillGen++
 	}
 	return nil

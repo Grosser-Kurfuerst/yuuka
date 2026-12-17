@@ -301,13 +301,7 @@ void launch_gemv_row_pair_dtype(float * out0, float * out1, const float * x,
                                              n_out1, row_bytes);
 }
 
-bool gemv_row_supported(uint32_t dtype, uint64_t n_in) {
-    // The kernel walks K in 512-value steps; every decode projection of the
-    // supported models satisfies this, and any other width keeps the previous
-    // streaming kernel.
-    if (n_in % kStepValues != 0) {
-        return false;
-    }
+bool gemv_row_dtype_supported(uint32_t dtype) {
     switch (dtype) {
         case YUUKA_DTYPE_F32:
         case YUUKA_DTYPE_F16:
@@ -326,12 +320,36 @@ bool gemv_row_supported(uint32_t dtype, uint64_t n_in) {
     }
 }
 
+bool gemv_row_supported(uint32_t dtype, uint64_t n_in) {
+    // The kernel walks K in 512-value steps; every decode projection of the
+    // supported models satisfies this, and any other width keeps the previous
+    // streaming kernel.
+    if (n_in % kStepValues != 0) {
+        return false;
+    }
+    return gemv_row_dtype_supported(dtype);
+}
+
+bool gemv_row_multi_supported(uint32_t dtype, uint64_t n_in) {
+    // The multi-row form clamps its last partial step per lane, so any width
+    // that is a whole number of sixteen-value spans works. The single-row
+    // contract keeps the 512-value step requirement above.
+    if (n_in % kSpanValues != 0) {
+        return false;
+    }
+    return gemv_row_dtype_supported(dtype);
+}
+
 } // namespace
 
 namespace yuuka {
 
 bool gemv_row_available(uint32_t dtype, uint64_t n_in) {
     return gemv_row_supported(dtype, n_in);
+}
+
+bool gemv_row_multi_available(uint32_t dtype, uint64_t n_in) {
+    return gemv_row_multi_supported(dtype, n_in);
 }
 
 void launch_gemv_row_f32out(float * out, const float * x, const void * w,

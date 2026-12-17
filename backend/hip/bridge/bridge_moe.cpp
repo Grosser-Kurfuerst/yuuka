@@ -100,7 +100,7 @@ yuuka_status validate_moe_route_selected_plan_op(const yuuka_op & op) {
     const uint64_t rows = op.n[0];
     const uint64_t experts = op.n[1];
     const uint64_t used = op.n[2];
-    if (rows != 1 || experts == 0 || used == 0 || used > experts) {
+    if (rows == 0 || experts == 0 || used == 0 || used > experts) {
         return fail(YUUKA_ERR_INVALID_ARGUMENT,
                     "invalid selected MoE route dimensions");
     }
@@ -120,14 +120,17 @@ yuuka_status validate_moe_route_selected_plan_op(const yuuka_op & op) {
     }
     uint64_t logits_bytes = 0;
     uint64_t row_bytes = 0;
-    if (__builtin_mul_overflow(experts, uint64_t(4), &logits_bytes) ||
-        __builtin_mul_overflow(used, uint64_t(4), &row_bytes)) {
+    uint64_t slot_bytes = 0;
+    if (__builtin_mul_overflow(rows, experts, &logits_bytes) ||
+        __builtin_mul_overflow(logits_bytes, uint64_t(4), &logits_bytes) ||
+        __builtin_mul_overflow(rows, used, &row_bytes) ||
+        __builtin_mul_overflow(row_bytes, uint64_t(4), &slot_bytes)) {
         return fail(YUUKA_ERR_INVALID_ARGUMENT,
                     "selected MoE route dimensions overflow");
     }
     if (!buffer_range_ok(op.buf[0], 0, logits_bytes) ||
-        !buffer_range_ok(op.buf[1], 0, row_bytes) ||
-        !buffer_range_ok(op.buf[2], 0, row_bytes)) {
+        !buffer_range_ok(op.buf[1], 0, slot_bytes) ||
+        !buffer_range_ok(op.buf[2], 0, slot_bytes)) {
         return fail(YUUKA_ERR_INVALID_ARGUMENT,
                     "selected MoE route buffer is too small");
     }
@@ -929,11 +932,12 @@ yuuka_status dispatch_moe_route_selected(const yuuka_op & op, const OpContext & 
     (void)position;
     (void)dynamic;
     (void)op;
+    const int rows = int(op.n[0]);
     const int experts = int(op.n[1]);
     const int used = int(op.n[2]);
     const yuuka_status route_status = static_cast<yuuka_status>(
         yuuka::launch_moe_route_selected(
-            op_ptr<const float>(op, 0), experts, used,
+            op_ptr<const float>(op, 0), rows, experts, used,
             op_ptr<int32_t>(op, 1), op_ptr<float>(op, 2), stream));
     if (route_status != YUUKA_OK) {
         return fail(route_status, "selected MoE route launch failed");

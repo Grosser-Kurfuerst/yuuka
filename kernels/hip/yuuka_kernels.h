@@ -453,6 +453,11 @@ void launch_embedding_dynamic_f32(float * out, const void * weights,
  * whether the shape is covered (a 512-value K step and a supported dtype);
  * the launchers are only valid when it returns true and rows is one. */
 bool gemv_row_available(uint32_t dtype, uint64_t n_in);
+// gemv_row_multi_available reports whether the packed-span multi-row form
+// (rows 2..5) serves a dtype and width. It shares the dtype set above and
+// accepts any width that is a whole number of 16-value lane spans, so a
+// small verify batch keeps the packed-span mapping on 256-value projections.
+bool gemv_row_multi_available(uint32_t dtype, uint64_t n_in);
 void launch_gemv_row_f32out(float * out, const float * x, const void * w,
                             const float * res, uint64_t n_in, uint64_t n_out,
                             uint32_t dtype, hipStream_t stream);
@@ -550,9 +555,10 @@ int launch_moe_route(const float * logits, int rows, int experts, int used,
                      int32_t * counts, int32_t * assign_rows,
                      int32_t * assign_slots, float * assign_weights,
                      int32_t * offsets, hipStream_t stream, void * tiles = nullptr);
-/* One-row decode routing: one wave computes the top-k ids and normalized
- * weights without the count memset or the assignment-bin atomics. */
-int launch_moe_route_selected(const float * logits, int experts, int used,
+/* Selected routing: one wave computes the top-k ids and normalized weights of
+ * one row without the count memset or the assignment-bin atomics. rows selects
+ * the number of rows; one warp owns each row. */
+int launch_moe_route_selected(const float * logits, int rows, int experts, int used,
                               int32_t * ids, float * weights,
                               hipStream_t stream);
 void launch_moe_gate_up_grouped(const float * norm, const void * gate_exps,

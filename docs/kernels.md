@@ -124,8 +124,8 @@ include the format so blocks are never reused across formats.
 | KV write | Both | Single row, chunk, paged, and device-position variants |
 | Recurrent decode | Decode | Fused convolution + L2 norm, then the per-token state update with gated RMSNorm |
 | Recurrent prefill | Prefill | Chunk convolution, the chunk recurrence, and gated RMSNorm |
-| MoE routing | Both | Top-k selection with normalized weights; binned and one-row selected forms |
-| MoE experts | Both | Grouped kernels over binned assignments; selected kernels for one token |
+| MoE routing | Both | Top-k selection with normalized weights; binned and selected multi-row forms |
+| MoE experts | Both | Grouped kernels over binned assignments; selected kernels for decode and small verify blocks |
 | MoE combine | Both | Weighted reduce-add into the residual stream, and the sigmoid-gated shared expert |
 | Dequantize, cast | Both | Block dequantization for K-quants and IQ codebooks; F32↔F16 and F32↔BF16 casts for rocBLAS |
 
@@ -225,8 +225,8 @@ ABI 34):
   row block and both paged forms.
 - `ATTENTION` and `ATTENTION_PREFILL`: the `PAGED` route addresses the pool
   through the block table.
-- `MOE_ROUTE`: the `SELECTED` route is the one-row router that skips the
-  assignment bins.
+- `MOE_ROUTE`: the `SELECTED` route skips the assignment bins and serves the
+  one-row decode and the small multi-row verify router with one warp per row.
 
 The variant opcodes those routes replace (`GEMV_BATCH`, `RMSNORM_BATCH`,
 `RMSNORM_HEADS_BATCH`, `ROPE_BATCH`, `KV_WRITE_BATCH`, `EMBEDDING_BATCH`,
@@ -242,6 +242,19 @@ equivalence of each pair.
 ### 5.1 Decode matvec
 
 The decode selector decides the family from dtype, row count, and output width:
+
+The tier-1 decode path keeps the 512-output floor for F32 and the 256-output
+floor for the other dtypes. A two-to-sixteen-row all-logits speculative-verify
+block on the `qwen4exp` production fast route takes the packed-span multi-row
+matvec for every dense projection whose input width satisfies the streaming
+alignment (`Options.DisableVerifyStreaming` restores the tier-1 routes for A/B
+measurement). The multi-row kernel accepts any whole number of sixteen-value
+lane spans and clamps a partial final K step, so a 256-value hyper-connection up
+projection and other narrow shapes share the packed-span mapping; the single-row
+decode kernel keeps its 512-value K-step requirement and output-width floor. The
+verify output head and router use the same streaming head, and the
+hyper-connection norm fuses its Q8_0/BF16 injection into one kernel for the
+verify rows.
 
 1. A shape in the matvec dtype set, with a K width aligned to the block layout
    and a row block of at most 16 rows, uses the **streaming** family at or above
@@ -553,6 +566,17 @@ count uses the selected-expert form, which reads only the selected ids and
 weights; other shapes use the binned form whose assignment arrays are sized from
 the expert, row, and routing-slot counts. A plan that would overflow a bucket is
 rejected at construction.
+
+The `qwen4exp` production fast route also uses the selected-expert form for the
+two-to-eight-row speculative-verify block. Its selected router (`MOE_ROUTE` route
+`SELECTED`) runs one warp per row and writes row-major ids and weights without
+the count memset, prefix scan, or scatter of the binned route. The multi-row
+selected gate/up kernel keeps one output row per warp; the down kernel tiles
+four output rows per warp and shares each activation span across them (a
+two-row/one-row comparison is in the mixed-quantization benchmark record). The
+grouped work-tile prefill route remains available through
+`Options.DisableMoEVerifySelected` for A/B measurement, and
+`Options.MoEVerifySelected` forces the selected route on the tier-1 path.
 
 One-token decode takes the compile-time typed span decoder for Q4_K, Q5_K, and
 Q6_K experts. It restates the per-value arithmetic of the generic
@@ -975,9 +999,11 @@ the 256-wide 12:1 shape, where three four-head workgroups map to each KV head,
 and the 16:2 8:1 shape, where two do. One block covers every query head of one
 KV head for a single row, and the probability tile is 16 head rows wide, so the
 rows past the group stay zero. With four-token groups, width 256, and at least
-64 rows, the aligned F16, F32, and Q8_0 sparse paths process 16 keys at a
-time across the whole group. gfx1151 uses native FP16 WMMA with FP32
-accumulators and paired-key V staging in LDS. Its F16 path loads packed
+64 rows, the aligned F16, F32, and Q8_0 sparse paths process 16 keys at a time
+across the whole group; the packed F16 8:1 tile below additionally serves the
+two-to-sixteen-row verify block on the fast route once the visible window is
+past the selection budget, with the same opt-out. gfx1151 uses native FP16 WMMA
+with FP32 accumulators and paired-key V staging in LDS. Its F16 path loads packed
 K from the resolved physical KV rows. Each wave converts its four FP32
 query fragments to FP16 once and keeps them in registers across key tiles.
 Masked key and query lanes supply zero operands. The F32 and Q8_0 paths
@@ -1001,9 +1027,10 @@ VGPRs and 30,152 B of LDS. The single-row tile remains the fallback for every
 shape outside the packed contract and the A/B arm
 (`Options.DisableQSAPacked`, `-qsa-single-row`). On a dense window the packed
 and single-row outputs agree bit for bit at one query row and within 8e-9 at
-64/65 rows; on the sparse union the packed tile is within 2e-6 of the
-single-row tile and within 3e-6 of the host reference. The two-row packed tile
-measured earlier was slower and stays recorded as rejected.
+64/65 rows (the native exactness test also covers four rows); on the sparse
+union the packed tile is within 2e-6 of the single-row tile and within 3e-6 of
+the host reference. The two-row packed tile measured earlier was slower and
+stays recorded as rejected.
 A chunk whose last row is the first to evict keeps the scalar route, and so
 does any shape outside those two groups. The scalar QSA kernel tiles keys but
 not query rows, so every row re-reads its selected window: before the

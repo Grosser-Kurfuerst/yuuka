@@ -96,18 +96,6 @@ __device__ __forceinline__ void moe_span8(uint32_t dtype, const uint8_t * row,
     }
 }
 
-// moe_dot_span forms one partial dot product of eight activation values and
-// eight decoded weights. The activations are read as two aligned float4 loads,
-// which is why base must be a multiple of eight.
-__device__ __forceinline__ float moe_dot_span(const float * x,
-                                              const float (&w)[kLaneValues]) {
-    const float4 x0 = *reinterpret_cast<const float4 *>(x);
-    const float4 x1 = *reinterpret_cast<const float4 *>(x + 4);
-    float sum = x0.x * w[0] + x0.y * w[1] + x0.z * w[2] + x0.w * w[3];
-    sum += x1.x * w[4] + x1.y * w[5] + x1.z * w[6] + x1.w * w[7];
-    return sum;
-}
-
 // moe_dot_values is the same product for an activation span that is already in
 // registers, which is the reuse the output-row tile depends on.
 __device__ __forceinline__ float moe_dot_values(const float (&x)[kLaneValues],
@@ -1213,6 +1201,13 @@ constexpr int kSelectedRows = YUUKA_MOE_SELECTED_ROWS;
 constexpr int kSelectedWarps = YUUKA_MOE_SELECTED_WARPS;
 constexpr int kSelectedThreads = 32 * kSelectedWarps;
 constexpr int kSelectedRowsPerBlock = kSelectedWarps * kSelectedRows;
+// The multi-row selected down kernel gives each warp four output rows so the
+// activation span load is reused across the tile while the packed weight rows
+// are still decoded once per row. The gate/up kernel keeps one row per warp:
+// the measured four-row tile regressed it, while the down projection's short
+// 512-value reduction benefits from the narrower grid.
+constexpr int kSelectedGateUpRowTile = 1;
+constexpr int kSelectedDownRowTile = 4;
 
 __device__ __forceinline__ void load_values8(const float * x,
                                              float (&out)[kLaneValues]) {
@@ -1338,87 +1333,164 @@ __global__ void moe_down_selected_tuned_kernel(
     }
 }
 
-// moe_gate_up_selected_kernel computes one expert-FFN row for one selected
-// expert of one token. One warp owns one output row and decodes the packed rows
-// eight values per codebook fetch, so the grid no longer needs a block-wide
-// reduction per output element.
-template <MoeCodebook kCodebook>
+// moe_gate_up_selected_kernel computes kRowTile expert-FFN rows for one
+// selected expert of one token. One warp owns kRowTile output rows and shares
+// each activation span load across them while still decoding the packed rows
+// eight values per codebook fetch with the same accumulation order as the
+// one-row form.
+template <MoeCodebook kCodebook, int kRowTile>
 __global__ void moe_gate_up_selected_kernel(
     const float * norm, const int32_t * ids, const uint8_t * gate_exps,
     const uint8_t * up_exps, float * act, int rows, int used, int hidden,
     int ffn, uint64_t hidden_row_bytes, uint32_t dtype) {
     const int lane = threadIdx.x & 31;
-    const int out_row = blockIdx.x * kWarps + (threadIdx.x >> 5);
+    const int first_row = (blockIdx.x * kWarps + (threadIdx.x >> 5)) * kRowTile;
     const int slot_index = blockIdx.y;
-    if (out_row >= ffn || slot_index >= rows * used) {
+    if (first_row >= ffn || slot_index >= rows * used) {
         return;
     }
     const int expert = ids[slot_index];
     const int row = slot_index / used;
-    const uint8_t * gate_row =
-        gate_exps + static_cast<int64_t>(expert * ffn + out_row) * hidden_row_bytes;
-    const uint8_t * up_row =
-        up_exps + static_cast<int64_t>(expert * ffn + out_row) * hidden_row_bytes;
     const float * x = norm + static_cast<int64_t>(row) * hidden;
-    float gate = 0.0f;
-    float up = 0.0f;
+    float gate[kRowTile];
+    float up[kRowTile];
+    #pragma unroll
+    for (int r = 0; r < kRowTile; ++r) {
+        gate[r] = 0.0f;
+        up[r] = 0.0f;
+    }
     for (int64_t base = 0; base < hidden; base += kStepK) {
         const int64_t idx = base + kLaneValues * lane;
         if (idx + kLaneValues <= hidden) {
-            float gate_w[kLaneValues];
-            float up_w[kLaneValues];
-            moe_span8<kCodebook>(dtype, gate_row, idx, gate_w);
-            moe_span8<kCodebook>(dtype, up_row, idx, up_w);
-            gate += moe_dot_span(x + idx, gate_w);
-            up += moe_dot_span(x + idx, up_w);
+            float xv[kLaneValues];
+            const float4 lo = *reinterpret_cast<const float4 *>(x + idx);
+            const float4 hi = *reinterpret_cast<const float4 *>(x + idx + 4);
+            xv[0] = lo.x;
+            xv[1] = lo.y;
+            xv[2] = lo.z;
+            xv[3] = lo.w;
+            xv[4] = hi.x;
+            xv[5] = hi.y;
+            xv[6] = hi.z;
+            xv[7] = hi.w;
+            #pragma unroll
+            for (int r = 0; r < kRowTile; ++r) {
+                const int out_row = first_row + r;
+                if (out_row >= ffn) {
+                    break;
+                }
+                const int64_t row_index =
+                    static_cast<int64_t>(expert * ffn + out_row) * hidden_row_bytes;
+                float gate_w[kLaneValues];
+                float up_w[kLaneValues];
+                moe_span8<kCodebook>(dtype, gate_exps + row_index, idx, gate_w);
+                moe_span8<kCodebook>(dtype, up_exps + row_index, idx, up_w);
+                gate[r] += moe_dot_values(xv, gate_w);
+                up[r] += moe_dot_values(xv, up_w);
+            }
         } else {
-            for (int64_t i = idx; i < hidden; ++i) {
-                gate += x[i] * moe_packed_value(dtype, gate_row, i);
-                up += x[i] * moe_packed_value(dtype, up_row, i);
+            #pragma unroll
+            for (int r = 0; r < kRowTile; ++r) {
+                const int out_row = first_row + r;
+                if (out_row >= ffn) {
+                    break;
+                }
+                const int64_t row_index =
+                    static_cast<int64_t>(expert * ffn + out_row) * hidden_row_bytes;
+                for (int64_t i = idx; i < hidden; ++i) {
+                    gate[r] += x[i] * moe_packed_value(dtype, gate_exps + row_index, i);
+                    up[r] += x[i] * moe_packed_value(dtype, up_exps + row_index, i);
+                }
             }
         }
     }
-    gate = warp_reduce_sum(gate);
-    up = warp_reduce_sum(up);
-    if (lane == 0) {
-        act[static_cast<int64_t>(slot_index) * ffn + out_row] =
-            (gate / (1.0f + expf(-gate))) * up;
+    #pragma unroll
+    for (int r = 0; r < kRowTile; ++r) {
+        const int out_row = first_row + r;
+        if (out_row >= ffn) {
+            break;
+        }
+        const float g = warp_reduce_sum(gate[r]);
+        const float u = warp_reduce_sum(up[r]);
+        if (lane == 0) {
+            act[static_cast<int64_t>(slot_index) * ffn + out_row] =
+                (g / (1.0f + expf(-g))) * u;
+        }
     }
 }
 
-// moe_down_selected_kernel computes one down-projection row for one selected
-// expert of one token.
-template <MoeCodebook kCodebook>
+// moe_down_selected_kernel computes kRowTile down-projection rows for one
+// selected expert of one token, sharing each activation span load across the
+// output-row tile.
+template <MoeCodebook kCodebook, int kRowTile>
 __global__ void moe_down_selected_kernel(
     const float * act, const int32_t * ids, const uint8_t * down_exps, float * out,
     int rows, int used, int hidden, int ffn, uint64_t ffn_row_bytes,
     uint32_t dtype) {
     const int lane = threadIdx.x & 31;
-    const int out_row = blockIdx.x * kWarps + (threadIdx.x >> 5);
+    const int first_row = (blockIdx.x * kWarps + (threadIdx.x >> 5)) * kRowTile;
     const int slot_index = blockIdx.y;
-    if (out_row >= hidden || slot_index >= rows * used) {
+    if (first_row >= hidden || slot_index >= rows * used) {
         return;
     }
     const int expert = ids[slot_index];
-    const uint8_t * weight_row =
-        down_exps + static_cast<int64_t>(expert * hidden + out_row) * ffn_row_bytes;
     const float * x = act + static_cast<int64_t>(slot_index) * ffn;
-    float sum = 0.0f;
+    float acc[kRowTile];
+    #pragma unroll
+    for (int r = 0; r < kRowTile; ++r) {
+        acc[r] = 0.0f;
+    }
     for (int64_t base = 0; base < ffn; base += kStepK) {
         const int64_t idx = base + kLaneValues * lane;
         if (idx + kLaneValues <= ffn) {
-            float w[kLaneValues];
-            moe_span8<kCodebook>(dtype, weight_row, idx, w);
-            sum += moe_dot_span(x + idx, w);
+            float xv[kLaneValues];
+            const float4 lo = *reinterpret_cast<const float4 *>(x + idx);
+            const float4 hi = *reinterpret_cast<const float4 *>(x + idx + 4);
+            xv[0] = lo.x;
+            xv[1] = lo.y;
+            xv[2] = lo.z;
+            xv[3] = lo.w;
+            xv[4] = hi.x;
+            xv[5] = hi.y;
+            xv[6] = hi.z;
+            xv[7] = hi.w;
+            #pragma unroll
+            for (int r = 0; r < kRowTile; ++r) {
+                const int out_row = first_row + r;
+                if (out_row >= hidden) {
+                    break;
+                }
+                const int64_t row_index =
+                    static_cast<int64_t>(expert * hidden + out_row) * ffn_row_bytes;
+                float w[kLaneValues];
+                moe_span8<kCodebook>(dtype, down_exps + row_index, idx, w);
+                acc[r] += moe_dot_values(xv, w);
+            }
         } else {
-            for (int64_t i = idx; i < ffn; ++i) {
-                sum += x[i] * moe_packed_value(dtype, weight_row, i);
+            #pragma unroll
+            for (int r = 0; r < kRowTile; ++r) {
+                const int out_row = first_row + r;
+                if (out_row >= hidden) {
+                    break;
+                }
+                const int64_t row_index =
+                    static_cast<int64_t>(expert * hidden + out_row) * ffn_row_bytes;
+                for (int64_t i = idx; i < ffn; ++i) {
+                    acc[r] += x[i] * moe_packed_value(dtype, down_exps + row_index, i);
+                }
             }
         }
     }
-    sum = warp_reduce_sum(sum);
-    if (lane == 0) {
-        out[static_cast<int64_t>(slot_index) * hidden + out_row] = sum;
+    #pragma unroll
+    for (int r = 0; r < kRowTile; ++r) {
+        const int out_row = first_row + r;
+        if (out_row >= hidden) {
+            break;
+        }
+        const float sum = warp_reduce_sum(acc[r]);
+        if (lane == 0) {
+            out[static_cast<int64_t>(slot_index) * hidden + out_row] = sum;
+        }
     }
 }
 
@@ -1810,25 +1882,28 @@ int launch_moe_route(const float * logits, int rows, int experts, int used,
     return YUUKA_OK;
 }
 
-// launch_moe_route_selected is the one-row decode form. It runs one wave, so
-// the top-k and softmax reduction order is the binned kernel's, and it skips the
-// count memset and the assignment atomics because the selected-expert kernels
-// consume only the ids and weights.
-int launch_moe_route_selected(const float * logits, int experts, int used,
+// launch_moe_route_selected is the decode and verify router form. It skips the
+// count memset and assignment atomics because the selected-expert kernels
+// consume only the ids and weights. One warp owns one row, so the multi-row
+// verify block runs several rows in one launch with the same top-k and softmax
+// arithmetic as the binned kernel.
+int launch_moe_route_selected(const float * logits, int rows, int experts, int used,
                               int32_t * ids, float * weights,
                               hipStream_t stream) {
     if (logits == nullptr || ids == nullptr || weights == nullptr ||
-        experts <= 0 || experts > 1024 || used <= 0 || used > experts ||
-        used > 32) {
+        rows <= 0 || experts <= 0 || experts > 1024 || used <= 0 ||
+        used > experts || used > 32) {
         return YUUKA_ERR_INVALID_ARGUMENT;
     }
     const int per_lane = moe_route_per_lane(experts);
     if (per_lane == 0) {
         return YUUKA_ERR_INVALID_ARGUMENT;
     }
+    const dim3 grid(static_cast<unsigned>((rows + kWarps - 1) / kWarps));
+    const unsigned threads = static_cast<unsigned>(min(rows, kWarps) * 32);
     #define YUUKA_LAUNCH_MOE_ROUTE_SELECTED(PER_LANE)                                  \
-        moe_route_kernel<PER_LANE, false><<<1, 32, 0, stream>>>(                        \
-            logits, 1, experts, used, 1, ids, weights, nullptr, nullptr, nullptr,       \
+        moe_route_kernel<PER_LANE, false><<<grid, threads, 0, stream>>>(                \
+            logits, rows, experts, used, 1, ids, weights, nullptr, nullptr, nullptr,    \
             nullptr)
     switch (per_lane) {
     case 1:
@@ -2307,11 +2382,14 @@ void launch_moe_gate_up_selected(const float * norm, const int32_t * ids,
             #undef YUUKA_TUNED_CASE
         }
     }
-    const dim3 grid(static_cast<unsigned>((ffn + kWarps - 1) / kWarps),
-                    static_cast<unsigned>(rows * used));
+    const dim3 grid(
+        static_cast<unsigned>((ffn + kWarps * kSelectedGateUpRowTile - 1) /
+                              (kWarps * kSelectedGateUpRowTile)),
+        static_cast<unsigned>(rows * used));
     #define YUUKA_LAUNCH_MOE_GATE_UP_SELECTED(CODEBOOK)                                \
-        moe_gate_up_selected_kernel<CODEBOOK><<<grid, kThreads, 0, stream>>>(           \
-            norm, ids, gate, up, act, rows, used, hidden, ffn, hidden_row_bytes, dtype)
+        moe_gate_up_selected_kernel<CODEBOOK, kSelectedGateUpRowTile>                  \
+            <<<grid, kThreads, 0, stream>>>(                                           \
+                norm, ids, gate, up, act, rows, used, hidden, ffn, hidden_row_bytes, dtype)
     switch (codebook) {
     case MoeCodebook::IQ1M:
         YUUKA_LAUNCH_MOE_GATE_UP_SELECTED(MoeCodebook::IQ1M);
@@ -2398,11 +2476,14 @@ void launch_moe_down_selected(const float * act, const int32_t * ids,
             #undef YUUKA_TUNED_CASE
         }
     }
-    const dim3 grid(static_cast<unsigned>((hidden + kWarps - 1) / kWarps),
-                    static_cast<unsigned>(rows * used));
+    const dim3 grid(
+        static_cast<unsigned>((hidden + kWarps * kSelectedDownRowTile - 1) /
+                              (kWarps * kSelectedDownRowTile)),
+        static_cast<unsigned>(rows * used));
     #define YUUKA_LAUNCH_MOE_DOWN_SELECTED(CODEBOOK)                                   \
-        moe_down_selected_kernel<CODEBOOK><<<grid, kThreads, 0, stream>>>(              \
-            act, ids, down, out, rows, used, hidden, ffn, ffn_row_bytes, dtype)
+        moe_down_selected_kernel<CODEBOOK, kSelectedDownRowTile>                       \
+            <<<grid, kThreads, 0, stream>>>(                                           \
+                act, ids, down, out, rows, used, hidden, ffn, ffn_row_bytes, dtype)
     switch (codebook) {
     case MoeCodebook::IQ1M:
         YUUKA_LAUNCH_MOE_DOWN_SELECTED(MoeCodebook::IQ1M);

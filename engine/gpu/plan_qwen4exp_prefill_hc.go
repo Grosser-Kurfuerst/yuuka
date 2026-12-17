@@ -343,7 +343,8 @@ func (m *Qwen4Model) addPrefillHCMix(p *hip.Plan, prefix string, rows int64,
 	normReady bool, readyInject *hip.Buffer, recon bool) (*hip.Buffer, error) {
 	pf, c := &m.prefill, m.config
 	if !m.usePrefillHCFusion(prefix, rows) {
-		if err := m.addQwen4HCMix(p, &pf.qwen4Activations, prefix, rows, 0, true, m.fastPrefill(rows)); err != nil {
+		fuseInject := m.fastPrefill(rows) || m.verifyStreamingRows(rows)
+		if err := m.addQwen4HCMix(p, &pf.qwen4Activations, prefix, rows, 0, true, fuseInject); err != nil {
 			return nil, err
 		}
 		return pf.hcInject, nil

@@ -1441,8 +1441,14 @@ hipError_t launch_qsa_attention(const float * q, const void * keys, const void *
         const int group = heads / kv_heads;
         const bool sparse_group =
             group == kHeadsPerBlock || (group == kSparseHeads8 && allow_sparse);
+        // The packed four-query tile is the measured 8:1 schedule for prefill
+        // chunks and for the small speculative-verify row blocks (gated by the
+        // fast tier and the packed-tile opt-out). Other small row blocks keep
+        // the scalar route.
+        const bool verify_packed = allow_sparse && prefer_packed && group == kSparseHeads8 &&
+            window.rows >= 2;
         if (end_visible <= window.capacity && end_visible > (int64_t(budget) + 1) * 4 &&
-            window.rows >= 64 && window.rows <= 65535 && window.ratio == 4 &&
+            (window.rows >= 64 || verify_packed) && window.rows <= 65535 && window.ratio == 4 &&
             dim == kHeadTile && sparse_group &&
             int64_t(heads) * dim * 2 <= INT32_MAX &&
             reinterpret_cast<uintptr_t>(q) % alignof(float4) == 0) {

@@ -99,7 +99,10 @@ void launch_argmax_f32(const float * logits, int32_t * tokens, float * values,
     if (logits == nullptr || tokens == nullptr || rows <= 0 || vocab <= 0) {
         return;
     }
-    constexpr unsigned threads = 256;
+    // A single block owns one row; widening it to 1024 threads spreads the
+    // 248k-row draft head's logit scan over four times as many lanes while the
+    // associative (value, lowest-index) reduction keeps the exact tie rule.
+    const unsigned threads = vocab >= 4096 ? 1024 : 256;
     argmax_f32_kernel<<<static_cast<unsigned>(rows), threads, 0, stream>>>(
         logits, tokens, values, vocab);
 }

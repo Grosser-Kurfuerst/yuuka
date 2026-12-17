@@ -27,9 +27,10 @@ func optionFieldNames(value any) []string {
 func TestModelOptionPartition(t *testing.T) {
 	want := []string{
 		"Blocks", "BlockSize", "DisableMoEPrefillF16", "DisableMoETiles",
+		"DisableMoEVerifySelected",
 		"DisablePackedHCDown", "DisablePrefillDenseF16", "DisablePrefillDenseMultiRow",
 		"DisablePrefillHCQ8", "DisablePrefillReduceCombine", "DisablePrefillSSMConv",
-		"DisableQSAPacked", "EnableGraph", "ForceDecodeGemv", "ForceMoEF32Grouped",
+		"DisableQSAPacked", "DisableVerifyStreaming", "EnableGraph", "ForceDecodeGemv", "ForceMoEF32Grouped",
 		"ForceMoEQ8", "ForceTiledAttention", "GraphMinSteps", "HCNormBF16",
 		"Int8Matvec", "KVType", "KVTypeSet", "LegacyBlasAttention", "LegacyDeltaNet",
 		"MTPAdaptiveDepth", "MoEF16ReferenceRoute", "MoEVerifySelected",

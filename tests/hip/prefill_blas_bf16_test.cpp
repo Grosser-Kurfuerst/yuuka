@@ -893,6 +893,9 @@ bool test_lm_head(yuuka_device * device, yuuka_stream * stream, yuuka_event * ev
     } cases[] = {
         {YUUKA_DTYPE_F32, "lm head F32"},
         {YUUKA_DTYPE_F16, "lm head F16"},
+        {YUUKA_DTYPE_BF16, "lm head BF16"},
+        {YUUKA_DTYPE_IQ4_NL, "lm head IQ4_NL"},
+        {YUUKA_DTYPE_IQ4_XS, "lm head IQ4_XS"},
         {YUUKA_DTYPE_Q4_0, "lm head Q4_0"},
         {YUUKA_DTYPE_Q5_0, "lm head Q5_0"},
         {YUUKA_DTYPE_Q8_0, "lm head Q8_0"},
@@ -902,6 +905,8 @@ bool test_lm_head(yuuka_device * device, yuuka_stream * stream, yuuka_event * ev
     };
     // 2560 keeps ten full K steps; 400 outputs makes the last block serve four
     // channels and leave the fifth warp idle, which exercises the channel tail.
+    // The 256- and 768-value cells cover the packed-span multi-row form's
+    // partial K step and its 256-value input projections.
     const struct {
         int64_t n_in;
         int64_t n_out;
@@ -911,6 +916,8 @@ bool test_lm_head(yuuka_device * device, yuuka_stream * stream, yuuka_event * ev
         {2560, 400, 3},
         {2560, 400, 16},
         {512, 96, 2},
+        {256, 96, 4},
+        {768, 96, 3},
     };
     std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
     bool ok = true;

@@ -397,13 +397,15 @@ int main() {
     const bool exact = check_exact(q, k, v, table, 512, rng, stream) &&
                        check_exact(q, k, v, table, 511, rng, stream);
     // The packed tile must reproduce the single-row tile bit for bit on a
-    // dense window at one, a full pack, and a full pack plus one row.
+    // dense window at one, a small verify block, a full pack, and a full pack
+    // plus one row.
     const bool packed1 = check_packed_exact(1, stream, rng);
+    const bool packed4 = check_packed_exact(4, stream, rng);
     const bool packed64 = check_packed_exact(64, stream, rng);
     const bool packed65 = check_packed_exact(65, stream, rng);
     const bool group8 = check_group8(stream, rng);
-    std::printf("F16 QSA packed dense rows=1/64/65: %s\n",
-                packed1 && packed64 && packed65 ? "pass" : "fail");
+    std::printf("F16 QSA packed dense rows=1/4/64/65: %s\n",
+                packed1 && packed4 && packed64 && packed65 ? "pass" : "fail");
     HIP_CHECK(hipStreamDestroy(stream));
-    return exact && packed1 && packed64 && packed65 && group8 ? 0 : 1;
+    return exact && packed1 && packed4 && packed64 && packed65 && group8 ? 0 : 1;
 }

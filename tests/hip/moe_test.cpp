@@ -142,6 +142,63 @@ int selected_route_case(context & ctx) {
     return 0;
 }
 
+// multi_row_selected_route_case checks the multi-row selected router used by
+// the small speculative-verify blocks: every row's ids and normalized weights
+// match the host top-k while the binned route is not submitted.
+int multi_row_selected_route_case(context & ctx) {
+    const int rows = 4, experts = 256, used = 8;
+    std::vector<float> logits(rows * experts);
+    std::vector<std::vector<int>> want_ids(rows);
+    std::vector<std::vector<float>> want_weights(rows);
+    for (int row = 0; row < rows; ++row) {
+        std::vector<float> row_logits(experts);
+        for (int e = 0; e < experts; ++e) {
+            row_logits[e] = -1.0f - 0.001f * float(e) + 0.02f * float(row);
+        }
+        row_logits[(37 * row + 11) % experts] = 3.0f + 0.25f * float(row);
+        row_logits[(97 * row + 5) % experts] = 2.0f + 0.125f * float(row);
+        row_logits[(201 * row + 17) % experts] = 1.5f;
+        std::copy(row_logits.begin(), row_logits.end(),
+                  logits.begin() + size_t(row) * experts);
+        topk(row_logits, used, want_ids[row], want_weights[row]);
+    }
+    yuuka_buffer * logits_buf = upload(ctx, logits.data(), logits.size() * 4);
+    yuuka_buffer * ids_buf = upload(ctx, nullptr, rows * used * 4);
+    yuuka_buffer * weights_buf = upload(ctx, nullptr, rows * used * 4);
+    CHECK(logits_buf && ids_buf && weights_buf);
+    yuuka_plan * plan = nullptr;
+    CHECK_STATUS(yuuka_plan_create(ctx.device, &plan));
+    yuuka_op op{};
+    op.code = YUUKA_OP_MOE_ROUTE;
+    op.route = YUUKA_ROUTE_MOE_ROUTE_SELECTED;
+    op.buf[0] = logits_buf;
+    op.buf[1] = ids_buf;
+    op.buf[2] = weights_buf;
+    op.n[0] = rows;
+    op.n[1] = experts;
+    op.n[2] = used;
+    CHECK_STATUS(yuuka_plan_add(plan, &op));
+    CHECK_STATUS(yuuka_plan_execute(plan, ctx.stream, 0, 0, 1, ctx.event));
+    CHECK_STATUS(yuuka_event_wait(ctx.event));
+    std::vector<int32_t> got_ids(rows * used);
+    std::vector<float> got_weights(rows * used);
+    CHECK_STATUS(yuuka_memcpy_d2h(got_ids.data(), ids_buf, got_ids.size() * 4));
+    CHECK_STATUS(yuuka_memcpy_d2h(got_weights.data(), weights_buf, got_weights.size() * 4));
+    for (int row = 0; row < rows; ++row) {
+        for (int slot = 0; slot < used; ++slot) {
+            CHECK(got_ids[row * used + slot] == want_ids[row][slot]);
+            CHECK(std::fabs(got_weights[row * used + slot] -
+                            want_weights[row][slot]) < 1e-5f);
+        }
+    }
+    std::printf("multi-row selected route: rows=%d ids and weights match host\n", rows);
+    yuuka_plan_destroy(plan);
+    yuuka_buffer_free(weights_buf);
+    yuuka_buffer_free(ids_buf);
+    yuuka_buffer_free(logits_buf);
+    return 0;
+}
+
 // grouped_one_row_case keeps the binned route and the grouped expert kernels on
 // a one-row prefill tail, where the assignment bins are live.
 int grouped_one_row_case(context & ctx) {
@@ -529,7 +586,8 @@ int test_legacy_moe() {
         }
     }
 
-    if (selected_route_case(ctx) != 0 || grouped_one_row_case(ctx) != 0 ||
+    if (selected_route_case(ctx) != 0 || multi_row_selected_route_case(ctx) != 0 ||
+        grouped_one_row_case(ctx) != 0 ||
         reduce_specialization_case(ctx) != 0) {
         return 1;
     }

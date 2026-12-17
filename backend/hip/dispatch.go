@@ -410,6 +410,17 @@ func SelectLMHeadWSPath(dtype tensor.DType, rows, nIn, nOut int64) bool {
 		SelectLMHeadPath(dtype, MaxLMHeadRows, nIn, nOut)
 }
 
+// SelectVerifyStreamingPath reports whether a small speculative-verify row
+// block may use the packed-span multi-row streaming matvec for one dense
+// projection. The single-row decode path keeps its own output-width floor; this
+// predicate serves rows 2..MaxLMHeadRows for any dense projection whose input
+// width satisfies the streaming alignment, so narrow projections that would
+// otherwise take the scalar batched GEMV use the shared packed-span mapping.
+func SelectVerifyStreamingPath(dtype tensor.DType, rows, nIn, nOut int64) bool {
+	return rows >= 2 && rows <= MaxLMHeadRows && nIn > 0 && nOut > 0 &&
+		nIn%streamWidthAlignment(dtype) == 0 && dtype.HIPSupported()
+}
+
 func streamWidthAlignment(dtype tensor.DType) int64 {
 	if align := traitOf(dtype).StreamKAlign; align > 0 {
 		return align

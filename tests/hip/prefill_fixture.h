@@ -58,6 +58,17 @@ DotFn dot_for(yuuka_dtype dtype) {
     switch (dtype) {
         case YUUKA_DTYPE_F32: return dot_f32;
         case YUUKA_DTYPE_F16: return dot_f16;
+        case YUUKA_DTYPE_BF16: return [](const uint8_t * row, const float * x, int64_t n) {
+            double sum = 0.0;
+            for (int64_t i = 0; i < n; ++i) {
+                const uint32_t bits = (uint32_t(row[2 * i]) << 16) |
+                                      (uint32_t(row[2 * i + 1]) << 24);
+                float value;
+                std::memcpy(&value, &bits, sizeof(value));
+                sum += double(x[i]) * value;
+            }
+            return static_cast<float>(sum);
+        };
         case YUUKA_DTYPE_Q4_0: return dot_q4_0;
         case YUUKA_DTYPE_IQ4_NL: return dot_iq4<YUUKA_DTYPE_IQ4_NL>;
         case YUUKA_DTYPE_IQ4_XS: return dot_iq4<YUUKA_DTYPE_IQ4_XS>;

@@ -243,7 +243,7 @@ typedef enum yuuka_route {
     /* Paged forms of the attention operators. */
     YUUKA_ROUTE_ATTENTION_PAGED = 1,
     YUUKA_ROUTE_ATTENTION_PREFILL_PAGED = 1,
-    /* The one-row MoE router that skips the assignment bins. */
+    /* The MoE router that skips the assignment bins (one warp per row). */
     YUUKA_ROUTE_MOE_ROUTE_SELECTED = 1,
     /* MOE_GATE_UP and MOE_DOWN expert routes. */
     YUUKA_ROUTE_MOE_GROUPED = 0,
@@ -783,13 +783,14 @@ YUUKA_API yuuka_status yuuka_gemv_batch(yuuka_stream * stream, yuuka_buffer * ou
  *                   buf3 counts, buf4 assign_rows, buf5 assign_slots,
  *                   buf6 assign_weights, optional buf7 offsets, optional buf8
  *                   work-tile descriptors (requires buf7); n={rows,experts,used}
- *   MOE_ROUTE route YUUKA_ROUTE_MOE_ROUTE_SELECTED: buf0 logits [1,experts],
- *                   buf1 ids int32[used], buf2 weights F32[used];
- *                   n={1,experts,used}; offsets are zero. One wave computes the
- *                   same top-k ids and normalized weights as the generic route
- *                   without the count memset or assignment bins. It serves
- *                   one-row decode; a prefill tail that consumes the bins keeps
- *                   the generic route.
+ *   MOE_ROUTE route YUUKA_ROUTE_MOE_ROUTE_SELECTED: buf0 logits [rows,experts],
+ *                   buf1 ids int32[rows*used], buf2 weights F32[rows*used];
+ *                   n={rows,experts,used}; offsets are zero. One warp per row
+ *                   computes the same top-k ids and normalized weights as the
+ *                   generic route without the count memset or assignment bins.
+ *                   It serves the one-row decode and the small multi-row
+ *                   speculative verify blocks; a prefill tail that consumes the
+ *                   bins keeps the generic route.
  *   MOE_GATE_UP:    buf0 norm, buf1 gate_exps, buf2 up_exps, buf3 counts,
  *                   buf4 assign_rows, buf5 assign_slots, buf6 gate_out,
  *                   buf7 up_out, optional buf8 offsets; n={hidden,ffn,rows,experts,used}; u[0]=dtype

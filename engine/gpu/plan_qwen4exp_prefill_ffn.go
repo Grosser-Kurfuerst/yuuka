@@ -88,6 +88,20 @@ func (m *Qwen4Model) addQwen4PrefillFFN(p *hip.Plan, layer int, prefix string, r
 // only measured up to the verify row block.
 const qwen4MoEVerifySelectedMaxRows = 8
 
+// verifyMoESelected reports whether an all-logits verify block uses the
+// selected-expert multi-row routers and expert kernels. The selected route is
+// the production default on the fast route for two-to-eight-row verify blocks
+// because it removes the empty-expert work-tile grid; MoEVerifySelected forces
+// it on the tier-1 route and DisableMoEVerifySelected restores the grouped
+// route for A/B measurement.
+func (m *Qwen4Model) verifyMoESelected(rows int64) bool {
+	if rows < 2 || rows > qwen4MoEVerifySelectedMaxRows || m.opts.DisableMoEVerifySelected {
+		return false
+	}
+	return m.opts.MoEVerifySelected ||
+		(m.opts.PrefillFastNumerics && m.planMode == prefillAllLogits)
+}
+
 // qwen4SharedQuantizesSubIn reports whether the shared expert gate/up pair
 // quantizes subIn into the default xQ8 scratch. The routed experts can then
 // reuse that staging instead of running a second quantization pass.
@@ -157,19 +171,17 @@ func (m *Qwen4Model) selectQwen4MoEPaths(gate, down tensor.DType, rows, used, ex
 // whether they were written as F16.
 func (m *Qwen4Model) addQwen4PrefillMoE(p *hip.Plan, a *qwen4Activations, layer int, prefix string, rows int64, mode prefillOutput, fusedCombine bool) (bool, error) {
 	pf, c := &m.prefill, m.config
+	verifySelected := mode == prefillAllLogits && m.verifyMoESelected(rows)
 	// The fused route replaces this function's reduce, so every early return
 	// that does not produce the grouped expert rows in pf.moeOut has to fail
 	// instead of dropping the residual update.
-	if fusedCombine && (rows == 1 || m.moeDiag.isDumpLayer(layer) ||
-		(mode == prefillAllLogits && m.opts.MoEVerifySelected &&
-			rows <= qwen4MoEVerifySelectedMaxRows)) {
+	if fusedCombine && (rows == 1 || m.moeDiag.isDumpLayer(layer) || verifySelected) {
 		return false, fmt.Errorf("gpu: %s fused reduce/combine needs the grouped expert route", prefix)
 	}
 	if rows == 1 {
 		return false, m.addQwen4MoE(p, a, prefix)
 	}
-	if mode == prefillAllLogits && m.opts.MoEVerifySelected &&
-		rows <= qwen4MoEVerifySelectedMaxRows {
+	if verifySelected {
 		return false, m.addQwen4VerifyMoESelected(p, a, prefix, rows)
 	}
 	h, f, e, u := c.HiddenSize, c.ExpertFFNSize, c.ExpertCount, c.ExpertUsedCount
@@ -179,12 +191,14 @@ func (m *Qwen4Model) addQwen4PrefillMoE(p *hip.Plan, a *qwen4Activations, layer 
 	// measured router kernel is FP32 and keeps one ascending-K accumulator
 	// per output. Submissions of at least 64 rows take the tiled kernel; its
 	// final partial 64-row block pads with zeros, so a chunk does not need a
-	// multiple of 64 rows. Shorter tails keep the row-blocked FP32 GEMV.
-	if m.fastPrefill(rows) && rows >= 64 && rows <= int64(maxPrefillChunk) {
-		if err := p.AddGemmPathAt(router.buf, 0, pf.subIn, 0, pf.moeLogits, 0,
-			h, e, rows, router.dtype, hip.GemmAuto); err != nil {
-			return false, err
-		}
+	// multiple of 64 rows. Shorter tails keep the row-blocked FP32 GEMV. On a
+	// verify row block the packed-span streaming matvec shares the router
+	// weight across the rows without changing the FP32 accumulation order.
+	if m.verifyStreamingRows(rows) && hip.SelectVerifyStreamingPath(router.dtype, rows, h, e) {
+		err = p.AddLMHeadAt(router.buf, 0, pf.subIn, 0, pf.moeLogits, 0, h, e, rows, router.dtype)
+	} else if m.fastPrefill(rows) && rows >= 64 && rows <= int64(maxPrefillChunk) {
+		err = p.AddGemmPathAt(router.buf, 0, pf.subIn, 0, pf.moeLogits, 0,
+			h, e, rows, router.dtype, hip.GemmAuto)
 	} else {
 		for i := int64(0); i < rows; i += hip.MaxLMHeadRows {
 			n := min(int64(hip.MaxLMHeadRows), rows-i)
@@ -453,23 +467,30 @@ func (m *Qwen4Model) addQwen4PrefillMoE(p *hip.Plan, a *qwen4Activations, layer 
 }
 
 // addQwen4VerifyMoESelected builds one speculative-verify routed-expert layer
-// with the selected-expert kernels. The binned router writes row-major ids and
-// weights, which the selected gate/up, down, and reduce ops already consume for
-// rows greater than one. This route reads every selected slot instead of the
-// grouped union; it is an A/B alternative to the grouped work-tile route.
+// with the selected-expert kernels. The selected router writes row-major ids
+// and weights without the count memset or assignment bins, which the selected
+// gate/up, down, and reduce ops consume for rows greater than one. This route
+// reads every selected slot instead of the grouped union; it is the production
+// verify route for two-to-eight-row blocks and the grouped work-tile route
+// remains the A/B arm.
 func (m *Qwen4Model) addQwen4VerifyMoESelected(p *hip.Plan, a *qwen4Activations, prefix string, rows int64) error {
 	pf, c := &m.prefill, m.config
 	h, f, e, u := c.HiddenSize, c.ExpertFFNSize, c.ExpertCount, c.ExpertUsedCount
 	router := m.weights[prefix+"ffn_gate_inp.weight"]
-	for i := int64(0); i < rows; i += hip.MaxLMHeadRows {
-		n := min(int64(hip.MaxLMHeadRows), rows-i)
-		if err := p.AddGemvBatchAt(router.buf, 0, pf.subIn, uint64(i*h)*4, pf.moeLogits,
-			uint64(i*e)*4, h, e, n, router.dtype); err != nil {
+	if m.verifyStreamingRows(rows) && hip.SelectVerifyStreamingPath(router.dtype, rows, h, e) {
+		if err := p.AddLMHeadAt(router.buf, 0, pf.subIn, 0, pf.moeLogits, 0, h, e, rows, router.dtype); err != nil {
 			return err
 		}
+	} else {
+		for i := int64(0); i < rows; i += hip.MaxLMHeadRows {
+			n := min(int64(hip.MaxLMHeadRows), rows-i)
+			if err := p.AddGemvBatchAt(router.buf, 0, pf.subIn, uint64(i*h)*4, pf.moeLogits,
+				uint64(i*e)*4, h, e, n, router.dtype); err != nil {
+				return err
+			}
+		}
 	}
-	if err := p.AddMoERouteCompact(pf.moeLogits, pf.moeIDs, pf.moeWeights, pf.moeCounts,
-		pf.moeAssignRows, pf.moeAssignSlots, pf.moeAssignWeights, pf.moeOffsets, rows, e, u); err != nil {
+	if err := p.AddMoERouteSelectedRows(pf.moeLogits, pf.moeIDs, pf.moeWeights, rows, e, u); err != nil {
 		return err
 	}
 	gate := m.prefillWeight(prefix + "ffn_gate_exps.weight")

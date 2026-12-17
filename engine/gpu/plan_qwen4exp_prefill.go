@@ -38,6 +38,16 @@ func (m *Qwen4Model) fastPrefill(rows int64) bool {
 	return m.opts.PrefillFastNumerics && rows >= qwen4FastPrefillMinRows
 }
 
+// verifyStreamingRows reports whether the plan currently being built is an
+// all-logits verification block of two or more rows and the packed-span verify
+// route is enabled. The fast prefill row floor does not apply to it: a
+// speculative verify block has only maxSpecDraft rows, and its projections
+// still share each packed weight span across the verify rows.
+func (m *Qwen4Model) verifyStreamingRows(rows int64) bool {
+	return m.opts.PrefillFastNumerics && !m.opts.DisableVerifyStreaming &&
+		m.planMode == prefillAllLogits && rows >= 2 && rows <= maxSpecDraft
+}
+
 // qwen4MoEPrefillTile returns the routed-expert assignment tile for one
 // qwen4exp chunk. The fast route submits at most 2048 rows, so every chunk of
 // at least 512 rows uses the 64-assignment tile; the 256-row sweep cell keeps
@@ -64,7 +74,13 @@ func qwen4MoEPrefillTile(rows int64) int64 {
 // quantized multi-row routes, which are faster but only meet the
 // diverse-criteria gate.
 func (m *Qwen4Model) selectQwen4PrefillPath(dtype tensor.DType, rows, nIn, nOut int64) hip.PrefillPath {
-	// Small batches keep the decode activation precision for all-row verification.
+	// Small batches keep the decode activation precision for all-row
+	// verification. The dedicated verify route serves every dense projection
+	// shape with the packed-span multi-row streaming matvec instead of letting
+	// narrow outputs fall through to the scalar batched GEMV.
+	if m.verifyStreamingRows(rows) && hip.SelectVerifyStreamingPath(dtype, rows, nIn, nOut) {
+		return hip.PrefillStreaming
+	}
 	if rows <= hip.MaxLMHeadRows {
 		if hip.SelectLMHeadPath(dtype, rows, nIn, nOut) {
 			return hip.PrefillStreaming
@@ -301,7 +317,10 @@ func (m *Qwen4Model) buildPrefillPlan(s *Qwen4Session, rows int, mode prefillOut
 	if err != nil {
 		return nil, err
 	}
+	prevMode := m.planMode
+	m.planMode = mode
 	defer func() {
+		m.planMode = prevMode
 		if err != nil {
 			err = errors.Join(err, p.Close())
 		}
@@ -427,7 +446,8 @@ func (m *Qwen4Model) buildPrefillPlan(s *Qwen4Session, rows int, mode prefillOut
 		return nil, err
 	}
 	w := m.weights[m.outputName]
-	if hip.SelectLMHeadPath(w.dtype, n, c.HiddenSize, c.VocabSize) {
+	if hip.SelectLMHeadPath(w.dtype, n, c.HiddenSize, c.VocabSize) ||
+		(m.verifyStreamingRows(n) && hip.SelectVerifyStreamingPath(w.dtype, n, c.HiddenSize, c.VocabSize)) {
 		if err := p.AddLMHeadAt(w.buf, 0, a.subIn, 0, m.specLogits, 0, c.HiddenSize, c.VocabSize, n, w.dtype); err != nil {
 			return nil, err
 		}
@@ -604,8 +624,10 @@ func (m *Qwen4Model) addQwen4PrefillQSAQueries(p *hip.Plan, s *Qwen4Session, lay
 			Selected: pf.idxSel, KVHeads: c.KVHeadCount, Heads: c.HeadCount, Dim: dim,
 			Budget: budget, Rows: rows, Scale: float32(1 / math.Sqrt(float64(dim))), Paging: main,
 			// The sparse WMMA tile drifts from the scalar arithmetic, so only
-			// the fast tier takes it; tier 1 keeps the bitwise reference.
-			Fast: m.fastPrefill(rows),
+			// the fast tier takes it; tier 1 keeps the bitwise reference. The
+			// small verify block takes it through the same opt-out when the
+			// packed four-query tile applies.
+			Fast: m.fastPrefill(rows) || m.verifyStreamingRows(rows),
 			// The packed four-query tile is the measured sparse schedule; the
 			// single-row tile stays as the fallback and the A/B arm.
 			SingleRow: m.opts.DisableQSAPacked,

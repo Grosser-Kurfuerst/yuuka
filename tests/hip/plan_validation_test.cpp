@@ -641,8 +641,8 @@ int main() {
                     "MOE_REDUCE_ADD overflow") && ok;
     }
     {
-        // The one-row selected router takes logits, ids, and weights only. The
-        // roomy buffer holds 64 exponents, 8 ids, and 8 weights.
+        // The selected router takes logits, ids, and weights only. The roomy
+        // buffer holds 64 exponents, 8 ids, and 8 weights; two rows still fit.
         yuuka_op op = make_op(YUUKA_OP_MOE_ROUTE_SELECTED, roomy);
         op.n[0] = 1;
         op.n[1] = 64;
@@ -650,12 +650,29 @@ int main() {
         ok = expect(yuuka_plan_add(plan, &op), YUUKA_OK, "MOE_ROUTE_SELECTED") && ok;
     }
     {
+        // A multi-row selected verify router needs rows*experts logits and
+        // rows*used ids and weights; the 256-byte roomy buffer covers the
+        // one-row case only, so this case uses its own larger span.
+        yuuka_buffer * multi = nullptr;
+        if (yuuka_buffer_alloc(device, 1024, &multi) == YUUKA_OK) {
+            yuuka_op op = make_op(YUUKA_OP_MOE_ROUTE_SELECTED, multi);
+            op.n[0] = 2;
+            op.n[1] = 64;
+            op.n[2] = 8;
+            ok = expect(yuuka_plan_add(plan, &op), YUUKA_OK,
+                        "MOE_ROUTE_SELECTED two rows") && ok;
+            yuuka_buffer_free(multi);
+        } else {
+            ok = false;
+        }
+    }
+    {
         yuuka_op op = make_op(YUUKA_OP_MOE_ROUTE_SELECTED, roomy);
-        op.n[0] = 2;
+        op.n[0] = 0;
         op.n[1] = 64;
         op.n[2] = 8;
         ok = expect(yuuka_plan_add(plan, &op), YUUKA_ERR_INVALID_ARGUMENT,
-                    "MOE_ROUTE_SELECTED rows") && ok;
+                    "MOE_ROUTE_SELECTED zero rows") && ok;
     }
     {
         yuuka_op op = make_op(YUUKA_OP_MOE_ROUTE_SELECTED, roomy);

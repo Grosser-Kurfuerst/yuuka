@@ -112,6 +112,17 @@ projection convolves tokens 3..31 of every 32-token tile from its stage LDS and
 leaves the boundary rows raw for the recurrent op's patch pass, whose arithmetic
 is shared with the standalone convolution, so the fused and split routes are
 bit-identical; `Options.DisablePrefillSSMConv` keeps the split route.
+The `qwen4exp` MTP speculative decode loop keeps the target and draft indexer
+checkpoints on device, rebuilds the emitted draft KV with the batched
+key/value/indexer-key plan, and runs the two-to-sixteen-row verify block on a
+dedicated small-batch route: packed-span multi-row projections for every
+streaming-aligned dense shape, fused hyper-connection norm/injection, the
+selected-expert MoE route with a multi-row selected router, and the packed
+four-query QSA tile past the selection budget. `Options.DisableVerifyStreaming`,
+`Options.DisableMoEVerifySelected`, `Options.MoEVerifySelected`, and
+`Options.DisableQSAPacked` remain the A/B switches; the
+`YUUKA_QWEN4_MTP_PROFILE=1` diagnostic splits verify, draft, and rebuild
+attribution by opcode, route, shape, row count, and projection.
 
 Not yet implemented: model architectures other than `qwen35`, `qwen35moe`, and
 `qwen4exp`; NPU execution (the probe is diagnostic); quantization presets

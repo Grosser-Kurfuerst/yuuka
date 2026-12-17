@@ -517,6 +517,10 @@ func opRoles(code, route uint32) [3]OpRole {
 		// activation first, then the expert weights.
 		return [3]OpRole{RoleActivation, RoleWeight, RoleWeight}
 	case OpMoEGateUp, OpMoEGateUpGroupedWS:
+		if route == RouteMoESelected {
+			// norm, ids, gate weights, up weights.
+			return [3]OpRole{RoleActivation, RoleControl, RoleWeight}
+		}
 		// activation first, then the expert weights.
 		return [3]OpRole{RoleActivation, RoleWeight, RoleWeight}
 	case OpPLEDequant:
@@ -560,6 +564,10 @@ func opRoles(code, route uint32) [3]OpRole {
 		// logits, then the selected ids and normalized weights.
 		return [3]OpRole{RoleActivation, RoleControl, RoleOutput}
 	case OpMoEDown, OpMoEDownGroupedWS:
+		if route == RouteMoESelected {
+			// act, ids, down weights, out.
+			return [3]OpRole{RoleActivation, RoleControl, RoleWeight}
+		}
 		// activation, weights, counts, assignment, out.
 		return [3]OpRole{RoleActivation, RoleWeight, RoleControl}
 	case OpMoEReduceAdd:

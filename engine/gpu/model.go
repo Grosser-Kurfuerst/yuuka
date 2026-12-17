@@ -240,6 +240,13 @@ type Qwen4ExpOptions struct {
 	// blocked route on identical plan inputs.
 	DisablePrefillDenseMultiRow bool
 
+	// DisableVerifyStreaming keeps the tier-1 batched GEMV for the dense
+	// projections of an all-logits verification row block (rows 2..maxSpecDraft)
+	// instead of the packed-span multi-row streaming matvec. It exists so the
+	// two verify routes can be compared on identical plan inputs; the streaming
+	// route is the measured default on the production route.
+	DisableVerifyStreaming bool
+
 	// DisablePrefillDenseF16 keeps the int8 MMQ and rocBLAS routes for the
 	// qwen4exp dense projections on plans where the wide F16 WMMA route would
 	// otherwise be selected. It exists so the two dense routes can be compared
@@ -289,10 +296,17 @@ type Qwen4ExpOptions struct {
 
 	// MoEVerifySelected routes the qwen4exp speculative-verify experts through
 	// the selected-expert kernels with rows greater than one instead of the
-	// grouped work-tile route. It exists so the two small-batch verify routes
-	// can be measured on identical plan inputs; the measured default is chosen
-	// in docs/benchmarks/qwen4_35b_a3b.md.
+	// grouped work-tile route. The production fast route selects it by default
+	// for two-to-eight-row verify blocks; this override forces it on even when
+	// the fast route is disabled so the two small-batch verify routes can be
+	// measured on identical tier-1 plan inputs.
 	MoEVerifySelected bool
+
+	// DisableMoEVerifySelected keeps the grouped work-tile route for the
+	// speculative-verify experts on plans where the selected-expert route would
+	// otherwise be selected. It exists so the two small-batch verify routes can
+	// be measured on identical plan inputs.
+	DisableMoEVerifySelected bool
 
 	// DisableMoEPrefillF16 keeps the int8 WMMA route for the qwen4exp routed
 	// experts on plans where the F16 WMMA route would otherwise be selected. It

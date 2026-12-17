@@ -96,20 +96,27 @@ func (p *Plan) addMoERoute(logits, ids, weights, counts, assignRows, assignSlots
 	return p.add(op)
 }
 
-// AddMoERouteSelected appends the one-row decode router. It computes the same
-// top-k ids and normalized weights as AddMoERoute, but the selected-expert
+// AddMoERouteSelected appends the row-skipping selected router. It computes the
+// same top-k ids and normalized weights as AddMoERoute, but the selected-expert
 // kernels consume only those two buffers, so this form skips the expert counts
-// and assignment bins. logits is [experts], ids and weights are [used]; the
-// operation serves exactly one row and at most one wave of slots.
+// and assignment bins. logits is [rows, experts], ids and weights are
+// [rows*used]; each row is owned by one warp and at most one wave of slots.
 func (p *Plan) AddMoERouteSelected(logits, ids, weights *Buffer, experts, used int64) error {
-	if experts <= 0 || experts > 1024 || used <= 0 || used > experts || used > 32 {
+	return p.AddMoERouteSelectedRows(logits, ids, weights, 1, experts, used)
+}
+
+// AddMoERouteSelectedRows is AddMoERouteSelected for rows verify rows. The
+// operation serves any positive row count with at most 1024 experts and 32
+// slots.
+func (p *Plan) AddMoERouteSelectedRows(logits, ids, weights *Buffer, rows, experts, used int64) error {
+	if rows <= 0 || experts <= 0 || experts > 1024 || used <= 0 || used > experts || used > 32 {
 		return errors.New("hip: invalid selected MoE route dimensions")
 	}
 	if err := p.check(logits, ids, weights); err != nil {
 		return err
 	}
 	op := C.yuuka_op{code: C.YUUKA_OP_MOE_ROUTE, route: C.uint32_t(RouteMoERouteSelected)}
-	setOpFields(&op, []uint64{1, uint64(experts), uint64(used)}, nil, nil, nil,
+	setOpFields(&op, []uint64{uint64(rows), uint64(experts), uint64(used)}, nil, nil, nil,
 		logits, ids, weights)
 	return p.add(op)
 }

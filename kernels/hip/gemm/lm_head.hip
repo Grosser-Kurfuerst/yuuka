@@ -301,7 +301,7 @@ __global__ void gemv_row_multi_kernel(float * out, const float * x, const uint8_
     if (row >= n_out) {
         return;
     }
-    const int64_t steps = n_in / kStepValues;
+    const int64_t steps = (n_in + kStepValues - 1) / kStepValues;
     const uint8_t * wrow = w + row * row_bytes;
     float acc[kM];
     #pragma unroll
@@ -310,6 +310,9 @@ __global__ void gemv_row_multi_kernel(float * out, const float * x, const uint8_
     }
     for (int64_t step = 0; step < steps; ++step) {
         const int64_t k = step * kStepValues + lane * kSpanValues;
+        if (k >= n_in) {
+            continue;
+        }
         float wv[kSpanValues];
         decode_span16<DType>(wrow, k, wv);
         #pragma unroll
@@ -363,7 +366,10 @@ void launch_lm_head_tile(float * out, const float * x, const uint8_t * w,
     }
     // A small verify batch reuses each weight span across its activation rows
     // with the gemv_row mapping, which is much faster than the multi-row tile.
-    if (res == nullptr && yuuka::gemv_row_available(DType, static_cast<uint64_t>(n_in))) {
+    // The multi-row predicate accepts every width the launcher validates, not
+    // only the single-row 512-value step, so a 256-value input projection also
+    // stays on the packed-span path.
+    if (res == nullptr && yuuka::gemv_row_multi_available(DType, static_cast<uint64_t>(n_in))) {
         switch (rows) {
             case 2:
                 launch_gemv_row_multi<DType, 2>(out, x, w, n_in, n_out, row_bytes, stream);

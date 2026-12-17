@@ -1071,6 +1071,11 @@ int main() {
         check_fused_norm_inject(fixture, rows, 2048, true);
         check_fused_write_norm_inject(fixture, rows, 2048, true);
     }
+    // The small-row speculative verify route fuses the injection into the norm
+    // for rows 2..16 with the same Q8_0 and BF16 injection arithmetic.
+    check_fused_norm_inject(fixture, 4, 2048, true);
+    check_fused_norm_inject(fixture, 4, 2048);
+    check_fused_write_norm_inject(fixture, 4, 2048, true);
     check_fused_norm_inject(fixture, 73, 2560, true);
     check_fused_write_norm_inject(fixture, 73, 2560, true);
     check_write_norm(fixture, 73, 2048, 0);

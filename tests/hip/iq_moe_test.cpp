@@ -535,52 +535,68 @@ int main() {
         CHECK(!down_host.empty());
 
         for (int selected = 0; selected < 2; ++selected) {
-            moe_buffers b;
-            CHECK(alloc_buffers(ctx, b, rows, experts, used, hidden, ffn, gate_packed,
-                                up_packed, down_packed, norm, logits));
-            std::vector<float> got, weights;
-            std::vector<int32_t> ids;
-            if (run_pipeline(ctx, b, selected, hidden, ffn, rows, experts, used,
-                             YUUKA_DTYPE_IQ2_XXS, down_dtype, got, ids, weights) != 0) {
+            for (int pipe_rows : {1, 4}) {
+                std::vector<float> norm_rows(pipe_rows * hidden);
+                for (int row = 0; row < pipe_rows; ++row) {
+                    std::copy(norm.begin(), norm.end(), norm_rows.begin() + row * hidden);
+                }
+                std::vector<float> logits_rows(pipe_rows * experts);
+                for (int row = 0; row < pipe_rows; ++row) {
+                    std::copy(logits.begin(), logits.end(),
+                              logits_rows.begin() + row * experts);
+                }
+                const int pipe_slots = pipe_rows * used;
+                moe_buffers b;
+                CHECK(alloc_buffers(ctx, b, pipe_rows, experts, used, hidden, ffn,
+                                    gate_packed, up_packed, down_packed, norm_rows,
+                                    logits_rows));
+                std::vector<float> got, weights;
+                std::vector<int32_t> ids;
+                if (run_pipeline(ctx, b, selected, hidden, ffn, pipe_rows, experts, used,
+                                 YUUKA_DTYPE_IQ2_XXS, down_dtype, got, ids, weights) != 0) {
+                    free_buffers(b);
+                    teardown(ctx);
+                    return 1;
+                }
                 free_buffers(b);
-                teardown(ctx);
-                return 1;
-            }
-            free_buffers(b);
-            CHECK(ids.size() == size_t(slots));
-            CHECK(ids[0] == 0);
+                CHECK(ids.size() == size_t(pipe_slots));
+                for (int slot = 0; slot < pipe_slots; ++slot) {
+                    CHECK(ids[slot] == 0);
+                }
 
-            // Host reference over the decoded weights and the device routing.
-            std::vector<float> want(rows * hidden, 0.0f);
-            for (int row = 0; row < rows; ++row) {
-                for (int slot = 0; slot < used; ++slot) {
-                    const int expert = ids[row * used + slot];
-                    CHECK(expert >= 0 && expert < experts);
-                    std::vector<float> act(ffn);
-                    for (int j = 0; j < ffn; ++j) {
-                        const float * gate_row =
-                            &gate_host[(uint64_t(expert) * ffn + j) * hidden];
-                        const float * up_row =
-                            &up_host[(uint64_t(expert) * ffn + j) * hidden];
-                        const float * x = &norm[uint64_t(row) * hidden];
-                        act[j] = silu(dot(gate_row, x, hidden)) *
-                                 dot(up_row, x, hidden);
-                    }
-                    for (int i = 0; i < hidden; ++i) {
-                        const float * down_row =
-                            &down_host[(uint64_t(expert) * hidden + i) * ffn];
-                        want[uint64_t(row) * hidden + i] +=
-                            weights[row * used + slot] * dot(down_row, act.data(), ffn);
+                // Host reference over the decoded weights and the device routing.
+                std::vector<float> want(pipe_rows * hidden, 0.0f);
+                for (int row = 0; row < pipe_rows; ++row) {
+                    for (int slot = 0; slot < used; ++slot) {
+                        const int expert = ids[row * used + slot];
+                        CHECK(expert >= 0 && expert < experts);
+                        std::vector<float> act(ffn);
+                        for (int j = 0; j < ffn; ++j) {
+                            const float * gate_row =
+                                &gate_host[(uint64_t(expert) * ffn + j) * hidden];
+                            const float * up_row =
+                                &up_host[(uint64_t(expert) * ffn + j) * hidden];
+                            const float * x = &norm[uint64_t(row) * hidden];
+                            act[j] = silu(dot(gate_row, x, hidden)) *
+                                     dot(up_row, x, hidden);
+                        }
+                        for (int i = 0; i < hidden; ++i) {
+                            const float * down_row =
+                                &down_host[(uint64_t(expert) * hidden + i) * ffn];
+                            want[uint64_t(row) * hidden + i] +=
+                                weights[row * used + slot] * dot(down_row, act.data(), ffn);
+                        }
                     }
                 }
+                float worst = 0.0f;
+                for (size_t i = 0; i < got.size(); ++i) {
+                    worst = std::fmax(worst, std::fabs(got[i] - want[i]));
+                }
+                std::printf("moe %s path, down dtype %u, rows %d: max abs diff %.3g\n",
+                            selected != 0 ? "selected" : "grouped", down_dtype, pipe_rows,
+                            worst);
+                CHECK(worst <= 1e-2f);
             }
-            float worst = 0.0f;
-            for (size_t i = 0; i < got.size(); ++i) {
-                worst = std::fmax(worst, std::fabs(got[i] - want[i]));
-            }
-            std::printf("moe %s path, down dtype %u: max abs diff %.3g\n",
-                        selected != 0 ? "selected" : "grouped", down_dtype, worst);
-            CHECK(worst <= 1e-2f);
         }
     }
 
