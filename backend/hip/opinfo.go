@@ -85,6 +85,7 @@ const (
 	OpHCUpReadMixQ8         uint32 = uint32(C.YUUKA_OP_HC_UP_READ_MIX_Q8)
 	OpHCNormQuantQ8         uint32 = uint32(C.YUUKA_OP_HC_NORM_QUANT_Q8)
 	OpMoEReduceHCCombineQ8  uint32 = uint32(C.YUUKA_OP_MOE_REDUCE_HC_COMBINE_Q8)
+	OpHCConcat              uint32 = uint32(C.YUUKA_OP_HC_CONCAT)
 )
 
 // opFlagTail mirrors YUUKA_OP_FLAG_TAIL.
@@ -93,7 +94,7 @@ const opFlagTail = 0x1
 // MaxOpCode is the highest op code the bound ABI declares. The shadow covers
 // every code in 1..MaxOpCode, and opinfo_test.go fails when one of them has no
 // name or role.
-const MaxOpCode = OpMoEReduceHCCombineQ8
+const MaxOpCode = OpHCConcat
 
 // Route selectors from yuuka_route. A route is meaningful only on the opcode
 // that documents it; zero is always that opcode's generic route.
@@ -423,6 +424,8 @@ func baseOpName(code uint32) string {
 		return "hc_norm_quant_q8"
 	case OpMoEReduceHCCombineQ8:
 		return "moe_reduce_hc_combine_q8"
+	case OpHCConcat:
+		return "hc_concat"
 	case OpPrefillQ8Pair:
 		return "prefill_q8_0_pair"
 	default:
@@ -547,6 +550,8 @@ func opRoles(code, route uint32) [3]OpRole {
 		// residual, norm weights, packed injection weights; scales and the
 		// Q8_1 digits follow.
 		return [3]OpRole{RoleActivation, RoleWeight, RoleWeight}
+	case OpHCConcat:
+		return [3]OpRole{RoleActivation, RoleActivation, RoleOutput}
 	case OpMoEReduceHCCombineQ8:
 		// residual in place, expert rows, routing weights; the shared expert,
 		// the sublayer gate, and the next mixer's norm/quant outputs follow.

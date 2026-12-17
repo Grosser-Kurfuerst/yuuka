@@ -350,7 +350,7 @@ bool test_plan_path_guards(yuuka_device * device, yuuka_buffer * roomy) {
         yuuka_stream_destroy(stream);
         return false;
     }
-    for (uint32_t code : {0u, uint32_t(YUUKA_OP_MOE_REDUCE_HC_COMBINE_Q8) + 1}) {
+    for (uint32_t code : {0u, uint32_t(YUUKA_OP_HC_CONCAT) + 1}) {
         yuuka_op op = make_op(code, roomy);
         ok = expect(yuuka_plan_add(plan, &op), YUUKA_ERR_UNSUPPORTED,
                     code == 0 ? "opcode below range" : "opcode above range") && ok;
@@ -368,7 +368,7 @@ bool test_plan_path_guards(yuuka_device * device, yuuka_buffer * roomy) {
     }
     // Every enum value must own a descriptor row. An unregistered code is the
     // only path that reports "unknown op code" from plan_add.
-    for (uint32_t code = YUUKA_OP_GEMV; code <= YUUKA_OP_MOE_REDUCE_HC_COMBINE_Q8; ++code) {
+    for (uint32_t code = YUUKA_OP_GEMV; code <= YUUKA_OP_HC_CONCAT; ++code) {
         yuuka_plan * coverage = nullptr;
         if (yuuka_plan_create(device, &coverage) != YUUKA_OK) {
             std::fprintf(stderr, "descriptor coverage create: %s\n", yuuka_last_error());
@@ -434,7 +434,7 @@ bool test_every_opcode_rejection(yuuka_device * device) {
     int rejected_null = 0;
     int rejected_short = 0;
     int rejected_dtype = 0;
-    for (uint32_t code = YUUKA_OP_GEMV; code <= YUUKA_OP_MOE_REDUCE_HC_COMBINE_Q8; ++code) {
+    for (uint32_t code = YUUKA_OP_GEMV; code <= YUUKA_OP_HC_CONCAT; ++code) {
         bool free_dtype = false;
         for (uint32_t listed : dtype_free) free_dtype = free_dtype || listed == code;
         yuuka_op op{};
@@ -503,7 +503,7 @@ bool test_every_opcode_rejection(yuuka_device * device) {
                 "(%zu dtype-free)\n",
                 rejected_null, rejected_short, rejected_dtype,
                 sizeof(dtype_free) / sizeof(dtype_free[0]));
-    const int total = YUUKA_OP_MOE_REDUCE_HC_COMBINE_Q8 - YUUKA_OP_GEMV + 1;
+    const int total = YUUKA_OP_HC_CONCAT - YUUKA_OP_GEMV + 1;
     ok = ok && rejected_null == total && rejected_short == total;
     yuuka_buffer_free(tiny);
     yuuka_buffer_free(roomy);

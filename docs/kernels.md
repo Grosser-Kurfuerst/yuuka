@@ -171,7 +171,7 @@ deliberately not split per directory.
 | `ops/norm.hip` | norm | RMSNorm, head RMSNorm, L2 norm, gated RMSNorm, copy, scale, SiLU·mul |
 | `ops/rope.hip` | RoPE | Single-row and dynamic-position forms |
 | `ops/elementwise.hip` | elementwise | `ADD` and row `ARGMAX` |
-| `ops/hc.hip` | hyper-connections | Replicate, norm, norm-quant, scale-SILU, read-mix, write-combine/norm, up-read-mix |
+| `ops/hc.hip` | hyper-connections | Replicate, concat, norm, norm-quant, scale-SILU, read-mix, write-combine/norm, up-read-mix |
 | `ops/ple.hip` | PLE | Dequant, gate-mul, and convolution-add |
 | `moe/moe.hip` | MoE | Route, grouped/selected experts, reduce-add, shared add, and the fused reduce + hyper-connection combine |
 | `moe/moe_mmq.hip` | MoE | Grouped int8 WMMA experts and the fused gate/up+Q8_1 tile |
@@ -793,7 +793,17 @@ faster on F16 rows and the flag moves the fast-route cosine. The op requires
 four streams, `hidden % 4 == 0`, `(hidden * streams) % 128 == 0`, and a row that
 fits the 56 KiB LDS stage.
 
-ABI 34 is the current version. It routes the remaining batch, paged, and
+ABI 35 is the current version. It adds `HC_CONCAT` (n={hidden,streams,rows}):
+buf0 is the FP32 `[rows,hidden]` normalized embedding, buf1 the FP32
+`[rows,streams,hidden]` normalized target hidden states, and buf2 the FP32
+`[rows*streams,2*hidden]` output whose row `r*streams+s` is `en[r]` followed by
+`hn[r,s]`. The kernel is a vectorized copy when widths permit and a scalar
+fallback otherwise; it is graph-replayable and validates the three contiguous
+FP32 spans. The batched MTP draft-KV prefill plan uses it before `eh_proj` so
+the draft block's key/value/indexer writes run once per prompt row block
+instead of one full draft step per token.
+
+ABI 34 routed the remaining batch, paged, and
 selected variant opcodes (see the route selector list above) and keeps ABI 33's
 MoE expert and LM head variants as deprecated opcodes. It also rejects a nonzero
 reserved word at plan-add. ABI 32 removed the benchmark-only

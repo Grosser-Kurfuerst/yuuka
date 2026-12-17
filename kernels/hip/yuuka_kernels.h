@@ -300,6 +300,8 @@ hipError_t launch_qsa_attention(const float * q, const void * keys, const void *
 
 void launch_hc_replicate(float * dst, const float * src, uint64_t hidden,
                           uint64_t streams, uint64_t rows, hipStream_t stream);
+hipError_t launch_hc_concat(float * out, const float * en, const float * hn,
+                            uint64_t hidden, uint64_t streams, uint64_t rows, hipStream_t stream);
 hipError_t launch_hc_norm_packed_input(float * residual, const float * sub_out, const float * inject,
     const float * weight, float * dst, uint16_t * bf16, const uint16_t * inject_w,
     float * inject_out, float * scales, uint64_t hidden, uint64_t streams, uint64_t rows,

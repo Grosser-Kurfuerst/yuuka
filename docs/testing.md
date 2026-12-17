@@ -144,7 +144,11 @@ Real-model tests are opt-in and cover:
 - the paged HIP executor, the KV formats, and long-context split-key attention;
 - speculative decoding against the plain greedy path, including the real-model
   MTP loop at draft depths 2 and 3 and with the adaptive depth controller
-  (`TestRealQwen4MTPMatchesGreedy`);
+  (`TestRealQwen4MTPMatchesGreedy`, production fast prefill by default and the
+  tier-1 arm with `YUUKA_QWEN4_FAST_NUMERICS=0`); the tiny fixtures cover the
+  batched MTP draft-KV prefill at chunk and one-row tails
+  (`TestQwen4MTPPrefillChunksMatchCPU`) and the native `hip_hc_correctness`
+  suite checks the `HC_CONCAT` layout and validation;
 - chunked prefill, including partial final chunks and decode after prefill;
 - the `qwen35moe` CPU reference and HIP decoder, including the routed and shared
   expert paths and the IQ codebooks;

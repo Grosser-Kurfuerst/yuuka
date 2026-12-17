@@ -331,6 +331,15 @@ accepted/drafted ratio. It needs a caller `maxDraft` of at least four to reach
 the deeper chain. The all-logits verify plan is cached per row count, so a depth
 change does not rebuild it.
 
+MTP prefill builds prompt-side draft KV in batched submissions of at most 512
+rows. The target hidden rows are shifted on the device (row 0 uses the previous
+chunk's last target hidden, later rows use the preceding target row) and the
+draft plan stops after the key, value, and indexer-key writes; the draft
+queries, attention output, FFN, MoE, and head are skipped because prefill
+discards them. The rolling target hidden row and pending draft rows stay in
+device buffers, so a chunked prompt runs with one synchronization per draft-KV
+block instead of one synchronization and full draft-block step per token.
+
 ### 9.2 HTTP
 
 The server targets an OpenAI-compatible subset and rejects unknown JSON fields:

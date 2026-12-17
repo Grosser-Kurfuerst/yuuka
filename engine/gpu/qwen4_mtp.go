@@ -14,10 +14,17 @@ import (
 	"github.com/yuuka-ai/yuuka/engine"
 )
 
+// qwen4MTPPrefillBlockRows bounds one batched draft-KV prefill submission. The
+// input concatenation is [rows*streams, 2*hidden], so keeping the block at the
+// fast prefill chunk size bounds the dedicated scratch while still amortizing
+// the draft block weights across hundreds of prompt positions.
+const qwen4MTPPrefillBlockRows = 512
+
 // PrefillMTP processes the prompt, builds the MTP draft KV for positions
 // 0..N-2 from the target hidden states, and leaves the session ready to draft
 // from the last prompt token. It runs the target with the full last-layer FFN
-// so every row has a complete trunk residual.
+// so every row has a complete trunk residual, then runs the batched draft-KV
+// plan over shifted target hidden rows on the device.
 func (s *Qwen4Session) PrefillMTP(tokens []int32, maxDraft int) ([]float32, error) {
 	s.model.stepMu.Lock()
 	defer s.model.stepMu.Unlock()
@@ -39,33 +46,110 @@ func (s *Qwen4Session) prefillMTPLocked(tokens []int32, maxDraft int) ([]float32
 	if err := s.syncPrefillPlans(); err != nil {
 		return nil, err
 	}
-	hc := int(m.width.hc)
-	s.mtpPending = make([]float32, hc)
-	s.mtpTargetPending = make([]float32, hc)
+	if err := s.ensureMTPBuffersLocked(); err != nil {
+		return nil, err
+	}
+	rowFloats := int(m.width.hc)
+	rowBytes := uint64(rowFloats) * 4
+	if err := m.device.Memset(m.stream, s.mtpPrevDev, 0, rowBytes); err != nil {
+		s.failed = errors.Join(err, m.stream.Synchronize())
+		return nil, s.failed
+	}
+	if err := m.stream.Synchronize(); err != nil {
+		s.failed = err
+		return nil, err
+	}
+	s.mtpPending = make([]float32, rowFloats)
+	s.mtpTargetPending = make([]float32, rowFloats)
 	needed := len(tokens) - 1
 	built := 0
-	rows := make([]float32, m.prefillRows*hc)
+	pf := &m.prefill
 	for start := 0; start < len(tokens); start += m.prefillRows {
 		n := min(m.prefillRows, len(tokens)-start)
 		final := start+n == len(tokens)
 		if _, err := s.runChunk(tokens[start:start+n], prefillLastLogitFullFFN, final, false, 0); err != nil {
 			return nil, err
 		}
-		batch := rows[:n*hc]
-		if err := m.device.DownloadFloats(batch, m.prefill.hNextnBatch); err != nil {
-			s.failed = err
-			return nil, err
-		}
-		for j := 0; j < n && built < needed; j++ {
-			p := start + j
-			if _, _, err := s.mtpStepLocked(tokens[p], p, s.mtpPending, false); err != nil {
+		r := max(0, min(n, needed-start))
+		for off := 0; off < r; {
+			block := min(qwen4MTPPrefillBlockRows, r-off)
+			if err := m.device.UploadInt32(pf.tokens, tokens[start+off:start+off+block]); err != nil {
+				s.failed = err
 				return nil, err
 			}
-			copy(s.mtpPending, batch[j*hc:(j+1)*hc])
-			built++
+			if n >= 2 {
+				if off == 0 {
+					if err := m.device.CopyBuffer(m.stream, pf.mtpSource, 0, s.mtpPrevDev,
+						0, rowBytes, nil); err != nil {
+						s.failed = errors.Join(err, m.stream.Synchronize())
+						return nil, s.failed
+					}
+					if block > 1 {
+						if err := m.device.CopyBuffer(m.stream, pf.mtpSource, rowBytes,
+							pf.hNextnBatch, 0, uint64(block-1)*rowBytes, nil); err != nil {
+							s.failed = errors.Join(err, m.stream.Synchronize())
+							return nil, s.failed
+						}
+					}
+				} else if err := m.device.CopyBuffer(m.stream, pf.mtpSource, 0,
+					pf.hNextnBatch, uint64(off-1)*rowBytes, uint64(block)*rowBytes, nil); err != nil {
+					s.failed = errors.Join(err, m.stream.Synchronize())
+					return nil, s.failed
+				}
+			} else if err := m.device.CopyBuffer(m.stream, pf.mtpSource, 0, s.mtpPrevDev,
+				0, rowBytes, nil); err != nil {
+				s.failed = errors.Join(err, m.stream.Synchronize())
+				return nil, s.failed
+			}
+			plan, err := s.mtpPrefillPlan(block)
+			if err != nil {
+				s.failed = err
+				return nil, err
+			}
+			if err := plan.Execute(m.stream, 0, uint32(start+off), false, m.event); err != nil {
+				s.failed = errors.Join(err, m.stream.Synchronize())
+				return nil, s.failed
+			}
+			if err := m.event.Wait(); err != nil {
+				s.failed = err
+				return nil, err
+			}
+			built += block
+			off += block
 		}
 		if final {
-			copy(s.mtpTargetPending, batch[(n-1)*hc:])
+			if n >= 2 {
+				if err := m.device.DownloadFloatsAt(s.mtpPending, pf.hNextnBatch, uint64(n-2)*rowBytes); err != nil {
+					s.failed = err
+					return nil, err
+				}
+				if err := m.device.DownloadFloatsAt(s.mtpTargetPending, pf.hNextnBatch, uint64(n-1)*rowBytes); err != nil {
+					s.failed = err
+					return nil, err
+				}
+			} else {
+				if err := m.device.DownloadFloatsAt(s.mtpPending, s.mtpPrevDev, 0); err != nil {
+					s.failed = err
+					return nil, err
+				}
+				if err := m.device.DownloadFloatsAt(s.mtpTargetPending, m.act.hNextn, 0); err != nil {
+					s.failed = err
+					return nil, err
+				}
+			}
+			continue
+		}
+		src, srcOff := pf.hNextnBatch, uint64(n-1)*rowBytes
+		if n < 2 {
+			src, srcOff = m.act.hNextn, 0
+		}
+		if err := m.device.CopyBuffer(m.stream, s.mtpPrevDev, 0, src, srcOff, rowBytes, nil); err != nil {
+			s.failed = errors.Join(err, m.stream.Synchronize())
+			return nil, s.failed
+		}
+		if err := m.stream.Synchronize(); err != nil {
+			s.failed = err
+			return nil, err
 		}
 	}
 	if built != needed {

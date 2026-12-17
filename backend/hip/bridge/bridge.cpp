@@ -44,7 +44,7 @@ yuuka_status guard(Fn && fn) {
     }
 }
 
-static const OpDesc kOpDesc[YUUKA_OP_MOE_REDUCE_HC_COMBINE_Q8 + 1] = {
+static const OpDesc kOpDesc[YUUKA_OP_HC_CONCAT + 1] = {
     {nullptr, nullptr, CapturePolicy::Replay},
     {validate_gemv_route, dispatch_gemv_route, CapturePolicy::Replay}, // 1 GEMV
     {validate_rmsnorm_route, dispatch_rmsnorm_route, CapturePolicy::Replay}, // 2 RMSNORM
@@ -121,8 +121,9 @@ static const OpDesc kOpDesc[YUUKA_OP_MOE_REDUCE_HC_COMBINE_Q8 + 1] = {
     {validate_hc_replicate, dispatch_hc_up_read_mix_q8, CapturePolicy::Replay}, // 73 HC_UP_READ_MIX_Q8
     {validate_hc_replicate, dispatch_hc_norm_quant_q8, CapturePolicy::Replay}, // 74 HC_NORM_QUANT_Q8
     {validate_moe_reduce_hc_combine_q8, dispatch_moe_reduce_hc_combine_q8, CapturePolicy::Replay}, // 75 MOE_REDUCE_HC_COMBINE_Q8
+    {validate_hc_concat, dispatch_hc_concat, CapturePolicy::Replay}, // 76 HC_CONCAT
 };
-static_assert(sizeof(kOpDesc) / sizeof(kOpDesc[0]) == YUUKA_OP_MOE_REDUCE_HC_COMBINE_Q8 + 1,
+static_assert(sizeof(kOpDesc) / sizeof(kOpDesc[0]) == YUUKA_OP_HC_CONCAT + 1,
               "descriptor table must cover every opcode");
 
 // op_is_graph_capturable consults the per-opcode capture policy. Ops whose
@@ -146,7 +147,7 @@ static bool route_is_graph_capturable(const yuuka_op & op) {
 }
 
 bool op_is_graph_capturable(const yuuka_op & op) {
-    if (op.code < YUUKA_OP_GEMV || op.code > YUUKA_OP_MOE_REDUCE_HC_COMBINE_Q8) {
+    if (op.code < YUUKA_OP_GEMV || op.code > YUUKA_OP_HC_CONCAT) {
         return false;
     }
     switch (kOpDesc[op.code].capture) {
@@ -163,7 +164,7 @@ bool op_is_graph_capturable(const yuuka_op & op) {
 
 yuuka_status execute_op(yuuka_op const & op, int32_t token, uint32_t position,
                         yuuka_stream * owner, const int32_t * dynamic = nullptr) {
-    if (op.code < YUUKA_OP_GEMV || op.code > YUUKA_OP_MOE_REDUCE_HC_COMBINE_Q8) {
+    if (op.code < YUUKA_OP_GEMV || op.code > YUUKA_OP_HC_CONCAT) {
         return fail(YUUKA_ERR_UNSUPPORTED, "unknown plan op %u", op.code);
     }
     const OpDesc & desc = kOpDesc[op.code];
@@ -177,7 +178,7 @@ yuuka_status execute_op(yuuka_op const & op, int32_t token, uint32_t position,
 // Direct entry points build one plan operation, run the same validator and
 // dispatcher the plan path uses, and record the completion event.
 yuuka_status validate_direct_op(const yuuka_op & op) {
-    if (op.code < YUUKA_OP_GEMV || op.code > YUUKA_OP_MOE_REDUCE_HC_COMBINE_Q8) {
+    if (op.code < YUUKA_OP_GEMV || op.code > YUUKA_OP_HC_CONCAT) {
         return fail(YUUKA_ERR_UNSUPPORTED, "unknown op code %u", op.code);
     }
     const OpDesc & desc = kOpDesc[op.code];
@@ -1073,7 +1074,7 @@ YUUKA_API yuuka_status yuuka_plan_add(yuuka_plan * plan, const yuuka_op * op) {
         if (plan == nullptr || op == nullptr) {
             return fail(YUUKA_ERR_INVALID_ARGUMENT, "plan or op is null");
         }
-        if (op->code < YUUKA_OP_GEMV || op->code > YUUKA_OP_MOE_REDUCE_HC_COMBINE_Q8) {
+        if (op->code < YUUKA_OP_GEMV || op->code > YUUKA_OP_HC_CONCAT) {
             return fail(YUUKA_ERR_UNSUPPORTED, "unknown op code %u", op->code);
         }
         if (op->reserved != 0) {

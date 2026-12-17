@@ -24,6 +24,38 @@ __global__ void replicate(float * dst, const float * src, uint64_t hidden,
     }
 }
 
+// concat_batch packs [rows, hidden] and [rows, streams, hidden] into the
+// [rows*streams, 2*hidden] input rows of the MTP draft projection.
+__global__ void concat_batch(float * out, const float * en, const float * hn,
+                             uint64_t hidden, uint64_t streams, uint64_t rows) {
+    const uint64_t groups = rows * streams;
+    for (uint64_t group = uint64_t(blockIdx.x); group < groups; group += uint64_t(gridDim.x)) {
+        const uint64_t row = group / streams;
+        const float * e = en + row * hidden;
+        const float * h = hn + group * hidden;
+        float * o = out + group * (2 * hidden);
+        for (uint64_t c = threadIdx.x; c < hidden; c += blockDim.x) {
+            o[c] = e[c];
+            o[hidden + c] = h[c];
+        }
+    }
+}
+
+__global__ void concat_batch_vec4(float4 * out, const float4 * en, const float4 * hn,
+                                  uint64_t width, uint64_t streams, uint64_t rows) {
+    const uint64_t groups = rows * streams;
+    for (uint64_t group = uint64_t(blockIdx.x); group < groups; group += uint64_t(gridDim.x)) {
+        const uint64_t row = group / streams;
+        const float4 * e = en + row * width;
+        const float4 * h = hn + group * width;
+        float4 * o = out + group * (2 * width);
+        for (uint64_t c = threadIdx.x; c < width; c += blockDim.x) {
+            o[c] = e[c];
+            o[width + c] = h[c];
+        }
+    }
+}
+
 template <bool WriteBF16>
 __global__ void norm(float * dst, uint16_t * bf16, const float * src, const float * weight,
                      uint64_t hidden, uint64_t streams, float eps) {
@@ -558,6 +590,28 @@ void launch_hc_replicate(float * dst, const float * src, uint64_t hidden,
     }
     const uint64_t elements = rows * streams * hidden;
     replicate<<<blocks(elements), kThreads, 0, stream>>>(dst, src, hidden, streams, elements);
+}
+
+hipError_t launch_hc_concat(float * out, const float * en, const float * hn,
+                            uint64_t hidden, uint64_t streams, uint64_t rows,
+                            hipStream_t stream) {
+    if (out == nullptr || en == nullptr || hn == nullptr || hidden == 0 ||
+        streams == 0 || rows == 0 || rows > UINT64_MAX / streams || hidden > UINT64_MAX / 2) {
+        return hipErrorInvalidValue;
+    }
+    const uint64_t groups = rows * streams;
+    if (groups > UINT64_MAX / 2 / hidden) {
+        return hipErrorInvalidValue;
+    }
+    const unsigned grid = static_cast<unsigned>(groups < 65535 ? groups : 65535);
+    if (hidden % 4 == 0 && aligned16(out) && aligned16(en) && aligned16(hn)) {
+        concat_batch_vec4<<<grid, kThreads, 0, stream>>>(
+            reinterpret_cast<float4 *>(out), reinterpret_cast<const float4 *>(en),
+            reinterpret_cast<const float4 *>(hn), hidden / 4, streams, rows);
+    } else {
+        concat_batch<<<grid, kThreads, 0, stream>>>(out, en, hn, hidden, streams, rows);
+    }
+    return hipGetLastError();
 }
 
 hipError_t launch_hc_norm(float * dst, const float * src, const float * weight,

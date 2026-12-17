@@ -285,6 +285,22 @@ yuuka_status validate_hc_plan_op(const yuuka_op & op) {
             {ds_bytes, 8, true},
         });
     }
+    if (op.code == YUUKA_OP_HC_CONCAT) {
+        if ((op.flags & ~YUUKA_OP_FLAG_TAIL) != 0) {
+            return fail(YUUKA_ERR_INVALID_ARGUMENT, "invalid HC concat flags");
+        }
+        uint64_t row_elements = 0, stream_elements = 0, groups = 0, elements = 0;
+        if (hidden == 0 || streams == 0 || rows == 0 ||
+            __builtin_mul_overflow(rows, hidden, &row_elements) ||
+            __builtin_mul_overflow(streams, hidden, &stream_elements) ||
+            __builtin_mul_overflow(rows, streams, &groups) ||
+            __builtin_mul_overflow(groups, hidden, &elements) ||
+            elements > UINT64_MAX / 8) {
+            return fail(YUUKA_ERR_INVALID_ARGUMENT, "invalid HC concat dimensions");
+        }
+        return validate_plan_spans(op, {{row_elements * 4, 4}, {elements * 4, 4},
+                                        {elements * 8, 4, true}});
+    }
     if (op.code == YUUKA_OP_HC_UP_READ_MIX) {
         const uint64_t rank = op.n[0], width = op.n[1];
         const uint64_t mixes = op.n[2], batch = op.n[3];
@@ -596,6 +612,15 @@ yuuka_status dispatch_qsa_indexer_write(const yuuka_op & op, const OpContext & c
     return YUUKA_OK;
 }
 
+yuuka_status dispatch_hc_concat(const yuuka_op & op, const OpContext & ctx) {
+    const hipStream_t stream = ctx.owner->stream;
+    const auto error = yuuka::launch_hc_concat(
+        op_ptr<float>(op, 2), op_ptr<const float>(op, 0), op_ptr<const float>(op, 1),
+        op.n[0], op.n[1], op.n[2], stream);
+    if (error != hipSuccess) return fail(YUUKA_ERR_DEVICE, "HC concat: %s", hip_error(error));
+    return YUUKA_OK;
+}
+
 yuuka_status dispatch_hc_replicate(const yuuka_op & op, const OpContext & ctx) {
     const hipStream_t stream = ctx.owner->stream;
     yuuka_stream * owner = ctx.owner;
@@ -838,6 +863,11 @@ yuuka_status validate_hc_replicate(const yuuka_op * op, bool gfx1151) {
     (void)op;
     status = validate_hc_plan_op(*op);
                     return status;
+}
+
+yuuka_status validate_hc_concat(const yuuka_op * op, bool gfx1151) {
+    (void)gfx1151;
+    return validate_hc_plan_op(*op);
 }
 
 yuuka_status validate_moe_reduce_hc_combine_q8(const yuuka_op * op, bool gfx1151) {

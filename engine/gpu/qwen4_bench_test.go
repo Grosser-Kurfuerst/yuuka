@@ -1026,8 +1026,9 @@ func BenchmarkRealQwen4GPUMTP(b *testing.B) {
 	promptLen := envInt("YUUKA_QWEN4_MTP_PROMPT", 128)
 	gen := envInt("YUUKA_QWEN4_MTP_DECODE", 128)
 	maxDraft := envInt("YUUKA_QWEN4_MTP_DRAFT", 3)
-	if promptLen <= 1 || gen <= 0 || maxDraft <= 0 {
-		b.Fatalf("invalid MTP sizes prompt=%d decode=%d draft=%d", promptLen, gen, maxDraft)
+	chunk := envInt("YUUKA_QWEN4_MTP_CHUNK", 512)
+	if promptLen <= 1 || gen <= 0 || maxDraft <= 0 || chunk <= 0 {
+		b.Fatalf("invalid MTP sizes prompt=%d decode=%d draft=%d chunk=%d", promptLen, gen, maxDraft, chunk)
 	}
 	tokensPath := os.Getenv("YUUKA_QWEN4_MTP_TOKENS")
 	var tokens []int32
@@ -1043,10 +1044,13 @@ func BenchmarkRealQwen4GPUMTP(b *testing.B) {
 	}
 	tokens = tokens[:promptLen]
 	r, err := NewQwen4RuntimeWithOptions(reader, model, promptLen+gen+64, Options{
-		PrefillChunk: 512,
+		PrefillChunk: chunk,
 	}, Qwen4ExpOptions{
-		MoEVerifySelected: os.Getenv("YUUKA_QWEN4_MOE_VERIFY_SELECTED") == "1",
-		MTPAdaptiveDepth:  os.Getenv("YUUKA_QWEN4_MTP_ADAPTIVE") == "1",
+		// The benchmark measures the production qwen4exp route by default; set
+		// YUUKA_QWEN4_FAST_NUMERICS=0 to measure the tier-1 prefill route.
+		PrefillFastNumerics: os.Getenv("YUUKA_QWEN4_FAST_NUMERICS") != "0",
+		MoEVerifySelected:   os.Getenv("YUUKA_QWEN4_MOE_VERIFY_SELECTED") == "1",
+		MTPAdaptiveDepth:    os.Getenv("YUUKA_QWEN4_MTP_ADAPTIVE") == "1",
 	})
 	require(err)
 	defer func() { require(r.Close()) }()

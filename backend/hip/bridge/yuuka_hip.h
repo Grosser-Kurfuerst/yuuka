@@ -12,7 +12,7 @@
 extern "C" {
 #endif
 
-#define YUUKA_HIP_ABI_VERSION 34
+#define YUUKA_HIP_ABI_VERSION 35
 
 #if defined(_WIN32)
 #define YUUKA_API __declspec(dllexport)
@@ -217,7 +217,8 @@ typedef enum yuuka_op_code {
     YUUKA_OP_MOE_DOWN_F16 = 72,
     YUUKA_OP_HC_UP_READ_MIX_Q8 = 73,
     YUUKA_OP_HC_NORM_QUANT_Q8 = 74,
-    YUUKA_OP_MOE_REDUCE_HC_COMBINE_Q8 = 75
+    YUUKA_OP_MOE_REDUCE_HC_COMBINE_Q8 = 75,
+    YUUKA_OP_HC_CONCAT = 76
 } yuuka_op_code;
 
 /* Route selector for opcodes whose math is shared and only the launch strategy
@@ -441,6 +442,11 @@ static inline int yuuka_moe_tiles_compute_layout(uint64_t rows, uint64_t experts
  *   it replaces; only the memory round trips between them are removed.
  *   u[1] selects the norm operand: 0 stages the updated residual row in LDS,
  *   1 re-reads the row the same workgroup just wrote.
+ *
+ * HC_CONCAT: prefill-only batched input interleave for the MTP draft block.
+ *   n={hidden,streams,rows}. buf0 FP32 [rows,hidden], buf1 FP32
+ *   [rows,streams,hidden], buf2 FP32 out [rows*streams,2*hidden]. For each row
+ *   r and stream s, output row r*streams+s holds en[r] followed by hn[r,s].
  */
 /* Int8 decode matvec: out[n_out] = W[n_out, n_in] * x. buf[0] holds the packed
  * weights, buf[3] the FP32 output, n[0] = n_in, n[1] = n_out, u[0] = dtype.

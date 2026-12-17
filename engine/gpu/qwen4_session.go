@@ -41,6 +41,7 @@ type Qwen4Session struct {
 	plan, tracePlan          *hip.Plan
 	mtpPlan                  *hip.Plan
 	mtpSrc                   *hip.Buffer
+	mtpPrevDev               *hip.Buffer
 	mtpPendingDev            *hip.Buffer
 	mtpTargetDev             *hip.Buffer
 	mtpArgmax                *hip.Buffer
@@ -59,6 +60,8 @@ type Qwen4Session struct {
 	prefillPlans             map[int]*hip.Plan
 	prefillPlansAlt          map[int]*hip.Plan
 	logitsPlans              map[int]*hip.Plan
+	mtpTargetPlans           map[int]*hip.Plan
+	mtpPrefillPlans          map[int]*hip.Plan
 	prefillGen               uint64
 	graph                    *hip.Graph
 	graphTried, graphEnabled bool
@@ -388,7 +391,7 @@ func (s *Qwen4Session) ensureMTPBuffersLocked() error {
 	}
 	m := s.model
 	bytes := uint64(m.width.hc) * 4
-	for _, dst := range []**hip.Buffer{&s.mtpSrc, &s.mtpPendingDev, &s.mtpTargetDev} {
+	for _, dst := range []**hip.Buffer{&s.mtpSrc, &s.mtpPrevDev, &s.mtpPendingDev, &s.mtpTargetDev} {
 		buf, err := s.alloc(bytes)
 		if err != nil {
 			return err

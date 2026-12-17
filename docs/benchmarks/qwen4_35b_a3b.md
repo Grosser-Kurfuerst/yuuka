@@ -7,7 +7,10 @@ the yuuka tree at `581db94e132318fc3fc02d9d917352a35bc30c4c`; this record
 replaces the earlier step-by-step measurement history, and no cell is carried
 over from an older tree or an older reference build. The
 [2026-12-09 re-measurement](#re-measurement-on-2026-12-09-abi-34-tree) repeats
-the matched cells on the ABI 34 structural-optimization tree.
+the matched cells on the ABI 34 structural-optimization tree, and the
+[2026-12-16 re-measurement](#re-measurement-on-2026-12-16-commit-5262df9)
+records the current matched and single-request cells after the mixed-quantization
+routes and prefill fusions.
 
 ## Summary
 
@@ -342,12 +345,251 @@ continuations, and teacher-forced PPL 1.763875 with 0.0000% drift on every
 cell; its cosine was 0.9921-0.9972 and it therefore exited nonzero on the 0.999
 criterion, exactly the recorded, unmet gate.
 
+## Re-measurement on 2026-12-16 (commit 5262df9)
+
+The matched protocol and the single-request/feature matrix were repeated on
+2026-12-16 on the `model/qwen4exp` tree at commit
+`5262df9097d41c42b2ca0a400c6ae1f7a97a8db7`. The model shard SHA-256 values and
+the 8192-token stream SHA-256 were re-verified and match the tables above; the
+reference is the same `../llama.cpp` commit `1579b025`, and the host, ROCm
+10.1.0-3, F16 KV, chunk policy, 3 warmups, and 5 timed repetitions are unchanged
+(the 8192-token decode cell keeps its 2 warmups and 3 repetitions). The host
+kernel is now `7.3.8-1-pve`; the machine was idle, power and thermal remained
+unpinned (`rocm-smi` reported 60 °C and 17.0 W idle after the run), and only
+one engine process used the GPU at a time.
+
+Matched prefill:
+
+| Prompt | Chunk | yuuka ms | yuuka tok/s | llama.cpp ms | llama.cpp tok/s | yuuka / llama | top-1 (both) | 2026-12-09 yuuka ms | delta |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 128 | 512 | 116.51 | 1098.6 | 139.25 | 919.2 | **0.837x** | 5388 | 114.81 | +1.5% |
+| 512 | 512 | 243.81 | 2100.0 | 388.12 | 1319.2 | **0.628x** | 13477 | 256.38 | -4.9% |
+| 2048 | 2048 | 898.30 | 2279.9 | 1500.08 | 1365.3 | **0.599x** | 5388 | 916.28 | -2.0% |
+| 4096 | 2048 | 1848.98 | 2215.3 | 3040.87 | 1347.0 | **0.608x** | 279 | 1896.21 | -2.5% |
+| 8192 | 2048 | 3824.14 | 2142.2 | 6222.88 | 1316.4 | **0.615x** | 13477 | 4025.05 | -5.0% |
+
+Per-run spread (min-max of the five samples): yuuka 116.30-117.35,
+242.65-248.42, 885.42-898.90, 1846.02-1849.64, 3823.01-3827.09 ms; the reference
+139.00-139.46, 381.94-388.49, 1499.28-1502.81, 3036.71-3042.52, 6220.18-6229.21
+ms. Every prefill cell returned the same top-1 as the reference.
+
+Matched decode (speed ratio = yuuka tok/s / llama.cpp tok/s):
+
+| Context | gen | yuuka tok/s | yuuka ms/token | llama.cpp tok/s | llama.cpp ms/token | yuuka / llama | 2026-12-09 yuuka tok/s | delta |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 128 | 128 | 44.09 | 22.680 | 42.10 | 23.754 | **1.047x** | 43.85 | +0.5% |
+| 512 | 128 | 43.66 | 22.904 | 41.82 | 23.911 | **1.044x** | 43.47 | +0.4% |
+| 2048 | 128 | 41.10 | 24.334 | 41.28 | 24.223 | **0.995x** | 40.91 | +0.5% |
+| 4096 | 128 | 40.96 | 24.412 | 40.46 | 24.715 | **1.012x** | 40.87 | +0.2% |
+| 8192 | 128 | 40.24 | 24.854 | 39.15 | 25.542 | **1.028x** | 40.08 | +0.4% |
+| 128 + 256 gen | 256 | 43.97 | 22.742 | 42.01 | 23.806 | **1.047x** | 43.80 | +0.4% |
+
+The final-row top-1 matched in every decode cell, and the 8192-token greedy
+cell produced the identical 128-token continuation in both engines.
+
+Single-request `yuuka bench` cells on the same tree (1 warmup, 3 repetitions,
+p50):
+
+| Prompt | Decode | Chunk | Context | KV | Graph | Re-encode | Prefill p50 (tok/s p50) | Decode p50 (s) | Decode tok/s (p50) |
+| ---: | ---: | ---: | ---: | --- | --- | --- | ---: | ---: | ---: |
+| 128 | 128 | 512 | 512 | F16 | off | off | 0.115 s (1109.08) | 2.917 | 43.53 |
+| 128 | 128 | 512 | 512 | F16 | on | off | 0.116 s (1103.30) | 2.931 | 43.33 |
+| 128 | 128 | 512 | 512 | F32 | off | off | 0.118 s (1084.12) | 2.938 | 43.22 |
+| 128 | 128 | 512 | 512 | Q8_0 | off | off | 0.118 s (1082.41) | 2.934 | 43.29 |
+| 128 | 256 | 512 | 512 | F16 | off | off | 0.115 s (1108.83) | 5.877 | 43.39 |
+| 128 | 128 | 512 | 512 | F16 | off | on | 0.126 s (1014.52) | 2.924 | 43.43 |
+| 32768 | 128 | 2048 | 32960 | F16 | off | off | 16.085 s (2037.24) | 3.200 | 39.68 |
+
+The 32768-token cell had a clean p95 of 16.158 s prefill and 3.291 s decode.
+The opt-in `--prefill-reencode-q8` copy stays slower than the direct prefill
+route and off by default.
+
+Prefill attribution (`BenchmarkRealQwen4GPUAttribution`,
+`YUUKA_QWEN4_FAST_NUMERICS=1`, `YUUKA_QWEN4_PROFILE_PREFIX=0`, diagnostic device
+timings, not release results):
+
+| Class | 512 rows ms | 2048 rows ms |
+| --- | ---: | ---: |
+| Dense GEMM total | 86.69 | 293.37 |
+| Routed experts gate/up (`moe_gate_up_f16`, all dtypes) | 51.51 | 138.10 |
+| Routed experts down (`moe_down_f16`) | 33.93 | 88.51 |
+| Gated delta-net recurrence | 19.59 | 86.27 |
+| Hyper-connection up projection + read-mix | 17.95 | 69.37 |
+| Fused MoE reduce + hyper-connection combine | 13.46 | 63.09 |
+| QSA attention, select, and indexer | 6.30 | 44.61 |
+| Hyper-connection write-combine | 4.79 | 27.51 |
+| Paired Q8_0 beta/alpha | 3.88 | 12.81 |
+| Output LM head | 2.29 | 2.32 |
+| Attributed event sum | 253.41 | 892.33 |
+| Timed wall (same run) | 257.64 | 901.15 |
+
+Routed-expert per-dtype cells (`YUUKA_QWEN4_MOE_DIAG=1`):
+
+| Matrix | Layers | Diagnostic route | 512 ms/layer | 512 total | 2048 ms/layer | 2048 total |
+| --- | ---: | --- | ---: | ---: | ---: | ---: |
+| IQ4_XS gate/up | 8 | IQ4_XS split, J=128 | 1.231 | 9.85 | 3.667 | 29.34 |
+| Q4_K gate/up | 24 | Q4_K split, J=128 | 1.263 | 30.31 | 3.319 | 79.65 |
+| Q5_K gate/up | 7 | Q5_K split, J=128 | 1.622 | 11.36 | 4.160 | 29.12 |
+| Q5_K down | 32 | Q5_K, J=128 | 0.820 | 26.26 | 2.219 | 70.99 |
+| Q6_K down | 7 | Q6_K, J=128 | 1.097 | 7.68 | 2.502 | 17.51 |
+
+The routed-expert total is 85.44 ms at 512 rows and 226.61 ms at 2048 rows
+against 92.67 and 251.65 ms in the 2026-12-09 attribution; the largest class
+change is Q5_K down (32.41 to 26.26 ms at 512 rows, 93.22 to 70.99 ms at 2048
+rows).
+
+In-process continuous serving (`BenchmarkRealQwen4GPUServingConcurrency`, F16
+KV, graph off, prompt 128, 64 generated tokens per request, one warmup request,
+then the measured batch):
+
+| Concurrency | Requests | Wall | Aggregate tok/s | p50 TTFT | p50 request latency |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 3 | 4.683 s | 41.00 | 120.81 ms | 1565.00 ms |
+| 4 | 8 | 12.533 s | 40.85 | 329.45 ms | 6278.45 ms |
+
+The concurrency-4 residency is 23,798,677,536 bytes against 23,762,967,072 bytes
+for the concurrency-1 pool and adds no aggregate throughput over the
+single-request path. MTP speculative decode (`BenchmarkRealQwen4GPUMTP`, prompt
+128, 128 generated, max draft 3, graph off) measured 46.95/46.58/46.60 tok/s
+(median 46.60) with 122/128 draft tokens accepted in every run; its separate MTP
+prefill took 804.26-870.74 ms (median 816.52 ms) and decode took 2.726-2.748 s
+(median 2.747 s). Against the direct 43.53 tok/s decode cell, greedy acceptance
+is 1.071x.
+
+Gates and real-model tests on this tree:
+
+- `go test ./...`, `go test -race ./...`, `go vet ./...`,
+  `go vet -tags hip ./...`, `go build ./...`, and `go build -tags hip ./...`
+  pass; `ctest --test-dir build --output-on-failure -j4`: 30/30 pass in 69.77 s.
+- `TestRealQwen4ExpGPUPrefill`: pass in 80.26 s; greedy tokens identical across
+  chunks 1/17/128/256/512/1024/2048 and final-layer crop logit max delta
+  `3.3378601e-6`.
+- `TestRealQwen4ExpGPUDecode`: pass; 16/16 CPU-oracle greedy tokens, max logit
+  abs `1.055e-4`, logit relative RMS `1.20319e-5`, max layer relative RMS
+  `1.50962e-5`, bitwise graph replay, 40.625 tok/s direct and 40.225 tok/s
+  graph, peak VmHWM 22.65 GiB.
+- `TestRealQwen4ExpGPUPrefillMultiRowParity`: pass in 316.73 s; rows
+  16/17/32/64/128 at 17 tokens matched top-1 `1472/1472` with max logit abs
+  `2.00272e-4`, logit relative RMS `1.61404e-5`, and layer relative RMS
+  `3.27001e-5`; prompt 79/543/1055/2060 chunk matches passed.
+- `TestRealQwen4MTPMatchesGreedy`: pass; selected off/on at depth 2 and 3 all
+  returned 32/32 greedy tokens, drafted 32 and accepted 32; adaptive depth
+  returned 32/32 greedy tokens with drafted 33 and accepted 30.
+- `TestRealQwen4ExpGPUPrefillFastNumerics`: top-10 overlap 10/10 and identical
+  greedy continuations on every cell; teacher-forced PPL 1.763875 vs 1.763875
+  (`0.0000%` drift); logit cosine 0.987485-0.996947 (the 73-token cell is
+  1.000000), so the 0.999 criterion remains unmet and the test exits nonzero on
+  that criterion alone (recorded, not relaxed).
+
+MTP decode sweep (`BenchmarkRealQwen4GPUMTP`, prompt contexts 128/512/2048, 128
+generated tokens, 3 repetitions, median; plain baseline is `yuuka bench` on the
+same prompt, decode length, KV format, and chunk 512):
+
+| Context | Config | Prefill ms | Decode ms | Decode tok/s | vs plain | accepted / drafted |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 128 | plain decode | 116 | 2926 | 43.40 | 1.00x | n/a |
+| 128 | MTP depth 2 | 811.54 | 3198.73 | 40.02 | 0.92x | 126 / 129 |
+| 128 | MTP depth 3 | 813.91 | 2745.49 | 46.62 | 1.07x | 122 / 128 |
+| 128 | MTP depth 4 | 817.09 | 2442.97 | 52.40 | 1.21x | 123 / 130 |
+| 128 | MTP adaptive (max 4) | 813.99 | 2438.66 | 52.49 | 1.21x | 123 / 130 |
+| 512 | plain decode | 243 | 2949 | 43.06 | 1.00x | n/a |
+| 512 | MTP depth 2 | 3218.57 | 3096.03 | 41.34 | 0.96x | 128 / 128 |
+| 512 | MTP depth 3 | 3222.87 | 2969.67 | 43.10 | 1.00x | 118 / 132 |
+| 512 | MTP depth 4 | 3237.22 | 2713.08 | 47.18 | 1.10x | 119 / 137 |
+| 512 | MTP adaptive (max 4) | 3211.85 | 2763.58 | 46.32 | 1.08x | 119 / 136 |
+| 2048 | plain decode | 950 | 3132 | 40.55 | 1.00x | n/a |
+| 2048 | MTP depth 2 | 12882.21 | 4098.49 | 31.23 | 0.77x | 128 / 128 |
+| 2048 | MTP depth 3 | 12885.00 | 3611.88 | 35.44 | 0.87x | 120 / 128 |
+| 2048 | MTP depth 4 | 12896.22 | 4638.29 | 27.60 | 0.68x | 103 / 153 |
+| 2048 | MTP adaptive (max 4) | 12911.05 | 3612.92 | 35.43 | 0.87x | 120 / 128 |
+
+MTP improves pure decode throughput at 128 prompt tokens (depth 4/adaptive
+1.21x over plain) and at 512 tokens (depth 4 1.10x), but depth 4 is slower than
+plain at 2048 tokens because the verify cost grows with context; depth 3 and
+adaptive match each other there and remain 0.87x of plain. Adaptive starts at
+depth 4 below 1024 context, matches depth 4 at 128, backs off slightly at 512,
+and matches depth 3 at 2048, consistent with the recorded policy.
+The MTP prefill (`PrefillMTP` builds draft KV for every prompt position) was the
+dominant cost for single-request latency before the batched draft-KV prefill
+fix: 0.81-0.82 s at 128 tokens, 3.21-3.24 s at 512, and 12.88-12.92 s at 2048
+against 0.116/0.243/0.950 s for plain prefill. Those cells also left
+`PrefillFastNumerics` off in the benchmark runtime, so they are the tier-1
+route; the current production-route cells and the fix are recorded in
+[MTP prefill fix (2026-12-17)](#mtp-prefill-fix-2026-12-17) below.
+
+## MTP prefill fix (2026-12-17)
+
+`PrefillMTP` previously ran the complete single-row draft block once per
+prompt token from the host, synchronizing each step and downloading the full
+`hNextnBatch`. It now builds draft KV with a batched plan of at most 512 rows:
+the session shifts target hidden rows on the device with a rolling previous-row
+buffer, runs embedding norm, hidden norm, `HC_CONCAT` (ABI 35), batched
+`eh_proj`, the attention hyper-connection mix, and the key/value/indexer-key
+projections and KV writes, and skips the draft queries, attention output, FFN,
+MoE, and head because prefill discards them. Target and draft plan caches are
+kept per row count, including the full-FFN target plan used by MTP.
+
+Correctness on this tree: the tiny-model `TestQwen4MTPPrefillChunksMatchCPU`
+covers prompt lengths with two-, three-, and four-row chunks and one-row final
+tails against the CPU oracle; `TestRealQwen4MTPMatchesGreedy` passes at prompt
+128 with the production fast route (`32/32` tokens for depths 2/3 and selected
+off/on, adaptive `32/32`) and at prompt 1100 with chunk 2048 (`16/16` on every
+arm, exercising multiple chunks and the sub-block path); the exact arm
+(`YUUKA_QWEN4_FAST_NUMERICS=0`) keeps depth-4 draft counts at `130` drafted and
+`123` accepted, identical to the pre-fix tier-1 path. The real MTP test and
+benchmark now default to the production fast prefill route
+(`YUUKA_QWEN4_FAST_NUMERICS=0` selects tier-1). `ctest` is 30/30 with the new
+`HC_CONCAT` cases in `hip_hc_correctness` and plan validation; Go tests, race,
+vet, and HIP short tiers pass.
+
+MTP decode sweep after the fix (production fast route, same prefill protocol;
+plain cells are the fast-route `yuuka bench` baselines above):
+
+| Context | Config | Prefill ms | Decode ms | Decode tok/s | vs plain | accepted / drafted |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 128 | plain decode | 116 | 2926 | 43.40 | 1.00x | n/a |
+| 128 | MTP depth 2 | 122.41 | 3109.47 | 41.16 | 0.95x | 127 / 129 |
+| 128 | MTP depth 3 | 123.19 | 2676.26 | 47.83 | 1.10x | 123 / 133 |
+| 128 | MTP depth 4 | 122.81 | 2362.96 | 54.17 | 1.25x | 124 / 132 |
+| 128 | MTP adaptive (max 4) | 122.45 | 2209.93 | 57.92 | 1.33x | 126 / 132 |
+| 512 | plain decode | 243 | 2949 | 43.06 | 1.00x | n/a |
+| 512 | MTP depth 2 | 257.19 | 3067.18 | 41.73 | 0.97x | 128 / 128 |
+| 512 | MTP depth 3 | 256.78 | 2886.22 | 44.35 | 1.03x | 118 / 132 |
+| 512 | MTP depth 4 | 258.75 | 2590.09 | 49.42 | 1.15x | 120 / 137 |
+| 512 | MTP adaptive (max 4) | 257.98 | 2089.00 | 61.27 | 1.42x | 128 / 128 |
+| 2048 | plain decode | 950 | 3132 | 40.55 | 1.00x | n/a |
+| 2048 | MTP depth 2 | 1003.67 | 4065.03 | 31.49 | 0.78x | 128 / 128 |
+| 2048 | MTP depth 3 | 1001.69 | 3584.34 | 35.71 | 0.88x | 120 / 128 |
+| 2048 | MTP depth 4 | 1005.88 | 4284.81 | 29.87 | 0.74x | 107 / 149 |
+| 2048 | MTP adaptive (max 4) | 1003.50 | 3587.56 | 35.68 | 0.88x | 120 / 128 |
+
+The MTP prefill overhead is now 6-55 ms over plain prefill (about 5-6% at all
+three contexts) instead of the per-token loop: 122-123 ms at 128 tokens,
+257-259 ms at 512, and 1002-1006 ms at 2048. On the tier-1 arm
+(`YUUKA_QWEN4_FAST_NUMERICS=0`) prompt 128 depth 4 prefill measured
+685.67-720.40 ms (median 706.49 ms) against 817.09 ms before the fix; the
+remaining time is the tier-1 target prefill itself. MTP decode still improves
+pure decode throughput at 128 and 512 tokens and remains slower at 2048 where
+the verify cost grows with context. The fast route's draft acceptance has
+small run-to-run variation on near-tie drafts; the table reports the median
+of three repetitions.
+
+MTP sweep reproduction (`YUUKA_QWEN4_FAST_NUMERICS=0` selects the tier-1 arm):
+
+```bash
+MODEL="$HOME/llm/models/qwen4-35b-a3b/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf"
+YUUKA_TEST_QWEN4_MODEL="$MODEL" \
+YUUKA_QWEN4_MTP_PROMPT=128 YUUKA_QWEN4_MTP_DECODE=128 YUUKA_QWEN4_MTP_DRAFT=4 \
+  go test -tags 'hip profile' -run '^$' -bench BenchmarkRealQwen4GPUMTP \
+    -benchtime=1x -v ./engine/gpu
+```
+
 ## Known limits
 
-- The fast-route logit cosine is 0.9879-0.9972 against the 0.999 criterion, so
-  the numerics gate fails on that criterion alone. The criterion is recorded as
-  unmet rather than relaxed; top-10, greedy continuations, and teacher-forced
-  PPL all pass.
+- The fast-route logit cosine is 0.9875-0.9969 on the current re-measurement
+  (0.9879-0.9972 on the baseline) against the 0.999 criterion, so the numerics
+  gate fails on that criterion alone. The criterion is recorded as unmet rather
+  than relaxed; top-10, greedy continuations, and teacher-forced PPL all pass.
 - The dense wide F16 class reaches 49% of the F16 issue rate at 2048 rows. The
   five wide shapes, not the narrow cells, set the class: `attn_qkv` alone is
   74.07 ms, and the route is limited by one workgroup per CU (48 KiB of LDS) and
@@ -359,14 +601,20 @@ criterion, exactly the recorded, unmet gate.
   projections) and the int8 `hc_down` at 28% of the int8 ceiling (41.97 ms).
 - The 128-token cell is structurally limited by one request reading the weights
   once; multi-request batching is not part of this record.
-- The 2048-token decode cell is 1.1% behind the reference because the QSA
+- The 2048-token decode cell is 0.5% behind the reference because the QSA
   selection covers the whole visible window there.
 - Clocks are not pinned, so the cells carry the machine's run-to-run spread;
   the sampled clock band was 2,302-2,749 MHz during the longest cell.
 - One checkpoint, one device, one matched token stream, and single-request
-  prefill and decode only; serving throughput is out of scope. No 32768-token
-  prompt was measured; the 8192-token stream is the longest verified prompt in
-  this record.
+  prefill and decode; serving is limited to the in-process batch cells above.
+  The 32768-token prompt is measured only for the yuuka single-request bench;
+  the matched comparison and its 8192-token stream remain the longest verified
+  matched prompt in this record.
+- MTP decode was measured at 128 generated tokens. Extending the same harness to
+  256 and 512 generated tokens failed with `invalid MTP token ... or position
+  <capacity>` when the draft position reached the session capacity before the
+  token budget finished; this is an observed MTP capacity/position limitation of
+  the current tree and not a performance result.
 
 ## Reproduction
 

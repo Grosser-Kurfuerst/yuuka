@@ -268,10 +268,15 @@ the draft block's layer, the `nextn` projections, and the head
 hyper-connection, but the text runtime does not execute them: they contribute
 no layer state, no KV pages, and no planned operations on the text path, and
 the reported topology and memory budget cover the trunk. The HIP runtime
-uploads the draft block, exposes a single-row MTP draft step with its own KV
-and indexer track, and runs an MTP speculative decode loop used by the
-benchmark. The engine's text path still drafts with n-gram lookup rather than
-MTP; the `mmproj` vision projector remains outside the runtime.
+uploads the draft block and exposes a single-row MTP draft step with its own
+KV and indexer track for speculative decode. Prompt-side draft KV is built by a
+batched prefill plan (`HC_CONCAT` interleaves the normalized token embedding
+and shifted target hidden rows, then `eh_proj`, the attention hyper-connection
+mix, and the K/V/indexer-key writes run per row block); the draft queries,
+attention output, FFN, MoE, and head are skipped because prefill discards them.
+The runtime also runs an MTP speculative decode loop used by the benchmark. The
+engine's text path still drafts with n-gram lookup rather than MTP; the
+`mmproj` vision projector remains outside the runtime.
 
 One `qwen4exp` prefill submission covers at most `qwen4FastPrefillRowCap`
 rows, which is 2048 on gfx1151. Any plan with at least
@@ -375,6 +380,11 @@ Event -> Go completion -> sampling/streaming
   ABI 33 documented as required. The graph-capture policy is per route for the
   three opcodes whose dense and paged forms differ.
 
+- ABI 35 adds `HC_CONCAT`, the batched FP32 interleave that builds the MTP
+  draft block's `[rows*streams, 2*hidden]` input from `[rows,hidden]`
+  normalized token embeddings and shifted `[rows,streams,hidden]` target
+  hidden rows. It lets MTP prefill write draft KV in row blocks instead of one
+  full draft-block step per prompt token.
 ABI 17 lets a prefill HC norm write a packed BF16 copy alongside its FP32
 output. ABI 19 lets both HC norm forms accumulate the four-channel injection
 gate from the exact FP32 normalized registers into a caller-owned ping-pong

@@ -38,6 +38,17 @@ func (p *Plan) AddHCReplicateAt(src, dst *Buffer, srcOff, dstOff uint64, hidden,
 		[]uint64{srcOff, dstOff}, src, dst)
 }
 
+// AddHCConcatAt packs en [rows,hidden] and hn [rows,streams,hidden] into out
+// [rows*streams,2*hidden] for the batched MTP draft projection.
+func (p *Plan) AddHCConcatAt(en, hn, out *Buffer, enOff, hnOff, outOff uint64, hidden, streams, rows int64) error {
+	if hidden <= 0 || streams <= 0 || rows <= 0 {
+		return errors.New("hip: invalid hyper-connection concat dimensions")
+	}
+	op := C.yuuka_op{code: C.YUUKA_OP_HC_CONCAT}
+	op.n[0], op.n[1], op.n[2] = C.uint64_t(hidden), C.uint64_t(streams), C.uint64_t(rows)
+	return p.addWithBuffers(op, []uint64{enOff, hnOff, outOff}, en, hn, out)
+}
+
 // AddHCNormAt applies independent RMSNorm per row and stream with
 // stream-specific weights. Source and destination may be exactly the same range.
 func (p *Plan) AddHCNormAt(src, weight, dst *Buffer, srcOff, weightOff, dstOff uint64, hidden, streams, rows int64, eps float32) error {

@@ -1,12 +1,17 @@
 # Qwen4-35B-A3B GSQ-RCO IQ3_XXS + Q8_0 PLE (qwen4exp) benchmark
 
 Single-request prefill and decode of the mixed-quantization `Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS`
-checkpoint with its separate Q8_0 PLE table shard. All cells below were
+checkpoint with its separate Q8_0 PLE table shard. The initial tables were
 measured on 2026-12-15 on the `model/qwen4exp` tree at commit
-`54864e4e1a226c917f573aeb487b531c81d14da1`. The report records the
-mixed-quantization wide F16 route, the independent gate/down expert routes, and
-the fused SSM convolution support added for Q4_K/Q5_K/Q6_K/IQ4_XS; historical
-results from earlier checkpoints are in the Qwen4 UD-Q4_K_M report.
+`54864e4e1a226c917f573aeb487b531c81d14da1`, and the follow-up route cells on
+the working tree after `3a71b05`; both groups are kept below as historical
+sections. The current full re-measurement after the mixed-quantization routes
+and prefill fusions landed is recorded in
+[Re-measurement on 2026-12-15 (commit 5262df9)](#re-measurement-on-2026-12-15-commit-5262df9).
+The report records the mixed-quantization wide F16 route, the independent
+gate/down expert routes, and the fused SSM convolution support added for
+Q4_K/Q5_K/Q6_K/IQ4_XS; historical results from earlier checkpoints are in the
+Qwen4 UD-Q4_K_M report.
 
 ## Environment and protocol
 
@@ -237,6 +242,105 @@ accepted; its separate MTP prefill (which runs the full last-layer FFN and
 builds draft KV) took 713.59-727.10 ms and decode took 2.307-2.351 s. Against
 the direct 50.25 tok/s decode cell, the greedy acceptance here is 1.085x.
 
+## Re-measurement on 2026-12-15 (commit 5262df9)
+
+The full single-request, feature, attribution, serving, and MTP matrix was rerun
+on 2026-12-15 on the `model/qwen4exp` tree at commit
+`5262df9097d41c42b2ca0a400c6ae1f7a97a8db7`. The model shard SHA-256 values were
+re-verified and match the table above; the protocol is unchanged (F16 KV,
+greedy, 1 warmup, 3 timed repetitions, p50, one GPU process at a time) except
+the host kernel is now `7.3.8-1-pve` and power/thermal remain unpinned
+(`rocm-smi` reported 58 °C and 18.6 W idle after the run). These cells are the
+current record; the sections above remain the historical baseline.
+
+Correctness gates on this tree:
+
+- `go test ./...`, `go test -race ./...`, `go vet ./...`,
+  `go vet -tags hip ./...`, `go build ./...`, and `go build -tags hip ./...`
+  pass; `gofmt -l` reports no files.
+- `go test -tags hip -short ./engine/gpu ./backend/hip` passes.
+- `ctest --test-dir build --output-on-failure -j4`: 30/30 pass in 69.57 s.
+- `TestRealQwen4ExpGSQCPUPrefill`: pass, with maxima max logit abs
+  `1.32561e-4`, logit relative RMS `1.06967e-5`, layer relative RMS
+  `2.323e-5`, and identical 6-token greedy continuations on all three prompts.
+- `TestRealQwen4ExpGPUPrefillFastNumerics`: top-10 overlap 10/10 and identical
+  64-token greedy continuations on every cell; teacher-forced PPL 1.852894 vs
+  1.852894 (`0.0000%` drift); logit cosine 0.988841-0.997221, so the 0.999
+  criterion remains unmet and the test exits nonzero on that criterion alone
+  (recorded, not relaxed).
+
+Prefill:
+
+| Prompt tokens | Chunk | Context | Prefill p50 (s) | Prefill tok/s (p50) |
+| ---: | ---: | ---: | ---: | ---: |
+| 128 | 512 | 512 | 0.112 | 1138.68 |
+| 512 | 512 | 640 | 0.262 | 1953.31 |
+| 2048 | 2048 | 2176 | 0.948 | 2161.42 |
+| 8192 | 2048 | 8320 | 4.110 | 1993.15 |
+
+Decode:
+
+| Prompt tokens | Decode tokens | Chunk | Context | Prefill p50 (s) | TTFT p50 (s) | Decode p50 (s) | Decode tok/s (p50) | KV |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| 128 | 128 | 512 | 512 | 0.114 | 0.114 | 2.529 | 50.23 | F16 |
+
+Feature matrix (single request, prompt 128 tokens for the 128 cells):
+
+| Prompt | Decode | Chunk | Context | KV | Graph | Re-encode | Prefill p50 (tok/s p50) | Decode p50 (s) | Decode tok/s (p50) |
+| ---: | ---: | ---: | ---: | --- | --- | --- | ---: | ---: | ---: |
+| 128 | 128 | 512 | 512 | F16 | off | off | 0.114 s (1126.77) | 2.529 | 50.23 |
+| 128 | 128 | 512 | 512 | F16 | on | off | 0.114 s (1122.71) | 2.537 | 50.06 |
+| 128 | 128 | 512 | 512 | F32 | off | off | 0.117 s (1098.56) | 2.541 | 49.98 |
+| 128 | 128 | 512 | 512 | Q8_0 | off | off | 0.117 s (1092.62) | 2.539 | 50.03 |
+| 128 | 256 | 512 | 512 | F16 | off | off | 0.114 s (1127.14) | 5.082 | 50.18 |
+| 128 | 128 | 512 | 512 | F16 | off | on | 0.127 s (1005.67) | 2.524 | 50.32 |
+| 32768 | 128 | 2048 | 32960 | F16 | off | off | 17.741 s (1847.05) | 2.807 | 45.25 |
+
+The opt-in `--prefill-reencode-q8` copy stays slower than the direct mixed-route
+prefill and off by default; the 32768-token cell had a clean p95 of 17.758 s on
+this run.
+
+Attribution at 512 rows (`BenchmarkRealQwen4GPUAttribution`,
+`YUUKA_QWEN4_FAST_NUMERICS=1`, `YUUKA_QWEN4_PROFILE_ROWS=512`, diagnostic device
+timings, not release results):
+
+| Operation | Baseline `54864e4` (ms) | Follow-up `3a71b05` (ms) | Current `5262df9` (ms) |
+| --- | ---: | ---: | ---: |
+| Total attributed prefill | 282.24 | 272.30 | 275.22 |
+| Dense GEMM total | 98.55 | 95.47 | 96.04 |
+| MoE gate/up (F16 WMMA) | 66.95 | 62.38 | 63.53 |
+| MoE down (F16 WMMA) | 29.65 | 32.34 | 32.77 |
+| Recurrent chunk | 20.17 | 20.10 | 20.00 |
+| HC up/read-mix Q8 | 17.41 | 17.67 | 17.73 |
+| MoE reduce + HC combine Q8 | 12.63 | 13.42 | 13.43 |
+| Paired beta/alpha (`prefill_q8_0_pair`) | — | 5.55 | 5.96 |
+
+The current run's attributed wall was 280.29 ms against 275.22 ms summed event
+time; the route mix and per-class shares match the follow-up diagnostic within
+run-to-run spread.
+
+In-process continuous serving (`BenchmarkRealQwen4GPUServingConcurrency`, F16
+KV, graph off, prompt 128, 64 generated tokens per request, one warmup request,
+then the measured batch):
+
+| Concurrency | Requests | Wall | Aggregate tok/s | p50 TTFT | p50 request latency |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 3 | 4.059 s | 47.30 | 117.13 ms | 1353.42 ms |
+| 4 | 8 | 10.917 s | 46.90 | 311.71 ms | 5478.05 ms |
+
+The concurrency-4 residency is 15,672,525,856 bytes against 15,636,815,392 bytes
+for the concurrency-1 pool and adds no aggregate throughput over the
+single-request path. MTP speculative decode (`BenchmarkRealQwen4GPUMTP`, prompt
+128, 128 generated, max draft 3, graph off) on 2026-12-16 measured
+55.66/55.14/54.63 tok/s (median 55.14) with 128/128 draft tokens accepted in
+every run; its separate MTP prefill (full last-layer FFN and draft KV) took
+705.62-771.89 ms (median 718.71 ms) and decode took 2.299-2.343 s (median
+2.322 s). After the 2026-12-17 batched MTP draft-KV prefill fix and the
+production fast-prefill default in the benchmark, the same cell measured
+55.95/55.94/54.95 tok/s (median 55.94) with 128/128 accepted, MTP prefill
+118.42-162.92 ms (median 120.21 ms) and decode 2.288-2.329 s (median 2.288 s).
+Against the direct 50.23 tok/s decode cell, greedy acceptance is 1.114x.
+
 ## Decisions and rejected routes
 
 - **Selected:** the wide F16 WMMA dense route decodes Q4_K, Q5_K, Q6_K, and
@@ -330,14 +434,15 @@ go test -tags 'hip profile' -run '^$' -bench BenchmarkRealQwen4GPUMTP \
 - Serving throughput, concurrency, speculative decoding, MTP, graph replay, and
   KV-format variants are limited to the single-node cells above; concurrency-4
   interleaving measured no aggregate speedup, and power/thermal/clock pinning
-  is not recorded. Intermittent unrelated host GPU activity inflated the
-  32768-token p95, while its p50 was repeatable across two runs.
+  is not recorded. An earlier follow-up had intermittent unrelated host GPU
+  activity inflating the 32768-token p95, while the current re-measurement was
+  clean (p50 17.741 s, p95 17.758 s).
 - Only single-node single-request prefill/decode and the small serving batch
   above were measured; no llama.cpp comparison or shard-aware reference exists
   for this checkpoint.
-- The follow-up short-prompt CPU parity gate passes (max logit abs 1.33e-4,
-  layer RMS 2.32e-5); the existing fast-route cosine criterion stays recorded as
-  unmet at 0.9895-0.9972, while top-10, greedy continuation, and teacher-forced
-  PPL pass on every cell.
+- The short-prompt CPU parity gate passes (max logit abs 1.33e-4, layer RMS
+  2.32e-5); the fast-route cosine criterion stays recorded as unmet at
+  0.9888-0.9972 on the current re-measurement, while top-10, greedy
+  continuation, and teacher-forced PPL pass on every cell.
 - The checkpoint requires the auxiliary Q8_0 PLE shard; the main file alone is
   not a complete model.

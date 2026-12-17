@@ -967,6 +967,55 @@ void check_fused_write_norm_inject(yuuka_test::Fixture & f, int rows, int hidden
             f.download<float>(actual, size_t(rows) * streams), 0.0f);
 }
 
+void check_concat(yuuka_test::Fixture & f) {
+    using yuuka_test::check;
+    using yuuka_test::compare;
+    constexpr int hidden = 2048, streams = 4, rows = 7, offset = 4;
+    std::vector<float> en(offset + rows * hidden), hn(offset + rows * streams * hidden);
+    for (size_t i = 0; i < en.size(); ++i) en[i] = float(int(i % 67) - 33) * 0.013f;
+    for (size_t i = 0; i < hn.size(); ++i) hn[i] = float(int(i % 71) - 35) * 0.017f;
+    const size_t out_size = offset + size_t(rows) * streams * 2 * hidden;
+    std::vector<float> expected(out_size, 99.0f);
+    for (int r = 0; r < rows; ++r) {
+        for (int s = 0; s < streams; ++s) {
+            const size_t group = size_t(r) * streams + s;
+            for (int c = 0; c < hidden; ++c) {
+                expected[offset + group * 2 * hidden + c] = en[offset + r * hidden + c];
+                expected[offset + group * 2 * hidden + hidden + c] =
+                    hn[offset + group * hidden + c];
+            }
+        }
+    }
+    auto * en_buf = f.upload(en);
+    auto * hn_buf = f.upload(hn);
+    auto * out_buf = f.alloc(out_size * sizeof(float));
+    auto * plan = f.plan();
+    yuuka_op op{};
+    op.code = YUUKA_OP_HC_CONCAT;
+    op.buf[0] = en_buf;
+    op.buf[1] = hn_buf;
+    op.buf[2] = out_buf;
+    op.off[0] = op.off[1] = op.off[2] = offset * sizeof(float);
+    op.n[0] = hidden;
+    op.n[1] = streams;
+    op.n[2] = rows;
+    check(yuuka_plan_add(plan, &op), "add HC concat");
+    auto bad = op;
+    bad.n[2] = 0;
+    if (yuuka_plan_add(plan, &bad) != YUUKA_ERR_INVALID_ARGUMENT) {
+        throw std::runtime_error("HC concat accepted zero rows");
+    }
+    bad = op;
+    bad.off[2] = 1;
+    if (yuuka_plan_add(plan, &bad) != YUUKA_ERR_INVALID_ARGUMENT) {
+        throw std::runtime_error("HC concat accepted a misaligned output offset");
+    }
+    f.execute(plan);
+    const auto got = f.download<float>(out_buf, out_size);
+    compare("HC concat", std::vector<float>(got.begin() + offset, got.end()),
+            std::vector<float>(expected.begin() + offset, expected.end()), 0.0f);
+}
+
 } // namespace
 
 int main() {
@@ -996,6 +1045,7 @@ int main() {
             check_write_norm(fixture, rows, 2560, 0);
         }
         check_write_norm(fixture, 73, 2564, 1);
+        check_concat(fixture);
         for (int rows : {32, 73, 347, 512}) {
             check_up_mix(fixture, rows, 2560, 320, 0);
         }

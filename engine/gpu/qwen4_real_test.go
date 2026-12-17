@@ -915,8 +915,9 @@ func TestRealQwen4MTPMatchesGreedy(t *testing.T) {
 	}
 	promptLen := envInt("YUUKA_QWEN4_MTP_PROMPT", 128)
 	gen := envInt("YUUKA_QWEN4_MTP_DECODE", 32)
-	if promptLen <= 1 || gen <= 0 {
-		t.Fatalf("invalid MTP sizes prompt=%d decode=%d", promptLen, gen)
+	chunk := envInt("YUUKA_QWEN4_MTP_CHUNK", 512)
+	if promptLen <= 1 || gen <= 0 || chunk <= 0 {
+		t.Fatalf("invalid MTP sizes prompt=%d decode=%d chunk=%d", promptLen, gen, chunk)
 	}
 	reader := openQwen4TestReader(t, path)
 	defer func() { qwen4OK(t, reader.Close()) }()
@@ -936,7 +937,12 @@ func TestRealQwen4MTPMatchesGreedy(t *testing.T) {
 		t.Fatalf("token stream has %d tokens, need %d", len(tokens), promptLen)
 	}
 	tokens = tokens[:promptLen]
-	r, err := NewQwen4RuntimeWithOptions(reader, model, promptLen+gen+64, Options{PrefillChunk: 512}, Qwen4ExpOptions{})
+	r, err := NewQwen4RuntimeWithOptions(reader, model, promptLen+gen+64, Options{PrefillChunk: chunk},
+		Qwen4ExpOptions{
+			// Exercise the production fast prefill route by default; set
+			// YUUKA_QWEN4_FAST_NUMERICS=0 for the tier-1 A/B arm.
+			PrefillFastNumerics: os.Getenv("YUUKA_QWEN4_FAST_NUMERICS") != "0",
+		})
 	qwen4OK(t, err)
 	defer func() { qwen4OK(t, r.Close()) }()
 

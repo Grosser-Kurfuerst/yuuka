@@ -138,6 +138,76 @@ func TestQwen4MTPDraftMatchesCPU(t *testing.T) {
 	}
 }
 
+func TestQwen4MTPPrefillChunksMatchCPU(t *testing.T) {
+	qwen4RequireHIP(t)
+	reader, model := qwen4FusedMTPFixture(t)
+	const maxDraft = 3
+	cases := []struct {
+		name   string
+		tokens []int32
+		chunk  int
+	}{
+		{"tail-one-even", []int32{5, 9, 3, 7, 11, 13}, 2},
+		{"tail-one-odd", []int32{5, 9, 3, 7, 11}, 2},
+		{"two-row-chunks", []int32{5, 9, 3, 7, 11, 13, 17}, 2},
+		{"three-row-chunks", []int32{5, 9, 3, 7, 11, 13, 17}, 3},
+		{"four-row-chunks", []int32{5, 9, 3, 7, 11, 13, 17, 19, 23}, 4},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cpuState, err := qwen4exp.NewStateWithFormat(model.Config, 64, memory.KVF32)
+			qwen4OK(t, err)
+			hNextn := make([][]float32, len(tc.tokens))
+			trace := qwen4exp.Trace{Layer: func(pos, layer int, residual []float32) {
+				if layer == len(model.Layers)-1 {
+					hNextn[pos] = append([]float32(nil), residual...)
+				}
+			}}
+			_, err = model.ForwardTrace(tc.tokens[:len(tc.tokens)-1], cpuState, trace)
+			qwen4OK(t, err)
+			zeros := make([]float32, model.Config.HCCount*model.Config.HiddenSize)
+			for k := 0; k < len(tc.tokens)-1; k++ {
+				prev := zeros
+				if k > 0 {
+					prev = hNextn[k-1]
+				}
+				if _, _, err := model.MTPForward(cpuState, tc.tokens[k], prev, false); err != nil {
+					t.Fatalf("cpu MTP replay %d: %v", k, err)
+				}
+			}
+			want := make([]int32, 0, maxDraft)
+			token := tc.tokens[len(tc.tokens)-1]
+			h := append([]float32(nil), hNextn[len(tc.tokens)-2]...)
+			for range maxDraft {
+				logits, nextn, err := model.MTPForward(cpuState, token, h, true)
+				qwen4OK(t, err)
+				tok := int32(qwen4Argmax(logits))
+				want = append(want, tok)
+				token = tok
+				h = append(h[:0], nextn...)
+			}
+
+			rt, err := NewQwen4RuntimeWithOptions(reader, model, 64,
+				Options{PrefillChunk: tc.chunk, KVType: tensor.F32, KVTypeSet: true}, Qwen4ExpOptions{})
+			qwen4OK(t, err)
+			defer func() { qwen4OK(t, rt.Close()) }()
+			if _, err := rt.session.PrefillMTP(tc.tokens, maxDraft); err != nil {
+				t.Fatal(err)
+			}
+			got, err := rt.session.MTPDraft(maxDraft)
+			qwen4OK(t, err)
+			if len(got) != len(want) {
+				t.Fatalf("draft lengths %d and %d", len(got), len(want))
+			}
+			for i := range want {
+				if got[i] != want[i] {
+					t.Fatalf("draft %d: got %d, want %d", i, got[i], want[i])
+				}
+			}
+		})
+	}
+}
+
 // TestQwen4MTPDecodeMatchesGreedy runs the full MTP loop for several draft
 // depths. Every depth must emit the same tokens as plain greedy: the verifier
 // decides acceptance, so a draft error can only cost speed.

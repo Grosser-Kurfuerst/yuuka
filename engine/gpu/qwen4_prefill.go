@@ -27,6 +27,7 @@ type qwen4PrefillBuffers struct {
 	hcNormScales                       *hip.Buffer
 	pleStagedAlt                       *hip.Buffer
 	hNextnBatch                        *hip.Buffer
+	mtpSource, mtpConcat               *hip.Buffer
 }
 
 const (
@@ -102,6 +103,9 @@ func (m *Qwen4Model) prefillSpecs(rows int) []bufferSpec {
 	floats(c.HiddenSize, &p.subIn, &p.subOut)
 	if c.MTPCompressRatio != 0 {
 		floats(w.hc, &p.hNextnBatch)
+		mtpRows := min(r, qwen4MTPPrefillBlockRows)
+		add(&p.mtpSource, uint64(mtpRows)*uint64(w.hc)*4)
+		add(&p.mtpConcat, uint64(mtpRows)*uint64(c.HCCount)*uint64(2*c.HiddenSize)*4)
 	}
 	if len(c.PLE.Layers) > 0 {
 		add(&p.pleStaged, uint64(r*c.PLE.HeadCount)*m.pleRowBytes)
