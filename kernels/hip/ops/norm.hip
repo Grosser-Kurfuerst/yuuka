@@ -162,10 +162,23 @@ __global__ void gated_rmsnorm_heads_f32_kernel(float * dst, const float * src, c
     }
 }
 
+// silu_mul_value keeps the FP32 SwiGLU arithmetic in one out-of-line body so
+// the FP32 and F16 kernels evaluate expf and its contractions identically.
+__device__ __noinline__ float silu_mul_value(float gate, float up) {
+    return (gate / (1.0f + expf(-gate))) * up;
+}
+
 __global__ void silu_mul_f32_kernel(float * out, const float * gate, const float * up, int64_t n) {
     for (int64_t i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) {
-        const float g = gate[i];
-        out[i] = (g / (1.0f + expf(-g))) * up[i];
+        out[i] = silu_mul_value(gate[i], up[i]);
+    }
+}
+
+__global__ void silu_mul_f16_kernel(__half * out, const float * gate, const float * up, int64_t n) {
+    for (int64_t i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) {
+        const uint32_t packed = __builtin_bit_cast(
+            uint32_t, __floats2half2_rn(silu_mul_value(gate[i], up[i]), 0.0f));
+        out[i] = __ushort_as_half(static_cast<uint16_t>(packed & 0xffffu));
     }
 }
 
@@ -223,6 +236,13 @@ void launch_silu_mul_f32(float * out, const float * gate, const float * up,
                          int64_t n, hipStream_t stream) {
     const int blocks = static_cast<int>((n + kThreads - 1) / kThreads);
     silu_mul_f32_kernel<<<blocks, kThreads, 0, stream>>>(out, gate, up, n);
+}
+
+void launch_silu_mul_f16(void * out, const float * gate, const float * up,
+                         int64_t n, hipStream_t stream) {
+    const int blocks = static_cast<int>((n + kThreads - 1) / kThreads);
+    silu_mul_f16_kernel<<<blocks, kThreads, 0, stream>>>(
+        static_cast<__half *>(out), gate, up, n);
 }
 
 void launch_add_f32_buffers(float * x, const float * delta, int64_t n, hipStream_t stream) {

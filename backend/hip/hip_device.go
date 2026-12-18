@@ -47,7 +47,7 @@ type Device struct {
 }
 
 // RequiredABI is the shared-library ABI this package was compiled against.
-const RequiredABI = 40
+const RequiredABI = 41
 
 // Open opens a HIP device by index after checking the library ABI version.
 func Open(index int) (*Device, error) {
@@ -525,4 +525,11 @@ const (
 	// projection epilogue; combined with GemmFlagAttnNormRope it is the key
 	// projection and alone it is the value projection.
 	GemmFlagAttnKVStore uint32 = C.YUUKA_OP_FLAG_ATTN_KV_STORE
+	// GemmFlagMMQTiledAct makes a Q8_0 MMQ GEMM read its activation operand
+	// as the tiled Q8 layout produced by GEMM_SWIGLU_Q8_TILED.
+	GemmFlagMMQTiledAct uint32 = C.YUUKA_OP_FLAG_MMQ_TILED_ACT
+	// GemmSwigluFlagOutF16 makes GEMM_SWIGLU write its SwiGLU result as F16.
+	GemmSwigluFlagOutF16 uint32 = C.YUUKA_OP_FLAG_SWIGLU_OUT_F16
+	// SiluMulFlagOutF16 makes SILU_MUL write its output as F16.
+	SiluMulFlagOutF16 uint32 = C.YUUKA_OP_FLAG_SILU_OUT_F16
 )

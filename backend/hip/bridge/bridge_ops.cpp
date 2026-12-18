@@ -433,11 +433,18 @@ yuuka_status dispatch_silu_mul(const yuuka_op & op, const OpContext & ctx) {
     (void)position;
     (void)dynamic;
     (void)op;
-    yuuka::launch_silu_mul_f32(op_ptr<float>(op, 2),
-                                           op_ptr<const float>(op, 0),
-                                           op_ptr<const float>(op, 1),
-                                           int64_t(op.n[0]), stream);
-                return YUUKA_OK;
+    if ((op.flags & YUUKA_OP_FLAG_SILU_OUT_F16) != 0) {
+        yuuka::launch_silu_mul_f16(op_ptr<void>(op, 2),
+                                   op_ptr<const float>(op, 0),
+                                   op_ptr<const float>(op, 1),
+                                   int64_t(op.n[0]), stream);
+    } else {
+        yuuka::launch_silu_mul_f32(op_ptr<float>(op, 2),
+                                   op_ptr<const float>(op, 0),
+                                   op_ptr<const float>(op, 1),
+                                   int64_t(op.n[0]), stream);
+    }
+    return YUUKA_OK;
 }
 
 yuuka_status dispatch_add(const yuuka_op & op, const OpContext & ctx) {
@@ -654,8 +661,37 @@ yuuka_status validate_silu_mul(const yuuka_op * op, bool gfx1151) {
     (void)gfx1151;
     (void)status;
     (void)op;
-    status = validate_elementwise_plan_op(*op, 3);
-                    return status;
+    const bool out_f16 = (op->flags & YUUKA_OP_FLAG_SILU_OUT_F16) != 0;
+    if ((op->flags & ~(YUUKA_OP_FLAG_TAIL | YUUKA_OP_FLAG_SILU_OUT_F16)) != 0) {
+        return fail(YUUKA_ERR_UNSUPPORTED, "silu_mul plan flags are not supported");
+    }
+    if (!out_f16) {
+        status = validate_elementwise_plan_op(*op, 3);
+        return status;
+    }
+    if (op->n[0] == 0) {
+        return fail(YUUKA_ERR_INVALID_ARGUMENT, "invalid elementwise size");
+    }
+    for (int i = 0; i < 3; ++i) {
+        if (op->buf[i] == nullptr) {
+            return fail(YUUKA_ERR_INVALID_ARGUMENT, "elementwise buffer %d is null", i);
+        }
+    }
+    uint64_t f32_bytes = 0;
+    uint64_t f16_bytes = 0;
+    if (!checked_float_bytes(op->n[0], &f32_bytes) ||
+        __builtin_mul_overflow(op->n[0], uint64_t(sizeof(uint16_t)), &f16_bytes)) {
+        return fail(YUUKA_ERR_INVALID_ARGUMENT, "elementwise dimensions overflow");
+    }
+    if (!buffer_range_ok(op->buf[0], op->off[0], f32_bytes) ||
+        !buffer_range_ok(op->buf[1], op->off[1], f32_bytes) ||
+        !buffer_range_ok(op->buf[2], op->off[2], f16_bytes)) {
+        return fail(YUUKA_ERR_INVALID_ARGUMENT, "silu F16 buffer is too small");
+    }
+    if (op->off[0] % 4 != 0 || op->off[1] % 4 != 0 || op->off[2] % 2 != 0) {
+        return fail(YUUKA_ERR_INVALID_ARGUMENT, "silu F16 buffer offset is unaligned");
+    }
+    return YUUKA_OK;
 }
 
 yuuka_status validate_add(const yuuka_op * op, bool gfx1151) {

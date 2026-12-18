@@ -512,7 +512,7 @@ bool test_plan_path_guards(yuuka_device * device, yuuka_buffer * roomy) {
         yuuka_stream_destroy(stream);
         return false;
     }
-    for (uint32_t code : {0u, uint32_t(YUUKA_OP_HC_WRITE_NORM_QUANT_Q8) + 1}) {
+    for (uint32_t code : {0u, uint32_t(YUUKA_OP_GEMM_SWIGLU_Q8_TILED) + 1}) {
         yuuka_op op = make_op(code, roomy);
         ok = expect(yuuka_plan_add(plan, &op), YUUKA_ERR_UNSUPPORTED,
                     code == 0 ? "opcode below range" : "opcode above range") && ok;
@@ -530,7 +530,7 @@ bool test_plan_path_guards(yuuka_device * device, yuuka_buffer * roomy) {
     }
     // Every enum value must own a descriptor row. An unregistered code is the
     // only path that reports "unknown op code" from plan_add.
-    for (uint32_t code = YUUKA_OP_GEMV; code <= YUUKA_OP_HC_WRITE_NORM_QUANT_Q8; ++code) {
+    for (uint32_t code = YUUKA_OP_GEMV; code <= YUUKA_OP_GEMM_SWIGLU_Q8_TILED; ++code) {
         yuuka_plan * coverage = nullptr;
         if (yuuka_plan_create(device, &coverage) != YUUKA_OK) {
             std::fprintf(stderr, "descriptor coverage create: %s\n", yuuka_last_error());
@@ -596,7 +596,7 @@ bool test_every_opcode_rejection(yuuka_device * device) {
     int rejected_null = 0;
     int rejected_short = 0;
     int rejected_dtype = 0;
-    for (uint32_t code = YUUKA_OP_GEMV; code <= YUUKA_OP_HC_WRITE_NORM_QUANT_Q8; ++code) {
+    for (uint32_t code = YUUKA_OP_GEMV; code <= YUUKA_OP_GEMM_SWIGLU_Q8_TILED; ++code) {
         if (code == YUUKA_OP_DYNAMIC_ADVANCE) {
             // The graph-only position update has no buffer slots; its own
             // shape and flag admission is checked here.
@@ -689,10 +689,215 @@ bool test_every_opcode_rejection(yuuka_device * device) {
                 rejected_null, rejected_short, rejected_dtype,
                 sizeof(dtype_free) / sizeof(dtype_free[0]));
     // One bufferless opcode (DYNAMIC_ADVANCE) is checked separately above.
-    const int total = YUUKA_OP_HC_WRITE_NORM_QUANT_Q8 - YUUKA_OP_GEMV;
+    const int total = YUUKA_OP_GEMM_SWIGLU_Q8_TILED - YUUKA_OP_GEMV;
     ok = ok && rejected_null == total && rejected_short == total;
     yuuka_buffer_free(tiny);
     yuuka_buffer_free(roomy);
+    return ok;
+}
+
+// test_shared_format_validation covers the ABI 41 fused shared-expert Q8
+// SwiGLU op and the tiled-activation MMQ consumer: field, alignment, span,
+// overlap, shape, and flag rejections plus the accepted descriptors.
+bool test_shared_format_validation(yuuka_device * device, yuuka_plan * plan) {
+    constexpr uint64_t n_in = 128, n_out = 64, rows = 64;
+    constexpr uint64_t weight_bytes = (n_in / 32) * 34 * n_out;
+    constexpr uint64_t down_weight_bytes = 136 * 128;
+    constexpr uint64_t digits_bytes = rows * n_in;
+    constexpr uint64_t scale_bytes = rows * (n_in / 32) * 8;
+    constexpr uint64_t tiled_bytes = (rows / 16) * (n_out / 32) * 576;
+    constexpr uint64_t tiled_down_bytes = (rows / 16) * (n_in / 32) * 576;
+    constexpr uint64_t out_bytes = rows * 128 * 4;
+    yuuka_buffer * gate = nullptr;
+    yuuka_buffer * up = nullptr;
+    yuuka_buffer * down = nullptr;
+    yuuka_buffer * qs = nullptr;
+    yuuka_buffer * ds = nullptr;
+    yuuka_buffer * tiled = nullptr;
+    yuuka_buffer * tiled_down = nullptr;
+    yuuka_buffer * out = nullptr;
+    yuuka_buffer * tiny = nullptr;
+    yuuka_buffer * shared = nullptr;
+    bool ok = yuuka_buffer_alloc(device, weight_bytes, &gate) == YUUKA_OK &&
+              yuuka_buffer_alloc(device, weight_bytes, &up) == YUUKA_OK &&
+              yuuka_buffer_alloc(device, down_weight_bytes, &down) == YUUKA_OK &&
+              yuuka_buffer_alloc(device, digits_bytes, &qs) == YUUKA_OK &&
+              yuuka_buffer_alloc(device, scale_bytes, &ds) == YUUKA_OK &&
+              yuuka_buffer_alloc(device, tiled_bytes, &tiled) == YUUKA_OK &&
+              yuuka_buffer_alloc(device, tiled_down_bytes, &tiled_down) == YUUKA_OK &&
+              yuuka_buffer_alloc(device, out_bytes, &out) == YUUKA_OK &&
+              yuuka_buffer_alloc(device, 4, &tiny) == YUUKA_OK &&
+              yuuka_buffer_alloc(device, tiled_bytes + out_bytes + 64, &shared) == YUUKA_OK;
+    if (!ok) {
+        std::fprintf(stderr, "shared format validation setup: %s\n", yuuka_last_error());
+        return false;
+    }
+    yuuka_device_info info{};
+    ok = expect(yuuka_device_info_get(device, &info), YUUKA_OK, "shared device info") && ok;
+    const bool gfx1151 = std::strncmp(info.gcn_arch, "gfx1151", 7) == 0;
+    const auto add = [&](const yuuka_op & desc, yuuka_status status, const char * name) {
+        ok = expect(yuuka_plan_add(plan, &desc), status, name) && ok;
+    };
+    yuuka_op pair{};
+    pair.code = YUUKA_OP_GEMM_SWIGLU_Q8_TILED;
+    pair.buf[0] = gate;
+    pair.buf[1] = up;
+    pair.buf[2] = qs;
+    pair.buf[3] = ds;
+    pair.buf[4] = tiled;
+    pair.n[0] = n_in;
+    pair.n[1] = n_out;
+    pair.n[2] = rows;
+    pair.u[0] = YUUKA_DTYPE_Q8_0;
+    add(pair, gfx1151 ? YUUKA_OK : YUUKA_ERR_UNSUPPORTED,
+        "fused shared SwiGLU Q8 tiled");
+    if (gfx1151) {
+        yuuka_op bad = pair;
+        bad.flags = YUUKA_OP_FLAG_SWIGLU_OUT_F16;
+        add(bad, YUUKA_ERR_UNSUPPORTED, "fused shared SwiGLU with foreign flag");
+        bad = pair;
+        bad.u[0] = YUUKA_DTYPE_F16;
+        add(bad, YUUKA_ERR_UNSUPPORTED, "fused shared SwiGLU with F16 weights");
+        bad = pair;
+        bad.n[0] = 64;
+        add(bad, YUUKA_ERR_UNSUPPORTED, "fused shared SwiGLU unaligned K");
+        bad = pair;
+        bad.n[1] = 96;
+        add(bad, YUUKA_ERR_UNSUPPORTED, "fused shared SwiGLU unaligned N");
+        bad = pair;
+        bad.n[2] = 63;
+        add(bad, YUUKA_ERR_UNSUPPORTED, "fused shared SwiGLU below 64 rows");
+        bad = pair;
+        bad.n[0] = 0;
+        add(bad, YUUKA_ERR_INVALID_ARGUMENT, "fused shared SwiGLU zero width");
+        for (int i = 0; i < 5; ++i) {
+            bad = pair;
+            bad.buf[i] = nullptr;
+            add(bad, YUUKA_ERR_INVALID_ARGUMENT, "fused shared SwiGLU missing buffer");
+        }
+        for (int i = 0; i < 5; ++i) {
+            bad = pair;
+            bad.buf[i] = tiny;
+            add(bad, YUUKA_ERR_INVALID_ARGUMENT, "fused shared SwiGLU short buffer");
+        }
+        bad = pair;
+        bad.off[0] = 1;
+        add(bad, YUUKA_ERR_INVALID_ARGUMENT, "fused shared SwiGLU misaligned weights");
+        bad = pair;
+        bad.off[2] = 4;
+        add(bad, YUUKA_ERR_INVALID_ARGUMENT, "fused shared SwiGLU misaligned digits");
+        bad = pair;
+        bad.off[3] = 4;
+        add(bad, YUUKA_ERR_INVALID_ARGUMENT, "fused shared SwiGLU misaligned scales");
+        bad = pair;
+        bad.off[4] = 8;
+        add(bad, YUUKA_ERR_INVALID_ARGUMENT, "fused shared SwiGLU misaligned output");
+        bad = pair;
+        bad.buf[4] = shared;
+        bad.off[4] = 0;
+        bad.buf[2] = shared;
+        bad.off[2] = 0;
+        add(bad, YUUKA_ERR_INVALID_ARGUMENT, "fused shared SwiGLU overlapping output");
+    }
+
+    yuuka_op tiled_gemm{};
+    tiled_gemm.code = YUUKA_OP_GEMM;
+    tiled_gemm.flags = YUUKA_OP_FLAG_MMQ_TILED_ACT;
+    tiled_gemm.buf[0] = down;
+    tiled_gemm.buf[1] = tiled_down;
+    tiled_gemm.buf[2] = out;
+    tiled_gemm.n[0] = n_in;
+    tiled_gemm.n[1] = 128;
+    tiled_gemm.n[2] = rows;
+    tiled_gemm.u[0] = YUUKA_DTYPE_Q8_0;
+    tiled_gemm.u[1] = YUUKA_GEMM_PATH_MMQ;
+    add(tiled_gemm, gfx1151 ? YUUKA_OK : YUUKA_ERR_UNSUPPORTED,
+        "tiled Q8 MMQ consumer");
+    if (gfx1151) {
+        yuuka_op bad = tiled_gemm;
+        bad.buf[3] = tiny;
+        add(bad, YUUKA_ERR_INVALID_ARGUMENT, "tiled Q8 MMQ with scale buffer");
+        bad = tiled_gemm;
+        bad.flags |= YUUKA_OP_FLAG_SWIGLU_OUT_F16;
+        add(bad, YUUKA_ERR_UNSUPPORTED, "tiled Q8 MMQ with extra flag");
+        bad = tiled_gemm;
+        bad.u[0] = YUUKA_DTYPE_F16;
+        add(bad, YUUKA_ERR_UNSUPPORTED, "tiled Q8 MMQ with F16 weights");
+        bad = tiled_gemm;
+        bad.u[1] = YUUKA_GEMM_PATH_AUTO;
+        add(bad, YUUKA_ERR_UNSUPPORTED, "tiled Q8 MMQ off the MMQ path");
+        bad = tiled_gemm;
+        bad.n[2] = 63;
+        add(bad, YUUKA_ERR_UNSUPPORTED, "tiled Q8 MMQ below 64 rows");
+        bad = tiled_gemm;
+        bad.buf[1] = tiny;
+        add(bad, YUUKA_ERR_INVALID_ARGUMENT, "tiled Q8 MMQ short activations");
+        bad = tiled_gemm;
+        bad.off[0] = 8;
+        add(bad, YUUKA_ERR_INVALID_ARGUMENT, "tiled Q8 MMQ misaligned weights");
+        bad = tiled_gemm;
+        bad.off[1] = 8;
+        add(bad, YUUKA_ERR_INVALID_ARGUMENT, "tiled Q8 MMQ misaligned activations");
+        bad = tiled_gemm;
+        bad.buf[2] = shared;
+        bad.off[2] = 0;
+        bad.buf[1] = shared;
+        bad.off[1] = tiled_down_bytes - 16;
+        add(bad, YUUKA_ERR_INVALID_ARGUMENT, "tiled Q8 MMQ short overlapping input");
+    }
+
+    yuuka_op f16_swiglu{};
+    f16_swiglu.code = YUUKA_OP_GEMM_SWIGLU;
+    f16_swiglu.flags = YUUKA_OP_FLAG_SWIGLU_OUT_F16;
+    f16_swiglu.buf[0] = gate;
+    f16_swiglu.buf[1] = up;
+    f16_swiglu.buf[2] = out;
+    f16_swiglu.buf[3] = shared;
+    f16_swiglu.n[0] = n_in;
+    f16_swiglu.n[1] = n_out;
+    f16_swiglu.n[2] = rows;
+    f16_swiglu.u[0] = YUUKA_DTYPE_Q8_0;
+    add(f16_swiglu, YUUKA_OK, "fused SwiGLU F16 output");
+    yuuka_op bad = f16_swiglu;
+    bad.flags = 0x80000000u;
+    add(bad, YUUKA_ERR_UNSUPPORTED, "fused SwiGLU unknown flag");
+    bad = f16_swiglu;
+    bad.off[3] = 1;
+    add(bad, YUUKA_ERR_INVALID_ARGUMENT, "fused SwiGLU misaligned F16 output");
+    bad = f16_swiglu;
+    bad.buf[3] = tiny;
+    add(bad, YUUKA_ERR_INVALID_ARGUMENT, "fused SwiGLU short F16 output");
+    bad = f16_swiglu;
+    bad.u[0] = 0xFFFFu;
+    add(bad, YUUKA_ERR_UNSUPPORTED, "fused SwiGLU unknown dtype");
+
+    yuuka_op f16_silu{};
+    f16_silu.code = YUUKA_OP_SILU_MUL;
+    f16_silu.flags = YUUKA_OP_FLAG_SILU_OUT_F16;
+    f16_silu.buf[0] = out;
+    f16_silu.buf[1] = out;
+    f16_silu.buf[2] = shared;
+    f16_silu.n[0] = rows * n_out;
+    add(f16_silu, YUUKA_OK, "SILU_MUL F16 output");
+    bad = f16_silu;
+    bad.flags = 0x80000000u;
+    add(bad, YUUKA_ERR_UNSUPPORTED, "SILU_MUL unknown flag");
+    bad = f16_silu;
+    bad.off[2] = 1;
+    add(bad, YUUKA_ERR_INVALID_ARGUMENT, "SILU_MUL misaligned F16 output");
+    bad = f16_silu;
+    bad.buf[2] = tiny;
+    add(bad, YUUKA_ERR_INVALID_ARGUMENT, "SILU_MUL short F16 output");
+    if (out != nullptr) yuuka_buffer_free(out);
+    if (tiled_down != nullptr) yuuka_buffer_free(tiled_down);
+    if (tiled != nullptr) yuuka_buffer_free(tiled);
+    if (ds != nullptr) yuuka_buffer_free(ds);
+    if (qs != nullptr) yuuka_buffer_free(qs);
+    if (down != nullptr) yuuka_buffer_free(down);
+    if (up != nullptr) yuuka_buffer_free(up);
+    if (gate != nullptr) yuuka_buffer_free(gate);
+    if (tiny != nullptr) yuuka_buffer_free(tiny);
+    if (shared != nullptr) yuuka_buffer_free(shared);
     return ok;
 }
 
@@ -831,6 +1036,7 @@ int main() {
     ok = test_every_opcode_rejection(device) && ok;
     ok = test_dynamic_advance_graph(device) && ok;
     ok = test_router_flag_validation(device) && ok;
+    ok = test_shared_format_validation(device, plan) && ok;
     if (yuuka_buffer_ptr(roomy) == nullptr) {
         std::fprintf(stderr, "yuuka_buffer_ptr returned null for a live buffer\n");
         ok = false;

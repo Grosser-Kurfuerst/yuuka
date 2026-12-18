@@ -88,6 +88,7 @@ const (
 	OpHCConcat              uint32 = uint32(C.YUUKA_OP_HC_CONCAT)
 	OpDynamicAdvance        uint32 = uint32(C.YUUKA_OP_DYNAMIC_ADVANCE)
 	OpHCWriteNormQuantQ8    uint32 = uint32(C.YUUKA_OP_HC_WRITE_NORM_QUANT_Q8)
+	OpGemmSwigluQ8Tiled     uint32 = uint32(C.YUUKA_OP_GEMM_SWIGLU_Q8_TILED)
 )
 
 // opFlagTail mirrors YUUKA_OP_FLAG_TAIL.
@@ -96,7 +97,7 @@ const opFlagTail = 0x1
 // MaxOpCode is the highest op code the bound ABI declares. The shadow covers
 // every code in 1..MaxOpCode, and opinfo_test.go fails when one of them has no
 // name or role.
-const MaxOpCode = OpHCWriteNormQuantQ8
+const MaxOpCode = OpGemmSwigluQ8Tiled
 
 // Route selectors from yuuka_route. A route is meaningful only on the opcode
 // that documents it; zero is always that opcode's generic route.
@@ -434,6 +435,8 @@ func baseOpName(code uint32) string {
 		return "dynamic_advance"
 	case OpPrefillQ8Pair:
 		return "prefill_q8_0_pair"
+	case OpGemmSwigluQ8Tiled:
+		return "gemm_swiglu_q8_tiled"
 	default:
 		return "unknown"
 	}
@@ -607,8 +610,8 @@ func opRoles(code, route uint32) [3]OpRole {
 	case OpMoEDownF16:
 		// F16 SwiGLU tile, down weights, counts.
 		return [3]OpRole{RoleActivation, RoleWeight, RoleControl}
-	case OpGemmSwiglu:
-		// gate weights, up weights, x, out.
+	case OpGemmSwiglu, OpGemmSwigluQ8Tiled:
+		// gate weights, up weights, x (or Q8_1 digits), out.
 		return [3]OpRole{RoleWeight, RoleWeight, RoleActivation}
 	case OpQuantQ8_1:
 		return [3]OpRole{RoleActivation, RoleOutput, RoleOutput}

@@ -341,6 +341,13 @@ type Qwen4ExpOptions struct {
 	// and is the measured default on the fast prefill route.
 	DisablePrefillAttentionFusion bool
 
+	// DisablePrefillSharedExpertFusion keeps the split shared-expert gate/up
+	// projection, SwiGLU, and Q8_1/F16 staging passes instead of writing the
+	// down projection's tiled Q8 or F16 activation directly. It exists so the
+	// two forms can be compared on identical plan inputs; the fused Q8 form is
+	// bit-identical to the split route on the fast prefill route.
+	DisablePrefillSharedExpertFusion bool
+
 	// DisablePrefillReduceCombine keeps the routed-expert reduce, the
 	// hyper-connection residual update, and the next mixer's norm, Q8_1
 	// quantization, and injection as three separate passes instead of the one

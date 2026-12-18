@@ -137,6 +137,10 @@ void launch_gemm_wmma_swiglu_f32out(float * out, const float * x,
                                     const void * w_gate, const void * w_up,
                                     uint64_t n_in, uint64_t n_out, uint64_t batch,
                                     uint32_t dtype, hipStream_t stream);
+void launch_gemm_wmma_swiglu_f16out(void * out, const float * x,
+                                    const void * w_gate, const void * w_up,
+                                    uint64_t n_in, uint64_t n_out, uint64_t batch,
+                                    uint32_t dtype, hipStream_t stream);
 int launch_gemm_blas_f16(float * out, void * out16, const void * x16, const void * w,
                          uint64_t n_in, uint64_t n_out, uint64_t batch,
                          hipStream_t stream);
@@ -183,10 +187,14 @@ void launch_quantize_q8_1(void * qs, void * ds, const float * x, uint64_t n,
 void launch_silu_mul_quantize_q8_1(void * qs, void * ds, const float * gate,
                                   const float * up, uint64_t n, uint64_t batch,
                                   hipStream_t stream);
+void launch_gemm_swiglu_q8_tiled(void * out_tiled, const void * qs, const void * ds,
+                                 const void * gate_w, const void * up_w,
+                                 uint64_t n_in, uint64_t n_out, uint64_t batch,
+                                 hipStream_t stream);
 void launch_gemm_mmq_f32out(float * out, const void * qs, const void * ds,
                             const void * w, uint64_t n_in, uint64_t n_out,
                             uint64_t batch, uint32_t dtype, bool direct, int tile_j,
-                            hipStream_t stream);
+                            bool tiled_act, hipStream_t stream);
 
 /* Streaming LM head for the prefill graph.
  *
@@ -419,6 +427,8 @@ void launch_gated_rmsnorm_heads_f32(float * dst, const float * src, const float 
                                     const float * gate, int heads, int64_t n,
                                     int64_t stride, float eps, uint32_t mode, hipStream_t stream);
 void launch_silu_mul_f32(float * out, const float * gate, const float * up,
+                         int64_t n, hipStream_t stream);
+void launch_silu_mul_f16(void * out, const float * gate, const float * up,
                          int64_t n, hipStream_t stream);
 void launch_add_f32_buffers(float * x, const float * delta, int64_t n, hipStream_t stream);
 void launch_copy_f32(float * dst, const float * src, int64_t n, hipStream_t stream);

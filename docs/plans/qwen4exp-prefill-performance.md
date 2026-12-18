@@ -314,6 +314,34 @@ round trips, following gufo's producer formats.
 - Let the shared-expert gate/up pair write the SwiGLU result directly in the
   F16 or tiled Q8 layout consumed by the down projection, skipping the
   separate `silu_mul` and quantize pass. Use the same tiled layout as P3.
+- Landed 2026-12-18: ABI 41 adds `GEMM_SWIGLU_Q8_TILED` (opcode 79), a fused
+  Q8_0 MMQ gate/up pair whose epilogue computes `silu(gate)*up` and writes the
+  P3-compatible 576-byte tiled Q8 layout directly, plus
+  `YUUKA_OP_FLAG_MMQ_TILED_ACT` for the Q8_0 MMQ down consumer. The pair's
+  digits and scales and the down projection's FP32 output are bit-identical
+  to the split MMQ pair + `SILU_MUL` + `QUANT_Q8_1` + row-major MMQ route over
+  the native 64/129/512-row cases, and real 128/512/2048-token fast logits are
+  bit-identical to the split A/B arm. For shared-expert routes whose down
+  projection takes the wide F16 route, `YUUKA_OP_FLAG_SWIGLU_OUT_F16` on
+  `GEMM_SWIGLU` and `YUUKA_OP_FLAG_SILU_OUT_F16` on `SILU_MUL` write the
+  round-to-nearest F16 SwiGLU result directly, matching `CAST_F16` byte for
+  byte in the native tests (not exercised on the Q8_0 GSQ shared experts).
+  `Options.DisablePrefillSharedExpertFusion` /
+  `YUUKA_QWEN4_NO_SHARED_EXPERT_FUSION=1` restores the split route. At 2048
+  rows the shared block's op count drops from five ops per layer to three
+  (plan total 2044 -> 1927) and the shared block's summed attribution falls
+  23.74 -> 21.91 ms (-1.83 ms): the fused gate/up pair is 13.06 ms against
+  13.89 ms for the two split projections, and `silu_mul` (0.94 ms) and the
+  shared-down `quant_q8_1` share (0.61 ms) are removed, but the current tiled
+  down consumer measured +0.55 ms over the row-major direct tile (7.08 vs
+  6.53 ms) pending P3's blocked W8A8 kernel. Three alternating 2048-row
+  attribution pairs moved the whole-plan median 901.75 -> 896.78 ms (-4.96 ms,
+  -0.55%; pairwise event deltas -1.16/-5.19/-3.18 ms) and wall median
+  909.08 -> 904.02 ms; repeated wall p50 cells measured 0.890-0.896 s at
+  prompt 2048, 0.258 s at 512, and 0.113 s at 128, so the 2048 wall cell is
+  not distinguishable from the P2.3 0.888 s cell within the clock/thermal
+  spread. Details and the unmet-target accounting are recorded in the
+  [GSQ-RCO benchmark](../benchmarks/qwen4_35b_a3b_gsq_rco_iq3_xxs.md#prefill-p24-shared-expert-swiglu-format-output-2026-12-18).
 
 Estimated P2 total: **30–45 ms**.
 

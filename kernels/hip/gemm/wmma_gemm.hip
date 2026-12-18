@@ -7,6 +7,23 @@
 
 #include <type_traits>
 
+
+// float_to_half_rn converts one FP32 value with the packed round-to-nearest-even
+// conversion the CAST_F16 vector path uses, so a fused F16 epilogue writes the
+// same bytes as CAST_F16.
+__device__ __forceinline__ __half float_to_half_rn(float value) {
+    const uint32_t packed =
+        __builtin_bit_cast(uint32_t, __floats2half2_rn(value, 0.0f));
+    return __ushort_as_half(static_cast<uint16_t>(packed & 0xffffu));
+}
+
+// swiglu_f32 keeps the FP32 SwiGLU arithmetic in one out-of-line device body so
+// the FP32 and F16 epilogue instantiations evaluate expf and its contractions
+// identically; an inline copy can otherwise round one side one ULP differently.
+__device__ __noinline__ float swiglu_f32(float g, float u) {
+    return (g / (1.0f + expf(-g))) * u;
+}
+
 namespace {
 
 constexpr int kBlockN = 64;
@@ -514,8 +531,8 @@ __global__ void gemm_wmma_k32_kernel(float * out, const float * x,
 // tile and writes silu(gate) * up in one epilogue. Both weight matrices have
 // the same shape and dtype. The C staging tile aliases the A/B staging memory
 // after the K loop, and no gate or up intermediate is written to global memory.
-template <uint32_t DType, int BlockM, int NFragments>
-__global__ void gemm_wmma_swiglu_kernel(float * out, const float * x,
+template <uint32_t DType, int BlockM, int NFragments, bool OutF16 = false>
+__global__ void gemm_wmma_swiglu_kernel(void * out_ptr, const float * x,
                                         const uint8_t * w_gate,
                                         const uint8_t * w_up, int64_t n_in,
                                         int64_t n_out, int64_t rows,
@@ -593,13 +610,11 @@ __global__ void gemm_wmma_swiglu_kernel(float * out, const float * x,
     }
 
     for (uint32_t i = 0; i < gate0.num_elements; ++i) {
-        const float g = gate0.x[i];
-        gate0.x[i] = (g / (1.0f + expf(-g))) * up0.x[i];
+        gate0.x[i] = swiglu_f32(gate0.x[i], up0.x[i]);
     }
     if constexpr (NFragments == 2) {
         for (uint32_t i = 0; i < gate1.num_elements; ++i) {
-            const float g = gate1.x[i];
-            gate1.x[i] = (g / (1.0f + expf(-g))) * up1.x[i];
+            gate1.x[i] = swiglu_f32(gate1.x[i], up1.x[i]);
         }
     }
 
@@ -617,7 +632,13 @@ __global__ void gemm_wmma_swiglu_kernel(float * out, const float * x,
         const int64_t gr = m0 + r;
         const int64_t gn = n0 + c;
         if (gr < rows && gn < n_out) {
-            out[gr * n_out + gn] = c_tile[r * kBlockN + c];
+            if constexpr (OutF16) {
+                static_cast<__half *>(out_ptr)[gr * n_out + gn] =
+                    float_to_half_rn(c_tile[r * kBlockN + c]);
+            } else {
+                static_cast<float *>(out_ptr)[gr * n_out + gn] =
+                    c_tile[r * kBlockN + c];
+            }
         }
     }
 }
@@ -824,9 +845,10 @@ __global__ void hc_down_short_tail_kernel(float * out, const float * x,
 }
 #endif
 
-template <uint32_t DType, int TileM, int TileN, int StepK, bool Fused>
+template <uint32_t DType, int TileM, int TileN, int StepK, bool Fused,
+          bool OutF16 = false>
 __global__ void gemm_wmma_direct_kernel(
-    float * out, const float * x, const uint8_t * gate, const uint8_t * up,
+    void * out_ptr, const float * x, const uint8_t * gate, const uint8_t * up,
     int64_t n_in, int64_t n_out, int64_t rows, uint64_t row_bytes) {
 #if defined(__gfx1151__)
     constexpr int kChannelWaves = TileN / 16;
@@ -878,14 +900,19 @@ __global__ void gemm_wmma_direct_kernel(
             if (gm < rows) {
                 float value = gate_acc[t][e];
                 if constexpr (Fused) {
-                    value = (value / (1.0f + expf(-value))) * up_acc[t][e];
+                    value = swiglu_f32(value, up_acc[t][e]);
                 }
-                out[gm * n_out + gn] = value;
+                if constexpr (OutF16) {
+                    static_cast<__half *>(out_ptr)[gm * n_out + gn] =
+                        float_to_half_rn(value);
+                } else {
+                    static_cast<float *>(out_ptr)[gm * n_out + gn] = value;
+                }
             }
         }
     }
 #else
-    (void)out;
+    (void)out_ptr;
     (void)x;
     (void)gate;
     (void)up;
@@ -1464,18 +1491,19 @@ bool launch_wmma_wide(float * out, const void * x, const uint8_t * w, int64_t n_
     return false;
 }
 
-template <uint32_t DType, int TileM, int TileN, int StepK, bool Fused>
-void launch_wmma_direct_tile(float * out, const float * x,
+template <uint32_t DType, int TileM, int TileN, int StepK, bool Fused,
+          bool OutF16 = false>
+void launch_wmma_direct_tile(void * out, const float * x,
                              const uint8_t * gate, const uint8_t * up,
                              int64_t n_in, int64_t n_out, int64_t rows,
                              uint64_t row_bytes, hipStream_t stream) {
     const dim3 grid(static_cast<unsigned>(n_out / TileN),
                     static_cast<unsigned>((rows + TileM - 1) / TileM));
-    gemm_wmma_direct_kernel<DType, TileM, TileN, StepK, Fused>
+    gemm_wmma_direct_kernel<DType, TileM, TileN, StepK, Fused, OutF16>
         <<<grid, kThreads, 0, stream>>>(out, x, gate, up, n_in, n_out, rows, row_bytes);
 }
-template <uint32_t DType, bool Fused>
-bool launch_wmma_direct(float * out, const float * x, const uint8_t * gate,
+template <uint32_t DType, bool Fused, bool OutF16 = false>
+bool launch_wmma_direct(void * out, const float * x, const uint8_t * gate,
                         const uint8_t * up, int64_t n_in, int64_t n_out, int64_t rows,
                         uint64_t row_bytes, hipStream_t stream) {
     if (!direct_fp16_shape<DType>(x, gate, n_in, n_out, rows) ||
@@ -1486,10 +1514,10 @@ bool launch_wmma_direct(float * out, const float * x, const uint8_t * gate,
     // weight matrices resident while doubling the fused K step.
     constexpr int kTileN = Fused ? 64 : 128;
     if (rows <= 32) {
-        launch_wmma_direct_tile<DType, 32, kTileN, 64, Fused>(
+        launch_wmma_direct_tile<DType, 32, kTileN, 64, Fused, OutF16>(
             out, x, gate, up, n_in, n_out, rows, row_bytes, stream);
     } else {
-        launch_wmma_direct_tile<DType, 64, kTileN, 64, Fused>(
+        launch_wmma_direct_tile<DType, 64, kTileN, 64, Fused, OutF16>(
             out, x, gate, up, n_in, n_out, rows, row_bytes, stream);
     }
     return true;
@@ -1559,14 +1587,14 @@ void launch_wmma_selected(float * out, const float * x, const uint8_t * w,
         out, x, w, n_in, n_out, rows, row_bytes);
 }
 
-template <uint32_t DType, int BlockM, int NFragments>
-void launch_wmma_swiglu_tile(float * out, const float * x, const uint8_t * w_gate,
+template <uint32_t DType, int BlockM, int NFragments, bool OutF16 = false>
+void launch_wmma_swiglu_tile(void * out, const float * x, const uint8_t * w_gate,
                              const uint8_t * w_up, int64_t n_in, int64_t n_out,
                              int64_t rows, uint64_t row_bytes,
                              hipStream_t stream) {
     const dim3 grid(static_cast<unsigned>((n_out + kBlockN - 1) / kBlockN),
                     static_cast<unsigned>((rows + BlockM - 1) / BlockM));
-    gemm_wmma_swiglu_kernel<DType, BlockM, NFragments>
+    gemm_wmma_swiglu_kernel<DType, BlockM, NFragments, OutF16>
         <<<grid, kThreads, 0, stream>>>(out, x, w_gate, w_up, n_in, n_out, rows,
                                         row_bytes);
 }
@@ -1574,26 +1602,26 @@ void launch_wmma_swiglu_tile(float * out, const float * x, const uint8_t * w_gat
 // launch_wmma_swiglu_selected uses the fused 64-row tile for wide projections at
 // 64 or more rows, otherwise the 32-row tile. The fused kernel keeps its
 // 32-wide K step because it stages gate and up tiles as well as the activation.
-template <uint32_t DType>
-void launch_wmma_swiglu_selected(float * out, const float * x,
+template <uint32_t DType, bool OutF16 = false>
+void launch_wmma_swiglu_selected(void * out, const float * x,
                                  const uint8_t * w_gate, const uint8_t * w_up,
                                  int64_t n_in, int64_t n_out, int64_t rows,
                                  uint64_t row_bytes, hipStream_t stream) {
 #if defined(YUUKA_DIRECT_FP16_WMMA)
     if constexpr (DType == YUUKA_DTYPE_Q4_K || DType == YUUKA_DTYPE_Q5_K ||
                   DType == YUUKA_DTYPE_Q6_K) {
-        if (launch_wmma_direct<DType, true>(out, x, w_gate, w_up, n_in, n_out,
-                                            rows, row_bytes, stream)) {
+        if (launch_wmma_direct<DType, true, OutF16>(out, x, w_gate, w_up, n_in, n_out,
+                                                    rows, row_bytes, stream)) {
             return;
         }
     }
 #endif
     if (rows >= 64 && n_in <= n_out) {
-        launch_wmma_swiglu_tile<DType, 64, 2>(out, x, w_gate, w_up, n_in, n_out,
-                                              rows, row_bytes, stream);
+        launch_wmma_swiglu_tile<DType, 64, 2, OutF16>(out, x, w_gate, w_up, n_in, n_out,
+                                                      rows, row_bytes, stream);
     } else {
-        launch_wmma_swiglu_tile<DType, 32, 1>(out, x, w_gate, w_up, n_in, n_out,
-                                              rows, row_bytes, stream);
+        launch_wmma_swiglu_tile<DType, 32, 1, OutF16>(out, x, w_gate, w_up, n_in, n_out,
+                                                      rows, row_bytes, stream);
     }
 }
 
@@ -2341,10 +2369,13 @@ void launch_gemm_wmma_f32out(float * out, const float * x, const void * w,
     }
 }
 
-void launch_gemm_wmma_swiglu_f32out(float * out, const float * x,
-                                    const void * w_gate, const void * w_up,
-                                    uint64_t n_in, uint64_t n_out, uint64_t batch,
-                                    uint32_t dtype, hipStream_t stream) {
+namespace {
+
+template <bool OutF16>
+void launch_gemm_wmma_swiglu_typed(void * out, const float * x,
+                                   const void * w_gate, const void * w_up,
+                                   uint64_t n_in, uint64_t n_out, uint64_t batch,
+                                   uint32_t dtype, hipStream_t stream) {
     if (n_in == 0 || n_out == 0 || batch == 0) {
         return;
     }
@@ -2359,52 +2390,70 @@ void launch_gemm_wmma_swiglu_f32out(float * out, const float * x,
     const int64_t on = static_cast<int64_t>(n_out);
     switch (dtype) {
         case YUUKA_DTYPE_F32:
-            launch_wmma_swiglu_selected<YUUKA_DTYPE_F32>(out, x, gate, up, in, on,
-                                                         m, row_bytes, stream);
+            launch_wmma_swiglu_selected<YUUKA_DTYPE_F32, OutF16>(out, x, gate, up, in, on,
+                                                                 m, row_bytes, stream);
             break;
         case YUUKA_DTYPE_F16:
-            launch_wmma_swiglu_selected<YUUKA_DTYPE_F16>(out, x, gate, up, in, on,
-                                                         m, row_bytes, stream);
+            launch_wmma_swiglu_selected<YUUKA_DTYPE_F16, OutF16>(out, x, gate, up, in, on,
+                                                                 m, row_bytes, stream);
             break;
         case YUUKA_DTYPE_BF16:
-            launch_wmma_swiglu_selected<YUUKA_DTYPE_BF16>(out, x, gate, up, in, on,
-                                                         m, row_bytes, stream);
+            launch_wmma_swiglu_selected<YUUKA_DTYPE_BF16, OutF16>(out, x, gate, up, in, on,
+                                                                  m, row_bytes, stream);
             break;
         case YUUKA_DTYPE_IQ4_NL:
-            launch_wmma_swiglu_selected<YUUKA_DTYPE_IQ4_NL>(out, x, gate, up, in, on,
-                                                         m, row_bytes, stream);
+            launch_wmma_swiglu_selected<YUUKA_DTYPE_IQ4_NL, OutF16>(out, x, gate, up, in, on,
+                                                                    m, row_bytes, stream);
             break;
         case YUUKA_DTYPE_IQ4_XS:
-            launch_wmma_swiglu_selected<YUUKA_DTYPE_IQ4_XS>(out, x, gate, up, in, on,
-                                                         m, row_bytes, stream);
+            launch_wmma_swiglu_selected<YUUKA_DTYPE_IQ4_XS, OutF16>(out, x, gate, up, in, on,
+                                                                    m, row_bytes, stream);
             break;
         case YUUKA_DTYPE_Q4_0:
-            launch_wmma_swiglu_selected<YUUKA_DTYPE_Q4_0>(out, x, gate, up, in, on,
-                                                          m, row_bytes, stream);
+            launch_wmma_swiglu_selected<YUUKA_DTYPE_Q4_0, OutF16>(out, x, gate, up, in, on,
+                                                                  m, row_bytes, stream);
             break;
         case YUUKA_DTYPE_Q5_0:
-            launch_wmma_swiglu_selected<YUUKA_DTYPE_Q5_0>(out, x, gate, up, in, on,
-                                                          m, row_bytes, stream);
+            launch_wmma_swiglu_selected<YUUKA_DTYPE_Q5_0, OutF16>(out, x, gate, up, in, on,
+                                                                  m, row_bytes, stream);
             break;
         case YUUKA_DTYPE_Q8_0:
-            launch_wmma_swiglu_selected<YUUKA_DTYPE_Q8_0>(out, x, gate, up, in, on,
-                                                          m, row_bytes, stream);
+            launch_wmma_swiglu_selected<YUUKA_DTYPE_Q8_0, OutF16>(out, x, gate, up, in, on,
+                                                                  m, row_bytes, stream);
             break;
         case YUUKA_DTYPE_Q4_K:
-            launch_wmma_swiglu_selected<YUUKA_DTYPE_Q4_K>(out, x, gate, up, in, on,
-                                                          m, row_bytes, stream);
+            launch_wmma_swiglu_selected<YUUKA_DTYPE_Q4_K, OutF16>(out, x, gate, up, in, on,
+                                                                  m, row_bytes, stream);
             break;
         case YUUKA_DTYPE_Q5_K:
-            launch_wmma_swiglu_selected<YUUKA_DTYPE_Q5_K>(out, x, gate, up, in, on,
-                                                          m, row_bytes, stream);
+            launch_wmma_swiglu_selected<YUUKA_DTYPE_Q5_K, OutF16>(out, x, gate, up, in, on,
+                                                                  m, row_bytes, stream);
             break;
         case YUUKA_DTYPE_Q6_K:
-            launch_wmma_swiglu_selected<YUUKA_DTYPE_Q6_K>(out, x, gate, up, in, on,
-                                                          m, row_bytes, stream);
+            launch_wmma_swiglu_selected<YUUKA_DTYPE_Q6_K, OutF16>(out, x, gate, up, in, on,
+                                                                  m, row_bytes, stream);
             break;
         default:
             break;
     }
+}
+
+}  // namespace
+
+void launch_gemm_wmma_swiglu_f32out(float * out, const float * x,
+                                    const void * w_gate, const void * w_up,
+                                    uint64_t n_in, uint64_t n_out, uint64_t batch,
+                                    uint32_t dtype, hipStream_t stream) {
+    launch_gemm_wmma_swiglu_typed<false>(out, x, w_gate, w_up, n_in, n_out,
+                                         batch, dtype, stream);
+}
+
+void launch_gemm_wmma_swiglu_f16out(void * out, const float * x,
+                                    const void * w_gate, const void * w_up,
+                                    uint64_t n_in, uint64_t n_out, uint64_t batch,
+                                    uint32_t dtype, hipStream_t stream) {
+    launch_gemm_wmma_swiglu_typed<true>(out, x, w_gate, w_up, n_in, n_out,
+                                        batch, dtype, stream);
 }
 
 hipError_t launch_hc_up_read_mix_q8(float * out, const float * x, const void * w,

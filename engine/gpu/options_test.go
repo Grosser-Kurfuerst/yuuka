@@ -30,6 +30,7 @@ func TestModelOptionPartition(t *testing.T) {
 		"DisableMoEVerifySelected",
 		"DisablePackedHCDown", "DisablePrefillDenseF16", "DisablePrefillDenseMultiRow",
 		"DisablePrefillAttentionFusion", "DisablePrefillHCCombineNorm", "DisablePrefillHCQ8", "DisablePrefillReduceCombine", "DisablePrefillSSMConv",
+		"DisablePrefillSharedExpertFusion",
 		"DisableQSAPacked", "DisableRouterTile", "DisableVerifyStreaming", "EnableGraph", "ForceDecodeGemv", "ForceMoEF32Grouped",
 		"ForceMoEQ8", "ForceTiledAttention", "GraphMinSteps", "HCNormBF16",
 		"Int8Matvec", "KVType", "KVTypeSet", "LegacyBlasAttention", "LegacyDeltaNet",

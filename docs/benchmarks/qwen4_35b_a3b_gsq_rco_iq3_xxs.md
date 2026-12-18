@@ -1292,8 +1292,136 @@ Real wall cells (prompt 2048, chunk 2048, context 2176 unless noted):
 The 2048 cell improves by about 17 ms, matching the alternating attribution
 delta; the 512 and 128 cells are unchanged within the run spread.
 
+## Prefill P2.4: shared-expert SwiGLU format output (2026-12-18)
+
+Continuation of the [plan](../plans/qwen4exp-prefill-performance.md) on the same
+checkpoint, PLE shard, host, and protocol (F16 KV, greedy, single GPU process,
+one warmup and three timed repetitions, p50 unless noted); power and clocks
+were not pinned. Changes on this tree:
+
+- ABI 41 adds `GEMM_SWIGLU_Q8_TILED` (opcode 79), the fused Q8_0 shared-expert
+  gate/up MMQ pair. A 256-thread CTA owns 64 gate and 64 up channels for a
+  64-token tile with 30,720 bytes of LDS (the same budget as the split direct
+  Q8_0 projections); four waves compute gate and four compute up against one
+  shared activation stage. The epilogue publishes gate values in LDS,
+  computes `silu(gate)*up`, and quantizes each 32-channel block with the same
+  absmax/scale/`rintf` arithmetic as `SILU_MUL_QUANT_Q8_1`.
+- The pair writes the P3-compatible tiled Q8 layout directly: 576 bytes per
+  `(16-token tile, 32-value K block)` with two 256-byte WMMA-fragment halves
+  and 16 FP32 token scales, token-tile-major then K-block-major.
+  `YUUKA_OP_FLAG_MMQ_TILED_ACT` makes the Q8_0 MMQ GEMM read that layout in
+  `buf[1]` with a null scale buffer (`buf[3]`); the direct tile stages the two
+  16-byte halves and scale with the same per-output K order and scales.
+- The shared-expert fast path selects the pair when all three shared
+  projections are Q8_0 MMQ on gfx1151, and the shared down projection consumes
+  the tiled buffer. At 2048 rows the shared block's operations drop from five
+  per layer to three (input Q8_1 quantize, fused pair, tiled down); the plan
+  total falls from 2044 to 1927 ops. The split arm is kept behind
+  `Options.DisablePrefillSharedExpertFusion` and
+  `YUUKA_QWEN4_NO_SHARED_EXPERT_FUSION=1`; `Options.NoPairFusion` also keeps
+  the split pair.
+- For shared-expert routes whose down projection takes the wide F16 route,
+  `YUUKA_OP_FLAG_SWIGLU_OUT_F16` on `GEMM_SWIGLU` and
+  `YUUKA_OP_FLAG_SILU_OUT_F16` on `SILU_MUL` write the round-to-nearest F16
+  SwiGLU result directly into the down projection's F16 activation buffer,
+  skipping the FP32 SwiGLU intermediate and separate `CAST_F16`. The FP32 and
+  F16 SwiGLU epilogues share an out-of-line device helper so inlined `expf`
+  contraction cannot round the two forms one ULP apart. The GSQ shared
+  experts are Q8_0, so this F16 branch is covered by native and synthetic
+  planner tests rather than a real-model timing cell.
+
+Correctness evidence on this tree:
+
+- `ctest --test-dir build --output-on-failure`: 30/30 pass. New cases in
+  `hip_prefill_mmq_test` compare every valid tiled Q8 digit, every token
+  scale, and the tiled-consumer FP32 output byte for byte against the split
+  MMQ pair + `SILU_MUL` + `QUANT_Q8_1` + row-major down route at 64/129/512
+  rows and 256->128 and 2048->512->2048 shapes. `hip_prefill_wmma_test`
+  compares the F16 output forms of `GEMM_SWIGLU` and `SILU_MUL` byte for byte
+  against FP32 + `CAST_F16` over all SwiGLU dtypes, both tile forms, and
+  65,537 values of `SILU_MUL`. `hip_plan_validation` sweeps the opcode 79,
+  tiled-MMQ, and F16-flag shape, span, alignment, overlap, dtype, and flag
+  rejections.
+- New Go tests: `hip.TestSharedExpertFormatPlan` pins Go plan marshalling of
+  all four new forms and their client-side rejections;
+  `gpu.TestQwen4PrefillSharedExpertEligible` and
+  `gpu.TestQwen4PrefillSharedExpertPlan` pin admission, the recorded op
+  sequences for the Q8 pair, split arm, K-quant wide F16 fallback, and WMMA
+  pair F16 output, and both opt-out switches.
+- `go build ./...`, `go build -tags hip ./...`, `go vet ./...`,
+  `go vet -tags hip ./...`, `go test ./...`, `go test -race ./...`, and
+  `go test -tags hip -short ./engine/gpu ./backend/hip` pass.
+- `TestRealQwen4ExpGSQCPUPrefill`: unchanged maxima (max logit abs
+  1.32561e-4, logit relative RMS 1.06967e-5, layer relative RMS 2.323e-5) and
+  identical greedy continuations.
+- `TestRealQwen4ExpGPUPrefillFastNumerics`: top-10 overlap 10/10, identical
+  64-token greedy continuations on every cell, teacher-forced PPL 1.852894 vs
+  1.852894 (0.0000% drift), and the same recorded unmet 0.999 logit-cosine
+  range 0.988940-0.997433. A direct default-vs-split comparison of the fast
+  route at 128, 512, and 2048 prompt rows gives maximum logit difference 0.
+- `TestRealQwen4MTPMatchesGreedy`: repetitive depths 2/3/adaptive and diverse
+  depths 2/3/4/adaptive match plain greedy 32/32 tokens; MTP prefill measured
+  117.7-130.8 ms (P2.3: 119.5-132.6 ms).
+
+2048-row attribution (`BenchmarkRealQwen4GPUAttribution`, `YUUKA_QWEN4_HC_DETAIL=1`,
+three alternating split/fused pairs; event ms, medians):
+
+| Bucket | Split A/B arm (ms) | Fused arm (ms) | Change (ms) |
+| --- | ---: | ---: | ---: |
+| `ffn_gate_shexp` | 6.9168 | 0 | -6.9168 (replaced below) |
+| `ffn_up_shexp` | 6.9709 | 0 | -6.9709 (replaced below) |
+| `gemm_swiglu_q8_tiled` | 0 | 13.0587 | +13.0587 (replaces the pair) |
+| `silu_mul` | 0.9431 | 0 | -0.9431 |
+| `quant_q8_1` | 2.4002 | 1.7947 | -0.6055 |
+| `ffn_down_shexp` | 6.5322 | 7.0837 | +0.5515 |
+| Shared block total | 23.7433 | 21.9106 | -1.8327 |
+| Whole prefill event sum | 901.7482 | 896.7838 | -4.9644 |
+| Whole prefill wall | 909.0794 | 904.0164 | -5.0630 |
+
+The split arm runs measured 901.75 / 901.97 / 898.46 ms event time and
+909.08 / 909.79 / 905.93 ms wall; the fused arm measured 900.59 / 896.78 /
+895.28 ms event time and 908.26 / 904.02 / 902.32 ms wall (pairwise whole-plan
+event deltas -1.16 / -5.19 / -3.18 ms, median -3.18 ms). The shared block is
+the clear attribution signal: the fused pair (13.06 ms) saves 0.83 ms over the
+two split projections (13.89 ms), `silu_mul` and the shared-down quantize share
+remove 1.55 ms, while the current tiled down consumer adds 0.55 ms over the
+row-major direct tile. The row-major direct tile remains the faster P2.4
+consumer; P3's blocked W8A8 kernel is the planned route that consumes the same
+tiled layout and is expected to recover that regression.
+
+Real wall cells (prompt 2048, chunk 2048, context 2176 unless noted):
+
+| Cell | P2.3 tree (2026-12-18) | P2.4 tree |
+| --- | ---: | ---: |
+| Prompt 2048 prefill p50 | 0.888 s (2306.86 tok/s) | 0.890-0.896 s (2284.90-2300.63 tok/s, three runs) |
+| Prompt 512 prefill p50 | 0.260 s (1969.65 tok/s) | 0.258 s (1982.66 tok/s) |
+| Prompt 128 prefill p50 | 0.114 s (1124.40 tok/s) | 0.113 s (1133.61 tok/s) |
+
+The 2048 wall cell did not show a clear gain over P2.3 in this run set: the
+attribution reductions are a few milliseconds and sit inside the observed
+clock/thermal spread (three independent 2048-row runs measured 0.890 / 0.892 /
+0.896 s p50). The 512 and 128 cells improve by about 2 ms and 1 ms
+respectively. The measured shared-block gain is below the plan's rough P2
+range, and the P2.4/whole-P2 target is recorded as only partially met; the
+remaining shared-expert cost is deferred to P3.
+
 ## Decisions and rejected routes
 
+- **Selected (modest gain; tiled consumer pending P3):** the ABI 41 fused
+  shared-expert Q8_0 gate/up MMQ pair writes the SwiGLU product directly in
+  the tiled Q8 layout (`GEMM_SWIGLU_Q8_TILED`, opcode 79) consumed by the
+  tiled Q8_0 MMQ down projection, and F16 output flags write the down
+  projection's F16 activation directly for wide F16 routes. The Q8 path is
+  bit-identical to the split route and real 128/512/2048-token fast logits, and
+  the split arm stays behind
+  `YUUKA_QWEN4_NO_SHARED_EXPERT_FUSION=1`. The 2048-row shared block measured
+  23.74 -> 21.91 ms (-1.83 ms; whole-plan median 901.75 -> 896.78 ms, -4.96 ms,
+  pairwise event deltas -1.16/-5.19/-3.18 ms), with plan ops 2044 -> 1927. The
+  tiled down consumer is +0.55 ms over the row-major direct tile and P3's
+  blocked W8A8 kernel is planned to remove that overhead; real prompt-2048
+  wall p50 stayed 0.890-0.896 s (within spread of P2.3's 0.888 s) while 512
+  and 128 improved to 0.258 s and 0.113 s. Details are in the P2.4 section
+  above.
 - **Selected:** the ABI 40 fused QSA attention projection epilogues (P2.3 of the
   prefill plan): query and indexer query norm/RoPE and key/value paged KV store
   run in the wide F16 projection tile, bit-identical to the split operators,
@@ -1351,7 +1479,8 @@ delta; the 512 and 128 cells are unchanged within the run spread.
   available for future codebook dtypes without a bespoke prefill kernel; it is
   off by default and charges `PrefillReencodeBytes` to UMA admission.
 - **Rejected:** fused WMMA SwiGLU for the shared-expert Q8_0 gate/up pair (2x
-  slower than the split MMQ pair sharing one Q8_1 tile).
+  slower than the split MMQ pair sharing one Q8_1 tile). This remains the
+  rejected WMMA form; ABI 41 adds the separate fused MMQ pair above.
 - **Rejected:** lowering the int8 MMQ assignment tile for the remaining IQ
   codebooks below 512 rows when the F16 route is eligible; measured F16 wins
   only at 512 rows and above.

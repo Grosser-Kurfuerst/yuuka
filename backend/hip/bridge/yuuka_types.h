@@ -151,5 +151,47 @@ typedef enum yuuka_dtype {
  * preparation bit for bit. Position + displacement + batch must not exceed
  * capacity at execution. */
 #define YUUKA_OP_FLAG_ATTN_KV_STORE 0x800000u
+/* GEMM_SWIGLU writes its FP32 SwiGLU result as F16 into buf[2] instead of
+ * FP32. The conversion is the round-to-nearest image of the FP32 result, so a
+ * following wide F16 projection can consume it without a cast pass. buf[0] and
+ * buf[1] remain the gate and up weights and buf[2] the F16 output. */
+#define YUUKA_OP_FLAG_SWIGLU_OUT_F16 0x1000000u
+/* SILU_MUL writes its FP32 SiLU(gate)*up result as F16 into buf[2] instead of
+ * FP32. The conversion is the round-to-nearest image, matching CAST_F16. */
+#define YUUKA_OP_FLAG_SILU_OUT_F16 0x2000000u
+/* GEMM path MMQ with Q8_0 weights reads buf[1] as the tiled Q8 activation
+ * layout instead of row-major Q8_1 digits plus scales: one 576-byte tile per
+ * (16-token tile, 32-value K block), holding two 256-byte WMMA-fragment-order
+ * halves followed by 16 FP32 token scales. buf[3] must be null. The layout is
+ * produced by GEMM_SWIGLU_Q8_TILED and matches the planned W8A8 route. */
+#define YUUKA_OP_FLAG_MMQ_TILED_ACT 0x4000000u
+
+/* Tiled Q8 activation layout shared by the dense Q8_0 projections. Each
+ * (16-token tile, 32-value K block) tile is 576 bytes: 16 tokens x 16 bytes
+ * for the first 16 K values at offset 0, 16 tokens x 16 bytes for the second
+ * 16 K values at offset 256, and 16 FP32 token scales at offset 512. Tiles are
+ * ordered token-tile-major, then K block. */
+#define YUUKA_Q8_TILED_TOKENS 16u
+#define YUUKA_Q8_TILED_BYTES 576u
+#define YUUKA_Q8_TILED_SCALE_OFFSET 512u
+
+static inline int yuuka_q8_tiled_bytes(uint64_t rows, uint64_t width,
+                                        uint64_t * out) {
+    if (rows == 0 || width == 0 || width % 32u != 0 || out == NULL) {
+        return 0;
+    }
+    const uint64_t tiles = (rows + YUUKA_Q8_TILED_TOKENS - 1u) /
+                           YUUKA_Q8_TILED_TOKENS;
+    const uint64_t blocks = width / 32u;
+    if (tiles > UINT64_MAX / blocks) {
+        return 0;
+    }
+    const uint64_t total = tiles * blocks;
+    if (total > UINT64_MAX / YUUKA_Q8_TILED_BYTES) {
+        return 0;
+    }
+    *out = total * YUUKA_Q8_TILED_BYTES;
+    return 1;
+}
 
 #endif /* YUUKA_TYPES_H */

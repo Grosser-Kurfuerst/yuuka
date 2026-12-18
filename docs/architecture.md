@@ -451,6 +451,18 @@ Event -> Go completion -> sampling/streaming
   input and output may share a buffer range; every other writable overlap is
   rejected. `Options.DisablePrefillHCCombineNorm` selects the split pair for
   A/B measurement.
+- ABI 41 adds `GEMM_SWIGLU_Q8_TILED` (opcode 79), the fused Q8_0 shared-expert
+  gate/up MMQ pair writing `silu(gate*x)*up` directly in the 576-byte tiled Q8
+  activation layout (16 tokens x 32 values: two 256-byte WMMA-fragment halves
+  plus 16 FP32 scales), and `YUUKA_OP_FLAG_MMQ_TILED_ACT` on the Q8_0 MMQ GEMM
+  to consume that layout without a row-major Q8_1 pass. The pair's quantized
+  tile and the tiled consumer's FP32 output are bit-identical to the split
+  MMQ pair, `SILU_MUL`, `QUANT_Q8_1`, and row-major MMQ route. The same ABI
+  adds `YUUKA_OP_FLAG_SWIGLU_OUT_F16` and `YUUKA_OP_FLAG_SILU_OUT_F16` so the
+  shared-expert SwiGLU producer can write the down projection's F16 activation
+  directly, matching `CAST_F16` byte for byte.
+  `Options.DisablePrefillSharedExpertFusion` selects the split route for A/B
+  measurement.
 - ABI 40 adds `YUUKA_OP_FLAG_ATTN_NORM_ROPE` and
   `YUUKA_OP_FLAG_ATTN_KV_STORE` to the wide F16 dense GEMM. The first fuses
   per-head RMSNorm and RoPE into the query and indexer query projection

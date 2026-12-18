@@ -12,7 +12,7 @@
 extern "C" {
 #endif
 
-#define YUUKA_HIP_ABI_VERSION 40
+#define YUUKA_HIP_ABI_VERSION 41
 
 #if defined(_WIN32)
 #define YUUKA_API __declspec(dllexport)
@@ -222,7 +222,15 @@ typedef enum yuuka_op_code {
     /* Increments the graph dynamic position slot on the device by n[0]. It is
      * graph-only and has no buffer slots. */
     YUUKA_OP_DYNAMIC_ADVANCE = 77,
-    YUUKA_OP_HC_WRITE_NORM_QUANT_Q8 = 78
+    YUUKA_OP_HC_WRITE_NORM_QUANT_Q8 = 78,
+    /* Fused Q8_0 gate/up MMQ pair writing SiLU(gate)*up directly in the tiled
+     * Q8 layout. buf0 gate weights, buf1 up weights, buf2 Q8_1 activation
+     * digits [rows,n_in], buf3 float2 Q8_1 block scales [rows,n_in/32], buf4
+     * tiled Q8 output [ceil(rows/16)*(n_out/32)*576]; n={n_in,n_out,rows};
+     * u[0]=dtype (Q8_0). n_in%128==0, n_out%64==0, rows>=64. The layout and
+     * quantization match the split MMQ pair plus SILU_MUL_QUANT_Q8_1 bit for
+     * bit; see docs/kernels.md. */
+    YUUKA_OP_GEMM_SWIGLU_Q8_TILED = 79
 } yuuka_op_code;
 
 /* Route selector for opcodes whose math is shared and only the launch strategy
@@ -768,6 +776,10 @@ YUUKA_API yuuka_status yuuka_gemv_batch(yuuka_stream * stream, yuuka_buffer * ou
  *                        n={cols,rows,row_bytes,vocab}; u[0]=dtype
  *   CAST_F16:            buf0 FP32 src, buf1 FP16 dst; n[0]=elements
  *   CAST_BF16:           buf0 FP32 src, buf1 BF16 dst; n[0]=elements
+ *   SILU_MUL:            buf0 and buf1 FP32 gate/up inputs, buf2 output;
+ *                        n[0]=elements. With YUUKA_OP_FLAG_SILU_OUT_F16 buf2 is
+ *                        F16 instead of FP32; out[0..1] and buf2 offset must be
+ *                        4/4/2-byte aligned.
  *   DEQUANT_F16:         buf0 packed weights, buf1 FP16 dst;
  *                        n[0]=n_in, n[1]=n_out, u[0]=dtype
  *   QUANT_Q8_1:          buf0 FP32 src, buf1 int8 dst, buf2 float2 block
@@ -785,8 +797,11 @@ YUUKA_API yuuka_status yuuka_gemv_batch(yuuka_stream * stream, yuuka_buffer * ou
  *                        compatibility.
  *   GEMM with path MMQ:  buf0 packed weights, buf1 Q8_1 int8 activations,
  *                        buf2 FP32 out, buf3 float2 block scales;
- *                        n={n_in,n_out,rows}; u[0]=Q4_K/Q5_K/Q6_K;
- *                        n_in must be a multiple of 256
+ *                        n={n_in,n_out,rows}; u[0]=Q4_K/Q5_K/Q6_K/Q8_0/IQ4;
+ *                        n_in must be a multiple of 256 (Q8_0 direct: 128).
+ *                        With YUUKA_OP_FLAG_MMQ_TILED_ACT buf1 is the tiled
+ *                        Q8 layout and buf3 must be null; requires Q8_0,
+ *                        K%128 and N%128 == 0, gfx1151, and at least 64 rows.
  *   GEMM path F16_128 with ATTN_NORM_ROPE: buf0 packed weights, buf1 F16
  *                        activation, buf2 FP32 out, buf3 FP32 head norm
  *                        weights; n[3]=head_dim, n[4]=head_stride,
@@ -811,7 +826,16 @@ YUUKA_API yuuka_status yuuka_gemv_batch(yuuka_stream * stream, yuuka_buffer * ou
  *   GEMM_SWIGLU:         buf0 gate weights, buf1 up weights, buf2 FP32 x,
  *                        buf3 out; n={n_in,n_out,rows}; u[0]=dtype. Both
  *                        weights share dtype and shape; out holds
- *                        silu(W_gate*x) * (W_up*x) in FP32.
+ *                        silu(W_gate*x) * (W_up*x) in FP32. With
+ *                        YUUKA_OP_FLAG_SWIGLU_OUT_F16 buf3 holds the F16
+ *                        round-to-nearest image of the same result.
+ *   GEMM_SWIGLU_Q8_TILED: buf0 gate weights, buf1 up weights, buf2 Q8_1
+ *                        activation digits, buf3 Q8_1 block scales, buf4 tiled
+ *                        Q8 output; n={n_in,n_out,rows}; u[0]=Q8_0; requires
+ *                        gfx1151, K%128 and N%64 == 0, rows>=64. Writes
+ *                        ceil(rows/16)*(n_out/32)*576 bytes; the tile layout
+ *                        and values match the split MMQ pair plus
+ *                        SILU_MUL_QUANT_Q8_1 bit for bit.
  *   LM_HEAD:             buf0 packed weights, buf1 FP32 x, buf2 FP32 out;
  *                        n={n_in,n_out,rows}; u[0]=dtype. The generic route is
  *                        the streaming form of yuuka_lm_head; route

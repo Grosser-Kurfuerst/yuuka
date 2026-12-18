@@ -79,6 +79,132 @@ bool test_gemm_swiglu(yuuka_device * device, yuuka_stream * stream,
 }
 
 
+
+// test_gemm_swiglu_f16 compares the F16-output fused SwiGLU op against the
+// FP32-output form followed by CAST_F16: both routes must write the same
+// round-to-nearest half bytes for every dtype and tile form.
+bool test_gemm_swiglu_f16(yuuka_device * device, yuuka_stream * stream,
+                          yuuka_event * event, yuuka_dtype dtype, const char * name,
+                          int64_t n_in, int64_t n_out, int64_t rows,
+                          std::mt19937 & rng) {
+    std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
+    std::vector<float> x(size_t(n_in * rows));
+    for (float & v : x) v = dist(rng);
+    std::vector<uint8_t> gate = pack_weights(dtype, rng, n_in, n_out);
+    std::vector<uint8_t> up = pack_weights(dtype, rng, n_in, n_out);
+    const size_t out_elems = size_t(rows * n_out);
+    Buffer gb, ub, xb, f32, h16a, h16b;
+    bool ok = alloc(device, gb, gate.size()) && alloc(device, ub, up.size()) &&
+              alloc(device, xb, x.size() * 4) &&
+              alloc(device, f32, out_elems * 4) &&
+              alloc(device, h16a, out_elems * 2) &&
+              alloc(device, h16b, out_elems * 2) &&
+              upload(gb, gate.data(), gate.size()) &&
+              upload(ub, up.data(), up.size()) && upload_vec(xb, x);
+    yuuka_plan * split = nullptr;
+    yuuka_plan * fused = nullptr;
+    if (ok) ok = check_status(yuuka_plan_create(device, &split), "create f16 split plan") &&
+                 check_status(yuuka_plan_create(device, &fused), "create f16 fused plan");
+    if (ok) {
+        yuuka_op op{};
+        op.code = YUUKA_OP_GEMM_SWIGLU;
+        op.buf[0] = gb.buf; op.buf[1] = ub.buf; op.buf[2] = xb.buf; op.buf[3] = f32.buf;
+        op.n[0] = uint64_t(n_in); op.n[1] = uint64_t(n_out); op.n[2] = uint64_t(rows);
+        op.u[0] = dtype;
+        ok = check_status(yuuka_plan_add(split, &op), "add f32 swiglu");
+        if (ok) {
+            yuuka_op cast{};
+            cast.code = YUUKA_OP_CAST_F16;
+            cast.buf[0] = f32.buf; cast.buf[1] = h16a.buf;
+            cast.n[0] = uint64_t(out_elems);
+            ok = check_status(yuuka_plan_add(split, &cast), "add cast f16");
+        }
+    }
+    if (ok) {
+        yuuka_op op{};
+        op.code = YUUKA_OP_GEMM_SWIGLU;
+        op.flags = YUUKA_OP_FLAG_SWIGLU_OUT_F16;
+        op.buf[0] = gb.buf; op.buf[1] = ub.buf; op.buf[2] = xb.buf; op.buf[3] = h16b.buf;
+        op.n[0] = uint64_t(n_in); op.n[1] = uint64_t(n_out); op.n[2] = uint64_t(rows);
+        op.u[0] = dtype;
+        ok = check_status(yuuka_plan_add(fused, &op), "add f16 swiglu");
+    }
+    ok = ok && execute(split, stream, event, 0) && execute(fused, stream, event, 0);
+    std::vector<uint16_t> got_a(out_elems), got_b(out_elems);
+    ok = ok && download_vec(h16a, got_a) && download_vec(h16b, got_b);
+    if (ok && std::memcmp(got_a.data(), got_b.data(), out_elems * 2) != 0) {
+        for (size_t i = 0; i < out_elems; ++i) {
+            if (got_a[i] != got_b[i]) {
+                std::fprintf(stderr, "%s F16 SwiGLU differs at %zu: %04x vs %04x\n",
+                             name, i, unsigned(got_a[i]), unsigned(got_b[i]));
+                break;
+            }
+        }
+        ok = false;
+    }
+    std::printf("%s fused SwiGLU F16 output: %s\n", name, ok ? "ok" : "FAILED");
+    if (split != nullptr) yuuka_plan_destroy(split);
+    if (fused != nullptr) yuuka_plan_destroy(fused);
+    release(h16b); release(h16a); release(f32); release(xb); release(ub); release(gb);
+    return ok;
+}
+
+// test_silu_mul_f16 checks that SILU_MUL with the F16 output flag matches the
+// FP32 result followed by CAST_F16 byte for byte.
+bool test_silu_mul_f16(yuuka_device * device, yuuka_stream * stream,
+                       yuuka_event * event, int64_t n, std::mt19937 & rng) {
+    std::uniform_real_distribution<float> dist(-4.0f, 4.0f);
+    std::vector<float> gate(static_cast<size_t>(n)), up(static_cast<size_t>(n));
+    for (int64_t i = 0; i < n; ++i) {
+        gate[size_t(i)] = dist(rng);
+        up[size_t(i)] = dist(rng);
+    }
+    Buffer gb, ub, f32, h16a, h16b;
+    bool ok = alloc(device, gb, size_t(n) * 4) && alloc(device, ub, size_t(n) * 4) &&
+              alloc(device, f32, size_t(n) * 4) &&
+              alloc(device, h16a, size_t(n) * 2) &&
+              alloc(device, h16b, size_t(n) * 2) &&
+              upload_vec(gb, gate) && upload_vec(ub, up);
+    yuuka_plan * split = nullptr;
+    yuuka_plan * fused = nullptr;
+    if (ok) ok = check_status(yuuka_plan_create(device, &split), "create silu f16 split") &&
+                 check_status(yuuka_plan_create(device, &fused), "create silu f16 fused");
+    if (ok) {
+        yuuka_op op{};
+        op.code = YUUKA_OP_SILU_MUL;
+        op.buf[0] = gb.buf; op.buf[1] = ub.buf; op.buf[2] = f32.buf;
+        op.n[0] = uint64_t(n);
+        ok = check_status(yuuka_plan_add(split, &op), "add silu f32");
+        if (ok) {
+            yuuka_op cast{};
+            cast.code = YUUKA_OP_CAST_F16;
+            cast.buf[0] = f32.buf; cast.buf[1] = h16a.buf;
+            cast.n[0] = uint64_t(n);
+            ok = check_status(yuuka_plan_add(split, &cast), "add silu cast");
+        }
+    }
+    if (ok) {
+        yuuka_op op{};
+        op.code = YUUKA_OP_SILU_MUL;
+        op.flags = YUUKA_OP_FLAG_SILU_OUT_F16;
+        op.buf[0] = gb.buf; op.buf[1] = ub.buf; op.buf[2] = h16b.buf;
+        op.n[0] = uint64_t(n);
+        ok = check_status(yuuka_plan_add(fused, &op), "add silu f16");
+    }
+    ok = ok && execute(split, stream, event, 0) && execute(fused, stream, event, 0);
+    std::vector<uint16_t> got_a(static_cast<size_t>(n)), got_b(static_cast<size_t>(n));
+    ok = ok && download_vec(h16a, got_a) && download_vec(h16b, got_b);
+    if (ok && std::memcmp(got_a.data(), got_b.data(), size_t(n) * 2) != 0) {
+        std::fprintf(stderr, "SILU_MUL F16 output differs\n");
+        ok = false;
+    }
+    std::printf("fused SILU_MUL F16 output: %s\n", ok ? "ok" : "FAILED");
+    if (split != nullptr) yuuka_plan_destroy(split);
+    if (fused != nullptr) yuuka_plan_destroy(fused);
+    release(h16b); release(h16a); release(f32); release(ub); release(gb);
+    return ok;
+}
+
 bool test_hc_short_tail_wmma(yuuka_device * device, yuuka_stream * stream, yuuka_event * event) {
     constexpr int kWidth = 10240, kRank = 320, kPaddedRows = 32;
     std::mt19937 rng(4187);
@@ -217,6 +343,15 @@ int main() {
             ok = test_gemm_swiglu(device, stream, event, c.dtype, c.name, 256, 96,
                                   rows, rng, rounded_oracle) && ok;
         }
+    }
+    for (const auto & c : fused_cases) {
+        for (int64_t rows : {33, 70, 128}) {
+            ok = test_gemm_swiglu_f16(device, stream, event, c.dtype, c.name,
+                                      512, 128, rows, rng) && ok;
+        }
+    }
+    for (int64_t n : {1, 127, 1024, 65537}) {
+        ok = test_silu_mul_f16(device, stream, event, n, rng) && ok;
     }
     for (yuuka_dtype dtype : {YUUKA_DTYPE_Q4_K, YUUKA_DTYPE_Q5_K, YUUKA_DTYPE_Q6_K}) {
         for (int64_t rows : {17, 18, 32, 33, 64, 65, 96, 127}) {

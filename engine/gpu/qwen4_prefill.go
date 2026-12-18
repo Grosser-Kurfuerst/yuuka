@@ -187,7 +187,11 @@ func (m *Qwen4Model) prefillSpecs(rows int) []bufferSpec {
 	// The shared down projection quantizes its own 512-wide input. Keep it
 	// separate from xQ8 so the Q8_1 of subIn produced by the shared gate/up
 	// pair survives for the routed experts.
-	add(&p.sharedQ8, uint64(r*c.SharedFFNSize))
+	sharedQ8Bytes := uint64(r * c.SharedFFNSize)
+	if tiled, err := hip.Q8TiledLayoutBytes(r, c.SharedFFNSize); err == nil && tiled > sharedQ8Bytes {
+		sharedQ8Bytes = tiled
+	}
+	add(&p.sharedQ8, sharedQ8Bytes)
 	add(&p.sharedDS, uint64(r*((c.SharedFFNSize+31)/32))*8)
 
 	maxIn := max(w.hc, c.HiddenSize, w.query, c.SSMInnerSize, c.SharedFFNSize, c.HCLowRank)

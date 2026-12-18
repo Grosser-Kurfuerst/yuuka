@@ -263,6 +263,171 @@ bool test_direct_q6_mmq(yuuka_device * device, yuuka_stream * stream, yuuka_even
     return ok;
 }
 
+
+// test_gemm_swiglu_q8_tiled checks the fused Q8_0 gate/up pair and the tiled
+// MMQ consumer against the split MMQ pair + SILU_MUL + QUANT_Q8_1 + MMQ
+// sequence: the tiled digits and per-token scales must equal the split
+// quantization bit for bit (for valid rows) and the down projection output must
+// be bit-identical.
+bool test_gemm_swiglu_q8_tiled(yuuka_device * device, yuuka_stream * stream,
+                               yuuka_event * event, int64_t n_in, int64_t n_out,
+                               int64_t hidden, int64_t rows, std::mt19937 & rng) {
+    std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
+    std::vector<float> x(size_t(n_in * rows));
+    for (float & v : x) v = dist(rng);
+    std::vector<uint8_t> gate = pack_weights(YUUKA_DTYPE_Q8_0, rng, n_in, n_out);
+    std::vector<uint8_t> up = pack_weights(YUUKA_DTYPE_Q8_0, rng, n_in, n_out);
+    std::vector<uint8_t> down = pack_weights(YUUKA_DTYPE_Q8_0, rng, n_out, hidden);
+    uint64_t tiled_bytes = 0;
+    if (!yuuka_q8_tiled_bytes(uint64_t(rows), uint64_t(n_out), &tiled_bytes)) {
+        std::fprintf(stderr, "tiled Q8 layout overflow\n");
+        return false;
+    }
+    const uint64_t q8_bytes = uint64_t(rows) * uint64_t(n_in);
+    const uint64_t ds_bytes = uint64_t(rows) * uint64_t(n_in / 32) * 8;
+    const uint64_t swiglu_bytes = uint64_t(rows) * uint64_t(n_out) * 4;
+    const uint64_t out_bytes = uint64_t(rows) * uint64_t(hidden) * 4;
+    Buffer gate_w, up_w, down_w, xb, qs, ds, gate_f, up_f, swiglu_f, split_q, split_ds,
+        tiled, split_out, fused_out;
+    bool ok = alloc(device, gate_w, gate.size()) && alloc(device, up_w, up.size()) &&
+              alloc(device, down_w, down.size()) && alloc(device, xb, x.size() * 4) &&
+              alloc(device, qs, q8_bytes) && alloc(device, ds, ds_bytes) &&
+              alloc(device, gate_f, size_t(rows * n_out) * 4) &&
+              alloc(device, up_f, size_t(rows * n_out) * 4) &&
+              alloc(device, swiglu_f, swiglu_bytes) &&
+              alloc(device, split_q, size_t(rows * n_out)) &&
+              alloc(device, split_ds, size_t(rows) * size_t(n_out / 32) * 8) &&
+              alloc(device, tiled, tiled_bytes) &&
+              alloc(device, split_out, out_bytes) &&
+              alloc(device, fused_out, out_bytes) &&
+              upload(gate_w, gate.data(), gate.size()) &&
+              upload(up_w, up.data(), up.size()) &&
+              upload(down_w, down.data(), down.size()) &&
+              upload_vec(xb, x);
+    yuuka_plan * split = nullptr;
+    yuuka_plan * fused = nullptr;
+    if (ok) ok = check_status(yuuka_plan_create(device, &split), "split plan create") &&
+                 check_status(yuuka_plan_create(device, &fused), "fused plan create");
+    auto add = [&](yuuka_plan * plan, const yuuka_op & op, const char * what) {
+        return check_status(yuuka_plan_add(plan, &op), what);
+    };
+    if (ok) {
+        yuuka_op op{};
+        op.code = YUUKA_OP_QUANT_Q8_1;
+        op.buf[0] = xb.buf; op.buf[1] = qs.buf; op.buf[2] = ds.buf;
+        op.n[0] = uint64_t(n_in); op.n[1] = uint64_t(rows);
+        ok = add(split, op, "split quant x") && add(fused, op, "fused quant x");
+    }
+    auto mmq = [&](yuuka_plan * plan, Buffer & w, Buffer & q, Buffer & s, Buffer & o,
+                   int64_t in, int64_t out, const char * what) {
+        yuuka_op op{};
+        op.code = YUUKA_OP_GEMM;
+        op.buf[0] = w.buf; op.buf[1] = q.buf; op.buf[2] = o.buf; op.buf[3] = s.buf;
+        op.n[0] = uint64_t(in); op.n[1] = uint64_t(out); op.n[2] = uint64_t(rows);
+        op.u[0] = YUUKA_DTYPE_Q8_0; op.u[1] = YUUKA_GEMM_PATH_MMQ;
+        return add(plan, op, what);
+    };
+    if (ok) {
+        ok = mmq(split, gate_w, qs, ds, gate_f, n_in, n_out, "split gate mmq") &&
+             mmq(split, up_w, qs, ds, up_f, n_in, n_out, "split up mmq");
+    }
+    if (ok) {
+        yuuka_op op{};
+        op.code = YUUKA_OP_SILU_MUL;
+        op.buf[0] = gate_f.buf; op.buf[1] = up_f.buf; op.buf[2] = swiglu_f.buf;
+        op.n[0] = uint64_t(rows * n_out);
+        ok = add(split, op, "split silu_mul");
+    }
+    if (ok) {
+        yuuka_op op{};
+        op.code = YUUKA_OP_QUANT_Q8_1;
+        op.buf[0] = swiglu_f.buf; op.buf[1] = split_q.buf; op.buf[2] = split_ds.buf;
+        op.n[0] = uint64_t(n_out); op.n[1] = uint64_t(rows);
+        ok = add(split, op, "split quant swiglu");
+    }
+    if (ok) ok = mmq(split, down_w, split_q, split_ds, split_out, n_out, hidden, "split down mmq");
+    if (ok) {
+        yuuka_op op{};
+        op.code = YUUKA_OP_GEMM_SWIGLU_Q8_TILED;
+        op.buf[0] = gate_w.buf; op.buf[1] = up_w.buf;
+        op.buf[2] = qs.buf; op.buf[3] = ds.buf; op.buf[4] = tiled.buf;
+        op.n[0] = uint64_t(n_in); op.n[1] = uint64_t(n_out); op.n[2] = uint64_t(rows);
+        op.u[0] = YUUKA_DTYPE_Q8_0;
+        ok = add(fused, op, "fused swiglu tiled");
+    }
+    if (ok) {
+        yuuka_op op{};
+        op.code = YUUKA_OP_GEMM;
+        op.flags = YUUKA_OP_FLAG_MMQ_TILED_ACT;
+        op.buf[0] = down_w.buf; op.buf[1] = tiled.buf; op.buf[2] = fused_out.buf;
+        op.n[0] = uint64_t(n_out); op.n[1] = uint64_t(hidden); op.n[2] = uint64_t(rows);
+        op.u[0] = YUUKA_DTYPE_Q8_0; op.u[1] = YUUKA_GEMM_PATH_MMQ;
+        ok = add(fused, op, "fused down tiled mmq");
+    }
+    if (ok) ok = execute(split, stream, event, 0) && execute(fused, stream, event, 0);
+    std::vector<int8_t> split_digits(size_t(rows * n_out));
+    std::vector<float> split_scales(size_t(rows) * size_t(n_out / 32) * 2);
+    std::vector<int8_t> got_tiled(static_cast<size_t>(tiled_bytes));
+    std::vector<float> got_out(size_t(rows * hidden));
+    std::vector<float> want_out(size_t(rows * hidden));
+    ok = ok && download_vec(split_q, split_digits) && download_vec(split_ds, split_scales) &&
+         download_vec(tiled, got_tiled) && download_vec(split_out, want_out) &&
+         download_vec(fused_out, got_out);
+    if (ok) {
+        const size_t blocks = size_t(n_out / 32);
+        for (int64_t r = 0; r < rows && ok; ++r) {
+            const size_t tt = size_t(r / 16);
+            const size_t tl = size_t(r % 16);
+            for (size_t b = 0; b < blocks && ok; ++b) {
+                const size_t base = ((tt * blocks) + b) * YUUKA_Q8_TILED_BYTES;
+                for (size_t k = 0; k < 32; ++k) {
+                    const int8_t got = got_tiled[base + (k / 16) * 256 + tl * 16 + (k % 16)];
+                    const int8_t want = split_digits[size_t(r) * size_t(n_out) + b * 32 + k];
+                    if (got != want) {
+                        std::fprintf(stderr,
+                                     "tiled Q8 digit differs at row %lld block %zu k %zu\n",
+                                     static_cast<long long>(r), b, k);
+                        ok = false;
+                        break;
+                    }
+                }
+                if (!ok) break;
+                float got_scale = 0.0f;
+                std::memcpy(&got_scale,
+                            got_tiled.data() + base + YUUKA_Q8_TILED_SCALE_OFFSET + tl * 4, 4);
+                const float want_scale =
+                    split_scales[(size_t(r) * blocks + b) * 2];
+                if (std::memcmp(&got_scale, &want_scale, sizeof(float)) != 0) {
+                    std::fprintf(stderr, "tiled Q8 scale differs at row %lld block %zu\n",
+                                 static_cast<long long>(r), b);
+                    ok = false;
+                }
+            }
+        }
+        if (ok && std::memcmp(got_out.data(), want_out.data(), out_bytes) != 0) {
+            for (size_t i = 0; i < got_out.size(); ++i) {
+                if (got_out[i] != want_out[i]) {
+                    std::fprintf(stderr,
+                                 "tiled MMQ down differs at row %zu col %zu\n",
+                                 i / size_t(hidden), i % size_t(hidden));
+                    break;
+                }
+            }
+            ok = false;
+        }
+    }
+    std::printf("fused shared SwiGLU Q8 tiled %lldx%lld->%lld M=%lld: %s\n",
+                static_cast<long long>(n_in), static_cast<long long>(n_out),
+                static_cast<long long>(hidden), static_cast<long long>(rows),
+                ok ? "ok" : "FAILED");
+    if (split != nullptr) yuuka_plan_destroy(split);
+    if (fused != nullptr) yuuka_plan_destroy(fused);
+    release(fused_out); release(split_out); release(tiled); release(split_ds);
+    release(split_q); release(swiglu_f); release(up_f); release(gate_f);
+    release(ds); release(qs); release(xb); release(down_w); release(up_w); release(gate_w);
+    return ok;
+}
+
 } // namespace
 
 int main() {
@@ -376,6 +541,12 @@ int main() {
     ok = test_gemm_mmq_row_tail(device, stream, event, YUUKA_DTYPE_Q4_K, 1024, 256, tail_rng) && ok;
     ok = test_gemm_mmq_row_tail(device, stream, event, YUUKA_DTYPE_Q4_K, 9216, 512, tail_rng) && ok;
     ok = test_gemm_mmq_row_tail(device, stream, event, YUUKA_DTYPE_Q5_K, 8192, 512, tail_rng) && ok;
+    std::mt19937 shared_rng(5151);
+    ok = test_gemm_swiglu_q8_tiled(device, stream, event, 256, 128, 256, 64, shared_rng) && ok;
+    ok = test_gemm_swiglu_q8_tiled(device, stream, event, 256, 128, 256, 129, shared_rng) && ok;
+    ok = test_gemm_swiglu_q8_tiled(device, stream, event, 2048, 512, 2048, 129, shared_rng) && ok;
+    ok = test_gemm_swiglu_q8_tiled(device, stream, event, 2048, 512, 2048, 512, shared_rng) && ok;
+
     std::mt19937 q6_rng(732);
     ok = test_direct_q6_mmq(device, stream, event, 9216, 2560, q6_rng) && ok;
     ok = test_direct_q6_mmq(device, stream, event, 2560, 1024, q6_rng) && ok;
