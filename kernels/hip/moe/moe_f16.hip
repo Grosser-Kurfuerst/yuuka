@@ -2,6 +2,9 @@
 #include "../iq_decode.cuh"
 #include "../quant.cuh"
 #include "../yuuka_kernels.h"
+// The MoE work-tile layout helper and its descriptor types are part of the
+// public C ABI, so this TU needs the ABI header as well.
+#include "yuuka_hip.h"
 
 // F16 WMMA grouped expert GEMM for the qwen4exp prefill FFN.
 //
@@ -325,7 +328,7 @@ __device__ __forceinline__ void decode_span8_words(const uint8_t * row, int64_t 
 // F16 span layout. Each entry is one 8-value span of one assignment; the row
 // index is indirect for gate/up and the compact slot for down. Tokens past take
 // are zeroed so their WMMA rows contribute nothing.
-template <bool kBySlot, int kStep>
+template <bool kBySlot, int kStep, bool kPadded = false>
 __device__ __forceinline__ void stage_f16_activations(
     uint4 * tile, const uint16_t * src, const int32_t * assign_rows,
     int64_t bucket, int a0, int take, int64_t n_in, int64_t k0) {
@@ -335,10 +338,23 @@ __device__ __forceinline__ void stage_f16_activations(
         const int span = idx % kSpans;
         uint4 value = make_uint4(0, 0, 0, 0);
         if (token < take) {
-            const int64_t row = kBySlot ? bucket + a0 + token
-                                        : int64_t(assign_rows[bucket + a0 + token]);
-            value = *reinterpret_cast<const uint4 *>(
-                src + row * n_in + k0 + 8 * span);
+            int64_t row = 0;
+            bool live = true;
+            if constexpr (kBySlot) {
+                row = bucket + a0 + token;
+                if constexpr (kPadded) {
+                    live = assign_rows[row] >= 0;
+                }
+            } else {
+                row = int64_t(assign_rows[bucket + a0 + token]);
+                if constexpr (kPadded) {
+                    live = row >= 0;
+                }
+            }
+            if (live) {
+                value = *reinterpret_cast<const uint4 *>(
+                    src + row * n_in + k0 + 8 * span);
+            }
         }
         tile[span * kTokenTile + (token ^ span)] = value;
     }
@@ -455,9 +471,11 @@ __device__ __forceinline__ void decode_down_weights(
 // gate lanes stage, and every thread of the block participates in the copy.
 // The caller executes the function for every subtile below the live count, so
 // the barrier below is block-uniform.
+template <bool kPadded = false>
 __device__ __forceinline__ void write_gate_up_tile(
     uint16_t * out, uint16_t * stage, const F16Accum &acc, int t, int take,
-    int64_t bucket, int a0, int n0, int n_out, int wave, int lane) {
+    int64_t bucket, int a0, int n0, int n_out, const int32_t * assign_rows,
+    int wave, int lane) {
     const int half = lane >> 4;
     const int col = lane & 15;
     #pragma unroll
@@ -479,7 +497,11 @@ __device__ __forceinline__ void write_gate_up_tile(
         const int token = idx / (kOutChannels / 8);
         const int col8 = idx % (kOutChannels / 8);
         const int row = t * kTokenFrag + token;
-        if (row < take) {
+        bool live = row < take;
+        if constexpr (kPadded) {
+            live = live && assign_rows[bucket + a0 + row] >= 0;
+        }
+        if (live) {
             const int64_t dst = int64_t(bucket + a0 + row) * n_out + n0;
             *reinterpret_cast<uint4 *>(out + dst + 8 * col8) =
                 reinterpret_cast<const uint4 *>(stage + token * kOutStride)[col8];
@@ -491,7 +513,7 @@ __device__ __forceinline__ void write_gate_up_tile(
 // write_down_tile stages the down rows of one 16-row subtile and writes them to
 // (assignment row, slot) order for the existing reduce-add. kF16Out rounds the
 // accumulated row to F16 once; the FP32 form writes the accumulators unchanged.
-template <bool kF16Out>
+template <bool kF16Out, bool kPadded = false>
 __device__ __forceinline__ void write_down_tile(
     void * out, void * stage, const F16Accum &acc, int t, int take,
     int64_t bucket, int a0, int n0, int n_out, int used,
@@ -513,7 +535,11 @@ __device__ __forceinline__ void write_down_tile(
             const int token = idx / (kDownChannels / 8);
             const int col8 = idx % (kDownChannels / 8);
             const int row = t * kTokenFrag + token;
-            if (row < take) {
+            bool live = row < take;
+            if constexpr (kPadded) {
+                live = live && assign_rows[bucket + a0 + row] >= 0;
+            }
+            if (live) {
                 const int64_t j = bucket + a0 + row;
                 const int64_t at =
                     (int64_t(assign_rows[j]) * used + assign_slots[j]) * n_out + n0;
@@ -536,7 +562,11 @@ __device__ __forceinline__ void write_down_tile(
             const int token = idx / (kDownChannels / 4);
             const int col4 = idx % (kDownChannels / 4);
             const int row = t * kTokenFrag + token;
-            if (row < take) {
+            bool live = row < take;
+            if constexpr (kPadded) {
+                live = live && assign_rows[bucket + a0 + row] >= 0;
+            }
+            if (live) {
                 const int64_t j = bucket + a0 + row;
                 const int64_t at =
                     (int64_t(assign_rows[j]) * used + assign_slots[j]) * n_out + n0;
@@ -619,7 +649,7 @@ __global__ void moe_gate_up_pair_f16_reference_kernel(
         for (int t = 0; t < kTokenTiles; ++t) {
             if (t < live) {
                 write_gate_up_tile(out, stage, accs[t], t, cnt, bucket, a0, n0,
-                                   n_out, wave, lane);
+                                   n_out, assign_rows, wave, lane);
             }
         }
     }
@@ -968,7 +998,7 @@ __global__ void moe_gate_up_pair_f16_kernel(
         for (int t = 0; t < kTokenTiles; ++t) {
             if (t < live) {
                 write_gate_up_tile(out, stage, accs[t], t, cnt, bucket, a0, n0,
-                                   n_out, wave, lane);
+                                   n_out, assign_rows, wave, lane);
             }
         }
     }
@@ -1028,12 +1058,158 @@ __global__ void moe_down_f16_kernel(
     }
 }
 
+// ---------------------------------------------------------------------------
+// Tiled route: one workgroup per (expert, token tile, output-channel tile).
+// The descriptors come from MOE_ROUTE with YUUKA_OP_FLAG_MOE_F16_TILES; bucket
+// offsets are 16-row padded and padding rows carry -1 assignment entries.
+// ---------------------------------------------------------------------------
+
+__device__ __forceinline__ bool load_f16_tile(const void * tiles, int index,
+                                               int & expert, int & first,
+                                               int & take) {
+    const auto * header = static_cast<const int32_t *>(tiles);
+    if (index < 0 || index >= header[0]) {
+        return false;
+    }
+    const auto * desc = reinterpret_cast<const yuuka_moe_work_tile *>(
+        static_cast<const uint8_t *>(tiles) + 16);
+    const yuuka_moe_work_tile tile = desc[index];
+    if (tile.expert < 0 || tile.first < 0 || tile.take <= 0 ||
+        tile.take > kTokenTile) {
+        return false;
+    }
+    expert = tile.expert;
+    first = tile.first;
+    take = tile.take;
+    return true;
+}
+
+template <uint32_t DType>
+__global__ void moe_gate_up_pair_f16_tiles_kernel(
+    uint16_t * out, const uint16_t * norm, const uint8_t * gate_w,
+    const uint8_t * up_w, uint64_t row_bytes, const void * tiles,
+    const int32_t * assign_rows, const int32_t * offsets, int n_in, int n_out) {
+    int expert = 0, a0 = 0, take = 0;
+    if (!load_f16_tile(tiles, int(blockIdx.y), expert, a0, take)) {
+        return;
+    }
+    if (out == nullptr || norm == nullptr || gate_w == nullptr ||
+        up_w == nullptr || assign_rows == nullptr || offsets == nullptr) {
+        return;
+    }
+    const int64_t bucket = offsets[expert];
+    const int64_t expert_stride = int64_t(expert) * n_out * row_bytes;
+    const int wave = threadIdx.x / 32;
+    const int lane = threadIdx.x % 32;
+    const int row = lane & 15;
+    const int half = lane >> 4;
+    const int n0 = blockIdx.x * kOutChannels;
+    const uint8_t * row_ptr = (row >= 8 ? up_w : gate_w) + expert_stride +
+                              int64_t(n0 + 8 * wave + (row & 7)) * row_bytes;
+
+    __shared__ __align__(16) uint4 act[kStageVecs];
+    __shared__ __align__(16) uint16_t stage[kTokenFrag * kOutStride];
+
+    const int live = (take + kTokenFrag - 1) / kTokenFrag;
+    F16Accum accs[kTokenTiles]{};
+    block_header<DType> header{};
+    for (int64_t k0 = 0; k0 < n_in; k0 += kStepK) {
+        stage_f16_activations<false, kStepK, true>(
+            act, norm, assign_rows, bucket, a0, take, n_in, k0);
+        __syncthreads();
+        if ((k0 & 255) == 0) {
+            header = load_block_header<DType>(row_ptr, k0);
+        }
+        decode_and_compute<DType>(accs, act, row_ptr, k0, half, header, live, lane);
+        __syncthreads();
+    }
+    #pragma unroll
+    for (int t = 0; t < kTokenTiles; ++t) {
+        if (t < live) {
+            write_gate_up_tile<true>(out, stage, accs[t], t, take, bucket, a0, n0,
+                                     n_out, assign_rows, wave, lane);
+        }
+    }
+}
+
+template <uint32_t DType, bool kF16Out>
+__global__ void moe_down_f16_tiles_kernel(
+    void * out, const uint16_t * act_in, const uint8_t * down_w,
+    uint64_t row_bytes, const void * tiles, const int32_t * assign_rows,
+    const int32_t * assign_slots, const int32_t * offsets, int n_in, int n_out,
+    int used) {
+    int expert = 0, a0 = 0, take = 0;
+    if (!load_f16_tile(tiles, int(blockIdx.y), expert, a0, take)) {
+        return;
+    }
+    if (out == nullptr || act_in == nullptr || down_w == nullptr ||
+        assign_rows == nullptr || assign_slots == nullptr || offsets == nullptr) {
+        return;
+    }
+    const int64_t bucket = offsets[expert];
+    const int64_t expert_stride = int64_t(expert) * n_out * row_bytes;
+    const int wave = threadIdx.x / 32;
+    const int lane = threadIdx.x % 32;
+    const int row = lane & 15;
+    const int half = lane >> 4;
+    const int n0 = blockIdx.x * kDownChannels;
+    const uint8_t * row_ptr = down_w + expert_stride +
+                              int64_t(n0 + 16 * wave + row) * row_bytes;
+
+    __shared__ __align__(16) uint4 act[kStageVecs];
+    __shared__ __align__(16) float stage[kTokenFrag * kDownStride];
+    __shared__ __align__(16) uint16_t stage_f16[kTokenFrag * kDownStrideF16];
+
+    const int live = (take + kTokenFrag - 1) / kTokenFrag;
+    F16Accum accs[kTokenTiles]{};
+    block_header<DType> header{};
+    for (int64_t k0 = 0; k0 < n_in; k0 += kStepK) {
+        stage_f16_activations<true, kStepK, true>(
+            act, act_in, assign_rows, bucket, a0, take, n_in, k0);
+        __syncthreads();
+        if ((k0 & 255) == 0) {
+            header = load_block_header<DType>(row_ptr, k0);
+        }
+        decode_and_compute<DType>(accs, act, row_ptr, k0, half, header, live, lane);
+        __syncthreads();
+    }
+    #pragma unroll
+    for (int t = 0; t < kTokenTiles; ++t) {
+        if (t < live) {
+            write_down_tile<kF16Out, true>(
+                out, kF16Out ? static_cast<void *>(stage_f16)
+                             : static_cast<void *>(stage),
+                accs[t], t, take, bucket, a0, n0, n_out, used, assign_rows,
+                assign_slots, wave, lane);
+        }
+    }
+}
+
 template <uint32_t DType>
 int launch_gate_up(void * out, const uint16_t * norm, const void * gate_exps,
                    const void * up_exps, const int32_t * counts,
-                   const int32_t * assign_rows, int experts, int hidden,
-                   int ffn, uint64_t row_bytes, const int32_t * offsets,
+                   const int32_t * assign_rows, int rows, int experts, int used,
+                   int hidden, int ffn, uint64_t row_bytes,
+                   const int32_t * offsets, const void * tiles,
                    hipStream_t stream, bool reference) {
+    if (tiles != nullptr) {
+        if (reference) {
+            return YUUKA_ERR_INVALID_ARGUMENT;
+        }
+        yuuka_moe_f16_tiles_layout layout{};
+        if (!yuuka_moe_f16_tiles_compute_layout(uint64_t(rows), uint64_t(experts),
+                                                uint64_t(used), &layout)) {
+            return YUUKA_ERR_INVALID_ARGUMENT;
+        }
+        const dim3 grid(static_cast<unsigned>(ffn / kOutChannels),
+                        static_cast<unsigned>(layout.capacity));
+        moe_gate_up_pair_f16_tiles_kernel<DType><<<grid, kThreads, 0, stream>>>(
+            static_cast<uint16_t *>(out), norm,
+            static_cast<const uint8_t *>(gate_exps),
+            static_cast<const uint8_t *>(up_exps), row_bytes, tiles, assign_rows,
+            offsets, hidden, ffn);
+        return hipPeekAtLastError() == hipSuccess ? YUUKA_OK : YUUKA_ERR_DEVICE;
+    }
     const dim3 grid(static_cast<unsigned>(ffn / kOutChannels),
                     static_cast<unsigned>(experts));
     if (reference) {
@@ -1053,9 +1229,32 @@ int launch_gate_up(void * out, const uint16_t * norm, const void * gate_exps,
 template <uint32_t DType>
 int launch_down(void * out, const uint16_t * act, const void * down_exps,
                 const int32_t * counts, const int32_t * assign_rows,
-                const int32_t * assign_slots, int experts, int used, int hidden,
-                int ffn, uint64_t row_bytes, const int32_t * offsets,
-                hipStream_t stream, bool reference, bool out_f16) {
+                const int32_t * assign_slots, int rows, int experts, int used,
+                int hidden, int ffn, uint64_t row_bytes,
+                const int32_t * offsets, const void * tiles, hipStream_t stream,
+                bool reference, bool out_f16) {
+    if (tiles != nullptr) {
+        if (reference) {
+            return YUUKA_ERR_INVALID_ARGUMENT;
+        }
+        yuuka_moe_f16_tiles_layout layout{};
+        if (!yuuka_moe_f16_tiles_compute_layout(uint64_t(rows), uint64_t(experts),
+                                                uint64_t(used), &layout)) {
+            return YUUKA_ERR_INVALID_ARGUMENT;
+        }
+        const dim3 grid(static_cast<unsigned>(hidden / kDownChannels),
+                        static_cast<unsigned>(layout.capacity));
+        if (out_f16) {
+            moe_down_f16_tiles_kernel<DType, true><<<grid, kThreads, 0, stream>>>(
+                out, act, static_cast<const uint8_t *>(down_exps), row_bytes, tiles,
+                assign_rows, assign_slots, offsets, ffn, hidden, used);
+        } else {
+            moe_down_f16_tiles_kernel<DType, false><<<grid, kThreads, 0, stream>>>(
+                out, act, static_cast<const uint8_t *>(down_exps), row_bytes, tiles,
+                assign_rows, assign_slots, offsets, ffn, hidden, used);
+        }
+        return hipPeekAtLastError() == hipSuccess ? YUUKA_OK : YUUKA_ERR_DEVICE;
+    }
     const dim3 grid(static_cast<unsigned>(hidden / kDownChannels),
                     static_cast<unsigned>(experts));
     if (reference) {
@@ -1092,8 +1291,11 @@ bool f16_expert_dtype(uint32_t dtype) {
            dtype == YUUKA_DTYPE_Q2_0;
 }
 
-constexpr uint32_t kFlagMask =
-    YUUKA_OP_FLAG_MOE_F16_REFERENCE | YUUKA_OP_FLAG_MOE_OUT_F16;
+constexpr uint32_t kGateUpFlagMask =
+    YUUKA_OP_FLAG_TAIL | YUUKA_OP_FLAG_MOE_F16_REFERENCE |
+    YUUKA_OP_FLAG_MOE_F16_TILES;
+constexpr uint32_t kDownFlagMask =
+    kGateUpFlagMask | YUUKA_OP_FLAG_MOE_OUT_F16;
 
 } // namespace
 
@@ -1104,24 +1306,27 @@ int launch_moe_gate_up_f16(const uint16_t * norm, const void * gate_exps,
                            const int32_t * assign_rows, uint16_t * out,
                            int rows, int experts, int used, int hidden, int ffn,
                            uint64_t hidden_row_bytes, uint32_t dtype,
-                           const int32_t * offsets, hipStream_t stream,
-                           uint32_t flags) {
+                           const int32_t * offsets, const void * tiles,
+                           hipStream_t stream, uint32_t flags) {
+    const bool tiled = (flags & YUUKA_OP_FLAG_MOE_F16_TILES) != 0;
+    const bool reference = (flags & YUUKA_OP_FLAG_MOE_F16_REFERENCE) != 0;
     if (norm == nullptr || gate_exps == nullptr || up_exps == nullptr ||
         counts == nullptr || assign_rows == nullptr || out == nullptr ||
         offsets == nullptr || rows <= 0 || experts <= 0 || used <= 0 ||
-        hidden <= 0 || ffn <= 0 || hidden % kStepK != 0 ||
+        used > experts || hidden <= 0 || ffn <= 0 || hidden % kStepK != 0 ||
         ffn % kOutChannels != 0 ||
         hidden_row_bytes != yuuka_packed_row_bytes(dtype, uint64_t(hidden)) ||
         !f16_expert_dtype(dtype) || hidden % 256 != 0 ||
-        (flags & ~YUUKA_OP_FLAG_MOE_F16_REFERENCE) != 0) {
+        (flags & ~kGateUpFlagMask) != 0 || tiled != (tiles != nullptr) ||
+        (tiled && reference)) {
         return YUUKA_ERR_INVALID_ARGUMENT;
     }
-    const bool reference = (flags & YUUKA_OP_FLAG_MOE_F16_REFERENCE) != 0;
     #define YUUKA_LAUNCH_MOE_F16_GATE_UP(DT)                                        \
         case DT:                                                                    \
             return launch_gate_up<DT>(out, norm, gate_exps, up_exps, counts,        \
-                                      assign_rows, experts, hidden, ffn,            \
-                                      hidden_row_bytes, offsets, stream, reference)
+                                      assign_rows, rows, experts, used, hidden,     \
+                                      ffn, hidden_row_bytes, offsets, tiles,        \
+                                      stream, reference)
     switch (dtype) {
         YUUKA_LAUNCH_MOE_F16_GATE_UP(YUUKA_DTYPE_Q4_K);
         YUUKA_LAUNCH_MOE_F16_GATE_UP(YUUKA_DTYPE_Q5_K);
@@ -1147,26 +1352,28 @@ int launch_moe_down_f16(const uint16_t * act, const void * down_exps,
                         const int32_t * assign_slots, void * out, int rows,
                         int experts, int used, int hidden, int ffn,
                         uint64_t ffn_row_bytes, uint32_t dtype,
-                        const int32_t * offsets, hipStream_t stream,
-                        uint32_t flags) {
+                        const int32_t * offsets, const void * tiles,
+                        hipStream_t stream, uint32_t flags) {
+    const bool tiled = (flags & YUUKA_OP_FLAG_MOE_F16_TILES) != 0;
+    const bool reference = (flags & YUUKA_OP_FLAG_MOE_F16_REFERENCE) != 0;
+    const bool out_f16 = (flags & YUUKA_OP_FLAG_MOE_OUT_F16) != 0;
     if (act == nullptr || down_exps == nullptr || counts == nullptr ||
         assign_rows == nullptr || assign_slots == nullptr || out == nullptr ||
         offsets == nullptr || rows <= 0 || experts <= 0 || used <= 0 ||
-        hidden <= 0 || ffn <= 0 || ffn % kStepK != 0 ||
+        used > experts || hidden <= 0 || ffn <= 0 || ffn % kStepK != 0 ||
         hidden % kDownChannels != 0 ||
         ffn_row_bytes != yuuka_packed_row_bytes(dtype, uint64_t(ffn)) ||
         !f16_expert_dtype(dtype) || ffn % 256 != 0 ||
-        (flags & ~kFlagMask) != 0) {
+        (flags & ~kDownFlagMask) != 0 || tiled != (tiles != nullptr) ||
+        (tiled && reference)) {
         return YUUKA_ERR_INVALID_ARGUMENT;
     }
-    const bool reference = (flags & YUUKA_OP_FLAG_MOE_F16_REFERENCE) != 0;
-    const bool out_f16 = (flags & YUUKA_OP_FLAG_MOE_OUT_F16) != 0;
     #define YUUKA_LAUNCH_MOE_F16_DOWN(DT)                                           \
         case DT:                                                                    \
             return launch_down<DT>(out, act, down_exps, counts, assign_rows,        \
-                                   assign_slots, experts, used, hidden, ffn,        \
-                                   ffn_row_bytes, offsets, stream, reference,       \
-                                   out_f16)
+                                   assign_slots, rows, experts, used, hidden, ffn,  \
+                                   ffn_row_bytes, offsets, tiles, stream,           \
+                                   reference, out_f16)
     switch (dtype) {
         YUUKA_LAUNCH_MOE_F16_DOWN(YUUKA_DTYPE_Q4_K);
         YUUKA_LAUNCH_MOE_F16_DOWN(YUUKA_DTYPE_Q5_K);

@@ -917,8 +917,182 @@ p50 decode; both returned identical greedy text. The repeat-verbatim workload
 above is the predictable-continuation case where the MTP draft pays off,
 matching the in-process repetitive/diverse prompt distinction.
 
+## Prefill P1.1: ordered scatter and F16 padded work tiles (2026-12-17)
+
+First package of the
+[Qwen4exp prefill performance plan](../plans/qwen4exp-prefill-performance.md)
+on the same checkpoint, PLE shard, host, and protocol (F16 KV, greedy, single
+GPU process, one warmup and three timed repetitions, p50). Power and clocks
+were not pinned; `rocm-smi` after the runs reported 46.0 °C and idle sclk
+level 0 (600 MHz), matching the earlier unpinned protocol.
+
+Changes on this tree:
+
+- The compact MoE scatter (`MOE_ROUTE`) now assigns one warp to each expert and
+  scans the routing slots in coalesced 32-slot ballots. Each lane's popcount
+  below its lane gives its rank, so buckets still receive assignments in
+  ascending `(row, slot)` order and repeated runs stay bit-identical.
+  `YUUKA_OP_FLAG_MOE_LEGACY_SCATTER` restores the previous one-thread-per-expert
+  scan for A/B measurement.
+- The F16 WMMA expert route (`MOE_GATE_UP`/`MOE_DOWN` route `F16`) now consumes
+  16-row-padded compact buckets (padding rows `-1` with zero weights) and an
+  occupied `(expert, token-tile)` descriptor list emitted by `MOE_ROUTE`
+  (ABI 37, `YUUKA_OP_FLAG_MOE_F16_TILES`). Each workgroup runs one
+  `(expert, token tile, output-channel tile)` item instead of looping over an
+  expert's tiles serially, and channel blocks of one token tile are adjacent in
+  dispatch order. `Options.DisableMoETiles` / `YUUKA_QWEN4_NO_MOE_TILES=1`
+  restores the legacy scatter and the unpadded F16 loop for A/B measurement.
+- Prefill scratch reserves the padded assignment/compact-activation bound
+  `rows*used + 15*min(experts, rows*used)` and the F16 descriptor buffer; the
+  LDS weight-block reference route stays the unpadded bit-exactness oracle.
+
+Correctness evidence on this tree:
+
+- `ctest --test-dir build --output-on-failure`: all tests pass, including
+  `hip_moe_correctness` (padded bucket, -1 padding, occupied descriptor list,
+  ascending order, replay determinism, and legacy scatter A/B),
+  `hip_moe_f16_tile_invariance` (tiled padded production route vs the unpadded
+  LDS reference over every bucket shape, dtype pair, and IQ codebook),
+  `hip_moe_f16_correctness`, `hip_gemm_f16_tile_invariance`,
+  `hip_hc_correctness`, `hip_plan_validation`, `hip_qsa_correctness`,
+  `hip_iq_moe_correctness`, `hip_iq_moe_mmq_correctness`, and
+  `hip_ssm_conv_f16_exact`.
+- `TestRealQwen4ExpGSQCPUPrefill`: max logit abs 1.32561e-4, logit relative
+  RMS 1.06967e-5, layer relative RMS 2.323e-5, and identical 6-token greedy
+  continuations on all three prompts (unchanged).
+- `TestRealQwen4ExpGPUPrefillFastNumerics`: top-10 overlap 10/10 and identical
+  64-token greedy continuations on every cell; teacher-forced PPL 1.852894 vs
+  1.852894 (0.0000% drift); logit cosine 0.988940-0.997433, so the recorded
+  0.999 criterion remains unmet and the test still exits nonzero on that
+  criterion alone.
+- Repeated 2048-token fast prefill logits are bit-identical (max diff 0), and
+  the legacy A/B arm (`YUUKA_QWEN4_NO_MOE_TILES=1`) matches the new route bit for
+  bit on the same prompt.
+- `TestRealQwen4MTPMatchesGreedy`: repetitive depths 2/3, adaptive depth 4, and
+  diverse depths 2/3/4/adaptive match plain greedy 32/32 tokens; MTP prefill is
+  118.6-130.8 ms.
+
+2048-row attribution (`BenchmarkRealQwen4GPUAttribution`, same command as
+section 1; diagnostic event timings, not wall medians):
+
+| Opcode / bucket | P1.1 A/B legacy (ms) | P1.1 default (ms) | Change |
+| --- | ---: | ---: | ---: |
+| Summed event time | 997.0 | 912.2 | -84.8 (-8.5%) |
+| Attribution wall | 1006.2 | 919.8 | -86.4 (-8.6%) |
+| `moe_route` | 43.24 | 5.51 | -37.73 (-87.3%) |
+| `moe_gate_up_f16` | 161.20 | 123.24 | -37.96 (-23.5%) |
+| `moe_down_f16` | 84.24 | 77.35 | -6.89 (-8.2%) |
+
+The other buckets are unchanged within run spread; the legacy A/B arm
+reproduces the fresh 997 ms/988 ms baseline.
+
+Real wall cell, prompt 2048, chunk 2048, context 2176:
+
+| Arm | Prefill p50 (s) | Prefill tok/s (p50) |
+| --- | ---: | ---: |
+| Fresh baseline (plan section 1) | 0.986 | 2078 |
+| Previous recorded best (`5262df9`) | 0.948 | 2161 |
+| P1.1 default | 0.910 | 2250.51 |
+
+Short cells on the P1.1 tree: prompt 128 measures 0.113 s (1133.09 tok/s p50),
+and prompt 512 measures 0.258 s (1986.65 tok/s p50), against the recorded
+0.112-0.114 s and 0.258-0.281 s cells, so neither regresses outside run spread.
+
+## Prefill P1.2: wide FP32 router tile (2026-12-17)
+
+Second package of the
+[Qwen4exp prefill performance plan](../plans/qwen4exp-prefill-performance.md)
+on the same checkpoint, PLE shard, host, and protocol (F16 KV, greedy, single
+GPU process, one warmup and three timed repetitions, p50). Power and clocks
+were not pinned; `rocm-smi` after the runs reported 46 °C and idle sclk level 0
+(600 MHz), matching the earlier unpinned protocol.
+
+Changes on this tree:
+
+- ABI 38 adds `YUUKA_OP_FLAG_F32_ROUTER_LEGACY` on the F32 2048->256 GEMM
+  (AUTO/WMMA, 1..4096 rows). The planner reaches it through
+  `AddGemmPathFlagsAt`; `Options.DisableRouterTile` and
+  `YUUKA_QWEN4_NO_ROUTER_TILE=1` select the A/B legacy arm.
+- The wide router tile is a 104-row by 256-channel block with a 32x13-thread
+  grid (416 threads), an 8x8 output tile per thread, one 32-K LDS stage with a
+  padded stride, and register prefetch of the next K stage while the current
+  stage computes. Its branchless loader clamps partial rows and pads the five
+  52-row weight groups; every output keeps one ascending-K FP32 accumulator.
+  At 2048 rows its 20 blocks fill the 20 multiprocessors and read the
+  activation once. Submissions of at least 256 rows select it; shorter
+  submissions keep the legacy 64x64 tile, and the legacy tile remains the A/B
+  arm at every row count. Both tiles are byte-identical to the scalar router.
+
+Correctness evidence on this tree:
+
+- `ctest --test-dir build --output-on-failure`: 30/30 pass, including
+  `hip_gemm_correctness` (wide and legacy router tiles against the scalar
+  kernel at 512, 1024, 2048 and partial 65, 255, 256, 1000, 1055, 2047 rows,
+  byte-equal with identical top-8 sets), `hip_plan_validation` (legacy flag
+  admitted only on the F32 2048->256 AUTO/WMMA cell), and the P1.1 expert,
+  F16, HC, QSA, SSM, and plan tests.
+- `go build ./...`, `go build -tags hip ./...`, `go vet ./...`,
+  `go vet -tags hip ./...`, `go test ./...`, `go test -race ./...`, and
+  `go test -tags hip -short ./engine/gpu ./backend/hip` pass, including
+  `TestRouterTileFlag` and `TestModelOptionPartition`.
+- `TestRealQwen4ExpGSQCPUPrefill`: unchanged maxima (max logit abs
+  1.32561e-4, logit relative RMS 1.06967e-5, layer relative RMS 2.323e-5) and
+  identical 6-token greedy continuations.
+- `TestRealQwen4ExpGPUPrefillFastNumerics`: top-10 overlap 10/10, identical
+  64-token greedy continuations on every cell, teacher-forced PPL 1.852894 vs
+  1.852894 (0.0000% drift), and logit cosine 0.988940-0.997433, identical to
+  the recorded cells; the recorded 0.999 criterion remains unmet and the test
+  still exits nonzero on that criterion alone.
+- Repeated 2048-token fast prefill logits are bit-identical (max diff 0), and
+  the legacy router A/B arm matches the wide route bit for bit on the same
+  prompt.
+- `TestRealQwen4MTPMatchesGreedy`: repetitive depths 2/3, adaptive depth 4,
+  and diverse depths 2/3/4/adaptive match plain greedy 32/32 tokens; MTP
+  prefill is 119.4-131.3 ms.
+
+2048-row router attribution (`BenchmarkRealQwen4GPUAttribution`, same command
+as section 1, alternating legacy and wide arms; router projection event ms):
+
+| Pair | Legacy `YUUKA_QWEN4_NO_ROUTER_TILE=1` (ms) | Wide default (ms) | Change (ms) |
+| --- | ---: | ---: | ---: |
+| 1 | 24.9042 | 18.1393 | -6.7649 |
+| 2 | 27.4161 | 18.3268 | -9.0893 |
+| 3 | 28.0199 | 18.0058 | -10.0141 |
+| Median | 27.4161 | 18.1393 | -9.2768 (-33.8%) |
+
+The legacy arm reproduces the pre-P1.2 router cell (26-27 ms); the wide arm
+lands at 18.1-18.3 ms. This misses the plan's 10-15 ms acceptance target, so
+the remaining gap is recorded rather than hidden: the kernel is 0.26 ms per
+layer on warm isolated model buffers, while the full profile pass pays the cold
+cache and interleaved-op context. The BF16 split-precision WMMA router with an
+exact near-tie fallback remains a deferred evaluation behind an explicit route
+flag and is not enabled here.
+
+Real wall cell, prompt 2048, chunk 2048, context 2176:
+
+| Arm | Prefill p50 (s) | Prefill tok/s (p50) |
+| --- | ---: | ---: |
+| Previous P1.1 cell (2026-12-17) | 0.910 | 2250.51 |
+| P1.2 default | 0.908 | 2255.32 |
+
+Short cells on the P1.2 tree: prompt 128 measures 0.114 s (1125.52 tok/s p50)
+and prompt 512 measures 0.259 s (1974.42 tok/s p50), against the P1.1
+0.113 s and 0.258 s cells, within run spread.
+
 ## Decisions and rejected routes
 
+- **Selected:** the ordered warp-per-expert MoE scatter and the ABI 37
+  16-row-padded F16 expert work-tile schedule (P1.1 of the prefill performance
+  plan): `moe_route` fell 43.24 to 5.51 ms and the F16 experts 245.4 to
+  200.6 ms in the 2048-row attribution, with prompt-2048 prefill at 0.910 s
+  (2250.51 tok/s) and bit-identical repeated/legacy logits. The unpadded F16
+  route and the legacy scatter remain reachable for A/B and exactness tests.
+- **Selected:** the ABI 38 wide 104x256 FP32 router tile with register
+  prefetch, selected from 256 rows (P1.2 of the prefill performance plan):
+  the 2048-row attribution router median fell from 27.42 ms (legacy A/B arm) to
+  18.14 ms (-33.8%), with bit-identical repeated/legacy logits and unchanged
+  greedy/PPL gates. The 10-15 ms target is not met; the gap and the deferred
+  BF16 split-precision option are recorded in the P1.2 section above.
 - **Selected:** the wide F16 WMMA dense route decodes Q4_K, Q5_K, Q6_K, and
   IQ4_XS directly on the 256-channel tile and fuses the SSM convolution for the
   mixed-quantization checkpoint's attention/recurrent shapes. All new dtype/tile

@@ -182,6 +182,128 @@ int run_route(context & ctx, buffers & b, int hidden, int ffn, int rows, int exp
     return 0;
 }
 
+struct tiled_buffers {
+    yuuka_buffer * offsets = nullptr;
+    yuuka_buffer * assign_rows = nullptr;
+    yuuka_buffer * assign_slots = nullptr;
+    yuuka_buffer * tiles = nullptr;
+    yuuka_buffer * act = nullptr;
+};
+
+void free_tiled_buffers(tiled_buffers & b) {
+    yuuka_buffer * all[] = {b.offsets, b.assign_rows, b.assign_slots, b.tiles, b.act};
+    for (yuuka_buffer * buffer : all) {
+        if (buffer != nullptr) yuuka_buffer_free(buffer);
+    }
+    b = tiled_buffers{};
+}
+
+// run_tiled_route builds the 16-row-padded buckets and F16 work-tile
+// descriptors the MOE_ROUTE F16-tiles path emits, then executes the tiled
+// gate/up and down kernels over the same assigned rows.
+int run_tiled_route(context & ctx, buffers & b, const routing & r, int rows,
+                    int experts, int used, int hidden, int ffn,
+                    uint32_t gate_dtype, uint32_t down_dtype,
+                    std::vector<uint16_t> & act, std::vector<float> & out,
+                    std::vector<int32_t> * padded_offsets = nullptr,
+                    std::vector<int32_t> * padded_rows_out = nullptr) {
+    uint64_t padded_rows = 0;
+    yuuka_moe_f16_tiles_layout layout{};
+    if (!yuuka_moe_padded_rows(rows, experts, used, &padded_rows) ||
+        !yuuka_moe_f16_tiles_compute_layout(rows, experts, used, &layout)) {
+        return 1;
+    }
+    std::vector<int32_t> p_offsets(experts, 0);
+    std::vector<int32_t> p_rows(size_t(padded_rows), -1);
+    std::vector<int32_t> p_slots(size_t(padded_rows), -1);
+    std::vector<uint8_t> tile_bytes(size_t(layout.total_bytes), 0);
+    auto * tile_header = reinterpret_cast<int32_t *>(tile_bytes.data());
+    auto * tiles = reinterpret_cast<yuuka_moe_work_tile *>(tile_bytes.data() + layout.off_tiles);
+    int running = 0;
+    int tile_count = 0;
+    for (int e = 0; e < experts; ++e) {
+        const int count = r.counts[size_t(e)];
+        p_offsets[size_t(e)] = running;
+        for (int j = 0; j < count; ++j) {
+            p_rows[size_t(running + j)] = r.assign_rows[size_t(r.offsets[size_t(e)] + j)];
+            p_slots[size_t(running + j)] = r.assign_slots[size_t(r.offsets[size_t(e)] + j)];
+        }
+        const int padded = (count + 15) / 16 * 16;
+        for (int first = 0; first < padded; first += 128) {
+            const int take = padded - first < 128 ? padded - first : 128;
+            tiles[tile_count++] = yuuka_moe_work_tile{e, first, take};
+        }
+        running += padded;
+    }
+    tile_header[0] = tile_count;
+
+    tiled_buffers tb;
+    tb.offsets = upload(ctx, p_offsets.data(), p_offsets.size() * 4);
+    tb.assign_rows = upload(ctx, p_rows.data(), p_rows.size() * 4);
+    tb.assign_slots = upload(ctx, p_slots.data(), p_slots.size() * 4);
+    tb.tiles = upload(ctx, tile_bytes.data(), tile_bytes.size());
+    tb.act = upload(ctx, nullptr, uint64_t(padded_rows) * ffn * 2);
+    if (tb.offsets == nullptr || tb.assign_rows == nullptr || tb.assign_slots == nullptr ||
+        tb.tiles == nullptr || tb.act == nullptr) {
+        free_tiled_buffers(tb);
+        return 1;
+    }
+    yuuka_plan * plan = nullptr;
+    CHECK_STATUS(yuuka_plan_create(ctx.device, &plan));
+    yuuka_op op{};
+    op.code = YUUKA_OP_MOE_GATE_UP_F16;
+    op.flags = YUUKA_OP_FLAG_MOE_F16_TILES;
+    op.buf[0] = b.norm;
+    op.buf[1] = b.gate;
+    op.buf[2] = b.up;
+    op.buf[3] = b.counts;
+    op.buf[4] = tb.assign_rows;
+    op.buf[5] = tb.act;
+    op.buf[6] = tb.offsets;
+    op.buf[7] = tb.tiles;
+    op.n[0] = hidden;
+    op.n[1] = ffn;
+    op.n[2] = rows;
+    op.n[3] = experts;
+    op.n[4] = used;
+    op.u[0] = gate_dtype;
+    yuuka_status status = yuuka_plan_add(plan, &op);
+    op = yuuka_op{};
+    op.code = YUUKA_OP_MOE_DOWN_F16;
+    op.flags = YUUKA_OP_FLAG_MOE_F16_TILES;
+    op.buf[0] = tb.act;
+    op.buf[1] = b.down;
+    op.buf[2] = b.counts;
+    op.buf[3] = tb.assign_rows;
+    op.buf[4] = tb.assign_slots;
+    op.buf[5] = b.out;
+    op.buf[6] = tb.offsets;
+    op.buf[7] = tb.tiles;
+    op.n[0] = ffn;
+    op.n[1] = hidden;
+    op.n[2] = rows;
+    op.n[3] = experts;
+    op.n[4] = used;
+    op.u[0] = down_dtype;
+    if (status == YUUKA_OK) status = yuuka_plan_add(plan, &op);
+    if (status == YUUKA_OK) status = yuuka_plan_execute(plan, ctx.stream, 0, 0, 1, ctx.event);
+    if (status == YUUKA_OK) status = yuuka_event_wait(ctx.event);
+    yuuka_plan_destroy(plan);
+    if (status != YUUKA_OK) {
+        std::fprintf(stderr, "F16 tiled MoE plan failed: %s\n", yuuka_last_error());
+        free_tiled_buffers(tb);
+        return 1;
+    }
+    act.resize(size_t(padded_rows) * ffn);
+    out.resize(size_t(rows) * used * hidden);
+    CHECK_STATUS(yuuka_memcpy_d2h(act.data(), tb.act, act.size() * 2));
+    CHECK_STATUS(yuuka_memcpy_d2h(out.data(), b.out, out.size() * 4));
+    if (padded_offsets != nullptr) *padded_offsets = p_offsets;
+    if (padded_rows_out != nullptr) *padded_rows_out = p_rows;
+    free_tiled_buffers(tb);
+    return 0;
+}
+
 // check_invariance runs one bucket shape and dtype pair on both routes and
 // requires byte-identical results.
 int check_invariance(context & ctx, const char * label, const std::vector<int> & counts,
@@ -282,7 +404,47 @@ int check_invariance(context & ctx, const char * label, const std::vector<int> &
         free_buffers(b);
         return rc;
     }
+
+    // The production tiled route consumes 16-row-padded buckets and the
+    // occupied (expert, token-tile) descriptors. Every assigned row must be
+    // byte-identical to the unpadded LDS reference route.
+    std::vector<uint16_t> tiled_act;
+    std::vector<float> tiled_out;
+    std::vector<int32_t> padded_offsets;
+    std::vector<int32_t> padded_rows_values;
+    if (rc == 0) {
+        rc = run_tiled_route(ctx, b, r, rows, experts, used, hidden, ffn,
+                             gate_dtype, down_dtype, tiled_act, tiled_out,
+                             &padded_offsets, &padded_rows_values);
+    }
+    if (rc != 0) {
+        free_buffers(b);
+        return rc;
+    }
     free_buffers(b);
+    bool tiled_act_equal = true;
+    for (int e = 0; e < experts && tiled_act_equal; ++e) {
+        const int count = r.counts[size_t(e)];
+        for (int j = 0; j < count && tiled_act_equal; ++j) {
+            const int32_t row = padded_rows_values[size_t(padded_offsets[size_t(e)] + j)];
+            if (row < 0) {
+                tiled_act_equal = false;
+                break;
+            }
+            const uint16_t * ref = ref_act.data() +
+                size_t(r.offsets[size_t(e)] + j) * ffn;
+            const uint16_t * got = tiled_act.data() +
+                size_t(padded_offsets[size_t(e)] + j) * ffn;
+            tiled_act_equal = std::memcmp(ref, got, size_t(ffn) * sizeof(uint16_t)) == 0;
+        }
+    }
+    bool tiled_out_equal = ref_out.size() == tiled_out.size();
+    for (int slot = 0; slot < slots && tiled_out_equal; ++slot) {
+        if (!written[size_t(slot)]) continue;
+        const size_t base = size_t(slot) * hidden;
+        tiled_out_equal = std::memcmp(ref_out.data() + base, tiled_out.data() + base,
+                                      size_t(hidden) * sizeof(float)) == 0;
+    }
     bool f16_matches = ref_f16.size() == new_f16.size();
 
     for (size_t i = 0; i < ref_f16.size() && f16_matches; ++i) {
@@ -299,12 +461,14 @@ int check_invariance(context & ctx, const char * label, const std::vector<int> &
     }
 
     std::printf("tile invariance %-28s rows=%4d slots=%4d gate=%u down=%u "
-                "act_bitwise=%d out_bitwise=%d f16_rounding=%d\n",
+                "act_bitwise=%d out_bitwise=%d f16_rounding=%d tiled_bitwise=%d\n",
                 label, rows, slots, gate_dtype, down_dtype, int(act_equal),
-                int(out_equal), int(f16_matches));
+                int(out_equal), int(f16_matches), int(tiled_act_equal && tiled_out_equal));
     CHECK(act_equal);
     CHECK(out_equal);
     CHECK(f16_matches);
+    CHECK(tiled_act_equal);
+    CHECK(tiled_out_equal);
     return 0;
 }
 

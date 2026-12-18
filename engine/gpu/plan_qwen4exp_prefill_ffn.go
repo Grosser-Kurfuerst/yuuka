@@ -186,46 +186,6 @@ func (m *Qwen4Model) addQwen4PrefillMoE(p *hip.Plan, a *qwen4Activations, layer 
 	}
 	h, f, e, u := c.HiddenSize, c.ExpertFFNSize, c.ExpertCount, c.ExpertUsedCount
 	router := m.weights[prefix+"ffn_gate_inp.weight"]
-	var err error
-	// An FP16-staged GEMM tile can flip near-tie expert selections, but the
-	// measured router kernel is FP32 and keeps one ascending-K accumulator
-	// per output. Submissions of at least 64 rows take the tiled kernel; its
-	// final partial 64-row block pads with zeros, so a chunk does not need a
-	// multiple of 64 rows. Shorter tails keep the row-blocked FP32 GEMV. On a
-	// verify row block the packed-span streaming matvec shares the router
-	// weight across the rows without changing the FP32 accumulation order.
-	if m.verifyStreamingRows(rows) && hip.SelectVerifyStreamingPath(router.dtype, rows, h, e) {
-		err = p.AddLMHeadAt(router.buf, 0, pf.subIn, 0, pf.moeLogits, 0, h, e, rows, router.dtype)
-	} else if m.fastPrefill(rows) && rows >= 64 && rows <= int64(maxPrefillChunk) {
-		err = p.AddGemmPathAt(router.buf, 0, pf.subIn, 0, pf.moeLogits, 0,
-			h, e, rows, router.dtype, hip.GemmAuto)
-	} else {
-		for i := int64(0); i < rows; i += hip.MaxLMHeadRows {
-			n := min(int64(hip.MaxLMHeadRows), rows-i)
-			if err := p.AddGemvBatchAt(router.buf, 0, pf.subIn, uint64(i*h)*4, pf.moeLogits, uint64(i*e)*4,
-				h, e, n, router.dtype); err != nil {
-				return false, err
-			}
-		}
-	}
-	if err != nil {
-		return false, err
-	}
-	if pf.moeTiles != nil {
-		err = p.AddMoERouteCompactTiles(pf.moeLogits, pf.moeIDs, pf.moeWeights, pf.moeCounts, pf.moeAssignRows,
-			pf.moeAssignSlots, pf.moeAssignWeights, pf.moeOffsets, pf.moeTiles, rows, e, u)
-	} else {
-		err = p.AddMoERouteCompact(pf.moeLogits, pf.moeIDs, pf.moeWeights, pf.moeCounts, pf.moeAssignRows,
-			pf.moeAssignSlots, pf.moeAssignWeights, pf.moeOffsets, rows, e, u)
-	}
-	if err != nil {
-		return false, err
-	}
-	if m.moeDiag != nil && m.moeDiag.countsDst != nil {
-		if err := p.AddCopyAt(m.moeDiag.countsDst, uint64(layer)*uint64(e)*4, pf.moeCounts, 0, e); err != nil {
-			return false, err
-		}
-	}
 	gate := m.prefillWeight(prefix + "ffn_gate_exps.weight")
 	up := m.prefillWeight(prefix + "ffn_up_exps.weight")
 	down := m.prefillWeight(prefix + "ffn_down_exps.weight")
@@ -262,6 +222,68 @@ func (m *Qwen4Model) addQwen4PrefillMoE(p *hip.Plan, a *qwen4Activations, layer 
 		downPath = hip.MoEPrefillMMQ
 		gateTile = qwen4MoEPrefillTile(rows)
 		downTile = qwen4MoEPrefillTile(rows)
+	}
+	// The F16 tile schedule needs 16-row-padded buckets and an occupied
+	// (expert, token-tile) descriptor list. It stays off for the LDS reference
+	// oracle, the legacy A/B arm, and plans without the scratch buffer.
+	useF16Tiles := gatePath == hip.MoEPrefillF16 && downPath == hip.MoEPrefillF16 &&
+		!m.opts.DisableMoETiles && !m.opts.MoEF16ReferenceRoute &&
+		pf.moeF16Tiles != nil && offsets != nil
+	var routeFlags uint32
+	if m.opts.DisableMoETiles {
+		routeFlags |= hip.MoEFlagLegacyScatter
+	}
+	// An FP16-staged GEMM tile can flip near-tie expert selections, but the
+	// measured router kernel is FP32 and keeps one ascending-K accumulator
+	// per output. Submissions of at least 64 rows take the tiled kernel: the
+	// wide 104x256 tile from 256 rows and the legacy 64x64 tile below it; the
+	// final partial row block is padded and not stored, so a chunk does not
+	// need a multiple of 64 or 104 rows. Shorter tails keep the row-blocked
+	// FP32 GEMV. On a verify row block the packed-span streaming matvec shares
+	// the router weight across the rows without changing the FP32 accumulation
+	// order. DisableRouterTile requests the legacy tile through the op flag.
+	if m.verifyStreamingRows(rows) && hip.SelectVerifyStreamingPath(router.dtype, rows, h, e) {
+		err = p.AddLMHeadAt(router.buf, 0, pf.subIn, 0, pf.moeLogits, 0, h, e, rows, router.dtype)
+	} else if m.fastPrefill(rows) && rows >= 64 && rows <= int64(maxPrefillChunk) {
+		var routerFlags uint32
+		if m.opts.DisableRouterTile && router.dtype == tensor.F32 {
+			routerFlags |= hip.GemmFlagRouterLegacy
+		}
+		err = p.AddGemmPathFlagsAt(router.buf, 0, pf.subIn, 0, pf.moeLogits, 0,
+			h, e, rows, router.dtype, hip.GemmAuto, routerFlags)
+	} else {
+		for i := int64(0); i < rows; i += hip.MaxLMHeadRows {
+			n := min(int64(hip.MaxLMHeadRows), rows-i)
+			if err := p.AddGemvBatchAt(router.buf, 0, pf.subIn, uint64(i*h)*4, pf.moeLogits, uint64(i*e)*4,
+				h, e, n, router.dtype); err != nil {
+				return false, err
+			}
+		}
+	}
+	if err != nil {
+		return false, err
+	}
+	switch {
+	case useF16Tiles:
+		err = p.AddMoERouteCompactF16Tiles(pf.moeLogits, pf.moeIDs, pf.moeWeights,
+			pf.moeCounts, pf.moeAssignRows, pf.moeAssignSlots, pf.moeAssignWeights,
+			offsets, pf.moeF16Tiles, routeFlags, rows, e, u)
+	case tiles != nil:
+		err = p.AddMoERouteCompactTilesFlags(pf.moeLogits, pf.moeIDs, pf.moeWeights,
+			pf.moeCounts, pf.moeAssignRows, pf.moeAssignSlots, pf.moeAssignWeights,
+			offsets, tiles, routeFlags, rows, e, u)
+	default:
+		err = p.AddMoERouteCompactFlags(pf.moeLogits, pf.moeIDs, pf.moeWeights,
+			pf.moeCounts, pf.moeAssignRows, pf.moeAssignSlots, pf.moeAssignWeights,
+			offsets, routeFlags, rows, e, u)
+	}
+	if err != nil {
+		return false, err
+	}
+	if m.moeDiag != nil && m.moeDiag.countsDst != nil {
+		if err := p.AddCopyAt(m.moeDiag.countsDst, uint64(layer)*uint64(e)*4, pf.moeCounts, 0, e); err != nil {
+			return false, err
+		}
 	}
 	gateQ8 := gatePath == hip.MoEPrefillMMQ || gatePath == hip.MoEPrefillQ8
 	downQ8 := downPath == hip.MoEPrefillMMQ || downPath == hip.MoEPrefillQ8
@@ -328,7 +350,18 @@ func (m *Qwen4Model) addQwen4PrefillMoE(p *hip.Plan, a *qwen4Activations, layer 
 		if expertF16 {
 			downFlags |= hip.MoEF16FlagOutF16
 		}
-		if err := errors.Join(
+		if useF16Tiles {
+			gateFlags := expertFlags | hip.MoEFlagF16Tiles
+			if err := errors.Join(
+				p.AddCastF16At(pf.subIn, 0, pf.xF16, 0, rows*h),
+				p.AddMoEGateUpF16Tiles(pf.xF16, gate.buf, up.buf, counts, rr, pf.moeF16,
+					offsets, pf.moeF16Tiles, h, f, rows, e, u, gate.dtype, gateFlags),
+				p.AddMoEDownF16Tiles(pf.moeF16, down.buf, counts, rr, ss, pf.moeOut,
+					offsets, pf.moeF16Tiles, f, h, rows, e, u, down.dtype, downFlags|hip.MoEFlagF16Tiles),
+			); err != nil {
+				return false, err
+			}
+		} else if err := errors.Join(
 			p.AddCastF16At(pf.subIn, 0, pf.xF16, 0, rows*h),
 			p.AddMoEGateUpF16(pf.xF16, gate.buf, up.buf, counts, rr, pf.moeF16,
 				offsets, h, f, rows, e, u, gate.dtype, expertFlags),

@@ -595,6 +595,59 @@ bool test_dynamic_advance_graph(yuuka_device * device) {
     return ok;
 }
 
+bool test_router_flag_validation(yuuka_device * device) {
+    constexpr uint64_t n_in = 2048, n_out = 256, rows = 64;
+    yuuka_buffer * w = nullptr;
+    yuuka_buffer * x = nullptr;
+    yuuka_buffer * out = nullptr;
+    yuuka_plan * plan = nullptr;
+    bool ok = yuuka_buffer_alloc(device, n_in * n_out * 4, &w) == YUUKA_OK &&
+              yuuka_buffer_alloc(device, n_in * rows * 4, &x) == YUUKA_OK &&
+              yuuka_buffer_alloc(device, n_out * rows * 4, &out) == YUUKA_OK &&
+              yuuka_plan_create(device, &plan) == YUUKA_OK;
+    if (!ok) {
+        std::fprintf(stderr, "router flag validation setup: %s\n", yuuka_last_error());
+    } else {
+        yuuka_op op{};
+        op.code = YUUKA_OP_GEMM;
+        op.flags = YUUKA_OP_FLAG_F32_ROUTER_LEGACY;
+        op.buf[0] = w;
+        op.buf[1] = x;
+        op.buf[2] = out;
+        op.n[0] = n_in;
+        op.n[1] = n_out;
+        op.n[2] = rows;
+        op.u[0] = YUUKA_DTYPE_F32;
+        op.u[1] = YUUKA_GEMM_PATH_AUTO;
+        ok = expect(yuuka_plan_add(plan, &op), YUUKA_OK, "legacy router flag") && ok;
+        yuuka_op bad = op;
+        bad.u[0] = YUUKA_DTYPE_F16;
+        ok = expect(yuuka_plan_add(plan, &bad), YUUKA_ERR_UNSUPPORTED,
+                    "legacy router flag with F16") && ok;
+        bad = op;
+        bad.n[0] = 1024;
+        ok = expect(yuuka_plan_add(plan, &bad), YUUKA_ERR_UNSUPPORTED,
+                    "legacy router flag with wrong input width") && ok;
+        bad = op;
+        bad.n[1] = 128;
+        ok = expect(yuuka_plan_add(plan, &bad), YUUKA_ERR_UNSUPPORTED,
+                    "legacy router flag with wrong output width") && ok;
+        bad = op;
+        bad.n[2] = 4097;
+        ok = expect(yuuka_plan_add(plan, &bad), YUUKA_ERR_UNSUPPORTED,
+                    "legacy router flag above row cap") && ok;
+        bad = op;
+        bad.u[1] = YUUKA_GEMM_PATH_BLAS;
+        ok = expect(yuuka_plan_add(plan, &bad), YUUKA_ERR_UNSUPPORTED,
+                    "legacy router flag with BLAS path") && ok;
+    }
+    if (plan != nullptr) yuuka_plan_destroy(plan);
+    if (out != nullptr) yuuka_buffer_free(out);
+    if (x != nullptr) yuuka_buffer_free(x);
+    if (w != nullptr) yuuka_buffer_free(w);
+    return ok;
+}
+
 int main() {
     yuuka_device * device = nullptr;
     if (yuuka_device_open(0, &device) != YUUKA_OK) {
@@ -615,6 +668,7 @@ int main() {
     ok = test_plan_path_guards(device, roomy) && ok;
     ok = test_every_opcode_rejection(device) && ok;
     ok = test_dynamic_advance_graph(device) && ok;
+    ok = test_router_flag_validation(device) && ok;
     if (yuuka_buffer_ptr(roomy) == nullptr) {
         std::fprintf(stderr, "yuuka_buffer_ptr returned null for a live buffer\n");
         ok = false;

@@ -165,6 +165,15 @@ attribution delta before the next package builds on it.
   bit-identical; `TestRealQwen4MTPMatchesGreedy` diverse cells and native
   tile-invariance tests pass; an A/B switch restores the current scatter/tile
   builder for measurement.
+- Landed 2026-12-17: warp-per-expert ballot scatter, 16-row-padded buckets with
+  `-1` padding, ABI 37 F16 work-tile descriptors, and one CTA per
+  `(expert, token tile, channel tile)`; `DisableMoETiles` /
+  `YUUKA_QWEN4_NO_MOE_TILES=1` restores the legacy scatter and unpadded F16
+  loop. Measured 2048-row attribution: `moe_route` 43.24 -> 5.51 ms, F16
+  gate/up 161.20 -> 123.24 ms, F16 down 84.24 -> 77.35 ms, summed events
+  997.0 -> 912.2 ms; real wall p50 0.910 s (2250.51 tok/s); repeated and legacy
+  logits bit-identical. Details are recorded in the
+  [GSQ-RCO benchmark](../benchmarks/qwen4_35b_a3b_gsq_rco_iq3_xxs.md#prefill-p11-ordered-scatter-and-f16-padded-work-tiles-2026-12-17).
 
 **P1.2 Router FP32 GEMM tile**
 
@@ -181,6 +190,16 @@ attribution delta before the next package builds on it.
 - Files: `kernels/hip/gemm/gemm.hip`, `engine/gpu/plan_qwen4exp_prefill_ffn.go`.
 - Acceptance target: router 27.1 -> 10–15 ms; router logits bit-identical on
   the real checkpoint; all greedy gates unchanged.
+- Landed 2026-12-17: ABI 38 wide 104x256 416-thread router tile with one
+  padded 32-K LDS stage and register prefetch of the next stage, selected from
+  256 rows; the legacy 64x64 tile stays for shorter submissions and behind
+  `Options.DisableRouterTile` / `YUUKA_QWEN4_NO_ROUTER_TILE=1` (both bit-
+  identical). Alternating 2048-row attribution medians measured the router at
+  27.42 -> 18.14 ms (-33.8%), with bit-identical repeated/legacy logits and
+  unchanged CPU-parity, fast-route, and MTP greedy gates. The 10–15 ms target
+  is not met; the measured gap and the deferred BF16 split-precision fallback
+  evaluation are recorded in the
+  [GSQ-RCO benchmark](../benchmarks/qwen4_35b_a3b_gsq_rco_iq3_xxs.md#prefill-p12-wide-fp32-router-tile-2026-12-17).
 
 **P1.3 Optional top-k cleanup**
 

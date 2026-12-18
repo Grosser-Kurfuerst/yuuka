@@ -175,7 +175,10 @@ stream) bounds the sparse-attention class with a truncated selection:
 
 Event-instrumented, ms over the layer count in the second column. `F16 wide` is
 the 256-channel by 128-token F16 WMMA route, `int8 MMQ` the direct int8 tile,
-`FP32 tile` the 64x64 router tile, and `rocBLAS` the BF16 SGEMM path.
+`FP32 tile` the legacy 64x64 router tile used for this measurement (the current
+default is the wide 104x256 tile from 256 rows in the
+[GSQ-RCO report](qwen4_35b_a3b_gsq_rco_iq3_xxs.md#prefill-p12-wide-fp32-router-tile-2026-12-17)),
+and `rocBLAS` the BF16 SGEMM path.
 
 | Projection | Layers | Weight | Route | 512 rows ms | 2048 rows ms |
 | --- | ---: | --- | --- | ---: | ---: |

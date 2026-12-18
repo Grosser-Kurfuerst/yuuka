@@ -348,12 +348,20 @@ type Qwen4ExpOptions struct {
 	// rejects the extra draft falls back. maxDraft remains the upper bound.
 	MTPAdaptiveDepth bool
 
-	// DisableMoETiles builds the routed-expert prefill with the legacy flat
-	// schedule instead of the compact work-tile descriptors. It exists so the
-	// two schedules can be compared on identical plan inputs; production
-	// sessions leave it false, and the descriptor schedule is the measured
-	// default (docs/kernels.md section 5.8).
+	// DisableMoETiles builds the routed-expert prefill with the legacy
+	// schedule: the one-thread-per-expert ordered scatter and the unpadded
+	// flat work schedule (and no MMQ or F16 work-tile descriptors). It exists
+	// so the two schedules can be compared on identical plan inputs;
+	// production sessions leave it false, and the descriptor schedule is the
+	// measured default (docs/kernels.md section 5.8).
 	DisableMoETiles bool
+
+	// DisableRouterTile keeps the legacy 64x64 FP32 router tile at every row
+	// count on plans where the wide 104x256 tile would otherwise be selected
+	// from 256 rows. It exists so the two tiles can be compared on identical
+	// plan inputs; both are bit-identical, and the wide tile is the measured
+	// default (docs/kernels.md section 5.5).
+	DisableRouterTile bool
 }
 
 // qwen4ModelOptions is the merged option pair stored on a Qwen4Model.

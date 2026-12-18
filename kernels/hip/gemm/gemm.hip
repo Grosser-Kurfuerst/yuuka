@@ -111,6 +111,115 @@ __global__ void gemm_f32_router_tile_kernel(float * out, const float * x,
     }
 }
 
+// gemm_f32_router_wide_kernel is the wide FP32 MoE router tile selected for
+// submissions of at least 256 rows. One block covers 104 tokens by all 256
+// output channels with a 32x13 thread grid; each thread accumulates an 8x8
+// output tile. Both operands are staged in LDS 32 K values at a time in a
+// padded layout, and the next K stage is loaded into registers before the
+// current stage's compute loop so global fetch overlaps the FMAs. Every output
+// keeps the scalar kernel's single FP32 accumulator in strictly ascending K
+// order. The weight tile loads five 52-row groups, and the last four padded
+// rows are never read by the compute stage.
+constexpr int kRouterWideRows = 104;
+constexpr int kRouterWideCols = 256;
+constexpr int kRouterWideThreadY = 13;
+constexpr int kRouterWideStep = 32;
+constexpr int kRouterWideStride = kRouterWideStep + 1;
+constexpr int kRouterWideLoadRows = 52;
+constexpr int kRouterWideWeightParts = 5;
+constexpr int kRouterWideWeightRows = kRouterWideLoadRows * kRouterWideWeightParts;
+constexpr int kRouterWideMinRows = 256;
+
+__global__ void gemm_f32_router_wide_kernel(float * out, const float * x,
+                                            const float * w, int batch) {
+    __shared__ float xs[kRouterWideRows * kRouterWideStride];
+    __shared__ float ws[kRouterWideWeightRows * kRouterWideStride];
+    const int tx = threadIdx.x;
+    const int ty = threadIdx.y;
+    const int tid = ty * 32 + tx;
+    const int row0 = blockIdx.x * kRouterWideRows;
+    const int load_row = tid / 8;
+    const int kk = (tid % 8) * 4;
+    float sum[8][8] = {};
+    const auto load_step = [&](int k0, float4 (& gx)[2], float4 (& gw)[5]) {
+        #pragma unroll
+        for (int part = 0; part < 2; ++part) {
+            const int row = part * kRouterWideLoadRows + load_row;
+            const int safe_row = row0 + row < batch ? row0 + row : batch - 1;
+            gx[part] = *reinterpret_cast<const float4 *>(
+                x + int64_t(safe_row) * 2048 + k0 + kk);
+        }
+        #pragma unroll
+        for (int part = 0; part < kRouterWideWeightParts; ++part) {
+            const int row = part * kRouterWideLoadRows + load_row;
+            const int col = row < kRouterWideCols ? row : kRouterWideCols - 1;
+            gw[part] = *reinterpret_cast<const float4 *>(
+                w + int64_t(col) * 2048 + k0 + kk);
+        }
+    };
+    const auto store_step = [&](const float4 (& gx)[2], const float4 (& gw)[5]) {
+        #pragma unroll
+        for (int part = 0; part < 2; ++part) {
+            const int row = part * kRouterWideLoadRows + load_row;
+            float * xd = xs + row * kRouterWideStride + kk;
+            xd[0] = gx[part].x;
+            xd[1] = gx[part].y;
+            xd[2] = gx[part].z;
+            xd[3] = gx[part].w;
+        }
+        #pragma unroll
+        for (int part = 0; part < kRouterWideWeightParts; ++part) {
+            const int row = part * kRouterWideLoadRows + load_row;
+            float * wd = ws + row * kRouterWideStride + kk;
+            wd[0] = gw[part].x;
+            wd[1] = gw[part].y;
+            wd[2] = gw[part].z;
+            wd[3] = gw[part].w;
+        }
+    };
+    float4 gx[2], gw[5];
+    load_step(0, gx, gw);
+    store_step(gx, gw);
+    __syncthreads();
+    for (int k0 = 0; k0 < 2048; k0 += kRouterWideStep) {
+        const int next_k = k0 + kRouterWideStep < 2048 ? k0 + kRouterWideStep : k0;
+        float4 ngx[2], ngw[5];
+        load_step(next_k, ngx, ngw);
+        #pragma unroll 1
+        for (int step = 0; step < kRouterWideStep; ++step) {
+            float xv[8];
+            float wv[8];
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                xv[i] = xs[(ty + kRouterWideThreadY * i) * kRouterWideStride + step];
+            }
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                wv[j] = ws[(tx + 32 * j) * kRouterWideStride + step];
+            }
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    sum[i][j] += xv[i] * wv[j];
+                }
+            }
+        }
+        __syncthreads();
+        store_step(ngx, ngw);
+        __syncthreads();
+    }
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int row = row0 + ty + kRouterWideThreadY * i;
+        if (row >= batch) continue;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            out[int64_t(row) * 256 + tx + 32 * j] = sum[i][j];
+        }
+    }
+}
+
 __device__ __forceinline__ float expand_bf16(uint16_t bits) {
     return __uint_as_float(uint32_t(bits) << 16);
 }
@@ -335,23 +444,33 @@ namespace yuuka {
 
 void launch_gemm_f32(float * out, const float * x, const float * w,
                      uint64_t n_in, uint64_t n_out, uint64_t batch,
-                     hipStream_t stream) {
-    // The router projection is the only measured cell. Every submission up to
-    // the prefill row cap takes the tiled kernel, including a partial 64-row
-    // block; it keeps one ascending-K FP32 accumulator per output. Compact and
-    // unmeasured shapes keep the scalar contract.
+                     uint32_t flags, hipStream_t stream) {
+    // The router projection is the only measured cell. Submissions up to the
+    // prefill row cap use the wide 104x256 tile from 256 rows upward and the
+    // 64x64 tile below it; both include a partial final row block and keep one
+    // ascending-K FP32 accumulator per output. Compact and unmeasured shapes
+    // keep the scalar contract. YUUKA_OP_FLAG_F32_ROUTER_LEGACY restores the
+    // 64x64 tile for the whole range for A/B measurement.
     if (n_in == 2048 && n_out == 256 && batch > 0 && batch <= kRouterMaxRows &&
         reinterpret_cast<uintptr_t>(x) % alignof(float4) == 0 &&
         reinterpret_cast<uintptr_t>(w) % alignof(float4) == 0) {
+        static const int order = [] {
+            const char * value = std::getenv("YUUKA_F32_ROUTER_ROWMAJOR");
+            return value == nullptr ? -1 : std::atoi(value);
+        }();
+        const bool legacy = (flags & YUUKA_OP_FLAG_F32_ROUTER_LEGACY) != 0;
+        if (!legacy && batch >= kRouterWideMinRows) {
+            const unsigned row_blocks = static_cast<unsigned>(
+                (batch + kRouterWideRows - 1) / kRouterWideRows);
+            gemm_f32_router_wide_kernel<<<dim3(row_blocks), dim3(32, kRouterWideThreadY),
+                                          0, stream>>>(out, x, w, static_cast<int>(batch));
+            return;
+        }
         // The grid order picks the operand kept resident. Up to the 512-row
         // chunk the 2 MiB weight matrix is the cold operand, so the row blocks
         // of one channel block run back to back; above it the 4-16 MiB
         // activation is, so the channel blocks of one row block run together.
         // YUUKA_F32_ROUTER_ROWMAJOR forces either arm for the A/B.
-        static const int order = [] {
-            const char * value = std::getenv("YUUKA_F32_ROUTER_ROWMAJOR");
-            return value == nullptr ? -1 : std::atoi(value);
-        }();
         const bool row_first = order >= 0 ? order == 1 : batch <= 512;
         const unsigned row_blocks = static_cast<unsigned>((batch + kRouterRows - 1) / kRouterRows);
         const dim3 block(16, 16);

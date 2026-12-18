@@ -50,6 +50,7 @@ yuuka_status validate_gemm_plan_op(const yuuka_op & op) {
     const bool wide_f16 = path == YUUKA_GEMM_PATH_F16_128;
     const bool wide_f16_act = wide_f16 && (op.flags & YUUKA_OP_FLAG_F16_ACT) != 0;
     const bool ssm_conv = wide_f16 && (op.flags & YUUKA_OP_FLAG_SSM_CONV) != 0;
+    const bool router_legacy = (op.flags & YUUKA_OP_FLAG_F32_ROUTER_LEGACY) != 0;
     const bool input_16bit = path == YUUKA_GEMM_PATH_BLAS || packed_hc;
     if ((op.flags & YUUKA_OP_FLAG_F16_ACT) != 0 && !wide_f16) {
         return fail(YUUKA_ERR_INVALID_ARGUMENT, "F16 activation flag requires the wide F16 path");
@@ -70,6 +71,12 @@ yuuka_status validate_gemm_plan_op(const yuuka_op & op) {
         path != YUUKA_GEMM_PATH_WMMA && path != YUUKA_GEMM_PATH_MMQ &&
         !packed_hc && !wide_f16) {
         return fail(YUUKA_ERR_UNSUPPORTED, "unknown gemm path %u", path);
+    }
+    if (router_legacy &&
+        (dtype != YUUKA_DTYPE_F32 || (path != YUUKA_GEMM_PATH_AUTO && path != YUUKA_GEMM_PATH_WMMA) ||
+         n_in != 2048 || n_out != 256 || batch == 0 || batch > 4096)) {
+        return fail(YUUKA_ERR_UNSUPPORTED,
+                    "legacy FP32 router tile requires F32 2048->256 with 1..4096 rows on AUTO/WMMA");
     }
     const yuuka::QuantTrait * dtype_trait = yuuka::quant_trait(dtype);
     const bool wide_f16_dtype = dtype_trait != nullptr && dtype_trait->f16_dense;
@@ -388,7 +395,8 @@ yuuka_status launch_gemm_dispatch(yuuka_op const & op, yuuka_stream * owner) {
         return fail(YUUKA_ERR_UNSUPPORTED, "unsupported gemm dtype %u", dtype);
     }
     yuuka::launch_gemm_f32(out, op_ptr<const float>(op, 1),
-                           static_cast<const float *>(w), n_in, n_out, batch, stream);
+                           static_cast<const float *>(w), n_in, n_out, batch,
+                           op.flags, stream);
     return YUUKA_OK;
 }
 

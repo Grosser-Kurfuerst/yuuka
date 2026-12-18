@@ -903,6 +903,185 @@ void test_moe_compact(yuuka_test::Fixture & f) {
     std::printf("512-expert compact route and grouped projections: pass\n");
 }
 
+void test_moe_route_f16_tiles(yuuka_test::Fixture & f) {
+    using yuuka_test::check;
+    constexpr int rows = 193, experts = 16, used = 4, slots = rows * used;
+    std::vector<float> logits(rows * experts);
+    std::vector<int32_t> expected_ids(slots), expected_counts(experts, 0);
+    std::vector<float> expected_weights(slots);
+    for (int r = 0; r < rows; ++r) {
+        std::vector<float> row(experts);
+        for (int e = 0; e < experts; ++e) {
+            row[e] = e == 0 ? 4.0f : float((e * 29 + r * 17) % 101) / 64.0f;
+            logits[size_t(r) * experts + e] = row[e];
+        }
+        std::vector<int> ids;
+        std::vector<float> weights;
+        topk(row, used, ids, weights);
+        for (int s = 0; s < used; ++s) {
+            expected_ids[size_t(r) * used + s] = ids[size_t(s)];
+            expected_weights[size_t(r) * used + s] = weights[size_t(s)];
+            ++expected_counts[size_t(ids[size_t(s)])];
+        }
+    }
+    uint64_t padded_rows = 0;
+    yuuka_moe_f16_tiles_layout layout{};
+    if (!yuuka_moe_padded_rows(rows, experts, used, &padded_rows) ||
+        !yuuka_moe_f16_tiles_compute_layout(rows, experts, used, &layout)) {
+        throw std::runtime_error("F16 MoE tile layout failed");
+    }
+    auto * logits_buf = f.upload(logits);
+    auto * ids = f.alloc(size_t(slots) * 4);
+    auto * weights = f.alloc(size_t(slots) * 4);
+    auto * counts = f.alloc(size_t(experts) * 4);
+    auto * offsets = f.alloc(size_t(experts) * 4);
+    auto * assign_rows = f.alloc(padded_rows * 4);
+    auto * assign_slots = f.alloc(padded_rows * 4);
+    auto * assign_weights = f.alloc(padded_rows * 4);
+    auto * tiles = f.alloc(layout.total_bytes);
+
+    auto make_route = [&](uint32_t flags, bool with_offsets, bool with_tiles,
+                          yuuka_buffer * extra_buf8) {
+        yuuka_op op{};
+        op.code = YUUKA_OP_MOE_ROUTE;
+        op.flags = flags;
+        op.buf[0] = logits_buf;
+        op.buf[1] = ids;
+        op.buf[2] = weights;
+        op.buf[3] = counts;
+        op.buf[4] = assign_rows;
+        op.buf[5] = assign_slots;
+        op.buf[6] = assign_weights;
+        op.buf[7] = with_offsets ? offsets : nullptr;
+        op.buf[8] = extra_buf8;
+        op.buf[9] = with_tiles ? tiles : nullptr;
+        op.n[0] = rows;
+        op.n[1] = experts;
+        op.n[2] = used;
+        return op;
+    };
+    auto * validation = f.plan();
+    yuuka_op bad = make_route(YUUKA_OP_FLAG_MOE_F16_TILES, true, false, nullptr);
+    if (yuuka_plan_add(validation, &bad) != YUUKA_ERR_INVALID_ARGUMENT) {
+        throw std::runtime_error("F16 tile route without descriptor buffer accepted");
+    }
+    bad = make_route(YUUKA_OP_FLAG_MOE_F16_TILES, false, true, nullptr);
+    if (yuuka_plan_add(validation, &bad) != YUUKA_ERR_INVALID_ARGUMENT) {
+        throw std::runtime_error("F16 tile route without compact offsets accepted");
+    }
+    bad = make_route(YUUKA_OP_FLAG_MOE_F16_TILES, true, true, tiles);
+    if (yuuka_plan_add(validation, &bad) != YUUKA_ERR_INVALID_ARGUMENT) {
+        throw std::runtime_error("F16 tile route with MMQ descriptor slot accepted");
+    }
+    bad = make_route(0x400000u, true, false, nullptr);
+    if (yuuka_plan_add(validation, &bad) != YUUKA_ERR_UNSUPPORTED) {
+        throw std::runtime_error("unknown route flag accepted");
+    }
+
+    auto run_route = [&](yuuka_op op) {
+        auto * plan = f.plan();
+        check(yuuka_plan_add(plan, &op), "add F16 tile route");
+        f.execute(plan);
+        return plan;
+    };
+    auto * tiled_plan = run_route(make_route(YUUKA_OP_FLAG_MOE_F16_TILES, true, true, nullptr));
+    const auto counts_got = f.download<int32_t>(counts, experts);
+    const auto offsets_got = f.download<int32_t>(offsets, experts);
+    const auto rows_got = f.download<int32_t>(assign_rows, padded_rows);
+    const auto slots_got = f.download<int32_t>(assign_slots, padded_rows);
+    const auto weights_got = f.download<float>(assign_weights, padded_rows);
+    const auto tile_bytes = f.download<uint8_t>(tiles, layout.total_bytes);
+    if (counts_got != expected_counts) {
+        throw std::runtime_error("padded route counts differ from the top-k reference");
+    }
+    int running = 0;
+    for (int e = 0; e < experts; ++e) {
+        const int count = expected_counts[size_t(e)];
+        const int padded = (count + 15) / 16 * 16;
+        if (offsets_got[size_t(e)] != running) {
+            throw std::runtime_error("padded bucket offset is not 16-row aligned");
+        }
+        int last_index = -1;
+        for (int j = 0; j < count; ++j) {
+            const size_t at = size_t(running + j);
+            const int r = rows_got[at];
+            const int s = slots_got[at];
+            if (r < 0 || r >= rows || s < 0 || s >= used) {
+                throw std::runtime_error("padded assignment is out of range");
+            }
+            const int index = r * used + s;
+            if (index <= last_index || expected_ids[size_t(index)] != e ||
+                std::fabs(weights_got[at] - expected_weights[size_t(index)]) > 1e-6f) {
+                throw std::runtime_error("padded assignment order or value differs");
+            }
+            last_index = index;
+        }
+        for (int j = count; j < padded; ++j) {
+            const size_t at = size_t(running + j);
+            if (rows_got[at] != -1 || slots_got[at] != -1 || weights_got[at] != 0.0f) {
+                throw std::runtime_error("padding row is not marked -1/0");
+            }
+        }
+        running += padded;
+    }
+    if (running > int(padded_rows)) {
+        throw std::runtime_error("padded bucket total exceeds MoEPaddedRows");
+    }
+    int32_t descriptor_count = 0;
+    std::memcpy(&descriptor_count, tile_bytes.data(), sizeof(descriptor_count));
+    int expected_tiles = 0;
+    for (int e = 0; e < experts; ++e) {
+        const int padded = (expected_counts[size_t(e)] + 15) / 16 * 16;
+        expected_tiles += (padded + 127) / 128;
+    }
+    if (descriptor_count != expected_tiles) {
+        throw std::runtime_error("F16 tile descriptor count differs from occupied tiles");
+    }
+    int descriptor_index = 0;
+    for (int e = 0; e < experts; ++e) {
+        const int padded = (expected_counts[size_t(e)] + 15) / 16 * 16;
+        for (int first = 0; first < padded; first += 128) {
+            yuuka_moe_work_tile tile{};
+            std::memcpy(&tile,
+                        tile_bytes.data() + layout.off_tiles +
+                            sizeof(yuuka_moe_work_tile) * size_t(descriptor_index++),
+                        sizeof(tile));
+            const int want_take = padded - first < 128 ? padded - first : 128;
+            if (tile.expert != e || tile.first != first || tile.take != want_take) {
+                throw std::runtime_error("F16 tile descriptor differs from the padded bucket");
+            }
+        }
+    }
+    // Replaying the same plan must produce the same padded layout and tiles.
+    f.execute(tiled_plan);
+    if (f.download<int32_t>(assign_rows, padded_rows) != rows_got ||
+        f.download<int32_t>(assign_slots, padded_rows) != slots_got ||
+        f.download<uint8_t>(tiles, layout.total_bytes) != tile_bytes) {
+        throw std::runtime_error("F16 tile route is not replay deterministic");
+    }
+    // The A/B switch changes the scatter kernel but keeps the padded layout.
+    run_route(make_route(YUUKA_OP_FLAG_MOE_F16_TILES | YUUKA_OP_FLAG_MOE_LEGACY_SCATTER,
+                         true, true, nullptr));
+    if (f.download<int32_t>(assign_rows, padded_rows) != rows_got ||
+        f.download<int32_t>(assign_slots, padded_rows) != slots_got ||
+        f.download<float>(assign_weights, padded_rows) != weights_got ||
+        f.download<uint8_t>(tiles, layout.total_bytes) != tile_bytes) {
+        throw std::runtime_error("legacy scatter differs from the ordered scatter");
+    }
+    // The unpadded compact layout also matches across the two scatter kernels.
+    run_route(make_route(0, true, false, nullptr));
+    const auto compact_rows = f.download<int32_t>(assign_rows, slots);
+    const auto compact_slots = f.download<int32_t>(assign_slots, slots);
+    const auto compact_weights = f.download<float>(assign_weights, slots);
+    run_route(make_route(YUUKA_OP_FLAG_MOE_LEGACY_SCATTER, true, false, nullptr));
+    if (f.download<int32_t>(assign_rows, slots) != compact_rows ||
+        f.download<int32_t>(assign_slots, slots) != compact_slots ||
+        f.download<float>(assign_weights, slots) != compact_weights) {
+        throw std::runtime_error("unpadded legacy scatter differs from the ordered scatter");
+    }
+    std::printf("F16 route padded buckets and occupied work tiles: pass\n");
+}
+
 void test_moe_work_tile_descriptors(yuuka_test::Fixture & f) {
     using yuuka_test::check;
     constexpr int experts = 512;
@@ -1250,6 +1429,7 @@ int main() {
         const auto unaligned = test_moe_epilogues(fixture, 16, 2564, true);
         yuuka_test::compare("vector and scalar MoE epilogues", aligned, unaligned, 0.0f);
         test_moe_compact(fixture);
+        test_moe_route_f16_tiles(fixture);
         test_moe_work_tile_descriptors(fixture);
         test_moe_reduce_bf16_and_fused_shared(fixture);
     } catch (const std::exception & error) {

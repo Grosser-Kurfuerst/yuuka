@@ -24,19 +24,35 @@ yuuka_status validate_moe_route_plan_op(const yuuka_op & op) {
     if (experts > 32 * 32 || used > 32) {
         return fail(YUUKA_ERR_UNSUPPORTED, "MoE route supports at most 1024 experts and 32 slots");
     }
+    if ((op.flags & ~(YUUKA_OP_FLAG_TAIL | YUUKA_OP_FLAG_MOE_F16_TILES |
+                      YUUKA_OP_FLAG_MOE_LEGACY_SCATTER)) != 0) {
+        return fail(YUUKA_ERR_UNSUPPORTED, "unsupported MoE route flags %u", op.flags);
+    }
+    const bool f16_tiles = (op.flags & YUUKA_OP_FLAG_MOE_F16_TILES) != 0;
     for (int i = 0; i < 7; ++i) {
         if (op.buf[i] == nullptr) {
             return fail(YUUKA_ERR_INVALID_ARGUMENT, "MoE route buffer %d is null", i);
         }
     }
-    const uint64_t bucket_experts = op.buf[7] == nullptr ? experts : 1;
+    if (f16_tiles &&
+        (op.buf[7] == nullptr || op.buf[8] != nullptr || op.buf[9] == nullptr)) {
+        return fail(YUUKA_ERR_INVALID_ARGUMENT,
+                    "F16 MoE work-tile route requires compact offsets, buf[9] tiles, and no buf[8] tiles");
+    }
     uint64_t logits = 0;
     uint64_t row_used = 0;
-    uint64_t buckets = 0;
+    uint64_t padded_rows = 0;
     if (__builtin_mul_overflow(rows, experts, &logits) ||
         __builtin_mul_overflow(rows, used, &row_used) ||
         row_used > INT32_MAX ||
-        __builtin_mul_overflow(row_used, bucket_experts, &buckets)) {
+        (f16_tiles && (!yuuka_moe_padded_rows(rows, experts, used, &padded_rows) ||
+                       padded_rows > INT32_MAX))) {
+        return fail(YUUKA_ERR_INVALID_ARGUMENT, "MoE route dimensions overflow");
+    }
+    const uint64_t bucket_experts = op.buf[7] == nullptr ? experts : 1;
+    const uint64_t bucket_rows = f16_tiles ? padded_rows : row_used;
+    uint64_t buckets = 0;
+    if (__builtin_mul_overflow(bucket_rows, bucket_experts, &buckets)) {
         return fail(YUUKA_ERR_INVALID_ARGUMENT, "MoE route dimensions overflow");
     }
     uint64_t logits_bytes = 0;
@@ -59,9 +75,10 @@ yuuka_status validate_moe_route_plan_op(const yuuka_op & op) {
         !aligned_op_range(op, 6, bucket_bytes, 4)) {
         return fail(YUUKA_ERR_INVALID_ARGUMENT, "MoE route buffer is too small");
     }
+    const uint64_t sizes[] = {logits_bytes, row_used_bytes, row_used_bytes, count_bytes,
+                              bucket_bytes, bucket_bytes, bucket_bytes, count_bytes,
+                              0, 0};
     if (op.buf[7] != nullptr) {
-        const uint64_t sizes[] = {logits_bytes, row_used_bytes, row_used_bytes, count_bytes,
-                                  bucket_bytes, bucket_bytes, bucket_bytes};
         for (int i = 0; i < 7; ++i) {
             if (op.buf[i] == op.buf[7] && op.off[i] < op.off[7] + count_bytes &&
                 op.off[7] < op.off[i] + sizes[i]) {
@@ -80,12 +97,25 @@ yuuka_status validate_moe_route_plan_op(const yuuka_op & op) {
         if (!aligned_op_range(op, 8, layout.total_bytes, 16)) {
             return fail(YUUKA_ERR_INVALID_ARGUMENT, "MoE route work-tile buffer is too small or unaligned");
         }
-        const uint64_t sizes[] = {logits_bytes, row_used_bytes, row_used_bytes, count_bytes,
-                                  bucket_bytes, bucket_bytes, bucket_bytes, count_bytes};
         for (int i = 0; i < 8; ++i) {
             if (op.buf[i] == op.buf[8] && op.off[i] < op.off[8] + layout.total_bytes &&
                 op.off[8] < op.off[i] + sizes[i]) {
                 return fail(YUUKA_ERR_INVALID_ARGUMENT, "MoE route work-tile buffer overlaps buffer %d", i);
+            }
+        }
+    }
+    if (f16_tiles) {
+        yuuka_moe_f16_tiles_layout layout{};
+        if (!yuuka_moe_f16_tiles_compute_layout(rows, experts, used, &layout)) {
+            return fail(YUUKA_ERR_INVALID_ARGUMENT, "F16 MoE work-tile descriptor layout overflows");
+        }
+        if (!aligned_op_range(op, 9, layout.total_bytes, 16)) {
+            return fail(YUUKA_ERR_INVALID_ARGUMENT, "F16 MoE work-tile buffer is too small or unaligned");
+        }
+        for (int i = 0; i < 9; ++i) {
+            if (op.buf[i] == op.buf[9] && op.off[i] < op.off[9] + layout.total_bytes &&
+                op.off[9] < op.off[i] + sizes[i]) {
+                return fail(YUUKA_ERR_INVALID_ARGUMENT, "F16 MoE work-tile buffer overlaps buffer %d", i);
             }
         }
     }
@@ -519,7 +549,9 @@ bool check_moe_f16_dtype(uint64_t n_in, uint32_t dtype) {
 
 // validate_moe_gate_up_f16_plan_op checks the F16 WMMA gate/up projection. The
 // kernel takes an F16 copy of the layer input and writes the F16 SwiGLU rows in
-// compact assignment order, so it requires the compact offsets.
+// compact assignment order, so it requires the compact offsets. With
+// YUUKA_OP_FLAG_MOE_F16_TILES the compact buckets are 16-row padded and buf[7]
+// supplies the occupied work-tile descriptors.
 yuuka_status validate_moe_gate_up_f16_plan_op(const yuuka_op & op) {
     const uint64_t hidden = op.n[0];
     const uint64_t ffn = op.n[1];
@@ -533,46 +565,92 @@ yuuka_status validate_moe_gate_up_f16_plan_op(const yuuka_op & op) {
         return fail(YUUKA_ERR_UNSUPPORTED,
                     "invalid F16 MoE gate/up dimensions or dtype");
     }
+    const bool tiled = (op.flags & YUUKA_OP_FLAG_MOE_F16_TILES) != 0;
+    const bool reference = (op.flags & YUUKA_OP_FLAG_MOE_F16_REFERENCE) != 0;
+    if ((op.flags & ~(YUUKA_OP_FLAG_TAIL | YUUKA_OP_FLAG_MOE_F16_REFERENCE |
+                      YUUKA_OP_FLAG_MOE_F16_TILES)) != 0) {
+        return fail(YUUKA_ERR_UNSUPPORTED, "unsupported F16 MoE gate/up flags %u", op.flags);
+    }
+    if (tiled && reference) {
+        return fail(YUUKA_ERR_UNSUPPORTED,
+                    "F16 MoE gate/up tiles and the LDS reference route are exclusive");
+    }
     for (int i = 0; i < 7; ++i) {
         if (op.buf[i] == nullptr) {
             return fail(YUUKA_ERR_INVALID_ARGUMENT, "F16 MoE gate/up buffer %d is null", i);
         }
     }
+    if (tiled != (op.buf[7] != nullptr)) {
+        return fail(YUUKA_ERR_INVALID_ARGUMENT,
+                    "F16 MoE gate/up work-tile descriptors require YUUKA_OP_FLAG_MOE_F16_TILES");
+    }
     uint64_t hidden_row = 0;
     uint64_t weight_rows = 0;
     uint64_t weight_bytes = 0;
+    uint64_t norm_elems = 0;
     uint64_t norm_bytes = 0;
     uint64_t row_used = 0;
+    uint64_t bucket_rows = 0;
     uint64_t out_elems = 0;
     uint64_t out_bytes = 0;
     uint64_t count_bytes = 0;
     uint64_t assign_bytes = 0;
+    uint64_t tiles_bytes = 0;
     if (!moe_row_bytes(hidden, dtype, &hidden_row) ||
         __builtin_mul_overflow(ffn, experts, &weight_rows) ||
         __builtin_mul_overflow(weight_rows, hidden_row, &weight_bytes) ||
-        __builtin_mul_overflow(rows, hidden, &norm_bytes) ||
+        __builtin_mul_overflow(rows, hidden, &norm_elems) ||
+        __builtin_mul_overflow(norm_elems, uint64_t(2), &norm_bytes) ||
         __builtin_mul_overflow(rows, used, &row_used) ||
-        __builtin_mul_overflow(row_used, ffn, &out_elems) ||
+        (tiled ? !yuuka_moe_padded_rows(rows, experts, used, &bucket_rows)
+               : (bucket_rows = row_used, false)) ||
+        __builtin_mul_overflow(bucket_rows, ffn, &out_elems) ||
         __builtin_mul_overflow(out_elems, uint64_t(2), &out_bytes) ||
         !checked_float_bytes(experts, &count_bytes) ||
-        !checked_float_bytes(row_used, &assign_bytes)) {
+        !checked_float_bytes(bucket_rows, &assign_bytes)) {
         return fail(YUUKA_ERR_INVALID_ARGUMENT, "F16 MoE gate/up dimensions overflow");
+    }
+    if (tiled) {
+        yuuka_moe_f16_tiles_layout layout{};
+        if (!yuuka_moe_f16_tiles_compute_layout(rows, experts, used, &layout) ||
+            bucket_rows > INT32_MAX) {
+            return fail(YUUKA_ERR_INVALID_ARGUMENT, "F16 MoE gate/up work-tile layout overflows");
+        }
+        tiles_bytes = layout.total_bytes;
     }
     // The F16 route reads a whole 256-value block with 16-byte vector loads at
     // block boundaries, so the K-quant weight buffer must be 16-byte aligned.
     const uint64_t weight_alignment =
         dtype == YUUKA_DTYPE_Q4_K || dtype == YUUKA_DTYPE_Q5_K ? 16 : 2;
-    if ((op.flags & ~(YUUKA_OP_FLAG_TAIL | YUUKA_OP_FLAG_MOE_F16_REFERENCE)) != 0) {
-        return fail(YUUKA_ERR_UNSUPPORTED, "unsupported F16 MoE gate/up flags %u", op.flags);
+    yuuka_status status = validate_plan_spans(op, {{norm_bytes, 2},
+        {weight_bytes, weight_alignment}, {weight_bytes, weight_alignment},
+        {count_bytes, 4}, {assign_bytes, 4}, {out_bytes, 16}, {count_bytes, 4}});
+    if (status != YUUKA_OK) {
+        return status;
     }
-    return validate_plan_spans(op, {{norm_bytes, 2}, {weight_bytes, weight_alignment},
-        {weight_bytes, weight_alignment}, {count_bytes, 4}, {assign_bytes, 4},
-        {out_bytes, 16}, {count_bytes, 4}});
+    if (tiled) {
+        if (!aligned_op_range(op, 7, tiles_bytes, 16)) {
+            return fail(YUUKA_ERR_INVALID_ARGUMENT,
+                        "F16 MoE gate/up work-tile buffer is too small or unaligned");
+        }
+        const uint64_t sizes[] = {norm_bytes, weight_bytes, weight_bytes, count_bytes,
+                                  assign_bytes, out_bytes, count_bytes};
+        for (int i = 0; i < 7; ++i) {
+            if (op.buf[i] == op.buf[7] && op.off[i] < op.off[7] + tiles_bytes &&
+                op.off[7] < op.off[i] + sizes[i]) {
+                return fail(YUUKA_ERR_INVALID_ARGUMENT,
+                            "F16 MoE gate/up work-tile buffer overlaps buffer %d", i);
+            }
+        }
+    }
+    return YUUKA_OK;
 }
 
 // validate_moe_down_f16_plan_op checks the F16 WMMA down projection. The
 // activation is the F16 SwiGLU tile in compact assignment order and the output
-// is FP32 in (row, slot) order for the existing reduce-add.
+// is FP32 in (row, slot) order for the existing reduce-add. With
+// YUUKA_OP_FLAG_MOE_F16_TILES the buckets and activation are 16-row padded and
+// buf[7] supplies the occupied work-tile descriptors.
 yuuka_status validate_moe_down_f16_plan_op(const yuuka_op & op) {
     const uint64_t ffn = op.n[0];
     const uint64_t hidden = op.n[1];
@@ -586,48 +664,89 @@ yuuka_status validate_moe_down_f16_plan_op(const yuuka_op & op) {
         return fail(YUUKA_ERR_UNSUPPORTED,
                     "invalid F16 MoE down dimensions or dtype");
     }
+    const bool tiled = (op.flags & YUUKA_OP_FLAG_MOE_F16_TILES) != 0;
+    const bool reference = (op.flags & YUUKA_OP_FLAG_MOE_F16_REFERENCE) != 0;
+    if ((op.flags & ~(YUUKA_OP_FLAG_TAIL | YUUKA_OP_FLAG_MOE_F16_REFERENCE |
+                      YUUKA_OP_FLAG_MOE_OUT_F16 | YUUKA_OP_FLAG_MOE_F16_TILES)) != 0) {
+        return fail(YUUKA_ERR_UNSUPPORTED, "unsupported F16 MoE down flags %u", op.flags);
+    }
+    if (tiled && reference) {
+        return fail(YUUKA_ERR_UNSUPPORTED,
+                    "F16 MoE down tiles and the LDS reference route are exclusive");
+    }
     for (int i = 0; i < 7; ++i) {
         if (op.buf[i] == nullptr) {
             return fail(YUUKA_ERR_INVALID_ARGUMENT, "F16 MoE down buffer %d is null", i);
         }
     }
+    if (tiled != (op.buf[7] != nullptr)) {
+        return fail(YUUKA_ERR_INVALID_ARGUMENT,
+                    "F16 MoE down work-tile descriptors require YUUKA_OP_FLAG_MOE_F16_TILES");
+    }
     uint64_t ffn_row = 0;
     uint64_t weight_rows = 0;
     uint64_t weight_bytes = 0;
     uint64_t row_used = 0;
+    uint64_t bucket_rows = 0;
+    uint64_t act_elems = 0;
     uint64_t act_bytes = 0;
     uint64_t out_elems = 0;
     uint64_t out_bytes = 0;
     uint64_t count_bytes = 0;
-    uint64_t act_elems = 0;
     uint64_t assign_bytes = 0;
+    uint64_t tiles_bytes = 0;
     if (!moe_row_bytes(ffn, dtype, &ffn_row) ||
         __builtin_mul_overflow(hidden, experts, &weight_rows) ||
         __builtin_mul_overflow(weight_rows, ffn_row, &weight_bytes) ||
         __builtin_mul_overflow(rows, used, &row_used) ||
-        __builtin_mul_overflow(row_used, ffn, &act_elems) ||
+        (tiled ? !yuuka_moe_padded_rows(rows, experts, used, &bucket_rows)
+               : (bucket_rows = row_used, false)) ||
+        __builtin_mul_overflow(bucket_rows, ffn, &act_elems) ||
         __builtin_mul_overflow(act_elems, uint64_t(2), &act_bytes) ||
         __builtin_mul_overflow(row_used, hidden, &out_elems) ||
         !checked_float_bytes(out_elems, &out_bytes) ||
         !checked_float_bytes(experts, &count_bytes) ||
-        !checked_float_bytes(row_used, &assign_bytes)) {
+        !checked_float_bytes(bucket_rows, &assign_bytes)) {
         return fail(YUUKA_ERR_INVALID_ARGUMENT, "F16 MoE down dimensions overflow");
+    }
+    if (tiled) {
+        yuuka_moe_f16_tiles_layout layout{};
+        if (!yuuka_moe_f16_tiles_compute_layout(rows, experts, used, &layout) ||
+            bucket_rows > INT32_MAX) {
+            return fail(YUUKA_ERR_INVALID_ARGUMENT, "F16 MoE down work-tile layout overflows");
+        }
+        tiles_bytes = layout.total_bytes;
     }
     const uint64_t weight_alignment =
         dtype == YUUKA_DTYPE_Q4_K || dtype == YUUKA_DTYPE_Q5_K ? 16 : 2;
-    if ((op.flags & ~(YUUKA_OP_FLAG_TAIL | YUUKA_OP_FLAG_MOE_F16_REFERENCE |
-                      YUUKA_OP_FLAG_MOE_OUT_F16)) != 0) {
-        return fail(YUUKA_ERR_UNSUPPORTED, "unsupported F16 MoE down flags %u", op.flags);
-    }
     // The F16 down output stores eight halfs per vector, so its span is half
     // the FP32 span and needs the same 16-byte alignment.
     const bool out_f16 = (op.flags & YUUKA_OP_FLAG_MOE_OUT_F16) != 0;
     if (out_f16) {
         out_bytes = out_elems * 2;
     }
-    return validate_plan_spans(op, {{act_bytes, 16}, {weight_bytes, weight_alignment},
-        {count_bytes, 4}, {assign_bytes, 4}, {assign_bytes, 4},
-        {out_bytes, out_f16 ? 16u : 4u}, {count_bytes, 4}});
+    yuuka_status status = validate_plan_spans(op, {{act_bytes, 16},
+        {weight_bytes, weight_alignment}, {count_bytes, 4}, {assign_bytes, 4},
+        {assign_bytes, 4}, {out_bytes, out_f16 ? 16u : 4u}, {count_bytes, 4}});
+    if (status != YUUKA_OK) {
+        return status;
+    }
+    if (tiled) {
+        if (!aligned_op_range(op, 7, tiles_bytes, 16)) {
+            return fail(YUUKA_ERR_INVALID_ARGUMENT,
+                        "F16 MoE down work-tile buffer is too small or unaligned");
+        }
+        const uint64_t sizes[] = {act_bytes, weight_bytes, count_bytes, assign_bytes,
+                                  assign_bytes, out_bytes, count_bytes};
+        for (int i = 0; i < 7; ++i) {
+            if (op.buf[i] == op.buf[7] && op.off[i] < op.off[7] + tiles_bytes &&
+                op.off[7] < op.off[i] + sizes[i]) {
+                return fail(YUUKA_ERR_INVALID_ARGUMENT,
+                            "F16 MoE down work-tile buffer overlaps buffer %d", i);
+            }
+        }
+    }
+    return YUUKA_OK;
 }
 
 // validate_moe_down_q8_plan_op checks the grouped down projection over the Q8_1
@@ -913,7 +1032,7 @@ yuuka_status dispatch_moe_route(const yuuka_op & op, const OpContext & ctx) {
             op_ptr<int32_t>(op, 1), op_ptr<float>(op, 2),
             op_ptr<int32_t>(op, 3), op_ptr<int32_t>(op, 4),
             op_ptr<int32_t>(op, 5), op_ptr<float>(op, 6), op_ptr<int32_t>(op, 7),
-            stream, op_ptr<void>(op, 8)));
+            stream, op_ptr<void>(op, 8), op_ptr<void>(op, 9), op.flags));
     if (route_status != YUUKA_OK) {
         return fail(route_status, "MoE route launch failed");
     }
@@ -1354,7 +1473,8 @@ yuuka_status dispatch_moe_gate_up_f16(const yuuka_op & op, const OpContext & ctx
         op_ptr<const void>(op, 2), op_ptr<const int32_t>(op, 3),
         op_ptr<const int32_t>(op, 4), op_ptr<uint16_t>(op, 5), rows,
         experts, used, hidden, ffn, hidden_row_bytes, op.u[0],
-        op_ptr<const int32_t>(op, 6), stream, op.flags);
+        op_ptr<const int32_t>(op, 6), op_ptr<const void>(op, 7), stream,
+        op.flags);
     if (status != YUUKA_OK) {
         return fail(static_cast<yuuka_status>(status), "F16 MoE gate/up launch");
     }
@@ -1392,7 +1512,8 @@ yuuka_status dispatch_moe_down_f16(const yuuka_op & op, const OpContext & ctx) {
         op_ptr<const int32_t>(op, 2), op_ptr<const int32_t>(op, 3),
         op_ptr<const int32_t>(op, 4), op_ptr<void>(op, 5), rows,
         experts, used, hidden, ffn, ffn_row_bytes, op.u[0],
-        op_ptr<const int32_t>(op, 6), stream, op.flags);
+        op_ptr<const int32_t>(op, 6), op_ptr<const void>(op, 7), stream,
+        op.flags);
     if (status != YUUKA_OK) {
         return fail(static_cast<yuuka_status>(status), "F16 MoE down launch");
     }

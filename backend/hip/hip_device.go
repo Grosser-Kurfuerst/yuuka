@@ -47,7 +47,7 @@ type Device struct {
 }
 
 // RequiredABI is the shared-library ABI this package was compiled against.
-const RequiredABI = 36
+const RequiredABI = 38
 
 // Open opens a HIP device by index after checking the library ABI version.
 func Open(index int) (*Device, error) {
@@ -506,4 +506,15 @@ const (
 	// MoEF16FlagOutF16 stores the F16 expert down output as F16 instead of FP32.
 	// The rows are the round-to-nearest image of the FP32 rows.
 	MoEF16FlagOutF16 uint32 = C.YUUKA_OP_FLAG_MOE_OUT_F16
+	// MoEFlagF16Tiles makes MOE_ROUTE write 16-row-padded buckets and F16
+	// work-tile descriptors, and makes the F16 expert ops consume them. The
+	// unpadded form remains the bit-exactness oracle and the A/B arm.
+	MoEFlagF16Tiles uint32 = C.YUUKA_OP_FLAG_MOE_F16_TILES
+	// MoEFlagLegacyScatter restores the one-thread-per-expert ordered scatter
+	// on MOE_ROUTE for A/B measurement.
+	MoEFlagLegacyScatter uint32 = C.YUUKA_OP_FLAG_MOE_LEGACY_SCATTER
+	// GemmFlagRouterLegacy keeps the legacy 64x64 FP32 router tile for
+	// F32 2048->256 GEMMs instead of the wide 104x256 tile from 256 rows.
+	// A/B measurement only; both tiles are bit-identical.
+	GemmFlagRouterLegacy uint32 = C.YUUKA_OP_FLAG_F32_ROUTER_LEGACY
 )

@@ -427,6 +427,21 @@ Event -> Go completion -> sampling/streaming
   position slot by `n[0]` with no buffer slots. The MTP draft-step graph uses it
   to chain position updates without host scalar arguments; direct execution
   without the graph parameter buffer is rejected.
+- ABI 37 adds the padded-bucket F16 routed-expert schedule.
+  `YUUKA_OP_FLAG_MOE_F16_TILES` makes `MOE_ROUTE` write 16-row-padded compact
+  buckets (padding rows are -1 with zero weights) and an occupied
+  `(expert, token-tile)` descriptor list into `buf[9]`, using the new
+  `yuuka_moe_f16_tiles_layout` helper; `MOE_GATE_UP_F16` and `MOE_DOWN_F16`
+  consume the padded buckets and the `buf[7]` descriptor list, one workgroup per
+  `(expert, token tile, channel tile)`. `YUUKA_OP_FLAG_MOE_LEGACY_SCATTER`
+  restores the one-thread-per-expert ordered scatter for A/B measurement, and
+  `yuuka_moe_padded_rows` gives the padded assignment-buffer bound. No opcode
+  was added and the unpadded route remains the bit-exactness oracle.
+- ABI 38 adds `YUUKA_OP_FLAG_F32_ROUTER_LEGACY` on the F32 2048->256 GEMM on
+  path AUTO or WMMA for 1..4096 rows. It keeps the legacy 64x64 FP32 router
+  tile instead of the wide 104x256 tile selected from 256 rows. Both tiles keep
+  one ascending-K FP32 accumulator per output and are bit-identical; the flag is
+  an A/B measurement switch and adds no opcode.
 ABI 17 lets a prefill HC norm write a packed BF16 copy alongside its FP32
 output. ABI 19 lets both HC norm forms accumulate the four-channel injection
 gate from the exact FP32 normalized registers into a caller-owned ping-pong

@@ -12,7 +12,7 @@
 extern "C" {
 #endif
 
-#define YUUKA_HIP_ABI_VERSION 36
+#define YUUKA_HIP_ABI_VERSION 38
 
 #if defined(_WIN32)
 #define YUUKA_API __declspec(dllexport)
@@ -333,6 +333,70 @@ static inline int yuuka_moe_tiles_compute_layout(uint64_t rows, uint64_t experts
     out->off_large32 = off_l32;
     out->off_large64 = off_l64;
     out->total_bytes = off_l64 + bytes_l64;
+    return 1;
+}
+
+/* MOE_ROUTE with YUUKA_OP_FLAG_MOE_F16_TILES requires compact offsets and an
+ * F16 work-tile descriptor buffer in buf[9]. The layout is a 16-byte header
+ * holding the int32 tile count, followed by yuuka_moe_work_tile descriptors.
+ * Each descriptor covers 128 rows of one expert's 16-row-padded bucket; its
+ * take counts the padded rows and its first is a multiple of 128. */
+typedef struct yuuka_moe_f16_tiles_layout {
+    uint64_t capacity;
+    uint64_t off_tiles;
+    uint64_t total_bytes;
+} yuuka_moe_f16_tiles_layout;
+
+static inline int yuuka_moe_f16_tiles_compute_layout(uint64_t rows, uint64_t experts,
+                                                      uint64_t used,
+                                                      yuuka_moe_f16_tiles_layout * out) {
+    if (rows == 0 || experts == 0 || used == 0 || used > experts || out == NULL) {
+        return 0;
+    }
+    if (rows > UINT64_MAX / used) {
+        return 0;
+    }
+    const uint64_t assignments = rows * used;
+    const uint64_t extra = assignments / 128u;
+    if (experts > UINT64_MAX - extra) {
+        return 0;
+    }
+    const uint64_t cap = experts + extra;
+    const uint64_t tile_sz = sizeof(yuuka_moe_work_tile);
+    if (cap > (UINT64_MAX - 15u) / tile_sz) {
+        return 0;
+    }
+    const uint64_t bytes = yuuka_align16_u64(cap * tile_sz);
+    if (16u > UINT64_MAX - bytes) {
+        return 0;
+    }
+    out->capacity = cap;
+    out->off_tiles = 16u;
+    out->total_bytes = 16u + bytes;
+    return 1;
+}
+
+/* Upper bound on the number of assignment entries in 16-row-padded buckets:
+ * each non-empty expert adds at most 15 padding rows, and at most min(experts,
+ * rows*used) experts can be non-empty. */
+static inline int yuuka_moe_padded_rows(uint64_t rows, uint64_t experts,
+                                        uint64_t used, uint64_t * out) {
+    if (rows == 0 || experts == 0 || used == 0 || used > experts || out == NULL) {
+        return 0;
+    }
+    if (rows > UINT64_MAX / used) {
+        return 0;
+    }
+    const uint64_t assignments = rows * used;
+    const uint64_t nonempty = experts < assignments ? experts : assignments;
+    if (nonempty > UINT64_MAX / 15u) {
+        return 0;
+    }
+    const uint64_t padding = nonempty * 15u;
+    if (assignments > UINT64_MAX - padding) {
+        return 0;
+    }
+    *out = assignments + padding;
     return 1;
 }
 
@@ -697,6 +761,11 @@ YUUKA_API yuuka_status yuuka_gemv_batch(yuuka_stream * stream, yuuka_buffer * ou
  *                        buf2 FP32 out, buf3 float2 block scales;
  *                        n={n_in,n_out,rows}; u[0]=Q4_K/Q5_K/Q6_K;
  *                        n_in must be a multiple of 256
+ *   GEMM with YUUKA_OP_FLAG_F32_ROUTER_LEGACY: path AUTO or WMMA, F32
+ *                        weights of 2048 input by 256 output channels, up to
+ *                        4096 rows, and buf1 FP32 activations; keeps the legacy
+ *                        64x64 FP32 router tile for A/B measurement. The wide
+ *                        104x256 tile is selected from 256 rows otherwise.
  *   GEMM_SWIGLU:         buf0 gate weights, buf1 up weights, buf2 FP32 x,
  *                        buf3 out; n={n_in,n_out,rows}; u[0]=dtype. Both
  *                        weights share dtype and shape; out holds
@@ -796,7 +865,12 @@ YUUKA_API yuuka_status yuuka_gemv_batch(yuuka_stream * stream, yuuka_buffer * ou
  *   MOE_ROUTE:      buf0 logits [rows,experts], buf1 ids, buf2 weights,
  *                   buf3 counts, buf4 assign_rows, buf5 assign_slots,
  *                   buf6 assign_weights, optional buf7 offsets, optional buf8
- *                   work-tile descriptors (requires buf7); n={rows,experts,used}
+ *                   MMQ work-tile descriptors (requires buf7), optional buf9 F16
+ *                   work-tile descriptors when YUUKA_OP_FLAG_MOE_F16_TILES is
+ *                   set (requires buf7, padded buckets, and no buf8); the
+ *                   ordered scatter preserves ascending routing-slot order and
+ *                   YUUKA_OP_FLAG_MOE_LEGACY_SCATTER selects the A/B arm;
+ *                   n={rows,experts,used}
  *   MOE_ROUTE route YUUKA_ROUTE_MOE_ROUTE_SELECTED: buf0 logits [rows,experts],
  *                   buf1 ids int32[rows*used], buf2 weights F32[rows*used];
  *                   n={rows,experts,used}; offsets are zero. One warp per row
@@ -878,24 +952,32 @@ YUUKA_API yuuka_status yuuka_gemv_batch(yuuka_stream * stream, yuuka_buffer * ou
  *                 buf7 offsets) and YUUKA_OP_FLAG_MOE_OUT_BF16.
  *
  * F16 WMMA expert family. These are the grouped kernels over an F16 activation
- * tile; the packed K-quant or Q8_0 weights are decoded to F16 once per K64
+ * tile; the packed K-quant/IQ weight codes are decoded to F16 once per K64
  * stage and kept in registers across a 128-assignment tile. They serve Q4_K,
- * Q5_K, Q6_K, and Q8_0 experts with K and output width multiples of 256, and
- * require the compact offsets from MOE_ROUTE. The assignment tile is always
- * 128 and the kernel skips the 16-row subtiles past the live bucket rows.
+ * Q5_K, Q6_K, Q8_0, and the IQ codebooks with K and output width multiples of
+ * 256, and require the compact offsets from MOE_ROUTE. The unpadded route walks
+ * each compact bucket in 128-assignment tiles and skips the 16-row subtiles past
+ * the live bucket rows. With YUUKA_OP_FLAG_MOE_F16_TILES the buckets are
+ * 16-row padded (padding entries -1), buf[7] holds the F16 work-tile
+ * descriptors from MOE_ROUTE, and one workgroup runs one (expert, token tile,
+ * channel tile) item.
  *   MOE_GATE_UP_F16: buf0 norm uint16[rows,hidden], buf1 gate_exps,
  *                    buf2 up_exps, buf3 counts, buf4 assign_rows,
- *                    buf5 out uint16[rows*used,ffn] (compact assignment order),
- *                    buf6 offsets; n={hidden,ffn,rows,experts,used};
- *                    u[0]=dtype; flags may include
- *                    YUUKA_OP_FLAG_MOE_F16_REFERENCE.
- *   MOE_DOWN_F16: buf0 act uint16[rows*used,ffn], buf1 down_exps,
- *                 buf2 counts, buf3 assign_rows, buf4 assign_slots,
- *                 buf5 out float[rows*used,hidden] (or uint16 when
- *                 YUUKA_OP_FLAG_MOE_OUT_F16 is set), buf6 offsets;
- *                 n={ffn,hidden,rows,experts,used}; u[0]=dtype; flags may
- *                 include YUUKA_OP_FLAG_MOE_F16_REFERENCE and
- *                 YUUKA_OP_FLAG_MOE_OUT_F16.
+ *                    buf5 out uint16[rows*used,ffn] (compact assignment order;
+ *                    padded_rows*ffn when tiled), buf6 offsets, optional buf7 F16
+ *                    work-tile descriptors when YUUKA_OP_FLAG_MOE_F16_TILES is
+ *                    set; n={hidden,ffn,rows,experts,used}; u[0]=dtype; flags
+ *                    may include YUUKA_OP_FLAG_MOE_F16_REFERENCE or
+ *                    YUUKA_OP_FLAG_MOE_F16_TILES (exclusive).
+ *   MOE_DOWN_F16: buf0 act uint16[rows*used,ffn] (padded_rows*ffn when tiled),
+ *                 buf1 down_exps, buf2 counts, buf3 assign_rows,
+ *                 buf4 assign_slots, buf5 out float[rows*used,hidden] (or uint16
+ *                 when YUUKA_OP_FLAG_MOE_OUT_F16 is set), buf6 offsets, optional
+ *                 buf7 F16 work-tile descriptors when
+ *                 YUUKA_OP_FLAG_MOE_F16_TILES is set; n={ffn,hidden,rows,experts,used};
+ *                 u[0]=dtype; flags may include
+ *                 YUUKA_OP_FLAG_MOE_F16_REFERENCE, YUUKA_OP_FLAG_MOE_F16_TILES
+ *                 (exclusive), and YUUKA_OP_FLAG_MOE_OUT_F16.
  *
  * Per-layer embedding operations support graph replay at any row count:
  *   PLE_DEQUANT: buf0 packed [rows,cols], buf1 F32 [rows,cols].

@@ -18,6 +18,7 @@ type qwen4PrefillBuffers struct {
 	tokens, gdnPrepared                *hip.Buffer
 	tokensAlt                          *hip.Buffer
 	moeCounts, moeOffsets, moeTiles    *hip.Buffer
+	moeF16Tiles                        *hip.Buffer
 	moeAssignRows, moeAssignSlots      *hip.Buffer
 	moeAssignWeights, moeGate, moeUp   *hip.Buffer
 	moeQ8, moeDS, xQ8, xDS, xF16, yF16 *hip.Buffer
@@ -158,7 +159,20 @@ func (m *Qwen4Model) prefillSpecs(rows int) []bufferSpec {
 	if tilesBytes, err := hip.MoETilesBytes(r, c.ExpertCount, used); err == nil {
 		add(&p.moeTiles, tilesBytes)
 	}
-	floats(used, &p.moeIDs, &p.moeWeights, &p.moeAssignRows, &p.moeAssignSlots, &p.moeAssignWeights)
+	if tilesBytes, err := hip.MoEF16TilesBytes(r, c.ExpertCount, used); err == nil {
+		add(&p.moeF16Tiles, tilesBytes)
+	}
+	floats(used, &p.moeIDs, &p.moeWeights)
+	paddedRows, err := hip.MoEPaddedRows(r, c.ExpertCount, used)
+	if err != nil {
+		// Dimensions are validated before allocation; keep a conservative local
+		// bound if the helper ever rejects them.
+		paddedRows = r*used + 15*min(c.ExpertCount, r*used)
+	}
+	paddedEntryBytes := uint64(paddedRows) * 4
+	add(&p.moeAssignRows, paddedEntryBytes)
+	add(&p.moeAssignSlots, paddedEntryBytes)
+	add(&p.moeAssignWeights, paddedEntryBytes)
 	floats(used*ffn, &p.moeGate, &p.moeUp)
 	floats(used*c.HiddenSize, &p.moeOut)
 	if ffn%32 == 0 {
@@ -166,7 +180,7 @@ func (m *Qwen4Model) prefillSpecs(rows int) []bufferSpec {
 		add(&p.moeDS, uint64(r*used*(ffn/32))*8)
 	}
 	if m.qwen4MoEF16Available() {
-		add(&p.moeF16, uint64(r)*uint64(used*ffn)*2)
+		add(&p.moeF16, uint64(paddedRows)*uint64(ffn)*2)
 	}
 	floats(c.SharedFFNSize, &p.sharedGate, &p.sharedUp)
 	floats(c.HiddenSize, &p.sharedOut)

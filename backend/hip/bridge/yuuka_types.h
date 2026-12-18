@@ -117,5 +117,18 @@ typedef enum yuuka_dtype {
  * carry state from the raw rows and runs the recurrence. buf[2] and buf[11]
  * must be 16-byte aligned and u[0] must be 4. */
 #define YUUKA_OP_FLAG_SSM_CONV_APPLIED 0x40000u
+/* MOE_ROUTE with compact offsets writes buckets padded to 16 rows (padding
+ * entries have rows and slots -1 and weights 0) and emits F16 WMMA work-tile
+ * descriptors into buf[9]; MOE_GATE_UP_F16 and MOE_DOWN_F16 consume the padded
+ * buckets and the descriptor buffer in buf[7]. The unpadded form remains the
+ * bit-exactness oracle and the A/B arm. */
+#define YUUKA_OP_FLAG_MOE_F16_TILES 0x80000u
+/* MOE_ROUTE runs the legacy one-thread-per-expert ordered scatter instead of
+ * the warp-per-expert ordered scatter. A/B measurement only. */
+#define YUUKA_OP_FLAG_MOE_LEGACY_SCATTER 0x100000u
+/* GEMM path AUTO or WMMA with F32 2048->256 weights keeps the legacy 64x64
+ * FP32 router tile at every row count instead of the wide 104x256 tile from
+ * 256 rows. A/B measurement only; both tiles are bit-identical. */
+#define YUUKA_OP_FLAG_F32_ROUTER_LEGACY 0x200000u
 
 #endif /* YUUKA_TYPES_H */

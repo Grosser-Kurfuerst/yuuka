@@ -13,6 +13,7 @@ import "C"
 import (
 	"errors"
 	"fmt"
+	"math"
 
 	"github.com/yuuka-ai/yuuka/tensor"
 )
@@ -60,11 +61,40 @@ func MoETilesBytes(rows, experts, used int64) (uint64, error) {
 	return uint64(layout.total_bytes), nil
 }
 
+// MoEF16TilesBytes returns the packed 16-byte-aligned byte size required for
+// the F16 WMMA work-tile descriptor buffer for (rows, experts, used).
+func MoEF16TilesBytes(rows, experts, used int64) (uint64, error) {
+	if rows <= 0 || experts <= 0 || used <= 0 || used > experts {
+		return 0, errors.New("hip: invalid F16 MoE work-tile dimensions")
+	}
+	var layout C.yuuka_moe_f16_tiles_layout
+	if C.yuuka_moe_f16_tiles_compute_layout(C.uint64_t(rows), C.uint64_t(experts),
+		C.uint64_t(used), &layout) == 0 {
+		return 0, errors.New("hip: F16 MoE work-tile descriptor layout overflows")
+	}
+	return uint64(layout.total_bytes), nil
+}
+
+// MoEPaddedRows returns the maximum assignment entry count of 16-row-padded
+// expert buckets for (rows, experts, used). It sizes the assignment buffers
+// and compact F16 activation tile of the tiled route.
+func MoEPaddedRows(rows, experts, used int64) (int64, error) {
+	if rows <= 0 || experts <= 0 || used <= 0 || used > experts {
+		return 0, errors.New("hip: invalid MoE padded bucket dimensions")
+	}
+	var out C.uint64_t
+	if C.yuuka_moe_padded_rows(C.uint64_t(rows), C.uint64_t(experts),
+		C.uint64_t(used), &out) == 0 || out > math.MaxInt64 {
+		return 0, errors.New("hip: MoE padded bucket rows overflow")
+	}
+	return int64(out), nil
+}
+
 // AddMoERoute appends top-k expert selection and assignment binning. logits is
 // [rows, experts]; ids and weights are [rows, used]. counts is [experts] and
 // the three assignment buffers are [experts, rows*used].
 func (p *Plan) AddMoERoute(logits, ids, weights, counts, assignRows, assignSlots, assignWeights *Buffer, rows, experts, used int64) error {
-	return p.addMoERoute(logits, ids, weights, counts, assignRows, assignSlots, assignWeights, nil, nil, rows, experts, used)
+	return p.addMoERoute(logits, ids, weights, counts, assignRows, assignSlots, assignWeights, nil, nil, nil, 0, rows, experts, used)
 }
 
 // AddMoERouteCompact packs the assignments into rows*used entries and writes expert offsets.
@@ -72,7 +102,15 @@ func (p *Plan) AddMoERouteCompact(logits, ids, weights, counts, assignRows, assi
 	if err := p.check(offsets); err != nil {
 		return err
 	}
-	return p.addMoERoute(logits, ids, weights, counts, assignRows, assignSlots, assignWeights, offsets, nil, rows, experts, used)
+	return p.addMoERoute(logits, ids, weights, counts, assignRows, assignSlots, assignWeights, offsets, nil, nil, 0, rows, experts, used)
+}
+
+// AddMoERouteCompactFlags is AddMoERouteCompact with explicit ABI flags.
+func (p *Plan) AddMoERouteCompactFlags(logits, ids, weights, counts, assignRows, assignSlots, assignWeights, offsets *Buffer, flags uint32, rows, experts, used int64) error {
+	if err := p.check(offsets); err != nil {
+		return err
+	}
+	return p.addMoERoute(logits, ids, weights, counts, assignRows, assignSlots, assignWeights, offsets, nil, nil, flags, rows, experts, used)
 }
 
 // AddMoERouteCompactTiles packs compact assignments and emits pre-built work-tile descriptors into tiles.
@@ -80,19 +118,44 @@ func (p *Plan) AddMoERouteCompactTiles(logits, ids, weights, counts, assignRows,
 	if err := p.check(offsets, tiles); err != nil {
 		return err
 	}
-	return p.addMoERoute(logits, ids, weights, counts, assignRows, assignSlots, assignWeights, offsets, tiles, rows, experts, used)
+	return p.addMoERoute(logits, ids, weights, counts, assignRows, assignSlots, assignWeights, offsets, tiles, nil, 0, rows, experts, used)
 }
 
-func (p *Plan) addMoERoute(logits, ids, weights, counts, assignRows, assignSlots, assignWeights, offsets, tiles *Buffer, rows, experts, used int64) error {
+// AddMoERouteCompactTilesFlags is AddMoERouteCompactTiles with explicit ABI flags.
+func (p *Plan) AddMoERouteCompactTilesFlags(logits, ids, weights, counts, assignRows, assignSlots, assignWeights, offsets, tiles *Buffer, flags uint32, rows, experts, used int64) error {
+	if err := p.check(offsets, tiles); err != nil {
+		return err
+	}
+	return p.addMoERoute(logits, ids, weights, counts, assignRows, assignSlots, assignWeights, offsets, tiles, nil, flags, rows, experts, used)
+}
+
+// AddMoERouteCompactF16Tiles packs 16-row-padded assignments and emits F16
+// work-tile descriptors into tiles. The assignment buffers must hold
+// MoEPaddedRows entries; flags may also include MoEFlagLegacyScatter.
+func (p *Plan) AddMoERouteCompactF16Tiles(logits, ids, weights, counts, assignRows, assignSlots, assignWeights, offsets, tiles *Buffer, flags uint32, rows, experts, used int64) error {
+	if err := p.check(offsets, tiles); err != nil {
+		return err
+	}
+	return p.addMoERoute(logits, ids, weights, counts, assignRows, assignSlots, assignWeights,
+		offsets, nil, tiles, flags|MoEFlagF16Tiles, rows, experts, used)
+}
+
+func (p *Plan) addMoERoute(logits, ids, weights, counts, assignRows, assignSlots, assignWeights, offsets, tiles, f16Tiles *Buffer, flags uint32, rows, experts, used int64) error {
 	if rows <= 0 || experts <= 0 || used <= 0 || used > experts {
 		return errors.New("hip: invalid MoE route dimensions")
+	}
+	if flags&MoEFlagF16Tiles != 0 && f16Tiles == nil {
+		return errors.New("hip: F16 MoE work tiles require a descriptor buffer")
+	}
+	if flags&MoEFlagF16Tiles != 0 && tiles != nil {
+		return errors.New("hip: F16 MoE work tiles cannot be combined with MMQ work tiles")
 	}
 	if err := p.check(logits, ids, weights, counts, assignRows, assignSlots, assignWeights); err != nil {
 		return err
 	}
-	op := C.yuuka_op{code: C.YUUKA_OP_MOE_ROUTE}
+	op := C.yuuka_op{code: C.YUUKA_OP_MOE_ROUTE, flags: C.uint32_t(flags)}
 	setOpFields(&op, []uint64{uint64(rows), uint64(experts), uint64(used)}, nil, nil, nil,
-		logits, ids, weights, counts, assignRows, assignSlots, assignWeights, offsets, tiles)
+		logits, ids, weights, counts, assignRows, assignSlots, assignWeights, offsets, tiles, f16Tiles)
 	return p.add(op)
 }
 
@@ -434,6 +497,27 @@ func (p *Plan) addMoEGateUpMMQ(normQ8, normDS, gateExps, upExps, counts, assignR
 // assignment order. Both expert matrices must share dtype. flags may contain
 // MoEF16FlagReference; any other bit is rejected by the native validator.
 func (p *Plan) AddMoEGateUpF16(normF16, gateExps, upExps, counts, assignRows, out, offsets *Buffer, hidden, ffn, rows, experts, used int64, dtype tensor.DType, flags uint32) error {
+	return p.addMoEGateUpF16(normF16, gateExps, upExps, counts, assignRows, out, offsets, nil,
+		hidden, ffn, rows, experts, used, dtype, flags)
+}
+
+// AddMoEGateUpF16Tiles appends the tiled F16 WMMA gate/up projection. The
+// compact buckets are 16-row padded, tiles is the F16 work-tile descriptor
+// buffer from AddMoERouteCompactF16Tiles, and out holds
+// MoEPaddedRows(rows, experts, used) * ffn F16 values. flags may contain
+// MoEF16FlagReference; MoEFlagF16Tiles is set by the method.
+func (p *Plan) AddMoEGateUpF16Tiles(normF16, gateExps, upExps, counts, assignRows, out, offsets, tiles *Buffer, hidden, ffn, rows, experts, used int64, dtype tensor.DType, flags uint32) error {
+	if tiles == nil {
+		return errors.New("hip: F16 MoE gate/up tiles require a descriptor buffer")
+	}
+	if err := p.check(offsets, tiles); err != nil {
+		return err
+	}
+	return p.addMoEGateUpF16(normF16, gateExps, upExps, counts, assignRows, out, offsets, tiles,
+		hidden, ffn, rows, experts, used, dtype, flags|MoEFlagF16Tiles)
+}
+
+func (p *Plan) addMoEGateUpF16(normF16, gateExps, upExps, counts, assignRows, out, offsets, tiles *Buffer, hidden, ffn, rows, experts, used int64, dtype tensor.DType, flags uint32) error {
 	if hidden <= 0 || ffn <= 0 || rows <= 0 || experts <= 0 || used <= 0 || used > experts {
 		return errors.New("hip: invalid F16 MoE gate/up dimensions")
 	}
@@ -444,20 +528,43 @@ func (p *Plan) AddMoEGateUpF16(normF16, gateExps, upExps, counts, assignRows, ou
 		return fmt.Errorf("hip: F16 expert gate/up needs K%%%d and N%%256 == 0, got %d->%d",
 			MoEF16MinK(), hidden, ffn)
 	}
+	tiled := flags&MoEFlagF16Tiles != 0
+	if tiled && tiles == nil {
+		return errors.New("hip: F16 MoE gate/up tiles require a descriptor buffer")
+	}
+	if tiled && flags&MoEF16FlagReference != 0 {
+		return errors.New("hip: F16 MoE gate/up tiles and the LDS reference route are exclusive")
+	}
+	if !tiled && tiles != nil {
+		return errors.New("hip: F16 MoE gate/up descriptor buffer requires MoEFlagF16Tiles")
+	}
 	if err := p.check(normF16, gateExps, upExps, counts, assignRows, out, offsets); err != nil {
 		return err
+	}
+	if tiled {
+		if err := p.check(tiles); err != nil {
+			return err
+		}
 	}
 	if want := rows * hidden * 2; int64(normF16.bytes) < want {
 		return fmt.Errorf("hip: F16 norm tile holds %d bytes, want %d", normF16.bytes, want)
 	}
-	if want := rows * used * ffn * 2; int64(out.bytes) < want {
+	bucketRows := rows * used
+	if tiled {
+		var err error
+		bucketRows, err = MoEPaddedRows(rows, experts, used)
+		if err != nil {
+			return err
+		}
+	}
+	if want := bucketRows * ffn * 2; int64(out.bytes) < want {
 		return fmt.Errorf("hip: F16 SwiGLU tile holds %d bytes, want %d", out.bytes, want)
 	}
 	op := C.yuuka_op{code: C.YUUKA_OP_MOE_GATE_UP, route: C.uint32_t(RouteMoEF16), flags: C.uint32_t(flags)}
 	setOpFields(&op,
 		[]uint64{uint64(hidden), uint64(ffn), uint64(rows), uint64(experts), uint64(used)},
 		[]uint32{uint32(dtype)}, nil, nil,
-		normF16, gateExps, upExps, counts, assignRows, out, offsets)
+		normF16, gateExps, upExps, counts, assignRows, out, offsets, tiles)
 	return p.add(op)
 }
 
@@ -467,6 +574,25 @@ func (p *Plan) AddMoEGateUpF16(normF16, gateExps, upExps, counts, assignRows, ou
 // existing reduce-add. flags may contain MoEF16FlagReference and
 // MoEF16FlagOutF16, which makes out an F16 buffer of the same shape.
 func (p *Plan) AddMoEDownF16(act, downExps, counts, assignRows, assignSlots, out, offsets *Buffer, ffn, hidden, rows, experts, used int64, dtype tensor.DType, flags uint32) error {
+	return p.addMoEDownF16(act, downExps, counts, assignRows, assignSlots, out, offsets, nil,
+		ffn, hidden, rows, experts, used, dtype, flags)
+}
+
+// AddMoEDownF16Tiles appends the tiled F16 WMMA down projection. act holds the
+// padded compact F16 SwiGLU rows, tiles is the F16 work-tile descriptor buffer
+// from AddMoERouteCompactF16Tiles, and out keeps the (row, slot) output shape.
+func (p *Plan) AddMoEDownF16Tiles(act, downExps, counts, assignRows, assignSlots, out, offsets, tiles *Buffer, ffn, hidden, rows, experts, used int64, dtype tensor.DType, flags uint32) error {
+	if tiles == nil {
+		return errors.New("hip: F16 MoE down tiles require a descriptor buffer")
+	}
+	if err := p.check(offsets, tiles); err != nil {
+		return err
+	}
+	return p.addMoEDownF16(act, downExps, counts, assignRows, assignSlots, out, offsets, tiles,
+		ffn, hidden, rows, experts, used, dtype, flags|MoEFlagF16Tiles)
+}
+
+func (p *Plan) addMoEDownF16(act, downExps, counts, assignRows, assignSlots, out, offsets, tiles *Buffer, ffn, hidden, rows, experts, used int64, dtype tensor.DType, flags uint32) error {
 	if ffn <= 0 || hidden <= 0 || rows <= 0 || experts <= 0 || used <= 0 || used > experts {
 		return errors.New("hip: invalid F16 MoE down dimensions")
 	}
@@ -477,10 +603,33 @@ func (p *Plan) AddMoEDownF16(act, downExps, counts, assignRows, assignSlots, out
 		return fmt.Errorf("hip: F16 expert down needs K%%%d and N%%128 == 0, got %d->%d",
 			MoEF16MinK(), ffn, hidden)
 	}
+	tiled := flags&MoEFlagF16Tiles != 0
+	if tiled && tiles == nil {
+		return errors.New("hip: F16 MoE down tiles require a descriptor buffer")
+	}
+	if tiled && flags&MoEF16FlagReference != 0 {
+		return errors.New("hip: F16 MoE down tiles and the LDS reference route are exclusive")
+	}
+	if !tiled && tiles != nil {
+		return errors.New("hip: F16 MoE down descriptor buffer requires MoEFlagF16Tiles")
+	}
 	if err := p.check(act, downExps, counts, assignRows, assignSlots, out, offsets); err != nil {
 		return err
 	}
-	if want := rows * used * ffn * 2; int64(act.bytes) < want {
+	if tiled {
+		if err := p.check(tiles); err != nil {
+			return err
+		}
+	}
+	bucketRows := rows * used
+	if tiled {
+		var err error
+		bucketRows, err = MoEPaddedRows(rows, experts, used)
+		if err != nil {
+			return err
+		}
+	}
+	if want := bucketRows * ffn * 2; int64(act.bytes) < want {
 		return fmt.Errorf("hip: F16 SwiGLU tile holds %d bytes, want %d", act.bytes, want)
 	}
 	outBytes := int64(4)
@@ -494,7 +643,7 @@ func (p *Plan) AddMoEDownF16(act, downExps, counts, assignRows, assignSlots, out
 	setOpFields(&op,
 		[]uint64{uint64(ffn), uint64(hidden), uint64(rows), uint64(experts), uint64(used)},
 		[]uint32{uint32(dtype)}, nil, nil,
-		act, downExps, counts, assignRows, assignSlots, out, offsets)
+		act, downExps, counts, assignRows, assignSlots, out, offsets, tiles)
 	return p.add(op)
 }
 

@@ -195,13 +195,17 @@ __global__ void moe_route_kernel(const float * logits, int rows, int experts,
     }
 }
 
-// The inclusive scan of the counts supplies exclusive bucket starts and keeps
-// counts for the deterministic scatter.
+// The inclusive scan of the padded count supplies exclusive bucket starts and
+// keeps counts for the deterministic scatter. pad_align is 1 for the unpadded
+// compact layout and 16 for the F16 work-tile layout.
 __global__ void moe_route_prefix_sum_kernel(int32_t * counts, int32_t * offsets,
-                                            int experts) {
+                                            int experts, int pad_align) {
     __shared__ int32_t scan[1024];
     const int expert = threadIdx.x;
-    const int32_t count = expert < experts ? counts[expert] : 0;
+    const int32_t raw = expert < experts ? counts[expert] : 0;
+    const int32_t count = pad_align > 1
+        ? (raw + pad_align - 1) / pad_align * pad_align
+        : raw;
     scan[expert] = count;
     __syncthreads();
     for (int step = 1; step < int(blockDim.x); step *= 2) {
@@ -224,23 +228,76 @@ __global__ void moe_route_scatter_kernel(const int32_t * ids, const float * weig
                                           const int32_t * counts, const int32_t * offsets,
                                           int32_t * assign_rows, int32_t * assign_slots,
                                           float * assign_weights, int slots, int used,
-                                          int experts) {
+                                          int experts, int pad_align) {
     const int stride = int(gridDim.x) * int(blockDim.x);
     for (int expert = int(blockIdx.x) * int(blockDim.x) + int(threadIdx.x);
          expert < experts; expert += stride) {
         int dst = offsets[expert];
         const int limit = dst + counts[expert];
-        if (dst >= limit) {
-            continue;
-        }
-        for (int idx = 0; idx < slots && dst < limit; ++idx) {
-            if (ids[idx] != expert) {
-                continue;
+        if (dst < limit) {
+            for (int idx = 0; idx < slots && dst < limit; ++idx) {
+                if (ids[idx] != expert) {
+                    continue;
+                }
+                assign_rows[dst] = idx / used;
+                assign_slots[dst] = idx % used;
+                assign_weights[dst] = weights[idx];
+                ++dst;
             }
-            assign_rows[dst] = idx / used;
-            assign_slots[dst] = idx % used;
-            assign_weights[dst] = weights[idx];
-            ++dst;
+        }
+        if (pad_align > 1) {
+            const int padded = (counts[expert] + pad_align - 1) / pad_align * pad_align;
+            const int base = offsets[expert];
+            for (int j = counts[expert]; j < padded; ++j) {
+                assign_rows[base + j] = -1;
+                assign_slots[base + j] = -1;
+                assign_weights[base + j] = 0.0f;
+            }
+        }
+    }
+}
+
+// The ordered scatter gives one warp to each expert and scans slots in
+// coalesced 32-slot ballots. Each lane's rank inside the ballot is its
+// popcount below the lane, so every expert still receives its assignments in
+// ascending (row, slot) order while the work is spread across the device and
+// each id is read once per warp instead of once per thread. Padding rows after
+// the live count are marked -1 when the F16 tile layout is requested.
+__global__ void moe_route_scatter_ordered_kernel(
+    const int32_t * ids, const float * weights, const int32_t * counts,
+    const int32_t * offsets, int32_t * assign_rows, int32_t * assign_slots,
+    float * assign_weights, int slots, int used, int experts, int pad_align) {
+    const int lane = threadIdx.x & 31;
+    const int expert = int(blockIdx.x) * kWarps + (threadIdx.x >> 5);
+    if (expert >= experts) {
+        return;
+    }
+    const int base_offset = offsets[expert];
+    const int count = counts[expert];
+    if (count > 0) {
+        int dst = base_offset;
+        const int limit = dst + count;
+        for (int base = 0; base < slots && dst < limit; base += 32) {
+            const int idx = base + lane;
+            const int id = idx < slots ? ids[idx] : -1;
+            const unsigned mask =
+                __ballot_sync(0xffffffffffffffffull, id == expert);
+            if (id == expert) {
+                const int rank = __builtin_popcount(mask & ((1u << lane) - 1u));
+                const int at = dst + rank;
+                assign_rows[at] = idx / used;
+                assign_slots[at] = idx % used;
+                assign_weights[at] = weights[idx];
+            }
+            dst += __builtin_popcount(mask);
+        }
+    }
+    if (pad_align > 1) {
+        const int padded = (count + pad_align - 1) / pad_align * pad_align;
+        for (int j = count + lane; j < padded; j += 32) {
+            assign_rows[base_offset + j] = -1;
+            assign_slots[base_offset + j] = -1;
+            assign_weights[base_offset + j] = 0.0f;
         }
     }
 }
@@ -333,6 +390,36 @@ __global__ void moe_route_build_tiles_kernel(const int32_t * counts, void * tile
             }
         }
     }
+}
+
+// Emits the compact list of occupied F16 WMMA (expert, token-tile)
+// descriptors into buf[9]. Each live expert emits one descriptor per 128-row
+// tile of its 16-row-padded bucket; take counts the padded rows in that tile
+// so the consumer masks padding rows through the -1 assignment entries.
+__global__ void moe_route_build_f16_tiles_kernel(const int32_t * counts, void * tiles,
+                                                 int experts) {
+    if (threadIdx.x != 0) {
+        return;
+    }
+    auto * header = static_cast<int32_t *>(tiles);
+    auto * out = reinterpret_cast<yuuka_moe_work_tile *>(
+        static_cast<uint8_t *>(tiles) + 16);
+    int32_t count = 0;
+    for (int expert = 0; expert < experts; ++expert) {
+        const int32_t live = counts[expert];
+        if (live <= 0) {
+            continue;
+        }
+        const int32_t padded = (live + 15) / 16 * 16;
+        for (int32_t first = 0; first < padded; first += 128) {
+            const int32_t take = padded - first < 128 ? padded - first : 128;
+            out[count++] = yuuka_moe_work_tile{expert, first, take};
+        }
+    }
+    header[0] = count;
+    header[1] = 0;
+    header[2] = 0;
+    header[3] = 0;
 }
 
 // moe_gate_up_grouped_kernel computes one expert output row for every token
@@ -1829,9 +1916,14 @@ int launch_moe_route(const float * logits, int rows, int experts, int used,
                      int bucket_capacity, int32_t * ids, float * weights,
                      int32_t * counts, int32_t * assign_rows,
                      int32_t * assign_slots, float * assign_weights,
-                     int32_t * offsets, hipStream_t stream, void * tiles) {
+                     int32_t * offsets, hipStream_t stream, void * tiles,
+                     void * f16_tiles, uint32_t flags) {
+    const bool padded = f16_tiles != nullptr;
     if (rows <= 0 || experts <= 0 || used <= 0 || used > experts ||
-        bucket_capacity < rows * used || (tiles != nullptr && offsets == nullptr)) {
+        bucket_capacity < rows * used ||
+        ((tiles != nullptr || f16_tiles != nullptr) && offsets == nullptr) ||
+        (tiles != nullptr && f16_tiles != nullptr) ||
+        (padded && offsets == nullptr)) {
         return YUUKA_ERR_INVALID_ARGUMENT;
     }
     const int per_lane = moe_route_per_lane(experts);
@@ -1874,25 +1966,45 @@ int launch_moe_route(const float * logits, int rows, int experts, int used,
         if (hipGetLastError() != hipSuccess) {
             return YUUKA_ERR_DEVICE;
         }
-        moe_route_prefix_sum_kernel<<<1, per_lane * 32, 0, stream>>>(counts, offsets, experts);
+        const int pad_align = padded ? 16 : 1;
+        moe_route_prefix_sum_kernel<<<1, per_lane * 32, 0, stream>>>(
+            counts, offsets, experts, pad_align);
         if (hipGetLastError() != hipSuccess) {
             return YUUKA_ERR_DEVICE;
         }
         const int slots = rows * used;
-        const unsigned blocks = static_cast<unsigned>((experts + kThreads - 1) / kThreads);
-        moe_route_scatter_kernel<<<blocks, kThreads, 0, stream>>>(
-            ids, weights, counts, offsets, assign_rows, assign_slots, assign_weights,
-            slots, used, experts);
+        if ((flags & YUUKA_OP_FLAG_MOE_LEGACY_SCATTER) != 0) {
+            const unsigned blocks = static_cast<unsigned>((experts + kThreads - 1) / kThreads);
+            moe_route_scatter_kernel<<<blocks, kThreads, 0, stream>>>(
+                ids, weights, counts, offsets, assign_rows, assign_slots, assign_weights,
+                slots, used, experts, pad_align);
+        } else {
+            const unsigned blocks =
+                static_cast<unsigned>((experts + kWarps - 1) / kWarps);
+            moe_route_scatter_ordered_kernel<<<blocks, kThreads, 0, stream>>>(
+                ids, weights, counts, offsets, assign_rows, assign_slots, assign_weights,
+                slots, used, experts, pad_align);
+        }
+        if (hipGetLastError() != hipSuccess) {
+            return YUUKA_ERR_DEVICE;
+        }
         if (tiles != nullptr) {
-            if (hipGetLastError() != hipSuccess) {
-                return YUUKA_ERR_DEVICE;
-            }
             yuuka_moe_tiles_layout layout{};
             if (!yuuka_moe_tiles_compute_layout(uint64_t(rows), uint64_t(experts), uint64_t(used), &layout)) {
                 return YUUKA_ERR_INVALID_ARGUMENT;
             }
             moe_route_build_tiles_kernel<<<1, kThreads, 0, stream>>>(
                 counts, tiles, experts, layout.off_small16, layout.off_large32, layout.off_large64);
+            if (hipGetLastError() != hipSuccess) {
+                return YUUKA_ERR_DEVICE;
+            }
+        }
+        if (f16_tiles != nullptr) {
+            moe_route_build_f16_tiles_kernel<<<1, 32, 0, stream>>>(
+                counts, f16_tiles, experts);
+            if (hipGetLastError() != hipSuccess) {
+                return YUUKA_ERR_DEVICE;
+            }
         }
     }
     return YUUKA_OK;

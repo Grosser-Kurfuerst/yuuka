@@ -441,17 +441,26 @@ block when `NoPairFusion` is off. The operation is the `GEMV_PAIR` record with
 the row block in `n[3]` (zero or one for the single-row decode form) and is
 validated to rows 1..16.
 
-The FP32 MoE router takes the 64-row by 64-channel tiled GEMM for every fast
-submission of at least 64 rows; its final partial 64-row block pads the input
-rows with zeros instead of falling back to the row-blocked GEMV. The tile keeps
-one ascending-K FP32 accumulator per output, so it is bitwise equal to the
-scalar router on the same rows. The qwen4 planner uses it up to the largest
-submission (4096 rows). The block raster order picks which operand stays
-resident: submissions of up to 512 rows run the row blocks of one channel
-block back to back so the 2 MiB weight matrix is reused while resident, and
-larger submissions run the channel blocks of one row block together so the
-multi-megabyte activation is. The order changes only the block schedule, not
-any output value.
+The FP32 MoE router takes the wide 104-row by 256-channel tiled GEMM for fast
+submissions of at least 256 rows, and the legacy 64-row by 64-channel tile for
+smaller submissions of at least 64 rows; the final partial row block of either
+tile pads the input rows with clamped row loads instead of falling back to the
+row-blocked GEMV. Both tiles keep one ascending-K FP32 accumulator per output,
+so they are bitwise equal to the scalar router on the same rows and to each
+other. The qwen4 planner uses them up to the largest submission (4096 rows).
+The wide tile runs one 32x13-thread block (416 threads) per 104-row block with
+an 8x8 thread output tile and stages one 32-K stage of both operands in LDS
+with a padded stride; each thread prefetches the next stage's 16-byte vectors
+into registers while the current stage's compute loop runs. At 2048 rows its
+20 blocks fill the 20 multiprocessors, halve the legacy tile's DRAM traffic,
+and overlap the next stage's global fetch with the FMAs. On the legacy tile the
+block raster order picks which operand stays resident: submissions of up to
+512 rows run the row blocks of one channel block back to back so the 2 MiB
+weight matrix is reused while resident, and larger submissions run the channel
+blocks of one row block together so the multi-megabyte activation is. The order
+changes only the block schedule, not any output value. `Options.DisableRouterTile`
+(and the `YUUKA_OP_FLAG_F32_ROUTER_LEGACY` op flag) restores the legacy 64x64
+tile at every row count for A/B measurement.
 
 Above 512 rows the fused Q8_0 hyper-connection mix submits the pending residual
 update (attention or MoE output) and the norm/quant, down, and up/read-mix that
@@ -649,11 +658,11 @@ chunks. Production sessions leave the option at `Auto`; the Qwen4 report owns
 the A/B workflow.
 
 The router projection is deliberately not on the quantized prefill dispatch
-table: an `F32` router runs the measured FP32 tiled GEMM for whole 64-row blocks
-of the fast route, because the tiled kernel keeps one ascending-K FP32
-accumulator per output and an FP16-staged tile can flip near-tie expert
-selections. Shorter plans and tier 1 keep the row-blocked FP32 GEMV, and decode
-runs the router as a per-row matvec.
+table: an `F32` router runs the measured FP32 tiled GEMM (wide from 256 rows,
+legacy below it), because both tiles keep one ascending-K FP32 accumulator per
+output and an FP16-staged tile can flip near-tie expert selections. Shorter
+plans and tier 1 keep the row-blocked FP32 GEMV, and decode runs the router as
+a per-row matvec.
 
 ### 5.6 Gated delta-net
 
@@ -835,8 +844,19 @@ faster on F16 rows and the flag moves the fast-route cosine. The op requires
 four streams, `hidden % 4 == 0`, `(hidden * streams) % 128 == 0`, and a row that
 fits the 56 KiB LDS stage.
 
-ABI 36 is the current version. It adds `DYNAMIC_ADVANCE` (n[0] is the position
-increment, no buffer slots): the graph-only `launch_dynamic_advance_f32` kernel
+ABI 38 is the current version. It adds `YUUKA_OP_FLAG_F32_ROUTER_LEGACY` on
+the F32 2048->256 GEMM on path AUTO or WMMA for 1..4096 rows: the op keeps the
+legacy 64x64 FP32 router tile instead of the wide 104x256 tile selected from
+256 rows. Both tiles are bit-identical; the flag is an A/B measurement switch
+and adds no opcode.
+
+ABI 37 adds the padded-bucket F16 routed-expert schedule: `MOE_ROUTE` writes
+16-row-padded buckets and a `buf[9]` F16 work-tile descriptor list, and the F16
+expert ops consume them with one workgroup per `(expert, token tile, channel
+tile)`; `YUUKA_OP_FLAG_MOE_LEGACY_SCATTER` restores the legacy scatter.
+
+ABI 36 adds `DYNAMIC_ADVANCE` (n[0] is the position increment, no buffer
+slots): the graph-only `launch_dynamic_advance_f32` kernel
 adds the increment to `dynamic[1]` and leaves `dynamic[0]` (the token) alone.
 Direct plan execution without the captured graph's parameter buffer is rejected,
 and the operation is only meaningful inside replay. The qwen4exp MTP draft-step
@@ -881,14 +901,17 @@ fused route is bit-identical.
 
 The grouped MoE router can write compact assignment arrays. Three stream-ordered
 passes count hits, compute exclusive bucket offsets, and scatter assignments.
-The scatter pass assigns one thread per expert and emits that expert's
-assignments in ascending routing-slot order, so the compact bucket layout is
-deterministic across runs. The F16 WMMA expert route is not bit-invariant to
-row placement inside a tile (the same values can differ in the last FP32 unit),
-so an atomic scatter order could change greedy tokens between runs; the ordered
-scatter removes that source of variation and the native route test pins the
-ascending order and replay equality. All grouped expert variants can consume
-the resulting counts and offsets.
+The scatter pass gives one warp to each expert and scans the routing slots in
+coalesced 32-slot ballots; each lane's popcount below its own lane gives its
+rank, so that expert's assignments are emitted in ascending routing-slot order
+while the work is spread across waves and the id array is read coalesced instead
+of scanned by one thread per expert. `YUUKA_OP_FLAG_MOE_LEGACY_SCATTER` restores
+the one-thread-per-expert ordered scan for A/B measurement. The F16 WMMA expert
+route is not bit-invariant to row placement inside a tile (the same values can
+differ in the last FP32 unit), so an atomic scatter order could change greedy
+tokens between runs; the ordered scatter removes that source of variation and
+the native route test pins the ascending order and replay equality. All grouped
+expert variants can consume the resulting counts and offsets.
 The shared-expert gate accepts F32 or BF16 weights and accumulates the gate
 dot product in FP32. The weighted expert reduction can overwrite its destination
 or accumulate into an existing residual.
@@ -904,9 +927,32 @@ descriptors scans the expert counts in LDS. Below 128 rows it uses
 assignments and other formats retain their existing schedules. The sweep
 is recorded in the
 [Qwen3.8-Flash-Next benchmark](benchmarks/qwen3.8_flash_next_iq3_s.md#assignment-tile).
-The compact work-tile descriptors are the selected schedule;
-`Options.DisableMoETiles` builds the legacy flat schedule for A/B measurement,
-and the qwen4 512-row attribution measured both at the same wall time.
+The compact int8 work-tile descriptors are the selected schedule;
+`Options.DisableMoETiles` builds the legacy flat int8 schedule for A/B
+measurement, and the qwen4 512-row attribution measured both at the same wall
+time. The F16 expert schedule on the same switch is covered in the next
+paragraph.
+
+The F16 WMMA expert route has its own padded schedule reached with
+`YUUKA_OP_FLAG_MOE_F16_TILES`. `MOE_ROUTE` then pads every non-empty expert
+bucket to a multiple of 16 assignment rows (padding entries are -1 with zero
+weight) and writes a compact list of occupied `(expert, token-tile)`
+descriptors into `buf[9]`: a 16-byte header holding the count followed by
+`yuuka_moe_work_tile` entries whose `first` is a multiple of 128 and whose
+`take` counts the padded rows of that 128-row tile. The layout holds at most
+`experts + rows*used/128` descriptors, and `MoEPaddedRows` bounds the assignment
+buffers at `rows*used + 15*min(experts, rows*used)` entries.
+`MOE_GATE_UP_F16` and `MOE_DOWN_F16` consume the padded buckets and the
+descriptor buffer in `buf[7]`, launching one workgroup per `(expert, token
+tile, output-channel tile)` with the channel tile as the fast grid dimension so
+the channel blocks of one token tile share its gathered activation tile through
+L2; no workgroup loops over the expert's tiles and padding rows are masked
+through their -1 entries. The per-row decode arithmetic and ascending-K WMMA
+chain are unchanged, so the tiled route is bit-identical to the unpadded route
+on every dtype and bucket shape covered by `hip_moe_f16_tile_invariance`.
+`Options.DisableMoETiles` (and `YUUKA_QWEN4_NO_MOE_TILES=1` in the attribution
+benchmark) restores the legacy scatter and the unpadded F16 loop for A/B
+measurement; `MoEF16ReferenceRoute` keeps the LDS weight-block reference oracle.
 On 16- and 32-assignment tiles, the `qwen4exp` int8 WMMA gate/up operation
 stages the input once and quantizes the SwiGLU product directly to Q8_1
 for the down projection. Descriptor launches use 128-value K steps, and
@@ -935,10 +981,13 @@ Chunks up to 16 rows keep full-precision dense and grouped-expert activations
 for all-row verification.
 
 `moe_gate_up_pair_f16` and `moe_down_f16` are the F16 WMMA prefill route for
-Q4_K/Q5_K/Q6_K/Q8_0 experts. A 256-thread CTA owns one expert and either 64
-gate plus 64 up channels (gate/up) or 128 hidden channels (down), and walks the
-compact assignment bucket in 128-assignment tiles; the 16-row subtiles past the
-live bucket rows are skipped. Each wave packs eight gate and eight up channels
+Q4_K/Q5_K/Q6_K/Q8_0 and IQ codebook experts. A 256-thread CTA owns one expert
+and either 64 gate plus 64 up channels (gate/up) or 128 hidden channels (down),
+and on the tiled route consumes the 16-row-padded bucket descriptor in one
+128-assignment tile; the unpadded A/B arm walks the whole bucket in
+128-assignment tiles. The 16-row subtiles past the live bucket rows are skipped
+and padding rows marked -1 are masked by the descriptor path. Each wave packs
+eight gate and eight up channels
 into one 16-row B fragment, so one 16x16x16 F16 WMMA multiplies both
 projections; the gate and up lanes of a channel exchange their eight F32
 accumulators and evaluate `silu(gate) * up`, which is rounded to F16 once and
@@ -981,7 +1030,7 @@ shape the native tile-invariance test covers, because it keeps the same
 per-value decode arithmetic, the same ascending-K chain of K16 WMMAs, and the
 same epilogue. The compact router emits assignments in ascending routing-slot
 order so row placement inside a tile is fixed across runs and repeated prefill
-calls produce the same logits. Two flags expose the alternatives:
+calls produce the same logits. Three flags expose the alternatives:
 
 - `YUUKA_OP_FLAG_MOE_F16_REFERENCE` runs the LDS weight-block reference route.
   It is the bit-exactness oracle of `hip_moe_f16_tile_invariance` and the A/B arm
@@ -990,9 +1039,13 @@ calls produce the same logits. Two flags expose the alternatives:
   round-to-nearest image of the FP32 rows. It exists for the fused reduce of the
   next phase; the model path keeps FP32, because a separate F16 reduce is
   measured neutral and would move the fast-route cosine.
+- `YUUKA_OP_FLAG_MOE_F16_TILES` selects the 16-row-padded bucket and occupied
+  work-tile schedule described in section 5.8. It is the production gfx1151
+  schedule; the reference route and the tiles flag are exclusive.
 
-Both flags are validated in `yuuka_hip.h` and rejected by the native plan
-validator when they are combined with anything else.
+All flags are validated in `yuuka_hip.h` and rejected by the native plan
+validator when an unsupported bit is set or when the reference and tiled routes
+are combined.
 
 ### 5.9 Per-layer embedding and sparse attention
 

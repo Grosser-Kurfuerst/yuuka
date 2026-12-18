@@ -74,7 +74,7 @@ void launch_gemv_batch_q6_k(float * out, const float * x, const void * w,
 
 void launch_gemm_f32(float * out, const float * x, const float * w,
                      uint64_t n_in, uint64_t n_out, uint64_t batch,
-                     hipStream_t stream);
+                     uint32_t flags, hipStream_t stream);
 void launch_gemm_f16(float * out, const float * x, const void * w,
                      uint64_t n_in, uint64_t n_out, uint64_t batch,
                      hipStream_t stream);
@@ -563,12 +563,14 @@ int launch_attention_prefill_paged_blas_f16(
 
 /* MoE routing and grouped expert kernels. ids/weights are [rows, used], counts
  * and assignment buckets are [experts], and each bucket holds up to rows*used
- * assignments. */
+ * assignments. f16_tiles selects 16-row-padded buckets and receives the F16
+ * work-tile descriptors; flags may carry YUUKA_OP_FLAG_MOE_LEGACY_SCATTER. */
 int launch_moe_route(const float * logits, int rows, int experts, int used,
                      int bucket_capacity, int32_t * ids, float * weights,
                      int32_t * counts, int32_t * assign_rows,
                      int32_t * assign_slots, float * assign_weights,
-                     int32_t * offsets, hipStream_t stream, void * tiles = nullptr);
+                     int32_t * offsets, hipStream_t stream, void * tiles = nullptr,
+                     void * f16_tiles = nullptr, uint32_t flags = 0);
 /* Selected routing: one wave computes the top-k ids and normalized weights of
  * one row without the count memset or the assignment-bin atomics. rows selects
  * the number of rows; one warp owns each row. */
@@ -672,13 +674,18 @@ int launch_moe_down_mmq(const int8_t * act_qs, const float2 * act_ds,
 /* F16 WMMA expert kernels. The gate/up kernel consumes an F16 copy of the
  * layer input and writes the F16 SwiGLU rows in compact assignment order; the
  * down kernel consumes those rows and writes FP32 to the (row, slot) order the
- * existing reduce-add expects. Both walk one expert's compact bucket in
- * 128-assignment tiles and decode the packed K-quant or Q8_0 weights to F16
- * once per K64 stage. They return YUUKA_OK or an explicit error.
+ * existing reduce-add expects. The unpadded route walks one expert's compact
+ * bucket in 128-assignment tiles and decodes the packed K-quant or Q8_0 weights
+ * to F16 once per K64 stage. With YUUKA_OP_FLAG_MOE_F16_TILES the buckets are
+ * 16-row padded and tiles points at the descriptor list from MOE_ROUTE: one
+ * CTA runs one (expert, token-tile, channel-tile) work item. They return
+ * YUUKA_OK or an explicit error.
  *
  * flags selects the route and the down output dtype:
  *   YUUKA_OP_FLAG_MOE_F16_REFERENCE  run the LDS weight-block reference route
  *                                    (bit-exactness oracle and A/B arm);
+ *   YUUKA_OP_FLAG_MOE_F16_TILES      consume 16-row-padded buckets and the
+ *                                    work-tile descriptors in tiles;
  *   YUUKA_OP_FLAG_MOE_OUT_F16        write the down rows as F16 instead of
  *                                    FP32. Any other flag bit is rejected. */
 int launch_moe_gate_up_f16(const uint16_t * norm, const void * gate_exps,
@@ -686,15 +693,15 @@ int launch_moe_gate_up_f16(const uint16_t * norm, const void * gate_exps,
                            const int32_t * assign_rows, uint16_t * out,
                            int rows, int experts, int used, int hidden, int ffn,
                            uint64_t hidden_row_bytes, uint32_t dtype,
-                           const int32_t * offsets, hipStream_t stream,
-                           uint32_t flags = 0);
+                           const int32_t * offsets, const void * tiles,
+                           hipStream_t stream, uint32_t flags = 0);
 int launch_moe_down_f16(const uint16_t * act, const void * down_exps,
                         const int32_t * counts, const int32_t * assign_rows,
                         const int32_t * assign_slots, void * out, int rows,
                         int experts, int used, int hidden, int ffn,
                         uint64_t ffn_row_bytes, uint32_t dtype,
-                        const int32_t * offsets, hipStream_t stream,
-                        uint32_t flags = 0);
+                        const int32_t * offsets, const void * tiles,
+                        hipStream_t stream, uint32_t flags = 0);
 
 /* Selected-expert MoE kernels. The decode path reads the routing ids and
  * launches one grid over the rows*used selected slots, so an expert row is only

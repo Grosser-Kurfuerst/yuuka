@@ -193,9 +193,10 @@ Real-model tests are opt-in and cover:
   `TestQwen4MTPGPUServingPrefixReuse`,
   `TestQwen4MTPGPUServingCancellationAndSampler`), plus the real-checkpoint
   prefix/suffix parity in `TestRealQwen4MTPGPUServingMatchesPlain`; the compact
-  MoE router's
-  ascending, replay-identical assignment order is pinned by
-  `hip_moe_correctness`;
+  MoE router's ascending, replay-identical assignment order is pinned by
+  `hip_moe_correctness`, which also covers the 16-row-padded buckets, padding
+  rows marked -1/0, the occupied F16 work-tile descriptor list, and the legacy
+  scatter A/B arm;
 - chunked prefill, including partial final chunks and decode after prefill;
 - the `qwen35moe` CPU reference and HIP decoder, including the routed and shared
   expert paths and the IQ codebooks;
@@ -311,14 +312,18 @@ The Phase 7 register-resident expert route is covered by the native
 `hip_moe_f16_tile_invariance` test, which runs the production route and the
 `YUUKA_OP_FLAG_MOE_F16_REFERENCE` LDS weight-block route on identical packed
 weights, activation tiles, and compact buckets and requires byte-identical F16
-SwiGLU rows and FP32 down rows. It covers bucket sizes of 1, 7, 9, 16, 17, 33,
-48, 95, 96, 127, 128, 129, and 512 assignments, empty buckets, a single hot
-bucket, one assignment per expert, and the qwen4exp 2048-to-512 shape at 128 and
-129 assignments, for every dtype pair the route decodes. The same test checks
-that the `YUUKA_OP_FLAG_MOE_OUT_F16` down output is exactly the
-round-to-nearest-even image of the FP32 rows the same route writes without it.
-`YUUKA_QWEN4_MOE_F16_REFERENCE=1` selects the reference route in the model
-attribution benchmark.
+SwiGLU rows and FP32 down rows. Every case also runs the tiled
+`YUUKA_OP_FLAG_MOE_F16_TILES` production route over the same assignments in
+16-row-padded buckets with the occupied work-tile descriptors and requires the
+assigned rows to match the unpadded reference bit for bit. It covers bucket
+sizes of 1, 7, 9, 16, 17, 33, 48, 95, 96, 127, 128, 129, and 512 assignments,
+empty buckets, a single hot bucket, one assignment per expert, and the qwen4exp
+2048-to-512 shape at 128 and 129 assignments, for every dtype pair the route
+decodes. The same test checks that the `YUUKA_OP_FLAG_MOE_OUT_F16` down output
+is exactly the round-to-nearest-even image of the FP32 rows the same route
+writes without it. `YUUKA_QWEN4_MOE_F16_REFERENCE=1` selects the reference
+route in the model attribution benchmark, and `YUUKA_QWEN4_NO_MOE_TILES=1`
+restores the legacy scatter and unpadded F16 loop for the P1.1 A/B attribution.
 
 The Phase 7 fused reduce/combine is covered by the native
 `hip_hc_correctness` suite: `MOE_REDUCE_HC_COMBINE_Q8` runs against the
@@ -359,7 +364,8 @@ The Phase 7 plan's bit-exactness gates and the tests that enforce them:
 
 | Gate | Test | Coverage |
 | --- | --- | --- |
-| Expert tile invariance | `hip_moe_f16_tile_invariance` | production register route vs the LDS reference route at 1/7/9/16/17/33/48/95/96/127/128/129/512 assignments, empty and hot buckets, and every decoded dtype pair including every IQ codebook; the F16 down output is the RNE image of FP32 |
+| Router tile invariance | `hip_gemm_correctness` | wide 104x256 and legacy 64x64 FP32 router tiles are byte-identical to the scalar kernel at full and partial row counts through 2048 rows, with top-8 sets identical |
+| Expert tile invariance | `hip_moe_f16_tile_invariance` | production register route, the tiled 16-row-padded route, and the LDS reference route at 1/7/9/16/17/33/48/95/96/127/128/129/512 assignments, empty and hot buckets, and every decoded dtype pair including every IQ codebook; the F16 down output is the RNE image of FP32 |
 | Dense tile invariance | `hip_gemm_f16_tile_invariance` | 128- and 256-channel tiles, the 256- and 512-thread layouts, the F16 activation copy, and the magic Q8_0 decode are byte-identical to the 128-channel FP32-activation kernel |
 | QSA tile invariance | `hip_qsa_sparse_f16_exact` | packed four-query tile vs single-row tile at 1/64/65 query rows, dense and truncated sparse |
 | Fused SSM convolution | `hip_ssm_conv_f16_exact` | fused projection + recurrent chunk vs split projection + convolution over two chunks at 128/129/161/512 rows |
@@ -369,9 +375,13 @@ The Phase 7 plan's bit-exactness gates and the tests that enforce them:
 | Load-time Q8 prefill copy | `tensor.TestQuantizeQ8_0Row`, `gpu.TestQwen4PrefillReencode*` | encoder round-trip and rejections, eligibility, admission cost, prefill/decode buffer separation and correctness |
 
 The Phase 5 chunk policy adds these gates.
-`hip_gemm_correctness` runs the FP32 router tile against the scalar kernel at
-512, 1024, and 2048 rows and at partial 65, 1000, 1055, and 2047-row
-submissions; every leading row must be byte-equal and every top-8 set identical.
+`hip_gemm_correctness` runs both the wide 104x256 and legacy 64x64 FP32 router
+tiles against the scalar kernel at 512, 1024, and 2048 rows and at partial 65,
+255, 256, 1000, 1055, and 2047-row submissions; every leading row must be
+byte-equal and every top-8 set identical. The legacy A/B arm is exercised
+through `YUUKA_OP_FLAG_F32_ROUTER_LEGACY`, and `hip_plan_validation` plus
+`TestRouterTileFlag` reject that flag outside the F32 2048->256 AUTO/WMMA
+1..4096-row cell.
 `TestRealQwen4ExpGPUPrefill` runs the tier-1 real-model chunks through 2048 rows
 on the 2060-token prompt and keeps the greedy tokens identical to the 256-row
 reference. `TestRealQwen4ExpGPUPrefillFastNumerics` keeps the fast-route
@@ -530,6 +540,9 @@ benchmark, set `YUUKA_QWEN4_PACKED_HC_DOWN` to `0` for the control or `1` to
 require the packed route, `YUUKA_QWEN4_DISABLE_HC_Q8=1` to keep the split
 hyper-connection route, and `YUUKA_QWEN4_EXPERT_ROUTE=auto|mmq|q8|f32|f16` or
 `YUUKA_QWEN4_DISABLE_MOE_F16=1` to fix the routed-expert route for A/B.
+`YUUKA_QWEN4_NO_MOE_TILES=1` selects the legacy scatter and unpadded/flat MoE
+work schedule for the attribution A/B, and `YUUKA_QWEN4_NO_ROUTER_TILE=1`
+selects the legacy 64x64 FP32 router tile for the P1.2 attribution A/B.
 
 #### Persistent `-serve` mode and AB/BA round interleaving
 

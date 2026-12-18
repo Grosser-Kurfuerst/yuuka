@@ -90,7 +90,8 @@ bool run_case(yuuka_device * device, yuuka_stream * stream, yuuka_event * event,
 // The compared matrix must match byte for byte, which also preserves every
 // top-k decision, and the weight columns include exact and one-ulp ties.
 bool run_router_case(yuuka_device * device, yuuka_stream * stream,
-                     yuuka_event * event, int64_t rows) {
+                     yuuka_event * event, int64_t rows,
+                     uint32_t flags = 0) {
     constexpr int64_t n_in = 2048, n_out = 256;
     constexpr int64_t control_rows = 4097;
     std::mt19937 rng(9876);
@@ -122,13 +123,35 @@ bool run_router_case(yuuka_device * device, yuuka_stream * stream,
                     "alloc router control out") &&
               check_status(yuuka_memcpy_h2d(wbuf, w.data(), w.size() * 4), "h2d router w") &&
               check_status(yuuka_memcpy_h2d(xbuf, x.data(), x.size() * 4), "h2d router x");
-    if (ok) {
+    if (ok && flags == 0) {
         ok = check_status(yuuka_gemm(stream, obuf, xbuf, wbuf, n_in, n_out, rows,
                               YUUKA_DTYPE_F32, event), "router tiled gemm") &&
              check_status(yuuka_event_wait(event), "router tiled wait") &&
              check_status(yuuka_gemm(stream, ocbuf, xbuf, wbuf, n_in, n_out, control_rows,
                               YUUKA_DTYPE_F32, event), "router scalar gemm") &&
              check_status(yuuka_event_wait(event), "router scalar wait");
+    } else if (ok) {
+        yuuka_plan * plan = nullptr;
+        yuuka_op op{};
+        op.code = YUUKA_OP_GEMM;
+        op.buf[0] = wbuf;
+        op.buf[1] = xbuf;
+        op.buf[2] = obuf;
+        op.n[0] = n_in;
+        op.n[1] = n_out;
+        op.n[2] = rows;
+        op.u[0] = YUUKA_DTYPE_F32;
+        op.u[1] = YUUKA_GEMM_PATH_AUTO;
+        op.flags = flags;
+        ok = check_status(yuuka_plan_create(device, &plan), "create router plan") &&
+             check_status(yuuka_plan_add(plan, &op), "add router plan") &&
+             check_status(yuuka_plan_execute(plan, stream, 0, 0, 1, event),
+                          "execute router plan") &&
+             check_status(yuuka_event_wait(event), "router plan wait") &&
+             check_status(yuuka_gemm(stream, ocbuf, xbuf, wbuf, n_in, n_out, control_rows,
+                              YUUKA_DTYPE_F32, event), "router scalar gemm") &&
+             check_status(yuuka_event_wait(event), "router scalar wait");
+        if (plan != nullptr) yuuka_plan_destroy(plan);
     }
     std::vector<float> got(size_t(n_out * rows));
     std::vector<float> control(size_t(n_out * control_rows));
@@ -180,8 +203,10 @@ bool run_router_case(yuuka_device * device, yuuka_stream * stream,
             }
         }
     }
-    std::printf("router F32 2048->256 M=%lld tile vs scalar: %s\n",
-                static_cast<long long>(rows), ok ? "ok" : "FAILED");
+    std::printf("router F32 2048->256 M=%lld%s tile vs scalar: %s\n",
+                static_cast<long long>(rows),
+                flags == YUUKA_OP_FLAG_F32_ROUTER_LEGACY ? " legacy" : "",
+                ok ? "ok" : "FAILED");
     yuuka_buffer_free(ocbuf);
     yuuka_buffer_free(obuf);
     yuuka_buffer_free(xbuf);
@@ -334,9 +359,15 @@ int main() {
               run_router_case(device, stream, event, 1024) &&
               run_router_case(device, stream, event, 2048) &&
               run_router_case(device, stream, event, 65) &&
+              run_router_case(device, stream, event, 255) &&
+              run_router_case(device, stream, event, 256) &&
               run_router_case(device, stream, event, 1000) &&
               run_router_case(device, stream, event, 1055) &&
               run_router_case(device, stream, event, 2047) &&
+              run_router_case(device, stream, event, 512, YUUKA_OP_FLAG_F32_ROUTER_LEGACY) &&
+              run_router_case(device, stream, event, 2048, YUUKA_OP_FLAG_F32_ROUTER_LEGACY) &&
+              run_router_case(device, stream, event, 1055, YUUKA_OP_FLAG_F32_ROUTER_LEGACY) &&
+              run_router_case(device, stream, event, 65, YUUKA_OP_FLAG_F32_ROUTER_LEGACY) &&
               run_bf16_case(device, stream, event, 2560, 512, 512, Bf16Route::Direct) &&
               run_bf16_case(device, stream, event, 2560, 512, 128, Bf16Route::Direct, true) &&
               run_bf16_case(device, stream, event, 2560, 512, 79, Bf16Route::Direct) &&

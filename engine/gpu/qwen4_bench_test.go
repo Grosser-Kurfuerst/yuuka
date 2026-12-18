@@ -631,6 +631,11 @@ func BenchmarkRealQwen4GPUAttribution(b *testing.B) {
 	q4.DisablePrefillReduceCombine = os.Getenv("YUUKA_QWEN4_DISABLE_REDUCE_COMBINE") == "1"
 	q4.PrefillMoEOutF16 = os.Getenv("YUUKA_QWEN4_MOE_OUT_F16") == "1"
 	q4.DisableMoETiles = os.Getenv("YUUKA_QWEN4_NO_MOE_TILES") == "1"
+	// YUUKA_QWEN4_NO_MOE_TILES=1 is the P1.1 A/B arm: it restores the legacy
+	// scatter and the unpadded F16 loop for the attribution comparison.
+	q4.DisableRouterTile = os.Getenv("YUUKA_QWEN4_NO_ROUTER_TILE") == "1"
+	// YUUKA_QWEN4_NO_ROUTER_TILE=1 is the P1.2 A/B arm: it restores the legacy
+	// 64x64 FP32 router tile for the attribution comparison.
 	fmt.Printf("expert_route %s\n", q4.PrefillExpertRoute)
 	switch value := os.Getenv("YUUKA_QWEN4_PACKED_HC_DOWN"); value {
 	case "":

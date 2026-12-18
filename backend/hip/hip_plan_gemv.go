@@ -253,6 +253,13 @@ func (p *Plan) AddGemvPairRowsAt(a *Buffer, aOff uint64, b *Buffer, bOff uint64,
 // int8 route is appended with AddGemmMmqAt because it needs a Q8_1 activation
 // pair.
 func (p *Plan) AddGemmPathAt(w *Buffer, wOff uint64, x *Buffer, xOff uint64, out *Buffer, outOff uint64, nIn, nOut, batch int64, dtype tensor.DType, path GemmPath) error {
+	return p.AddGemmPathFlagsAt(w, wOff, x, xOff, out, outOff, nIn, nOut, batch, dtype, path, 0)
+}
+
+// AddGemmPathFlagsAt appends a GEMM with an explicit implementation path,
+// byte offsets, and ABI flags. GemmFlagRouterLegacy is the only accepted flag:
+// it keeps the legacy 64x64 FP32 router tile for a 2048->256 F32 GEMM.
+func (p *Plan) AddGemmPathFlagsAt(w *Buffer, wOff uint64, x *Buffer, xOff uint64, out *Buffer, outOff uint64, nIn, nOut, batch int64, dtype tensor.DType, path GemmPath, flags uint32) error {
 	if nIn <= 0 || nOut <= 0 || batch <= 0 {
 		return errors.New("hip: GEMM dimensions must be positive")
 	}
@@ -261,6 +268,14 @@ func (p *Plan) AddGemmPathAt(w *Buffer, wOff uint64, x *Buffer, xOff uint64, out
 	}
 	if path != GemmAuto && path != GemmWMMA && path != GemmF16 {
 		return fmt.Errorf("hip: unknown GEMM path %d", path)
+	}
+	if flags&^GemmFlagRouterLegacy != 0 {
+		return fmt.Errorf("hip: unsupported GEMM flags 0x%x", flags)
+	}
+	if flags&GemmFlagRouterLegacy != 0 &&
+		(dtype != tensor.F32 || (path != GemmAuto && path != GemmWMMA) ||
+			nIn != 2048 || nOut != 256 || batch > 4096) {
+		return fmt.Errorf("hip: legacy FP32 router tile needs F32 2048->256 with 1..4096 rows on AUTO/WMMA")
 	}
 	if path == GemmF16 {
 		switch dtype {
@@ -277,6 +292,7 @@ func (p *Plan) AddGemmPathAt(w *Buffer, wOff uint64, x *Buffer, xOff uint64, out
 		return err
 	}
 	op := C.yuuka_op{code: C.YUUKA_OP_GEMM}
+	op.flags = C.uint32_t(flags)
 	op.off[0] = C.uint64_t(wOff)
 	op.off[1] = C.uint64_t(xOff)
 	op.off[2] = C.uint64_t(outOff)
