@@ -152,6 +152,13 @@ bool op_is_graph_capturable(const yuuka_op & op) {
     if (op.code < YUUKA_OP_GEMV || op.code > YUUKA_OP_HC_WRITE_NORM_QUANT_Q8) {
         return false;
     }
+    // The attention projection epilogues read the execution position (RoPE and
+    // the paged KV row); the GEMM kernel does not have a dynamic-parameter
+    // variant, so keep them out of captured graphs.
+    if (op.code == YUUKA_OP_GEMM &&
+        (op.flags & (YUUKA_OP_FLAG_ATTN_NORM_ROPE | YUUKA_OP_FLAG_ATTN_KV_STORE)) != 0) {
+        return false;
+    }
     switch (kOpDesc[op.code].capture) {
         case CapturePolicy::Never:
             return false;

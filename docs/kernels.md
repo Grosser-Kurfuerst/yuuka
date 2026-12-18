@@ -389,6 +389,27 @@ With `YUUKA_OP_FLAG_SSM_CONV` the same production tile stages each 32-token
 window of the full 256-channel row block through the stage LDS after the K loop
 and applies the four-tap depthwise convolution in the epilogue; the gated
 delta-net section owns that path.
+With `YUUKA_OP_FLAG_ATTN_NORM_ROPE` the same 32-token epilogue window applies
+per-head RMSNorm and RoPE to the active head segments of the QSA query and
+indexer query projections before the FP32 store; `YUUKA_OP_FLAG_ATTN_KV_STORE`
+writes the tile directly into the paged KV pool through the block table, alone
+for the value projection and with `ATTN_NORM_ROPE` for the key projection.
+One warp owns one `(row, head segment)` and loads the eight tree lanes per
+thread; its reduction reproduces `block_reduce_sum<256>` and the RoPE uses the
+split kernel's `powf`/`cosf`/`sinf` expressions, so every output and pool byte
+is bit-identical to the split `RMSNORM_HEADS` + `ROPE` + `KV_WRITE` sequence.
+The key/value epilogue stores F32/F16 rows as 16-byte vectors and Q8_0 rows
+with the split per-32-block quantization. The projection epilogue requires the
+production 256-channel/512-thread tile, `n_out % 256 == 0`, at least 128 rows,
+a rotation dimension of at most 64, and a head layout that tiles the 256-column
+output. It reads the execution position (plus the `f[2]` displacement) and is
+therefore not graph-capturable. The planner fuses the query, indexer query, key,
+and value projections on the fast gfx1151 route from 128 rows;
+`Options.DisablePrefillAttentionFusion` and
+`YUUKA_QWEN4_NO_ATTENTION_FUSION=1` keep the split passes for A/B measurement.
+The 128-wide `indexer.k_proj` (rocBLAS BF16) and its `QSA_INDEXER_WRITE` block
+pooling stay split: the pooling combines ratio-4 rows across arbitrary chunk
+starts and projection-tile boundaries.
 
 Q8_0 weights are decoded with the 1024 magic construction instead of per-code
 conversion: the sign-bit flip carries `q + 128` as an unsigned byte, the 1024
@@ -866,7 +887,22 @@ faster on F16 rows and the flag moves the fast-route cosine. The op requires
 four streams, `hidden % 4 == 0`, `(hidden * streams) % 128 == 0`, and a row that
 fits the 56 KiB LDS stage.
 
-ABI 39 is the current version. It adds `HC_WRITE_NORM_QUANT_Q8` (opcode 78),
+ABI 40 is the current version. It adds `YUUKA_OP_FLAG_ATTN_NORM_ROPE` and
+`YUUKA_OP_FLAG_ATTN_KV_STORE` to the wide F16 dense GEMM, described in the
+wide F16 dense route section above. With `ATTN_NORM_ROPE` the op adds `buf3`
+for the FP32 head norm weights, `n[3]=head_dim`, `n[4]=head_stride`,
+`n[5]=rot_dim`, `f[0]=eps`, `f[1]=rope_base`, and the exact integer token
+displacement in `f[2]`; the output is `buf2` and `u[2]=u[3]=0`. With
+`ATTN_KV_STORE` `buf2` is the paged KV pool and `buf3` the block table; the
+key form also sets `ATTN_NORM_ROPE`, uses `buf4` for norm weights,
+`n[3]=head_dim`, `n[4]=rot_dim`, and sets `n[5]=block_size`,
+`u[2]=capacity`, `u[3]=pool dtype` in both forms. The value form requires
+`n[3]=n[4]=0`. The epilogues are bit-identical to the split operators, and
+`hip_qsa_correctness` compares every output and pool byte over rows 128/129,
+positions 0/37/191/200, query and indexer head layouts, and F32/F16/Q8_0 KV
+pools; `hip_plan_validation` sweeps the field and span rejections.
+
+ABI 39 adds `HC_WRITE_NORM_QUANT_Q8` (opcode 78),
 the prefill-only fusion of `HC_WRITE_COMBINE` and `HC_NORM_QUANT_Q8` described
 above. `n={hidden,streams,rows}`, `f[0]=eps`, `u[0]` selects Q8_0 or the
 K-quant injection layout, and `u[1]` selects the LDS stage (`0`) or the re-read

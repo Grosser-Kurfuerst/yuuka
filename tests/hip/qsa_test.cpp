@@ -5,6 +5,7 @@
 #include <cstring>
 #include <limits>
 #include <numeric>
+#include <random>
 
 namespace {
 
@@ -712,6 +713,222 @@ void select_tiled_f16(Fixture & f, int rows) {
     }
 }
 
+// Attention projection epilogue test: the fused wide-F16 attention epilogue
+// must match the split projection + RMSNorm-heads + RoPE + paged KV write
+// sequence bit for bit over full and partial row tiles and nonzero positions.
+void attention_projection_epilogues(Fixture & f) {
+    constexpr int n_in = 128, n_out = 512, rows = 129;
+    constexpr int head_dim = 256, rot_dim = 64, block = 16, capacity = 512;
+    constexpr float eps = 1e-6f, rope_base = 1e7f;
+    auto weights = [&](uint32_t seed) {
+        std::mt19937 r(seed);
+        std::vector<uint16_t> w(size_t(n_in) * n_out);
+        for (auto & value : w) {
+            value = uint16_t(0x3E00u | (r() & 0x1FFu));  // finite exact BF16 around 0.125..0.25
+        }
+        return f.upload(w);
+    };
+    auto activation = [&]() {
+        std::vector<uint16_t> x(size_t(rows) * n_in);
+        for (size_t i = 0; i < x.size(); ++i) {
+            x[i] = pack_half(float(int((i * 37 + i / 13) % 101) - 50) / 128.0f);
+        }
+        return f.upload(x);
+    };
+    auto norm_weight = [&](int width) {
+        std::vector<float> nw(width);
+        for (int i = 0; i < width; ++i) nw[i] = 0.75f + float(i % 29) * 0.015f;
+        return f.upload(nw);
+    };
+    auto add_gemm = [&](yuuka_plan * plan, yuuka_buffer * w, yuuka_buffer * x,
+                        yuuka_buffer * out, uint32_t flags = YUUKA_OP_FLAG_F16_ACT) {
+        yuuka_op op{};
+        op.code = YUUKA_OP_GEMM;
+        op.flags = flags;
+        op.buf[0] = w;
+        op.buf[1] = x;
+        op.buf[2] = out;
+        op.n[0] = n_in;
+        op.n[1] = n_out;
+        op.n[2] = rows;
+        op.u[0] = YUUKA_DTYPE_BF16;
+        op.u[1] = YUUKA_GEMM_PATH_F16_128;
+        check(yuuka_plan_add(plan, &op), "add split attention GEMM");
+    };
+    auto add_head_prep = [&](yuuka_plan * plan, yuuka_buffer * buf,
+                             yuuka_buffer * norm, int size, int stride, int heads) {
+        yuuka_op norm_op{};
+        norm_op.code = YUUKA_OP_RMSNORM_HEADS;
+        norm_op.route = YUUKA_ROUTE_RMSNORM_HEADS_BATCH;
+        norm_op.buf[0] = buf;
+        norm_op.buf[1] = norm;
+        norm_op.buf[2] = buf;
+        norm_op.n[0] = size;
+        norm_op.n[1] = heads;
+        norm_op.n[2] = stride;
+        norm_op.n[3] = rows;
+        norm_op.f[0] = eps;
+        check(yuuka_plan_add(plan, &norm_op), "add split head norm");
+        yuuka_op rope_op{};
+        rope_op.code = YUUKA_OP_ROPE;
+        rope_op.route = YUUKA_ROUTE_ROPE_BATCH;
+        rope_op.buf[0] = buf;
+        rope_op.n[0] = heads;
+        rope_op.n[1] = stride;
+        rope_op.n[2] = size;
+        rope_op.n[3] = rot_dim;
+        rope_op.n[4] = rows;
+        rope_op.n[5] = stride * heads;
+        rope_op.f[0] = rope_base;
+        check(yuuka_plan_add(plan, &rope_op), "add split head RoPE");
+    };
+    auto compare_floats = [&](const char * name, yuuka_buffer * a, yuuka_buffer * b) {
+        const auto left = f.download<float>(a, size_t(rows) * n_out);
+        const auto right = f.download<float>(b, size_t(rows) * n_out);
+        if (std::memcmp(left.data(), right.data(), left.size() * sizeof(float)) != 0) {
+            for (size_t i = 0; i < left.size(); ++i) {
+                if (std::memcmp(&left[i], &right[i], sizeof(float)) != 0) {
+                    std::fprintf(stderr, "%s differs at %zu: %.9g vs %.9g\n", name, i,
+                                 left[i], right[i]);
+                    break;
+                }
+            }
+            throw std::runtime_error(std::string(name) + " differs from split route");
+        }
+    };
+    auto compare_bytes = [&](const char * name, yuuka_buffer * a, yuuka_buffer * b, size_t bytes) {
+        const auto left = f.download<uint8_t>(a, bytes);
+        const auto right = f.download<uint8_t>(b, bytes);
+        if (std::memcmp(left.data(), right.data(), bytes) != 0) {
+            for (size_t i = 0; i < bytes; ++i) {
+                if (left[i] != right[i]) {
+                    std::fprintf(stderr, "%s differs at byte %zu: %u vs %u\n", name, i,
+                                 unsigned(left[i]), unsigned(right[i]));
+                    break;
+                }
+            }
+            throw std::runtime_error(std::string(name) + " differs from split route");
+        }
+    };
+
+    // Query (gated stride 512: one active tile plus one raw gate tile) and
+    // indexer query (two 128-wide heads per tile).
+    struct query_case {
+        int size, stride, heads;
+    };
+    for (const auto & tc : {query_case{256, 512, 1}, query_case{128, 128, 4}}) {
+        auto * w = weights(0x100u + tc.size);
+        auto * x = activation();
+        auto * nw = norm_weight(tc.size);
+        auto * split_out = f.alloc(size_t(rows) * n_out * sizeof(float));
+        auto * fused_out = f.alloc(size_t(rows) * n_out * sizeof(float));
+        auto * split_plan = f.plan();
+        add_gemm(split_plan, w, x, split_out);
+        add_head_prep(split_plan, split_out, nw, tc.size, tc.stride, tc.heads);
+        auto * fused_plan = f.plan();
+        yuuka_op op{};
+        op.code = YUUKA_OP_GEMM;
+        op.flags = YUUKA_OP_FLAG_F16_ACT | YUUKA_OP_FLAG_ATTN_NORM_ROPE;
+        op.buf[0] = w;
+        op.buf[1] = x;
+        op.buf[2] = fused_out;
+        op.buf[3] = nw;
+        op.n[0] = n_in;
+        op.n[1] = n_out;
+        op.n[2] = rows;
+        op.n[3] = tc.size;
+        op.n[4] = tc.stride;
+        op.n[5] = rot_dim;
+        op.u[0] = YUUKA_DTYPE_BF16;
+        op.u[1] = YUUKA_GEMM_PATH_F16_128;
+        op.f[0] = eps;
+        op.f[1] = rope_base;
+        check(yuuka_plan_add(fused_plan, &op), "add fused query attention projection");
+        for (uint32_t pos : {0u, 37u, 191u}) {
+            f.execute(split_plan, pos);
+            f.execute(fused_plan, pos);
+            compare_floats(tc.size == 256 ? "query projection epilogue" : "indexer query projection epilogue",
+                           split_out, fused_out);
+        }
+    }
+
+    // Key + value projections: norm + RoPE + paged KV store for K and direct
+    // paged store for V, compared as whole pool bytes for every KV format.
+    for (uint32_t pool_dtype : {YUUKA_DTYPE_F32, YUUKA_DTYPE_F16, YUUKA_DTYPE_Q8_0}) {
+        auto * wk = weights(0x200u);
+        auto * wv = weights(0x300u);
+        auto * x = activation();
+        auto * nw = norm_weight(head_dim);
+        const auto table_data = reversed_table(capacity);
+        auto * table = f.upload(table_data);
+        const uint64_t row_bytes = ((n_out + 31) / 32) * 34;
+        const size_t pool_bytes = size_t(capacity) * (pool_dtype == YUUKA_DTYPE_F32 ? n_out * 4 :
+            pool_dtype == YUUKA_DTYPE_F16 ? n_out * 2 : row_bytes);
+        std::vector<uint8_t> initial(pool_bytes);
+        for (size_t i = 0; i < initial.size(); ++i) initial[i] = uint8_t((i * 29 + 7) & 0xFF);
+        auto * split_k = f.alloc(pool_bytes);
+        auto * split_v = f.alloc(pool_bytes);
+        auto * fused_k = f.alloc(pool_bytes);
+        auto * fused_v = f.alloc(pool_bytes);
+        check(yuuka_memcpy_h2d(split_k, initial.data(), pool_bytes), "init split K pool");
+        check(yuuka_memcpy_h2d(split_v, initial.data(), pool_bytes), "init split V pool");
+        check(yuuka_memcpy_h2d(fused_k, initial.data(), pool_bytes), "init fused K pool");
+        check(yuuka_memcpy_h2d(fused_v, initial.data(), pool_bytes), "init fused V pool");
+        auto * split_plan = f.plan();
+        auto * k_mid = f.alloc(size_t(rows) * n_out * sizeof(float));
+        auto * v_mid = f.alloc(size_t(rows) * n_out * sizeof(float));
+        add_gemm(split_plan, wk, x, k_mid);
+        add_gemm(split_plan, wv, x, v_mid);
+        add_head_prep(split_plan, k_mid, nw, head_dim, head_dim, 2);
+        yuuka_op kv{};
+        kv.code = YUUKA_OP_KV_WRITE;
+        kv.route = YUUKA_ROUTE_KV_WRITE_PAGED_BATCH;
+        kv.buf[0] = k_mid;
+        kv.buf[1] = v_mid;
+        kv.buf[2] = split_k;
+        kv.buf[3] = split_v;
+        kv.buf[4] = table;
+        kv.n[0] = n_out;
+        kv.n[1] = rows;
+        kv.u[0] = block;
+        kv.u[1] = capacity;
+        kv.u[2] = pool_dtype;
+        check(yuuka_plan_add(split_plan, &kv), "add split paged KV write");
+        auto * fused_plan = f.plan();
+        for (int kind = 0; kind < 2; ++kind) {
+            yuuka_op op{};
+            op.code = YUUKA_OP_GEMM;
+            op.flags = YUUKA_OP_FLAG_F16_ACT | YUUKA_OP_FLAG_ATTN_KV_STORE |
+                       (kind == 0 ? YUUKA_OP_FLAG_ATTN_NORM_ROPE : 0);
+            op.buf[0] = kind == 0 ? wk : wv;
+            op.buf[1] = x;
+            op.buf[2] = kind == 0 ? fused_k : fused_v;
+            op.buf[3] = table;
+            if (kind == 0) op.buf[4] = nw;
+            op.n[0] = n_in;
+            op.n[1] = n_out;
+            op.n[2] = rows;
+            op.n[3] = kind == 0 ? head_dim : 0;
+            op.n[4] = kind == 0 ? rot_dim : 0;
+            op.n[5] = block;
+            op.u[0] = YUUKA_DTYPE_BF16;
+            op.u[1] = YUUKA_GEMM_PATH_F16_128;
+            op.u[2] = capacity;
+            op.u[3] = pool_dtype;
+            op.f[0] = eps;
+            op.f[1] = rope_base;
+            check(yuuka_plan_add(fused_plan, &op), "add fused KV attention projection");
+        }
+        for (uint32_t pos : {37u, 200u}) {
+            f.execute(split_plan, pos);
+            f.execute(fused_plan, pos);
+            compare_bytes("key projection epilogue", split_k, fused_k, pool_bytes);
+            compare_bytes("value projection epilogue", split_v, fused_v, pool_bytes);
+        }
+    }
+    std::printf("attention projection epilogues pass\n");
+}
+
 } // namespace
 
 int main() {
@@ -744,6 +961,7 @@ int main() {
         // Aligned pool bases do not align the physical rows of an odd stride.
         const AttentionFixture odd_stride(f, 13, 1, 257, YUUKA_DTYPE_F16);
         decode(f, odd_stride, {11});
+        attention_projection_epilogues(f);
         // The Qwen4 target groups 16 query heads over 2 KV heads at the same
         // width, so the sparse and dense-window routes see an 8:1 ratio.
         for (uint32_t dtype : {YUUKA_DTYPE_F32, YUUKA_DTYPE_F16}) {

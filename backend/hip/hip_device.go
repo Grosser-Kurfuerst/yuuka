@@ -47,7 +47,7 @@ type Device struct {
 }
 
 // RequiredABI is the shared-library ABI this package was compiled against.
-const RequiredABI = 39
+const RequiredABI = 40
 
 // Open opens a HIP device by index after checking the library ABI version.
 func Open(index int) (*Device, error) {
@@ -517,4 +517,12 @@ const (
 	// F32 2048->256 GEMMs instead of the wide 104x256 tile from 256 rows.
 	// A/B measurement only; both tiles are bit-identical.
 	GemmFlagRouterLegacy uint32 = C.YUUKA_OP_FLAG_F32_ROUTER_LEGACY
+	// GemmFlagAttnNormRope fuses head RMSNorm and RoPE into the wide F16
+	// projection epilogue. It is used through AddGemmF16ActAttnAt, which also
+	// supplies the extra norm-weight buffer and layout fields.
+	GemmFlagAttnNormRope uint32 = C.YUUKA_OP_FLAG_ATTN_NORM_ROPE
+	// GemmFlagAttnKVStore fuses the paged KV store into the wide F16
+	// projection epilogue; combined with GemmFlagAttnNormRope it is the key
+	// projection and alone it is the value projection.
+	GemmFlagAttnKVStore uint32 = C.YUUKA_OP_FLAG_ATTN_KV_STORE
 )

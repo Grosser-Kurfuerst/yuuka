@@ -130,5 +130,26 @@ typedef enum yuuka_dtype {
  * FP32 router tile at every row count instead of the wide 104x256 tile from
  * 256 rows. A/B measurement only; both tiles are bit-identical. */
 #define YUUKA_OP_FLAG_F32_ROUTER_LEGACY 0x200000u
+/* GEMM path F16_128 with F16_ACT applies the QSA query or indexer head
+ * preparation in the production 256-channel, 512-thread epilogue. buf[3]
+ * holds the FP32 head norm weights [head_dim]; n[3]=head_dim,
+ * n[4]=head_stride, n[5]=rot_dim; f[0]=eps, f[1]=rope_base, and f[2] is the
+ * non-negative token displacement stored as an exact integer. Active head
+ * segments (the first head_dim columns of each head_stride) are normalized and
+ * rotated; the remaining columns are stored unchanged. u[2] and u[3] must be
+ * zero. The epilogue matches RMSNORM_HEADS route BATCH plus ROPE route BATCH
+ * bit for bit, and the plan execution position supplies the RoPE base row. */
+#define YUUKA_OP_FLAG_ATTN_NORM_ROPE 0x400000u
+/* GEMM path F16_128 with F16_ACT writes the projection directly to a paged KV
+ * pool: buf[2] pool, buf[3] int32 block table. With ATTN_NORM_ROPE also set
+ * (the key projection) buf[4] holds FP32 head norm weights and
+ * n[3]=head_dim, n[4]=rot_dim, n[5]=block_size; head_stride equals head_dim.
+ * Without ATTN_NORM_ROPE (the value projection) n[3] and n[4] must be zero.
+ * In both cases u[2]=capacity, u[3]=pool dtype (F32, F16, or Q8_0), and f[2]
+ * is the non-negative integer token displacement. The paged row mapping and
+ * storage/quantization match KV_WRITE route PAGED_BATCH and QSA key
+ * preparation bit for bit. Position + displacement + batch must not exceed
+ * capacity at execution. */
+#define YUUKA_OP_FLAG_ATTN_KV_STORE 0x800000u
 
 #endif /* YUUKA_TYPES_H */

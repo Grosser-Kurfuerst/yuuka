@@ -632,6 +632,9 @@ func BenchmarkRealQwen4GPUAttribution(b *testing.B) {
 	q4.DisablePrefillHCCombineNorm = os.Getenv("YUUKA_QWEN4_NO_HC_COMBINE_NORM") == "1"
 	// YUUKA_QWEN4_NO_HC_COMBINE_NORM=1 is the P2.2 A/B arm: it keeps the split
 	// HC_WRITE_COMBINE and HC_NORM_QUANT_Q8 passes for the residual update.
+	q4.DisablePrefillAttentionFusion = os.Getenv("YUUKA_QWEN4_NO_ATTENTION_FUSION") == "1"
+	// YUUKA_QWEN4_NO_ATTENTION_FUSION=1 is the P2.3 A/B arm: it keeps the split
+	// attention projection norm/RoPE and paged KV write passes.
 	q4.PrefillMoEOutF16 = os.Getenv("YUUKA_QWEN4_MOE_OUT_F16") == "1"
 	q4.DisableMoETiles = os.Getenv("YUUKA_QWEN4_NO_MOE_TILES") == "1"
 	// YUUKA_QWEN4_NO_MOE_TILES=1 is the P1.1 A/B arm: it restores the legacy

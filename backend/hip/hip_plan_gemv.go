@@ -13,6 +13,7 @@ import "C"
 import (
 	"errors"
 	"fmt"
+	"math"
 
 	"github.com/yuuka-ai/yuuka/tensor"
 )
@@ -426,6 +427,201 @@ func (p *Plan) AddGemmF16ActSSMConvAt(w *Buffer, wOff uint64, x16 *Buffer, x16Of
 	op.u[1] = C.uint32_t(GemmF16)
 	op.u[2] = C.uint32_t(256)
 	op.u[3] = C.uint32_t(512)
+	return p.add(op)
+}
+
+// AttentionProjectionMode selects the fused wide-F16 attention projection
+// epilogue.
+type AttentionProjectionMode uint32
+
+const (
+	// AttentionProjectionNormRope is the query or indexer query projection:
+	// the active head segments are RMS-normalized and rotated in the epilogue
+	// before the FP32 output store.
+	AttentionProjectionNormRope AttentionProjectionMode = iota
+	// AttentionProjectionKey is the key projection: head RMSNorm, RoPE, and
+	// the paged KV pool store run in the epilogue.
+	AttentionProjectionKey
+	// AttentionProjectionValue is the value projection: the raw projection rows
+	// are stored directly into the paged KV pool.
+	AttentionProjectionValue
+)
+
+// AttentionProjectionArgs describes one fused attention projection. Output is
+// the FP32 [rows,nOut] output for AttentionProjectionNormRope and the paged KV
+// pool for the key and value modes; NormWeight is required for the norm/RoPE
+// modes; Table is required for the KV modes.
+type AttentionProjectionArgs struct {
+	Weight, Activation, Output          *Buffer
+	WeightOff, ActivationOff, OutputOff uint64
+	NormWeight                          *Buffer
+	NormOff                             uint64
+	Table                               *Buffer
+	TableOff                            uint64
+	NIn, NOut, Rows                     int64
+	DType                               tensor.DType
+	Mode                                AttentionProjectionMode
+	HeadDim, HeadStride, RotDim         int64
+	Epsilon, RoPEBase                   float32
+	Displacement                        uint32
+	BlockSize                           int
+	Capacity                            int64
+	PoolDType                           tensor.DType
+}
+
+// AddGemmF16AttnAt appends the wide F16 WMMA GEMM with a QSA attention
+// epilogue. It matches the split reference bit for bit: RMSNorm uses the
+// block_reduce_sum<256> tree in the original order, RoPE uses the split
+// kernel's powf/cosf/sinf arithmetic, and the paged KV store reuses the KV
+// write's row mapping and F32/F16/Q8_0 conversion. The route needs the
+// production 256-channel tile, K%64 and N%256 == 0, and at least 128 rows.
+func (p *Plan) AddGemmF16AttnAt(a AttentionProjectionArgs) error {
+	if a.NIn <= 0 || a.NOut <= 0 || a.Rows <= 0 {
+		return errors.New("hip: attention projection dimensions must be positive")
+	}
+	switch a.DType {
+	case tensor.Q8_0, tensor.BF16, tensor.F16, tensor.Q4_K, tensor.Q5_K, tensor.Q6_K, tensor.IQ4XS:
+	default:
+		return fmt.Errorf("hip: wide F16 GEMM does not decode dtype %s", a.DType)
+	}
+	if a.NIn%64 != 0 || a.NOut%256 != 0 || a.Rows < 128 || a.Rows > math.MaxInt32 {
+		return fmt.Errorf("hip: attention projection needs K%%64 and N%%256 == 0 and at least 128 rows, got %d->%d at %d rows",
+			a.NIn, a.NOut, a.Rows)
+	}
+	if a.Displacement > 1<<24 {
+		return errors.New("hip: attention projection displacement exceeds exact float32 integer range")
+	}
+	if a.Weight == nil || a.Activation == nil || a.Output == nil {
+		return errors.New("hip: attention projection needs weight, activation, and output buffers")
+	}
+	if err := p.check(a.Weight, a.Activation, a.Output); err != nil {
+		return err
+	}
+	weightRowBytes, err := a.DType.RowBytes(a.NIn)
+	if err != nil {
+		return fmt.Errorf("hip: attention projection weight row: %w", err)
+	}
+	weightBytes := uint64(weightRowBytes) * uint64(a.NOut)
+	if weightBytes == 0 || a.Weight.bytes < a.WeightOff+weightBytes {
+		return errors.New("hip: attention projection weight buffer is too small")
+	}
+	if a.Activation.bytes < a.ActivationOff+uint64(a.Rows*a.NIn)*2 {
+		return errors.New("hip: attention projection activation buffer is too small")
+	}
+	checkSpan := func(buf *Buffer, off, bytes uint64, align uint64, name string) error {
+		if buf == nil || off%align != 0 || off > buf.bytes || bytes > buf.bytes-off {
+			return fmt.Errorf("hip: attention projection %s span is too small or misaligned", name)
+		}
+		return nil
+	}
+	if a.Mode != AttentionProjectionNormRope && a.Mode != AttentionProjectionKey &&
+		a.Mode != AttentionProjectionValue {
+		return fmt.Errorf("hip: unknown attention projection mode %d", a.Mode)
+	}
+	var flags uint32
+	op := C.yuuka_op{code: C.YUUKA_OP_GEMM}
+	op.flags = C.YUUKA_OP_FLAG_F16_ACT
+	op.buf[0], op.off[0] = a.Weight.ptr, C.uint64_t(a.WeightOff)
+	op.buf[1], op.off[1] = a.Activation.ptr, C.uint64_t(a.ActivationOff)
+	op.buf[2], op.off[2] = a.Output.ptr, C.uint64_t(a.OutputOff)
+	op.n[0], op.n[1], op.n[2] = C.uint64_t(a.NIn), C.uint64_t(a.NOut), C.uint64_t(a.Rows)
+	op.u[0], op.u[1] = C.uint32_t(a.DType), C.uint32_t(GemmF16)
+	op.f[2] = C.float(float32(a.Displacement))
+
+	switch a.Mode {
+	case AttentionProjectionNormRope:
+		if a.NormWeight == nil || a.Table != nil {
+			return errors.New("hip: attention query projection needs norm weights and no block table")
+		}
+		if a.HeadDim <= 0 || a.HeadDim > 256 || 256%a.HeadDim != 0 ||
+			a.HeadStride < a.HeadDim ||
+			(a.HeadStride != a.HeadDim && (a.HeadDim != 256 || a.HeadStride%256 != 0)) ||
+			a.NOut%a.HeadStride != 0 || a.RotDim <= 0 || a.RotDim%2 != 0 ||
+			a.RotDim > a.HeadDim || a.RotDim/2 > 32 {
+			return errors.New("hip: attention head norm/RoPE layout does not fit the 256-channel tile")
+		}
+		if !(a.Epsilon > 0) || math.IsInf(float64(a.Epsilon), 0) ||
+			!(a.RoPEBase > 0) || math.IsInf(float64(a.RoPEBase), 0) {
+			return errors.New("hip: attention head norm/RoPE needs positive finite eps and rope base")
+		}
+		flags = C.YUUKA_OP_FLAG_F16_ACT | C.YUUKA_OP_FLAG_ATTN_NORM_ROPE
+		op.n[3], op.n[4], op.n[5] = C.uint64_t(a.HeadDim), C.uint64_t(a.HeadStride), C.uint64_t(a.RotDim)
+		op.f[0], op.f[1] = C.float(a.Epsilon), C.float(a.RoPEBase)
+		if err := p.check(a.NormWeight); err != nil {
+			return err
+		}
+		if err := checkSpan(a.NormWeight, a.NormOff, uint64(a.HeadDim)*4, 4, "norm weight"); err != nil {
+			return err
+		}
+		if err := checkSpan(a.Output, a.OutputOff, uint64(a.Rows*a.NOut)*4, 16, "output"); err != nil {
+			return err
+		}
+		op.buf[3], op.off[3] = a.NormWeight.ptr, C.uint64_t(a.NormOff)
+	case AttentionProjectionKey, AttentionProjectionValue:
+		if a.Table == nil {
+			return errors.New("hip: attention KV projection needs a block table")
+		}
+		if a.BlockSize <= 0 || a.Capacity < a.Rows || a.Capacity > math.MaxUint32 {
+			return errors.New("hip: attention KV projection needs a positive block size and capacity >= rows within uint32")
+		}
+		rowBytes, err := KVRowBytes(a.PoolDType, a.NOut)
+		if err != nil {
+			return fmt.Errorf("hip: attention KV projection: %w", err)
+		}
+		blocks := (a.Capacity + int64(a.BlockSize) - 1) / int64(a.BlockSize)
+		poolBytes := uint64(blocks) * uint64(a.BlockSize) * rowBytes
+		poolAlign := uint64(4)
+		if a.PoolDType == tensor.F16 {
+			poolAlign = 2
+		} else if a.PoolDType == tensor.Q8_0 {
+			poolAlign = 1
+		}
+		if err := p.check(a.Table); err != nil {
+			return err
+		}
+		if err := checkSpan(a.Output, a.OutputOff, poolBytes, poolAlign, "KV pool"); err != nil {
+			return err
+		}
+		if err := checkSpan(a.Table, a.TableOff, uint64(blocks)*4, 4, "KV block table"); err != nil {
+			return err
+		}
+		op.n[5] = C.uint64_t(a.BlockSize)
+		op.u[2], op.u[3] = C.uint32_t(a.Capacity), C.uint32_t(a.PoolDType)
+		op.buf[3], op.off[3] = a.Table.ptr, C.uint64_t(a.TableOff)
+		if a.Mode == AttentionProjectionKey {
+			if a.NormWeight == nil {
+				return errors.New("hip: attention key projection needs norm weights")
+			}
+			if a.HeadDim <= 0 || a.HeadDim > 256 || 256%a.HeadDim != 0 ||
+				a.NOut%a.HeadDim != 0 || a.RotDim <= 0 || a.RotDim%2 != 0 ||
+				a.RotDim > a.HeadDim || a.RotDim/2 > 32 {
+				return errors.New("hip: attention key norm/RoPE layout does not fit the 256-channel tile")
+			}
+			if !(a.Epsilon > 0) || math.IsInf(float64(a.Epsilon), 0) ||
+				!(a.RoPEBase > 0) || math.IsInf(float64(a.RoPEBase), 0) {
+				return errors.New("hip: attention key norm/RoPE needs positive finite eps and rope base")
+			}
+			flags = C.YUUKA_OP_FLAG_F16_ACT | C.YUUKA_OP_FLAG_ATTN_NORM_ROPE | C.YUUKA_OP_FLAG_ATTN_KV_STORE
+			op.n[3], op.n[4] = C.uint64_t(a.HeadDim), C.uint64_t(a.RotDim)
+			op.f[0], op.f[1] = C.float(a.Epsilon), C.float(a.RoPEBase)
+			if err := p.check(a.NormWeight); err != nil {
+				return err
+			}
+			if err := checkSpan(a.NormWeight, a.NormOff, uint64(a.HeadDim)*4, 4, "norm weight"); err != nil {
+				return err
+			}
+			op.buf[4], op.off[4] = a.NormWeight.ptr, C.uint64_t(a.NormOff)
+		} else {
+			if a.NormWeight != nil || a.HeadDim != 0 || a.RotDim != 0 {
+				return errors.New("hip: attention value projection takes no norm weights or head layout")
+			}
+			flags = C.YUUKA_OP_FLAG_F16_ACT | C.YUUKA_OP_FLAG_ATTN_KV_STORE
+			op.n[3], op.n[4] = 0, 0
+		}
+	default:
+		return fmt.Errorf("hip: unknown attention projection mode %d", a.Mode)
+	}
+	op.flags = C.uint32_t(flags)
 	return p.add(op)
 }
 

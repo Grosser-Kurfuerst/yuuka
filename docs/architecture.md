@@ -451,6 +451,17 @@ Event -> Go completion -> sampling/streaming
   input and output may share a buffer range; every other writable overlap is
   rejected. `Options.DisablePrefillHCCombineNorm` selects the split pair for
   A/B measurement.
+- ABI 40 adds `YUUKA_OP_FLAG_ATTN_NORM_ROPE` and
+  `YUUKA_OP_FLAG_ATTN_KV_STORE` to the wide F16 dense GEMM. The first fuses
+  per-head RMSNorm and RoPE into the query and indexer query projection
+  epilogues; the second fuses the paged KV store, alone for the value
+  projection and with the norm/RoPE mode for the key projection. The epilogues
+  reproduce the split reduction order and RoPE arithmetic bit for bit, write
+  F32/F16 KV rows as 16-byte vectors or Q8_0 rows through the split per-block
+  quantization, and read the execution position so they are excluded from
+  graph capture. `Options.DisablePrefillAttentionFusion` selects the split
+  passes for A/B measurement. The 128-wide indexer key projection and its block
+  pooling remain split.
 ABI 17 lets a prefill HC norm write a packed BF16 copy alongside its FP32
 output. ABI 19 lets both HC norm forms accumulate the four-channel injection
 gate from the exact FP32 normalized registers into a caller-owned ping-pong

@@ -331,6 +331,168 @@ bool test_ssm_conv_validation(yuuka_device * device, yuuka_plan * plan) {
     return ok;
 }
 
+// test_attn_projection_validation pins the admission of the two attention
+// projection epilogue flags on the wide F16 GEMM: the query/indexer norm+RoPE
+// form, the key norm+RoPE+paged-store form, and the value paged-store form,
+// plus their shape, field, buffer, alignment, and overlap rejections.
+bool test_attn_projection_validation(yuuka_device * device, yuuka_plan * plan) {
+    constexpr uint64_t n_in = 256, n_out = 512, rows = 128;
+    constexpr uint64_t weight_bytes = (n_in / 32) * 34 * n_out;
+    constexpr uint64_t input_bytes = n_in * rows * 2;
+    constexpr uint64_t output_bytes = n_out * rows * 4;
+    constexpr uint64_t norm_bytes = 256 * 4;
+    constexpr uint64_t block = 16, capacity = 512;
+    constexpr uint64_t table_bytes = (capacity / block) * 4;
+    constexpr uint64_t pool_bytes = capacity * n_out * 2;
+    yuuka_buffer * weights = nullptr;
+    yuuka_buffer * input = nullptr;
+    yuuka_buffer * output = nullptr;
+    yuuka_buffer * norm = nullptr;
+    yuuka_buffer * table = nullptr;
+    yuuka_buffer * pool = nullptr;
+    yuuka_buffer * short_pool = nullptr;
+    bool ok = yuuka_buffer_alloc(device, weight_bytes, &weights) == YUUKA_OK &&
+              yuuka_buffer_alloc(device, input_bytes, &input) == YUUKA_OK &&
+              yuuka_buffer_alloc(device, 16 + output_bytes, &output) == YUUKA_OK &&
+              yuuka_buffer_alloc(device, norm_bytes, &norm) == YUUKA_OK &&
+              yuuka_buffer_alloc(device, table_bytes, &table) == YUUKA_OK &&
+              yuuka_buffer_alloc(device, pool_bytes, &pool) == YUUKA_OK &&
+              yuuka_buffer_alloc(device, pool_bytes - 1, &short_pool) == YUUKA_OK;
+    if (!ok) {
+        std::fprintf(stderr, "attention projection validation setup: %s\n", yuuka_last_error());
+        return false;
+    }
+    const auto add = [&](const yuuka_op & desc, yuuka_status status, const char * name) {
+        ok = expect(yuuka_plan_add(plan, &desc), status, name) && ok;
+    };
+    yuuka_op query{};
+    query.code = YUUKA_OP_GEMM;
+    query.flags = YUUKA_OP_FLAG_F16_ACT | YUUKA_OP_FLAG_ATTN_NORM_ROPE;
+    query.buf[0] = weights;
+    query.buf[1] = input;
+    query.buf[2] = output;
+    query.buf[3] = norm;
+    query.n[0] = n_in;
+    query.n[1] = n_out;
+    query.n[2] = rows;
+    query.n[3] = 256;  // head dim
+    query.n[4] = 512;  // head stride
+    query.n[5] = 64;   // rotary dim
+    query.u[0] = YUUKA_DTYPE_Q8_0;
+    query.u[1] = YUUKA_GEMM_PATH_F16_128;
+    query.f[0] = 1e-6f;
+    query.f[1] = 1e7f;
+    add(query, YUUKA_OK, "attention query norm/RoPE epilogue");
+    yuuka_op bad = query;
+    bad.flags = YUUKA_OP_FLAG_ATTN_NORM_ROPE;
+    add(bad, YUUKA_ERR_INVALID_ARGUMENT, "attention epilogue without F16 activation");
+    bad = query;
+    bad.u[1] = YUUKA_GEMM_PATH_WMMA;
+    add(bad, YUUKA_ERR_INVALID_ARGUMENT, "attention epilogue on non-wide path");
+    bad = query;
+    bad.flags |= YUUKA_OP_FLAG_SSM_CONV;
+    add(bad, YUUKA_ERR_INVALID_ARGUMENT, "attention epilogue with SSM convolution");
+    bad = query;
+    bad.u[2] = 1;
+    add(bad, YUUKA_ERR_INVALID_ARGUMENT, "attention norm/RoPE with nonzero u[2]");
+    bad = query;
+    bad.n[5] = 128;
+    add(bad, YUUKA_ERR_UNSUPPORTED, "attention RoPE with a wide rotation");
+    bad = query;
+    bad.n[3] = 192;
+    add(bad, YUUKA_ERR_UNSUPPORTED, "attention head width not tiling 256");
+    bad = query;
+    bad.f[0] = 0.0f;
+    add(bad, YUUKA_ERR_INVALID_ARGUMENT, "attention eps zero");
+    bad = query;
+    bad.f[2] = 1.5f;
+    add(bad, YUUKA_ERR_INVALID_ARGUMENT, "attention fractional displacement");
+    bad = query;
+    bad.buf[3] = nullptr;
+    add(bad, YUUKA_ERR_INVALID_ARGUMENT, "attention norm weights missing");
+    bad = query;
+    bad.off[2] = 4;
+    add(bad, YUUKA_ERR_INVALID_ARGUMENT, "attention output misaligned");
+    bad = query;
+    bad.n[1] = 384;
+    add(bad, YUUKA_ERR_UNSUPPORTED, "attention output width not 256-aligned");
+
+    yuuka_op key{};
+    key.code = YUUKA_OP_GEMM;
+    key.flags = YUUKA_OP_FLAG_F16_ACT | YUUKA_OP_FLAG_ATTN_NORM_ROPE |
+                YUUKA_OP_FLAG_ATTN_KV_STORE;
+    key.buf[0] = weights;
+    key.buf[1] = input;
+    key.buf[2] = pool;
+    key.buf[3] = table;
+    key.buf[4] = norm;
+    key.n[0] = n_in;
+    key.n[1] = n_out;
+    key.n[2] = rows;
+    key.n[3] = 256;  // head dim
+    key.n[4] = 64;   // rotary dim
+    key.n[5] = block;
+    key.u[0] = YUUKA_DTYPE_Q8_0;
+    key.u[1] = YUUKA_GEMM_PATH_F16_128;
+    key.u[2] = capacity;
+    key.u[3] = YUUKA_DTYPE_F16;
+    key.f[0] = 1e-6f;
+    key.f[1] = 1e7f;
+    add(key, YUUKA_OK, "attention key norm/RoPE/KV epilogue");
+    bad = key;
+    bad.buf[3] = nullptr;
+    add(bad, YUUKA_ERR_INVALID_ARGUMENT, "attention key without block table");
+    bad = key;
+    bad.n[5] = 0;
+    add(bad, YUUKA_ERR_INVALID_ARGUMENT, "attention key with zero block size");
+    bad = key;
+    bad.u[2] = rows - 1;
+    add(bad, YUUKA_ERR_INVALID_ARGUMENT, "attention key capacity below rows");
+    bad = key;
+    bad.u[3] = YUUKA_DTYPE_BF16;
+    add(bad, YUUKA_ERR_UNSUPPORTED, "attention key with unsupported pool dtype");
+    bad = key;
+    bad.buf[2] = short_pool;
+    add(bad, YUUKA_ERR_INVALID_ARGUMENT, "attention key with short pool");
+    bad = key;
+    bad.n[3] = 0;
+    add(bad, YUUKA_ERR_UNSUPPORTED, "attention key without head width");
+    bad = key;
+    bad.f[2] = 0.5f;
+    add(bad, YUUKA_ERR_INVALID_ARGUMENT, "attention key fractional displacement");
+
+    yuuka_op value{};
+    value.code = YUUKA_OP_GEMM;
+    value.flags = YUUKA_OP_FLAG_F16_ACT | YUUKA_OP_FLAG_ATTN_KV_STORE;
+    value.buf[0] = weights;
+    value.buf[1] = input;
+    value.buf[2] = pool;
+    value.buf[3] = table;
+    value.n[0] = n_in;
+    value.n[1] = n_out;
+    value.n[2] = rows;
+    value.n[3] = 0;
+    value.n[4] = 0;
+    value.n[5] = block;
+    value.u[0] = YUUKA_DTYPE_Q8_0;
+    value.u[1] = YUUKA_GEMM_PATH_F16_128;
+    value.u[2] = capacity;
+    value.u[3] = YUUKA_DTYPE_F16;
+    add(value, YUUKA_OK, "attention value KV epilogue");
+    bad = value;
+    bad.n[3] = 256;
+    add(bad, YUUKA_ERR_INVALID_ARGUMENT, "attention value with head layout fields");
+
+    yuuka_buffer_free(short_pool);
+    yuuka_buffer_free(pool);
+    yuuka_buffer_free(table);
+    yuuka_buffer_free(norm);
+    yuuka_buffer_free(output);
+    yuuka_buffer_free(input);
+    yuuka_buffer_free(weights);
+    return ok;
+}
+
 // The execute-time guard only reads the device pointer of a buffer handle.
 // No public call produces an invalidated handle, so the guard test mirrors the
 // opaque handle layout to reach that check with a null device allocation.
@@ -1220,6 +1382,7 @@ int main() {
         ok = test_split_attention_validation(device, roomy, dtype) && ok;
     }
     ok = test_ssm_conv_validation(device, plan) && ok;
+    ok = test_attn_projection_validation(device, plan) && ok;
     yuuka_plan_destroy(plan);
     yuuka_buffer_free(roomy);
     yuuka_buffer_free(tiny);

@@ -1,8 +1,11 @@
 #include "../common.cuh"
+#include "../kv.cuh"
 #include "../quant.cuh"
 #include "../yuuka_kernels.h"
 
 #include <rocwmma/rocwmma.hpp>
+
+#include <type_traits>
 
 namespace {
 
@@ -911,11 +914,23 @@ __global__ void gemm_wmma_direct_kernel(
 // wave's 32 channels over 32 tokens are CTA-local. Tokens 3..31 of a window
 // are convolved from the window; the first three and the chunk's last three
 // stay raw in raw_out for the boundary pass and the carry state.
+//
+// HeadNormRope fuses the per-head RMSNorm and RoPE preparation of an attention
+// query projection into the same 32-token epilogue window. One wave owns one
+// (row, head segment); its 32 lanes each hold eight values of the 256-slot
+// reduction tree, so the warp reduction reproduces block_reduce_sum<256> in
+// the split kernel's order without another LDS barrier. KVStore writes the
+// finished rows directly to the paged KV pool through the block table (and,
+// with HeadNormRope, is the key projection's norm + RoPE + store epilogue).
 template <uint32_t DType, int TileN, int ChanFrags, int Threads, int StepK,
-          bool ActF16, bool Transpose, bool Conv = false, int TileM = 128>
+          bool ActF16, bool Transpose, bool Conv = false, int TileM = 128,
+          bool HeadNormRope = false, bool KVStore = false>
 __global__ __launch_bounds__(Threads) void gemm_wmma_wide_kernel(
     float * out, const void * x, const uint8_t * w, int64_t n_in, int64_t n_out,
-    int64_t rows, uint64_t row_bytes, const float * conv_w, float * raw_out) {
+    int64_t rows, uint64_t row_bytes, const float * conv_w, float * raw_out,
+    const float * attn_norm, const int32_t * attn_table, int attn_head_dim,
+    int attn_head_stride, int attn_rot_dim, float attn_eps, float attn_rope_base,
+    int attn_block_size, uint32_t attn_pool_dtype, int attn_position) {
 #if defined(__gfx1151__)
     constexpr int kTileM = TileM;
     constexpr int kWaves = Threads / 32;
@@ -1053,6 +1068,218 @@ __global__ __launch_bounds__(Threads) void gemm_wmma_wide_kernel(
             }
             __syncthreads();
         }
+    } else if constexpr (HeadNormRope || KVStore) {
+        static_assert(ActF16, "the attention epilogue reads the cached F16 activation");
+        static_assert(!Transpose, "the attention epilogue stages its own window");
+        static_assert(TileN == 256 && ChanFrags == 2 && Threads == 512 && StepK == 64,
+                      "the attention epilogue owns the production wide tile");
+        constexpr int kAttnWindow = 32;
+        constexpr int kAttnStride = TileN + 16;
+        static_assert(kTileM % kAttnWindow == 0, "the window must tile the row tile");
+        static_assert(kAttnWindow * kAttnStride * sizeof(float) <= kStageBytes,
+                      "the attention window reuses the stage LDS");
+        constexpr int kAttnWindowFrags = kAttnWindow / 16;
+        constexpr int kRowsPerWave = 16 * kTokenFrags;
+        static_assert(kRowsPerWave % kAttnWindow == 0,
+                      "a token wave must own whole attention windows");
+        static_assert(kAttnWindowFrags <= kTokenFrags, "the window must fit the wave");
+        const bool tile_active = !HeadNormRope ||
+            attn_head_stride == attn_head_dim || (n0 % attn_head_stride) == 0;
+        if constexpr (HeadNormRope) {
+            if (!tile_active) {
+                const int64_t gn = n0 + n_wave + (lane & 15);
+                #pragma unroll
+                for (int t = 0; t < kTokenFrags; ++t) {
+                    #pragma unroll
+                    for (int e = 0; e < 8; ++e) {
+                        const int64_t gm = m0 + m_wave + t * 16 + 2 * e + (lane >> 4);
+                        if (gm < rows) {
+                            #pragma unroll
+                            for (int f = 0; f < ChanFrags; ++f) {
+                                out[gm * n_out + gn + f * 16] = accum[t][f][e];
+                            }
+                        }
+                    }
+                }
+                return;
+            }
+        }
+        const int token_wave = wave / kChannelWaves;
+        const int segments = HeadNormRope ? (TileN / attn_head_dim) : 1;
+        const int half = HeadNormRope ? attn_rot_dim / 2 : 0;
+        const float rope_freq = HeadNormRope && lane < half
+            ? powf(attn_rope_base, -2.0f * static_cast<float>(lane) /
+                                       static_cast<float>(attn_rot_dim))
+            : 0.0f;
+        float * slab = reinterpret_cast<float *>(storage);
+        #pragma unroll
+        for (int win = 0; win < kTileM / kAttnWindow; ++win) {
+            if (token_wave == (win * kAttnWindow) / kRowsPerWave) {
+                const int first_frag = ((win * kAttnWindow) % kRowsPerWave) / 16;
+                #pragma unroll
+                for (int g = 0; g < kAttnWindowFrags; ++g) {
+                    const int t = first_frag + g;
+                    #pragma unroll
+                    for (int e = 0; e < 8; ++e) {
+                        const int local = g * 16 + 2 * e + (lane >> 4);
+                        #pragma unroll
+                        for (int f = 0; f < ChanFrags; ++f) {
+                            slab[local * kAttnStride + n_wave + f * 16 + (lane & 15)] =
+                                accum[t][f][e];
+                        }
+                    }
+                }
+            }
+            __syncthreads();
+            if constexpr (HeadNormRope) {
+                for (int task = wave; task < kAttnWindow * segments; task += kWaves) {
+                    const int local = task / segments;
+                    const int seg = task % segments;
+                    float * row = slab + local * kAttnStride + seg * attn_head_dim;
+                    auto sq = [&](int k) {
+                        const int idx = lane + 32 * k;
+                        if (idx >= attn_head_dim) {
+                            return 0.0f;
+                        }
+                        const float value = row[idx];
+                        float square = __fmul_rn(value, value);
+                        // Keep the square as a separate rounded value; without
+                        // this bar the backend contracts the pair add into an
+                        // FMA and differs from the split norm by an ULP.
+                        asm volatile("" : "+v"(square));
+                        return square;
+                    };
+                    // Match block_reduce_sum<256>: pair the high bits first
+                    // (128, 64, 32), then reduce the 32 lane partials. Explicit
+                    // rounding prevents the compiler from contracting the
+                    // square-plus-square pairs into FMAs, which would differ
+                    // by an ULP from the split norm kernel's shared-memory
+                    // reduction.
+                    const float s20 = __fadd_rn(__fadd_rn(sq(0), sq(4)),
+                                                __fadd_rn(sq(2), sq(6)));
+                    const float s21 = __fadd_rn(__fadd_rn(sq(1), sq(5)),
+                                                __fadd_rn(sq(3), sq(7)));
+                    float total = __fadd_rn(s20, s21);
+                    #pragma unroll
+                    for (int offset = 16; offset > 0; offset >>= 1) {
+                        total = __fadd_rn(
+                            total, __shfl_down_sync(0xffffffffffffffffull, total, offset));
+                    }
+                    float scale = 0.0f;
+                    if (lane == 0) {
+                        scale = rsqrtf(total / static_cast<float>(attn_head_dim) + attn_eps);
+                    }
+                    scale = __shfl_sync(0xffffffffffffffffull, scale, 0);
+                    #pragma unroll
+                    for (int k = 0; k < 8; ++k) {
+                        const int idx = lane + 32 * k;
+                        if (idx < attn_head_dim) {
+                            row[idx] = row[idx] * scale * attn_norm[idx];
+                        }
+                    }
+                    __syncwarp();
+                    if (lane < half) {
+                        const float theta = static_cast<float>(
+                            attn_position + static_cast<int>(m0) + win * kAttnWindow + local) *
+                            rope_freq;
+                        const float c = cosf(theta);
+                        const float s = sinf(theta);
+                        const float x0 = row[lane];
+                        const float x1 = row[lane + half];
+                        row[lane] = x0 * c - x1 * s;
+                        row[lane + half] = x0 * s + x1 * c;
+                    }
+                    __syncwarp();
+                }
+                __syncthreads();
+            }
+            if constexpr (KVStore) {
+                void * pool = static_cast<void *>(out);
+                if (attn_pool_dtype == YUUKA_DTYPE_Q8_0) {
+                    constexpr int kBlocksPerRow = TileN / 32;
+                    constexpr int kBlocks = kAttnWindow * kBlocksPerRow;
+                    for (int b = wave; b < kBlocks; b += kWaves) {
+                        const int local = b / kBlocksPerRow;
+                        const int block = b % kBlocksPerRow;
+                        const int64_t gm = m0 + win * kAttnWindow + local;
+                        if (gm >= rows) {
+                            continue;
+                        }
+                        const int64_t dst = paged_kv_row(attn_table, attn_block_size,
+                                                         attn_position + static_cast<int>(gm));
+                        const int64_t col = n0 + block * 32;
+                        const float value = slab[local * kAttnStride + block * 32 + lane];
+                        float max_abs = fabsf(value);
+                        #pragma unroll
+                        for (int offset = 16; offset > 0; offset >>= 1) {
+                            max_abs = fmaxf(max_abs, __shfl_xor(max_abs, offset));
+                        }
+                        const float scale = max_abs / 127.0f;
+                        const int q = scale != 0.0f
+                                          ? static_cast<int>(roundf(value / scale))
+                                          : 0;
+                        const int64_t row_bytes = ((n_out + 31) / 32) * 34;
+                        uint8_t * dst_row = static_cast<uint8_t *>(pool) + dst * row_bytes;
+                        const int64_t group = col / 32;
+                        if (lane == 0) {
+                            *reinterpret_cast<__half *>(dst_row + group * 34) =
+                                __float2half(scale);
+                        }
+                        dst_row[group * 34 + 2 + lane] =
+                            static_cast<uint8_t>(static_cast<int8_t>(q));
+                    }
+                } else {
+                    constexpr int kVec = 8;
+                    constexpr int kVecsPerRow = TileN / kVec;
+                    constexpr int kVecs = kAttnWindow * kVecsPerRow;
+                    for (int idx = threadIdx.x; idx < kVecs; idx += Threads) {
+                        const int local = idx / kVecsPerRow;
+                        const int channel = (idx % kVecsPerRow) * kVec;
+                        const int64_t gm = m0 + win * kAttnWindow + local;
+                        if (gm >= rows) {
+                            continue;
+                        }
+                        const int64_t dst = paged_kv_row(
+                            attn_table, attn_block_size,
+                            attn_position + static_cast<int>(gm));
+                        const float * src = slab + local * kAttnStride + channel;
+                        if (attn_pool_dtype == YUUKA_DTYPE_F32) {
+                            float * row = static_cast<float *>(pool) +
+                                          dst * n_out + n0 + channel;
+                            *reinterpret_cast<float4 *>(row) =
+                                *reinterpret_cast<const float4 *>(src);
+                            *reinterpret_cast<float4 *>(row + 4) =
+                                *reinterpret_cast<const float4 *>(src + 4);
+                        } else {
+                            uint8_t * row = static_cast<uint8_t *>(pool) +
+                                            dst * n_out * 2 + (n0 + channel) * 2;
+                            alignas(16) __half values[kVec];
+                            #pragma unroll
+                            for (int k = 0; k < kVec; ++k) {
+                                values[k] = __float2half(src[k]);
+                            }
+                            *reinterpret_cast<uint4 *>(row) =
+                                *reinterpret_cast<const uint4 *>(values);
+                        }
+                    }
+                }
+            } else {
+                constexpr int kVectorsPerRow = TileN / 4;
+                constexpr int kVectors = kAttnWindow * kVectorsPerRow;
+                for (int idx = threadIdx.x; idx < kVectors; idx += Threads) {
+                    const int local = idx / kVectorsPerRow;
+                    const int channel = (idx % kVectorsPerRow) * 4;
+                    const int64_t gm = m0 + win * kAttnWindow + local;
+                    if (gm >= rows) {
+                        continue;
+                    }
+                    const float4 value = *reinterpret_cast<const float4 *>(
+                        slab + local * kAttnStride + channel);
+                    *reinterpret_cast<float4 *>(out + gm * n_out + n0 + channel) = value;
+                }
+            }
+            __syncthreads();
+        }
     } else if constexpr (!Transpose) {
         const int64_t gn = n0 + n_wave + (lane & 15);
         #pragma unroll
@@ -1129,6 +1356,16 @@ __global__ __launch_bounds__(Threads) void gemm_wmma_wide_kernel(
     (void)row_bytes;
     (void)conv_w;
     (void)raw_out;
+    (void)attn_norm;
+    (void)attn_table;
+    (void)attn_head_dim;
+    (void)attn_head_stride;
+    (void)attn_rot_dim;
+    (void)attn_eps;
+    (void)attn_rope_base;
+    (void)attn_block_size;
+    (void)attn_pool_dtype;
+    (void)attn_position;
 #endif
 }
 
@@ -1143,7 +1380,27 @@ void launch_wmma_wide_tile(float * out, const void * x, const uint8_t * w,
     gemm_wmma_wide_kernel<DType, TileN, ChanFrags, Threads, StepK, ActF16, Transpose, Conv,
                           TileM>
         <<<grid, Threads, 0, stream>>>(out, x, w, n_in, n_out, rows, row_bytes, conv_w,
-                                       raw_out);
+                                       raw_out, nullptr, nullptr, 0, 0, 0, 0.0f, 0.0f, 0, 0,
+                                       0);
+}
+
+template <uint32_t DType, bool HeadNormRope, bool KVStore>
+void launch_wmma_wide_attn_tile(float * out, const void * x, const uint8_t * w,
+                                int64_t n_in, int64_t n_out, int64_t rows,
+                                uint64_t row_bytes, const float * attn_norm,
+                                const int32_t * attn_table, int attn_head_dim,
+                                int attn_head_stride, int attn_rot_dim, float attn_eps,
+                                float attn_rope_base, int attn_block_size,
+                                uint32_t attn_pool_dtype, int attn_position,
+                                hipStream_t stream) {
+    const dim3 grid(static_cast<unsigned>((rows + 127) / 128),
+                    static_cast<unsigned>(n_out / 256));
+    gemm_wmma_wide_kernel<DType, 256, 2, 512, 64, true, false, false, 128, HeadNormRope,
+                          KVStore>
+        <<<grid, 512, 0, stream>>>(out, x, w, n_in, n_out, rows, row_bytes, nullptr, nullptr,
+                                   attn_norm, attn_table, attn_head_dim, attn_head_stride,
+                                   attn_rot_dim, attn_eps, attn_rope_base, attn_block_size,
+                                   attn_pool_dtype, attn_position);
 }
 
 // launch_wmma_wide selects the measured wide dense form. The 256-channel tile
@@ -1812,6 +2069,126 @@ bool launch_gemm_f16_wide(float * out, const void * x, const void * w,
     (void)flags;
     (void)channel_tile;
     (void)threads;
+    (void)stream;
+    return false;
+#endif
+}
+
+// launch_gemm_f16_attn is the wide F16 dense GEMM with the QSA attention
+// projection epilogues on the production 256-channel, 512-thread tile. With
+// norm_rope, each active head segment is RMS-normalized and rotated in place in
+// the epilogue window before the store; with kv_store, the finished rows are
+// written directly to the paged pool selected by pool_dtype (and norm_rope with
+// kv_store is the key projection's norm + RoPE + store). It returns false for
+// any shape or mode outside those tiles; the caller must not launch then.
+bool launch_gemm_f16_attn(
+    void * out, const void * x, const void * w, const float * norm_weight,
+    const int32_t * block_table, uint64_t n_in, uint64_t n_out, uint64_t batch,
+    uint32_t dtype, bool norm_rope, bool kv_store, int head_dim, int head_stride,
+    int rot_dim, float eps, float rope_base, int block_size, uint64_t capacity,
+    uint32_t pool_dtype, uint32_t displacement, uint32_t position, hipStream_t stream) {
+#if defined(YUUKA_DIRECT_FP16_WMMA)
+    if (!norm_rope && !kv_store) return false;
+    const uint64_t row_bytes = yuuka_packed_row_bytes(dtype, n_in);
+    if (row_bytes == 0 || out == nullptr || x == nullptr || w == nullptr ||
+        n_in == 0 || n_in % 64 != 0 || n_out == 0 || n_out % 256 != 0 ||
+        batch < 128 || batch > INT32_MAX) {
+        return false;
+    }
+    if (reinterpret_cast<uintptr_t>(w) % 2 != 0 ||
+        reinterpret_cast<uintptr_t>(x) % 2 != 0) {
+        return false;
+    }
+    if (norm_rope) {
+        if (norm_weight == nullptr || reinterpret_cast<uintptr_t>(norm_weight) % 4 != 0 ||
+            head_dim <= 0 || head_dim > 256 || 256 % head_dim != 0 ||
+            head_stride < head_dim || head_stride <= 0 ||
+            (head_stride != head_dim && (head_dim != 256 || head_stride % 256 != 0)) ||
+            rot_dim <= 0 || rot_dim % 2 != 0 ||
+            rot_dim > head_dim || rot_dim > 64 || n_out % head_stride != 0) {
+            return false;
+        }
+        if (kv_store && (head_stride != head_dim || n_out % head_dim != 0)) {
+            return false;
+        }
+        if (!kv_store && reinterpret_cast<uintptr_t>(out) % alignof(float4) != 0) {
+            return false;
+        }
+    }
+    const uint64_t first = uint64_t(position) + displacement;
+    if (first > INT32_MAX || uint64_t(batch) - 1 > uint64_t(INT32_MAX) - first) {
+        return false;
+    }
+    if (kv_store) {
+        if (block_table == nullptr || reinterpret_cast<uintptr_t>(block_table) % 4 != 0 ||
+            block_size <= 0 || capacity < batch || first + batch > capacity) {
+            return false;
+        }
+        if (pool_dtype == YUUKA_DTYPE_F32) {
+            if (reinterpret_cast<uintptr_t>(out) % alignof(float) != 0) return false;
+        } else if (pool_dtype == YUUKA_DTYPE_F16) {
+            if (reinterpret_cast<uintptr_t>(out) % alignof(__half) != 0) return false;
+        } else if (pool_dtype != YUUKA_DTYPE_Q8_0) {
+            return false;
+        }
+    }
+    const auto * weights = static_cast<const uint8_t *>(w);
+    const int64_t in = static_cast<int64_t>(n_in);
+    const int64_t width = static_cast<int64_t>(n_out);
+    const int64_t rows = static_cast<int64_t>(batch);
+    float * fp_out = static_cast<float *>(out);
+    const int pos = static_cast<int>(first);
+    auto launch = [&](auto dtype_tag) {
+        constexpr uint32_t D = decltype(dtype_tag)::value;
+        if (norm_rope && kv_store) {
+            launch_wmma_wide_attn_tile<D, true, true>(
+                fp_out, x, weights, in, width, rows, row_bytes, norm_weight, block_table,
+                head_dim, head_stride, rot_dim, eps, rope_base, block_size, pool_dtype, pos,
+                stream);
+        } else if (norm_rope) {
+            launch_wmma_wide_attn_tile<D, true, false>(
+                fp_out, x, weights, in, width, rows, row_bytes, norm_weight, block_table,
+                head_dim, head_stride, rot_dim, eps, rope_base, block_size, pool_dtype, pos,
+                stream);
+        } else {
+            launch_wmma_wide_attn_tile<D, false, true>(
+                fp_out, x, weights, in, width, rows, row_bytes, norm_weight, block_table,
+                head_dim, head_stride, rot_dim, eps, rope_base, block_size, pool_dtype, pos,
+                stream);
+        }
+    };
+    switch (dtype) {
+        case YUUKA_DTYPE_Q8_0: launch(std::integral_constant<uint32_t, YUUKA_DTYPE_Q8_0>{}); return true;
+        case YUUKA_DTYPE_BF16: launch(std::integral_constant<uint32_t, YUUKA_DTYPE_BF16>{}); return true;
+        case YUUKA_DTYPE_F16: launch(std::integral_constant<uint32_t, YUUKA_DTYPE_F16>{}); return true;
+        case YUUKA_DTYPE_Q4_K: launch(std::integral_constant<uint32_t, YUUKA_DTYPE_Q4_K>{}); return true;
+        case YUUKA_DTYPE_Q5_K: launch(std::integral_constant<uint32_t, YUUKA_DTYPE_Q5_K>{}); return true;
+        case YUUKA_DTYPE_Q6_K: launch(std::integral_constant<uint32_t, YUUKA_DTYPE_Q6_K>{}); return true;
+        case YUUKA_DTYPE_IQ4_XS: launch(std::integral_constant<uint32_t, YUUKA_DTYPE_IQ4_XS>{}); return true;
+        default: return false;
+    }
+#else
+    (void)out;
+    (void)x;
+    (void)w;
+    (void)norm_weight;
+    (void)block_table;
+    (void)n_in;
+    (void)n_out;
+    (void)batch;
+    (void)dtype;
+    (void)norm_rope;
+    (void)kv_store;
+    (void)head_dim;
+    (void)head_stride;
+    (void)rot_dim;
+    (void)eps;
+    (void)rope_base;
+    (void)block_size;
+    (void)capacity;
+    (void)pool_dtype;
+    (void)displacement;
+    (void)position;
     (void)stream;
     return false;
 #endif

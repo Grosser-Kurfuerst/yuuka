@@ -1190,8 +1190,118 @@ Real wall cells (prompt 2048, chunk 2048, context 2176 unless noted):
 The 2048 and 128 cells are unchanged within run spread, and the 512 cell is
 within the same spread; the fusion's measured pair change is neutral.
 
+## Prefill P2.3: attention projection epilogues (2026-12-18)
+
+Continuation of the [plan](../plans/qwen4exp-prefill-performance.md) on the same
+checkpoint, PLE shard, host, and protocol (F16 KV, greedy, single GPU process,
+one warmup and three timed repetitions, p50 unless noted); power and clocks
+were not pinned. Changes on this tree:
+
+- ABI 40 adds `YUUKA_OP_FLAG_ATTN_NORM_ROPE` and
+  `YUUKA_OP_FLAG_ATTN_KV_STORE` to the wide F16 dense GEMM (path `F16_128` with
+  `F16_ACT`). The query and indexer query projections apply per-head RMSNorm
+  and RoPE to the active head segments in the 32-token epilogue window before
+  the FP32 store. The key projection applies norm, RoPE, and the paged KV pool
+  store; the value projection stores directly into its paged pool, writing
+  F32/F16 rows as 16-byte vectors and Q8_0 rows with the split per-32-block
+  quantization.
+- One warp owns one `(row, head segment)`; its eight-value-per-lane reduction
+  emulates `block_reduce_sum<256>` in the split norm kernel's order, with
+  explicit `__fmul_rn`/`__fadd_rn` rounding to prevent FMA contraction from
+  changing an ULP. The RoPE uses the split kernel's `powf`/`cosf`/`sinf`
+  expressions with the frequency hoisted per lane. The epilogue reads the
+  execution position (plus the `f[2]` displacement) and is excluded from graph
+  capture.
+- The planner fuses all four attention projections on the fast gfx1151 route
+  from 128 rows when the wide F16 shape and head geometry apply;
+  `Options.DisablePrefillAttentionFusion` and
+  `YUUKA_QWEN4_NO_ATTENTION_FUSION=1` keep the split RMSNorm, RoPE, and paged
+  KV write passes for A/B. At 2048 rows the plan drops from 2114 to 2044 ops:
+  70 split norm/RoPE/KV-write ops are removed and 40 projection GEMMs across
+  the 10 sparse layers carry the attention epilogue flags.
+- `indexer.k_proj` (BF16 2048 -> 128, rocBLAS) and `QSA_INDEXER_WRITE` remain
+  split: the block mean combines ratio-4 rows across arbitrary chunk starts and
+  projection-tile boundaries, so it was left outside this package. The
+  2048-row `qsa_indexer_write` cell stays about 0.30 ms and the indexer key
+  projection about 1.3 ms.
+
+Correctness evidence on this tree:
+
+- `ctest --test-dir build --output-on-failure`: 30/30 pass. `hip_qsa_correctness`
+  now compares the fused query/indexer-query epilogue bit for bit against the
+  split GEMM + `RMSNORM_HEADS` + `ROPE` over rows 128/129 and positions
+  0/37/191, and the fused key/value paged-store epilogues against the split
+  GEMM + norm + RoPE + `KV_WRITE` over rows 128/129, positions 37/200, and
+  F32/F16/Q8_0 paged pools (whole-pool byte equality).
+- `hip_plan_validation` sweeps the flags' field, span, alignment, overlap,
+  capacity, pool-dtype, rotation-width, and mode rejections;
+  `TestAttentionProjectionEpiloguePlan` pins Go plan marshalling and
+  `TestQwen4PrefillAttentionEpilogueEligible/Plan` pin the planner admission
+  and recorded operation.
+- `go build ./...`, `go build -tags hip ./...`, `go vet ./...`,
+  `go vet -tags hip ./...`, `go test ./...`, `go test -race ./...`, and
+  `go test -tags hip -short ./engine/gpu ./backend/hip` pass.
+- `TestRealQwen4ExpGSQCPUPrefill`: unchanged maxima (max logit abs
+  1.32561e-4, logit relative RMS 1.06967e-5, layer relative RMS 2.323e-5) and
+  identical greedy continuations.
+- `TestRealQwen4ExpGPUPrefillFastNumerics`: top-10 overlap 10/10, identical
+  64-token greedy continuations on every cell, teacher-forced PPL 1.852894 vs
+  1.852894 (0.0000% drift), and the recorded logit cosine range
+  0.988940-0.997433; the documented unmet 0.999 cosine criterion is unchanged
+  and still exits nonzero only on that criterion. A direct default-vs-split A/B
+  comparison of the fast route at 128, 512, and 2048 prompt rows gives maximum
+  logit difference 0, and repeated fused runs at those lengths also give
+  maximum difference 0.
+- `TestRealQwen4MTPMatchesGreedy`: repetitive depths 2/3, adaptive depth 4, and
+  diverse depths 2/3/4/adaptive match plain greedy 32/32 tokens; MTP prefill is
+  119.5-132.6 ms.
+
+2048-row attribution (`BenchmarkRealQwen4GPUAttribution`, `YUUKA_QWEN4_HC_DETAIL=1`,
+three alternating split/fused pairs; event ms, medians):
+
+| Bucket | Split A/B arm (ms) | Fused arm (ms) | Change (ms) |
+| --- | ---: | ---: | ---: |
+| `rmsnorm_heads_batch` | 6.5353 | 0 | -6.5353 |
+| `rope_batch` | 6.3518 | 0 | -6.3518 |
+| `kv_write_batch_paged` | 0.7271 | 0 | -0.7271 |
+| `attn_q` (3 weight dtypes, total) | 32.7077 | 24.7446 | -7.9631 |
+| `attn_k` (10 layers) | 3.2432 | 4.8186 | +1.5754 |
+| `attn_v` (10 layers) | 2.9540 | 4.2574 | +1.3034 |
+| `indexer.q_proj` (10 layers) | 3.2267 | 3.4883 | +0.2616 |
+| Whole prefill event sum | 917.7309 | 901.4683 | -16.2626 |
+| Whole prefill wall | 926.2745 | 908.9661 | -17.3084 |
+
+The split arm runs measured 917.73 / 920.57 / 909.61 ms event time and
+926.27 / 929.12 / 917.08 ms wall; the fused arm measured 899.28 / 901.47 /
+906.13 ms event time and 907.63 / 908.97 / 914.85 ms wall. The query epilogue
+is the main gain because it also removes the 64 MB/layer FP32 Q intermediate
+write and its norm/RoPE re-read/write; the key/value epilogues add about
+2.9 ms of projection time at 2048 rows but remove the split K/v preparation and
+shared paged KV write. A direct register-to-pool value store was also measured
+and rejected (4.59 ms at 10 layers versus 4.26-4.34 ms for the staged/vector
+epilogue).
+
+Real wall cells (prompt 2048, chunk 2048, context 2176 unless noted):
+
+| Cell | P2.2 tree (2026-12-18) | P2.3 tree |
+| --- | ---: | ---: |
+| Prompt 2048 prefill p50 | 0.905 s (2262.45 tok/s) | 0.888 s (2306.86 tok/s) |
+| Prompt 512 prefill p50 | 0.263 s (1948.51 tok/s) | 0.260 s (1969.65 tok/s) |
+| Prompt 128 prefill p50 | 0.114 s (1126.11 tok/s) | 0.114 s (1124.40 tok/s) |
+
+The 2048 cell improves by about 17 ms, matching the alternating attribution
+delta; the 512 and 128 cells are unchanged within the run spread.
+
 ## Decisions and rejected routes
 
+- **Selected:** the ABI 40 fused QSA attention projection epilogues (P2.3 of the
+  prefill plan): query and indexer query norm/RoPE and key/value paged KV store
+  run in the wide F16 projection tile, bit-identical to the split operators,
+  removing `rmsnorm_heads_batch`, `rope_batch`, and `kv_write_batch_paged` at
+  2048 rows and cutting the alternating attribution median 917.73 -> 901.47 ms
+  (-16.26 ms) and prompt-2048 wall p50 0.905 -> 0.888 s. The split route is
+  kept behind `YUUKA_QWEN4_NO_ATTENTION_FUSION=1`. The 128-wide indexer key
+  projection and block pooling remain split.
 - **Landed (target unmet):** the ABI 39 `HC_WRITE_NORM_QUANT_Q8` fusion of
   `HC_WRITE_COMBINE` + `HC_NORM_QUANT_Q8` (P2.2 of the prefill plan) removes
   156 plan ops and repeats the split arithmetic bit for bit, with the split

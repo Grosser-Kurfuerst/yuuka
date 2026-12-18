@@ -104,6 +104,19 @@ bool launch_gemm_f16_wide(float * out, const void * x, const void * w,
                           uint32_t dtype, uint32_t flags, uint32_t channel_tile,
                           uint32_t threads, hipStream_t stream);
 
+/* Fused attention projection epilogues on the wide F16 dense tile. With
+ * norm_rope the epilogue applies per-head RMSNorm and RoPE to the active head
+ * segments of the 256-column output tile; with kv_store it writes the finished
+ * rows directly into the paged KV pool through block_table (norm_rope plus
+ * kv_store is the key projection, kv_store alone the value projection). It
+ * returns false for shapes or modes outside the production tile. */
+bool launch_gemm_f16_attn(
+    void * out, const void * x, const void * w, const float * norm_weight,
+    const int32_t * block_table, uint64_t n_in, uint64_t n_out, uint64_t batch,
+    uint32_t dtype, bool norm_rope, bool kv_store, int head_dim, int head_stride,
+    int rot_dim, float eps, float rope_base, int block_size, uint64_t capacity,
+    uint32_t pool_dtype, uint32_t displacement, uint32_t position, hipStream_t stream);
+
 /* Fused gated delta-net input projection. The wide F16 GEMM's epilogue applies
  * the four-tap depthwise convolution to every row except the first three of
  * each 32-token tile and the chunk's last three: conv_out receives the

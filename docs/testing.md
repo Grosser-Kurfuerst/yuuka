@@ -371,6 +371,7 @@ The Phase 7 plan's bit-exactness gates and the tests that enforce them:
 | Fused SSM convolution | `hip_ssm_conv_f16_exact` | fused projection + recurrent chunk vs split projection + convolution over two chunks at 128/129/161/512 rows |
 | Fused reduce/combine | `hip_hc_correctness` | fused op vs the three-op sequence at 1/7/64/129/512 rows and row offsets 0/7/512/1024 |
 | Fused HC write/norm/quant | `hip_hc_correctness` | `HC_WRITE_NORM_QUANT_Q8` vs the split `HC_WRITE_COMBINE` + `HC_NORM_QUANT_Q8` pair at 1/64/129/512 rows, row offsets 7/512, stage and restage modes, aliased injection input/output, and Q8_0/Q4_K/Q5_K/Q6_K injection weights; every output bit-identical |
+| Fused attention projection epilogues | `hip_qsa_correctness`, `hip_plan_validation`, `hip.TestAttentionProjectionEpiloguePlan`, `gpu.TestQwen4PrefillAttentionEpilogueEligible/Plan` | query/indexer query norm+RoPE and key/value paged KV epilogues vs the split projection + norm + RoPE + KV write over 128/129 rows and positions 0/37/191/200, F32/F16/Q8_0 pools, descriptor and field rejections, Go plan marshalling, and planner eligibility/A-B switches |
 | Fused HC plan and admission | `hip_plan_validation`, `hip.TestHCWriteNormQuantPlan` | opcode 78 descriptor/rejection sweep and Go plan marshalling of the nine buffers, offsets, dtype, and stage selector |
 | Dense, QSA, expert, HC, SSM plan admission | `hip_plan_validation` | the Phase 7 flags and their rejected combinations |
 | Quantization descriptor and routes | `tensor.TestQuantTraits*`, `opbindings.TestQuantTraitsMatchNative`, `hip.TestRouteCandidateCoverage` | one descriptor across Go/HIP, every supported `(dtype, class)` has a candidate with fallback, measured tables pin their cells |
@@ -544,9 +545,11 @@ hyper-connection route, and `YUUKA_QWEN4_EXPERT_ROUTE=auto|mmq|q8|f32|f16` or
 `YUUKA_QWEN4_DISABLE_MOE_F16=1` to fix the routed-expert route for A/B.
 `YUUKA_QWEN4_NO_MOE_TILES=1` selects the legacy scatter and unpadded/flat MoE
 work schedule for the attribution A/B, `YUUKA_QWEN4_NO_ROUTER_TILE=1`
-selects the legacy 64x64 FP32 router tile for the P1.2 attribution A/B, and
+selects the legacy 64x64 FP32 router tile for the P1.2 attribution A/B,
 `YUUKA_QWEN4_NO_HC_COMBINE_NORM=1` keeps the split `HC_WRITE_COMBINE` and
-`HC_NORM_QUANT_Q8` passes for the P2.2 attribution A/B.
+`HC_NORM_QUANT_Q8` passes for the P2.2 attribution A/B, and
+`YUUKA_QWEN4_NO_ATTENTION_FUSION=1` keeps the split QSA projection
+norm/RoPE and paged KV write passes for the P2.3 attribution A/B.
 `YUUKA_QWEN4_HC_COMBINE_NORM_RESTAGE=1` selects the re-read operand of the
 fused HC write/norm/quant kernel for the stage A/B measurement.
 

@@ -21,6 +21,23 @@ type qwen4Projection struct {
 	// then writes the convolved rows to out and the raw tile-boundary rows to
 	// ssmConv.raw.
 	ssmConv *qwen4SSMConv
+	// attn, when non-nil, fuses the QSA attention projection epilogue (head
+	// norm/RoPE and/or paged KV store) into this projection's wide F16 tile.
+	attn *qwen4AttnProj
+}
+
+// qwen4AttnProj carries the extra operands of a fused QSA attention projection
+// epilogue. mode selects the query/indexer query norm+RoPE store, the key
+// norm+RoPE+paged store, or the value paged store.
+type qwen4AttnProj struct {
+	mode                        hip.AttentionProjectionMode
+	normWeight                  *hip.Buffer
+	table                       *hip.Buffer
+	headDim, headStride, rotDim int64
+	eps, ropeBase               float32
+	blockSize                   int
+	capacity                    int64
+	poolDType                   tensor.DType
 }
 
 // qwen4SSMConv carries the extra operands of the fused SSM convolution
@@ -190,8 +207,14 @@ func (m *Qwen4Model) addQwen4ProjectionsQ8(p *hip.Plan, x *hip.Buffer, off uint6
 		w := m.prefillWeight(proj.name)
 		nOut := proj.width
 		path := m.selectQwen4PrefillPath(w.dtype, rows, nIn, nOut)
+		if proj.ssmConv != nil && proj.attn != nil {
+			return fmt.Errorf("gpu: qwen4exp prefill projection %q: the SSM convolution and attention epilogues are mutually exclusive", proj.name)
+		}
 		if proj.ssmConv != nil && path != hip.PrefillF16 {
 			return fmt.Errorf("gpu: qwen4exp prefill projection %q: the fused SSM convolution needs the wide F16 route", proj.name)
+		}
+		if proj.attn != nil && path != hip.PrefillF16 {
+			return fmt.Errorf("gpu: qwen4exp prefill projection %q: the fused attention epilogue needs the wide F16 route", proj.name)
 		}
 		var err error
 		switch path {
@@ -218,7 +241,17 @@ func (m *Qwen4Model) addQwen4ProjectionsQ8(p *hip.Plan, x *hip.Buffer, off uint6
 				f16Ready = true
 				castDType = 0
 			}
-			if proj.ssmConv != nil {
+			if proj.attn != nil {
+				a := proj.attn
+				err = p.AddGemmF16AttnAt(hip.AttentionProjectionArgs{
+					Weight: w.buf, Activation: pf.xF16, Output: proj.out,
+					NIn: nIn, NOut: nOut, Rows: rows, DType: w.dtype, Mode: a.mode,
+					NormWeight: a.normWeight, Table: a.table,
+					HeadDim: a.headDim, HeadStride: a.headStride, RotDim: a.rotDim,
+					Epsilon: a.eps, RoPEBase: a.ropeBase,
+					BlockSize: a.blockSize, Capacity: a.capacity, PoolDType: a.poolDType,
+				})
+			} else if proj.ssmConv != nil {
 				err = p.AddGemmF16ActSSMConvAt(w.buf, 0, pf.xF16, 0, proj.out, 0,
 					proj.ssmConv.raw, 0, proj.ssmConv.weights, 0, nIn, nOut, rows, w.dtype)
 			} else {
@@ -532,6 +565,73 @@ func (m *Qwen4Model) qwen4PrefillSSMConvEligible(rows int64, dtype tensor.DType,
 		m.selectQwen4PrefillPath(dtype, rows, nIn, nOut) == hip.PrefillF16
 }
 
+// qwen4PrefillAttnProjectionBase reports whether one QSA projection may take
+// the fused wide F16 attention epilogue. It needs the production 256-channel
+// tile, the fast route's wide F16 selection, and no measurement override of the
+// channel tile or wave layout; Options.DisablePrefillAttentionFusion keeps the
+// split operators for A/B measurement.
+func (m *Qwen4Model) qwen4PrefillAttnProjectionBase(weightName string, rows, nIn, nOut int64) bool {
+	if m.opts.DisablePrefillAttentionFusion || m.prefill.xF16 == nil ||
+		!m.qwen4DenseF16Available() || !m.fastPrefill(rows) {
+		return false
+	}
+	if tile := m.qwen4DenseChannelTile(); tile != 0 && tile != 256 {
+		return false
+	}
+	if threads := m.qwen4DenseThreads(); threads != 0 && threads != 512 {
+		return false
+	}
+	if rows < 128 || nIn%64 != 0 || nOut%256 != 0 {
+		return false
+	}
+	w := m.prefillWeight(weightName)
+	if w.buf == nil {
+		return false
+	}
+	return m.selectQwen4PrefillPath(w.dtype, rows, nIn, nOut) == hip.PrefillF16
+}
+
+// usePrefillAttnQueryFusion reports whether the gated query projection can
+// apply the head RMSNorm and RoPE in its epilogue.
+func (m *Qwen4Model) usePrefillAttnQueryFusion(prefix string, rows int64) bool {
+	c, w := m.config, m.width
+	if c.HeadDim != 256 || c.RoPEDim <= 0 || c.RoPEDim%2 != 0 ||
+		c.RoPEDim > c.HeadDim || c.RoPEDim > 64 {
+		return false
+	}
+	return m.qwen4PrefillAttnProjectionBase(prefix+"attn_q.weight", rows, c.HiddenSize, 2*w.query)
+}
+
+// usePrefillAttnIndexerQueryFusion reports whether the indexer query
+// projection can apply its head RMSNorm and RoPE in the epilogue.
+func (m *Qwen4Model) usePrefillAttnIndexerQueryFusion(prefix string, rows int64) bool {
+	c, w := m.config, m.width
+	idxDim := c.IndexerHeadDim
+	if idxDim <= 0 || idxDim > 256 || 256%idxDim != 0 ||
+		c.RoPEDim <= 0 || c.RoPEDim%2 != 0 || c.RoPEDim > idxDim || c.RoPEDim > 64 {
+		return false
+	}
+	return m.qwen4PrefillAttnProjectionBase(prefix+"indexer.q_proj.weight", rows, c.HiddenSize, w.indexer)
+}
+
+// usePrefillAttnKVFusion reports whether the key and value projections can
+// fold their head norm/RoPE and paged KV store into the wide F16 epilogue. The
+// pair is all-or-nothing because the split paged KV write covers both pools.
+func (m *Qwen4Model) usePrefillAttnKVFusion(prefix string, rows, capacity int64) bool {
+	c, w := m.config, m.width
+	if capacity < rows || capacity > math.MaxUint32 || m.blockSize <= 0 ||
+		c.HeadDim <= 0 || c.HeadDim > 256 || 256%c.HeadDim != 0 ||
+		w.kv%c.HeadDim != 0 ||
+		c.RoPEDim <= 0 || c.RoPEDim%2 != 0 || c.RoPEDim > c.HeadDim || c.RoPEDim > 64 {
+		return false
+	}
+	if _, err := hip.KVRowBytes(m.kvType, w.kv); err != nil {
+		return false
+	}
+	return m.qwen4PrefillAttnProjectionBase(prefix+"attn_k.weight", rows, c.HiddenSize, w.kv) &&
+		m.qwen4PrefillAttnProjectionBase(prefix+"attn_v.weight", rows, c.HiddenSize, w.kv)
+}
+
 func (m *Qwen4Model) addQwen4PrefillGDN(p *hip.Plan, s *Qwen4Session, layer int, prefix string, rows int64) error {
 	pf, c, w := &m.prefill, m.config, m.width
 	weight := func(name string) *hip.Buffer { return m.prefillWeight(prefix + name).buf }
@@ -611,30 +711,63 @@ func (m *Qwen4Model) addQwen4PrefillGDN(p *hip.Plan, s *Qwen4Session, layer int,
 
 func (m *Qwen4Model) addQwen4PrefillQSAKeys(p *hip.Plan, s *Qwen4Session, layer int, prefix string, ratio, rows int64) error {
 	pf, c, w := &m.prefill, m.config, m.width
-	weight := func(name string) *hip.Buffer { return m.weights[prefix+name].buf }
+	weight := func(name string) *hip.Buffer { return m.prefillWeight(prefix + name).buf }
 	capacity := uint32(s.tableBlocks * m.blockSize)
 	main := hip.QSAPaging{BlockSize: uint32(m.blockSize), Capacity: capacity, Ratio: ratio, DType: m.kvType}
 	index := main
 	index.DType = m.idxType
 	dim, idxDim, rot := c.HeadDim, c.IndexerHeadDim, c.RoPEDim
 	eps, base := float32(c.RMSNormEps), float32(c.RoPEFreqBase)
-	keys := []qwen4Projection{
-		{name: prefix + "attn_k.weight", out: pf.k, width: w.kv},
-		{name: prefix + "attn_v.weight", out: pf.v, width: w.kv},
-		{name: prefix + "indexer.k_proj.weight", out: pf.idxK, width: idxDim},
-		{name: prefix + "attn_q.weight", out: pf.q, width: 2 * w.query},
-		{name: prefix + "indexer.q_proj.weight", out: pf.idxQ, width: w.indexer},
+	fuseKV := m.usePrefillAttnKVFusion(prefix, rows, int64(capacity))
+	fuseQ := m.usePrefillAttnQueryFusion(prefix, rows)
+	fuseIdxQ := m.usePrefillAttnIndexerQueryFusion(prefix, rows)
+	kOut, vOut := pf.k, pf.v
+	var kEpi, vEpi *qwen4AttnProj
+	if fuseKV {
+		kOut, vOut = m.poolK[layer], m.poolV[layer]
+		kEpi = &qwen4AttnProj{
+			mode: hip.AttentionProjectionKey, normWeight: weight("attn_k_norm.weight"),
+			table: s.tableBuf, headDim: dim, headStride: dim, rotDim: rot,
+			eps: eps, ropeBase: base, blockSize: m.blockSize, capacity: int64(capacity),
+			poolDType: m.kvType,
+		}
+		vEpi = &qwen4AttnProj{
+			mode: hip.AttentionProjectionValue, table: s.tableBuf,
+			blockSize: m.blockSize, capacity: int64(capacity), poolDType: m.kvType,
+		}
 	}
-	return errors.Join(
-		m.addQwen4Projections(p, pf.subIn, 0, c.HiddenSize, rows, false, keys...),
-		p.AddRMSNormHeadsBatchAt(pf.k, 0, weight("attn_k_norm.weight"), pf.k, 0, rows, c.KVHeadCount, dim, dim, eps),
-		p.AddRoPEBatchAt(pf.k, 0, int(rows), int(c.KVHeadCount), int(dim), int(dim), int(rot), base, w.kv),
-		p.AddKVWriteBatchPagedFormatAt(pf.k, 0, pf.v, 0, m.poolK[layer], m.poolV[layer], s.tableBuf, w.kv, rows, int64(capacity), m.blockSize, m.kvType),
-		p.AddQSAIndexerWrite(hip.QSAIndexerWriteArgs{
-			RawK: pf.idxK, Norm: weight("indexer.k_norm.weight"), Tail: s.idxTail[layer], Pool: m.poolIdx[layer],
-			Table: s.tableBuf, Dim: idxDim, RotDim: rot, Rows: rows, Epsilon: eps, RoPEBase: base, Paging: index,
-		}),
-	)
+	var qEpi, idxQEpi *qwen4AttnProj
+	if fuseQ {
+		qEpi = &qwen4AttnProj{
+			mode: hip.AttentionProjectionNormRope, normWeight: weight("attn_q_norm.weight"),
+			headDim: dim, headStride: 2 * dim, rotDim: rot, eps: eps, ropeBase: base,
+		}
+	}
+	if fuseIdxQ {
+		idxQEpi = &qwen4AttnProj{
+			mode: hip.AttentionProjectionNormRope, normWeight: weight("indexer.q_norm.weight"),
+			headDim: idxDim, headStride: idxDim, rotDim: rot, eps: eps, ropeBase: base,
+		}
+	}
+	keys := []qwen4Projection{
+		{name: prefix + "attn_k.weight", out: kOut, width: w.kv, attn: kEpi},
+		{name: prefix + "attn_v.weight", out: vOut, width: w.kv, attn: vEpi},
+		{name: prefix + "indexer.k_proj.weight", out: pf.idxK, width: idxDim},
+		{name: prefix + "attn_q.weight", out: pf.q, width: 2 * w.query, attn: qEpi},
+		{name: prefix + "indexer.q_proj.weight", out: pf.idxQ, width: w.indexer, attn: idxQEpi},
+	}
+	errs := []error{m.addQwen4Projections(p, pf.subIn, 0, c.HiddenSize, rows, false, keys...)}
+	if !fuseKV {
+		errs = append(errs,
+			p.AddRMSNormHeadsBatchAt(pf.k, 0, weight("attn_k_norm.weight"), pf.k, 0, rows, c.KVHeadCount, dim, dim, eps),
+			p.AddRoPEBatchAt(pf.k, 0, int(rows), int(c.KVHeadCount), int(dim), int(dim), int(rot), base, w.kv),
+			p.AddKVWriteBatchPagedFormatAt(pf.k, 0, pf.v, 0, m.poolK[layer], m.poolV[layer], s.tableBuf, w.kv, rows, int64(capacity), m.blockSize, m.kvType))
+	}
+	errs = append(errs, p.AddQSAIndexerWrite(hip.QSAIndexerWriteArgs{
+		RawK: pf.idxK, Norm: weight("indexer.k_norm.weight"), Tail: s.idxTail[layer], Pool: m.poolIdx[layer],
+		Table: s.tableBuf, Dim: idxDim, RotDim: rot, Rows: rows, Epsilon: eps, RoPEBase: base, Paging: index,
+	}))
+	return errors.Join(errs...)
 }
 
 func (m *Qwen4Model) addQwen4PrefillQSAQueries(p *hip.Plan, s *Qwen4Session, layer int, prefix string, ratio, rows int64) error {
@@ -657,11 +790,18 @@ func (m *Qwen4Model) addQwen4PrefillQSAQueries(p *hip.Plan, s *Qwen4Session, lay
 		}
 		return p.AddCopy(s.qsaSelTrace[layer], pf.idxSel, budget*rows)
 	}
-	return errors.Join(
-		p.AddRMSNormHeadsBatchAt(pf.q, 0, weight("attn_q_norm.weight"), pf.q, 0, rows, c.HeadCount, dim, 2*dim, eps),
-		p.AddRoPEBatchOffsetAt(pf.q, 0, int(rows), int(c.HeadCount), int(2*dim), int(dim), int(rot), base, 2*w.query, 0),
-		p.AddRMSNormHeadsBatchAt(pf.idxQ, 0, weight("indexer.q_norm.weight"), pf.idxQ, 0, rows, c.IndexerHeadCount, idxDim, idxDim, eps),
-		p.AddRoPEBatchOffsetAt(pf.idxQ, 0, int(rows), int(c.IndexerHeadCount), int(idxDim), int(idxDim), int(rot), base, w.indexer, 0),
+	var parts []error
+	if !m.usePrefillAttnQueryFusion(prefix, rows) {
+		parts = append(parts,
+			p.AddRMSNormHeadsBatchAt(pf.q, 0, weight("attn_q_norm.weight"), pf.q, 0, rows, c.HeadCount, dim, 2*dim, eps),
+			p.AddRoPEBatchOffsetAt(pf.q, 0, int(rows), int(c.HeadCount), int(2*dim), int(dim), int(rot), base, 2*w.query, 0))
+	}
+	if !m.usePrefillAttnIndexerQueryFusion(prefix, rows) {
+		parts = append(parts,
+			p.AddRMSNormHeadsBatchAt(pf.idxQ, 0, weight("indexer.q_norm.weight"), pf.idxQ, 0, rows, c.IndexerHeadCount, idxDim, idxDim, eps),
+			p.AddRoPEBatchOffsetAt(pf.idxQ, 0, int(rows), int(c.IndexerHeadCount), int(idxDim), int(idxDim), int(rot), base, w.indexer, 0))
+	}
+	parts = append(parts,
 		p.AddQSASelect(hip.QSASelectArgs{
 			Query: pf.idxQ, Pool: m.poolIdx[layer], Table: s.tableBuf, Selected: pf.idxSel, Scratch: pf.idxScores,
 			Heads: c.IndexerHeadCount, Dim: idxDim, Budget: budget, Rows: rows, StripRows: uint32(strip), Paging: index,
@@ -683,4 +823,5 @@ func (m *Qwen4Model) addQwen4PrefillQSAQueries(p *hip.Plan, s *Qwen4Session, lay
 			qwen4Projection{name: prefix + "attn_output.weight", out: pf.subOut, width: c.HiddenSize}),
 		copySelection(),
 	)
+	return errors.Join(parts...)
 }

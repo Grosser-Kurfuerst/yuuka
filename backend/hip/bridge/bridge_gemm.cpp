@@ -6,6 +6,8 @@
 
 #include "yuuka_kernels.h"
 
+#include <cmath>
+
 // check_mmq_weights admits the int8 MMQ weight dtypes. Q8_0 has no generic tile:
 // the direct layout is its only form, so its shape must also be one the direct
 // layout serves, and every other Q8_0 shape has to stay on the WMMA route.
@@ -31,6 +33,22 @@ yuuka_status check_mmq_weights(uint64_t n_in, uint64_t n_out, uint64_t batch,
                 dtype);
 }
 
+// float_exact_uint reads a non-negative integer stored in an FP32 op field.
+// Attention epilogue token displacements use this form so the ABI can keep the
+// displacement in f[2] without another scalar slot; values above 2^24 lose
+// integer precision and are rejected.
+bool float_exact_uint(float value, uint64_t * out) {
+    if (!(value >= 0.0f) || value > 16777216.0f) {
+        return false;
+    }
+    const uint32_t n = static_cast<uint32_t>(value);
+    if (static_cast<float>(n) != value) {
+        return false;
+    }
+    *out = n;
+    return true;
+}
+
 // validate_gemm_plan_op checks a prefill GEMM operation. Path AUTO and WMMA
 // read FP32 activations and accept every supported weight dtype. Path BLAS is
 // the rocBLAS FP16 baseline and therefore requires FP16 activations.
@@ -50,6 +68,9 @@ yuuka_status validate_gemm_plan_op(const yuuka_op & op) {
     const bool wide_f16 = path == YUUKA_GEMM_PATH_F16_128;
     const bool wide_f16_act = wide_f16 && (op.flags & YUUKA_OP_FLAG_F16_ACT) != 0;
     const bool ssm_conv = wide_f16 && (op.flags & YUUKA_OP_FLAG_SSM_CONV) != 0;
+    const bool attn_norm_rope = (op.flags & YUUKA_OP_FLAG_ATTN_NORM_ROPE) != 0;
+    const bool attn_kv_store = (op.flags & YUUKA_OP_FLAG_ATTN_KV_STORE) != 0;
+    const bool attn_epi = attn_norm_rope || attn_kv_store;
     const bool router_legacy = (op.flags & YUUKA_OP_FLAG_F32_ROUTER_LEGACY) != 0;
     const bool input_16bit = path == YUUKA_GEMM_PATH_BLAS || packed_hc;
     if ((op.flags & YUUKA_OP_FLAG_F16_ACT) != 0 && !wide_f16) {
@@ -61,6 +82,18 @@ yuuka_status validate_gemm_plan_op(const yuuka_op & op) {
     if (ssm_conv && !wide_f16_act) {
         return fail(YUUKA_ERR_INVALID_ARGUMENT,
                     "fused SSM convolution requires the F16 activation flag");
+    }
+    if ((attn_norm_rope || attn_kv_store) && !wide_f16) {
+        return fail(YUUKA_ERR_INVALID_ARGUMENT,
+                    "attention projection epilogue flags require the wide F16 path");
+    }
+    if (attn_epi && !wide_f16_act) {
+        return fail(YUUKA_ERR_INVALID_ARGUMENT,
+                    "attention projection epilogue requires the F16 activation flag");
+    }
+    if (attn_epi && ssm_conv) {
+        return fail(YUUKA_ERR_INVALID_ARGUMENT,
+                    "attention projection epilogue and SSM convolution are mutually exclusive");
     }
     if (!check_gemv_shapes(n_in, dtype)) {
         return fail(YUUKA_ERR_UNSUPPORTED,
@@ -89,30 +122,78 @@ yuuka_status validate_gemm_plan_op(const yuuka_op & op) {
                     "wide F16 GEMM needs K%%64 and N%%128 == 0 and at least 128 rows");
     }
     if (wide_f16) {
-        const uint32_t channel_tile = op.u[2];
-        const uint32_t threads = op.u[3];
-        if (channel_tile != 0 && channel_tile != 128 && channel_tile != 256) {
-            return fail(YUUKA_ERR_UNSUPPORTED, "wide F16 GEMM channel tile must be 0, 128, or 256");
-        }
-        if (threads != 0 && threads != 256 && threads != 512) {
-            return fail(YUUKA_ERR_UNSUPPORTED, "wide F16 GEMM thread count must be 0, 256, or 512");
-        }
-        if (channel_tile == 256 && n_out % 256 != 0) {
-            return fail(YUUKA_ERR_UNSUPPORTED, "the 256-channel F16 tile needs N%%256 == 0");
-        }
-        if (ssm_conv) {
-            if (n_out % 256 != 0 || n_out % 4 != 0) {
+        if (attn_epi) {
+            if (n_out % 256 != 0 || batch > INT32_MAX) {
                 return fail(YUUKA_ERR_UNSUPPORTED,
-                            "the fused SSM convolution needs N%%256 and N%%4 == 0");
+                            "attention projection epilogue needs N%%256 == 0 and at most INT32_MAX rows");
             }
-            if ((channel_tile != 0 && channel_tile != 256) ||
-                (threads != 0 && threads != 512)) {
-                return fail(YUUKA_ERR_UNSUPPORTED,
-                            "the fused SSM convolution needs the 256-channel, 512-thread tile");
+            if (attn_norm_rope) {
+                const uint64_t head_dim = op.n[3];
+                const uint64_t rot_dim = attn_kv_store ? op.n[4] : op.n[5];
+                const uint64_t head_stride = attn_kv_store ? head_dim : op.n[4];
+                if (head_dim == 0 || head_dim > 256 || 256 % head_dim != 0 ||
+                    rot_dim == 0 || rot_dim % 2 != 0 || rot_dim > head_dim ||
+                    rot_dim / 2 > 32 || head_stride < head_dim ||
+                    (head_stride != head_dim &&
+                     (head_dim != 256 || head_stride % 256 != 0)) ||
+                    (attn_kv_store && (head_stride != head_dim || n_out % head_dim != 0)) ||
+                    (!attn_kv_store && n_out % head_stride != 0)) {
+                    return fail(YUUKA_ERR_UNSUPPORTED,
+                                "attention head norm/RoPE layout does not fit the 256-channel tile");
+                }
+                if (!(op.f[0] > 0.0f && std::isfinite(op.f[0])) ||
+                    !(op.f[1] > 0.0f && std::isfinite(op.f[1]))) {
+                    return fail(YUUKA_ERR_INVALID_ARGUMENT,
+                                "attention head norm/RoPE needs positive finite eps and rope base");
+                }
             }
-            if (op.buf[3] == nullptr || op.buf[4] == nullptr) {
+            uint64_t displacement = 0;
+            if (!float_exact_uint(op.f[2], &displacement) || displacement > INT32_MAX) {
                 return fail(YUUKA_ERR_INVALID_ARGUMENT,
-                            "the fused SSM convolution needs the raw-row and tap buffers");
+                            "attention projection token displacement must be an exact non-negative integer");
+            }
+            if (attn_kv_store) {
+                if (op.n[5] == 0 || op.n[5] > INT32_MAX ||
+                    op.u[2] == 0 || op.u[2] < batch ||
+                    (attn_norm_rope && (op.n[3] == 0 || op.n[4] == 0)) ||
+                    (!attn_norm_rope && (op.n[3] != 0 || op.n[4] != 0))) {
+                    return fail(YUUKA_ERR_INVALID_ARGUMENT,
+                                "invalid attention KV store block size, capacity, or layout fields");
+                }
+            } else if (op.u[2] != 0 || op.u[3] != 0) {
+                return fail(YUUKA_ERR_INVALID_ARGUMENT,
+                            "attention projection norm/RoPE leaves u[2] and u[3] zero");
+            }
+            if (ssm_conv) {
+                return fail(YUUKA_ERR_INVALID_ARGUMENT,
+                            "attention projection epilogue and SSM convolution are mutually exclusive");
+            }
+        } else {
+            const uint32_t channel_tile = op.u[2];
+            const uint32_t threads = op.u[3];
+            if (channel_tile != 0 && channel_tile != 128 && channel_tile != 256) {
+                return fail(YUUKA_ERR_UNSUPPORTED, "wide F16 GEMM channel tile must be 0, 128, or 256");
+            }
+            if (threads != 0 && threads != 256 && threads != 512) {
+                return fail(YUUKA_ERR_UNSUPPORTED, "wide F16 GEMM thread count must be 0, 256, or 512");
+            }
+            if (channel_tile == 256 && n_out % 256 != 0) {
+                return fail(YUUKA_ERR_UNSUPPORTED, "the 256-channel F16 tile needs N%%256 == 0");
+            }
+            if (ssm_conv) {
+                if (n_out % 256 != 0 || n_out % 4 != 0) {
+                    return fail(YUUKA_ERR_UNSUPPORTED,
+                                "the fused SSM convolution needs N%%256 and N%%4 == 0");
+                }
+                if ((channel_tile != 0 && channel_tile != 256) ||
+                    (threads != 0 && threads != 512)) {
+                    return fail(YUUKA_ERR_UNSUPPORTED,
+                                "the fused SSM convolution needs the 256-channel, 512-thread tile");
+                }
+                if (op.buf[3] == nullptr || op.buf[4] == nullptr) {
+                    return fail(YUUKA_ERR_INVALID_ARGUMENT,
+                                "the fused SSM convolution needs the raw-row and tap buffers");
+                }
             }
         }
     }
@@ -185,7 +266,7 @@ yuuka_status validate_gemm_plan_op(const yuuka_op & op) {
     if (!buffer_range_ok(op.buf[1], op.off[1], input_bytes)) {
         return fail(YUUKA_ERR_INVALID_ARGUMENT, "gemm input buffer is too small");
     }
-    if (!buffer_range_ok(op.buf[2], op.off[2], output_bytes)) {
+    if (!attn_kv_store && !buffer_range_ok(op.buf[2], op.off[2], output_bytes)) {
         return fail(YUUKA_ERR_INVALID_ARGUMENT, "gemm output buffer is too small");
     }
     if (input_16bit) {
@@ -235,6 +316,46 @@ yuuka_status validate_gemm_plan_op(const yuuka_op & op) {
             op.off[3] < op.off[2] + output_bytes) {
             return fail(YUUKA_ERR_INVALID_ARGUMENT,
                         "fused SSM convolution outputs overlap");
+        }
+    }
+    if (attn_epi) {
+        if (attn_kv_store) {
+            const uint64_t block_size = op.n[5];
+            const uint64_t capacity = op.u[2];
+            const uint32_t pool_dtype = op.u[3];
+            uint64_t pool_bytes = 0;
+            uint64_t table_bytes = 0;
+            const uint64_t blocks = paged_blocks(capacity, block_size);
+            if (!kv_dtype_ok(pool_dtype) ||
+                !kv_pool_bytes(pool_dtype, blocks, block_size, n_out, &pool_bytes) ||
+                __builtin_mul_overflow(blocks, uint64_t(sizeof(int32_t)), &table_bytes)) {
+                return fail(YUUKA_ERR_UNSUPPORTED,
+                            "attention KV store needs a supported pool dtype and paged geometry");
+            }
+            uint64_t norm_bytes = 0;
+            if (attn_norm_rope &&
+                __builtin_mul_overflow(op.n[3], uint64_t(sizeof(float)), &norm_bytes)) {
+                return fail(YUUKA_ERR_INVALID_ARGUMENT, "attention KV norm weights overflow");
+            }
+            const uint64_t pool_alignment =
+                pool_dtype == YUUKA_DTYPE_F32 ? 4 : pool_dtype == YUUKA_DTYPE_F16 ? 2 : 1;
+            plan_span norm_span{norm_bytes, 4, false, !attn_norm_rope};
+            yuuka_status status = validate_plan_spans(op, {{weight_bytes, 2},
+                {input_bytes, 2}, {pool_bytes, pool_alignment, true},
+                {table_bytes, 4}, norm_span});
+            if (status != YUUKA_OK) {
+                return status;
+            }
+        } else {
+            uint64_t norm_bytes = 0;
+            if (__builtin_mul_overflow(op.n[3], uint64_t(sizeof(float)), &norm_bytes)) {
+                return fail(YUUKA_ERR_INVALID_ARGUMENT, "attention norm weights overflow");
+            }
+            yuuka_status status = validate_plan_spans(op, {{weight_bytes, 2},
+                {input_bytes, 2}, {output_bytes, 16, true}, {norm_bytes, 4}});
+            if (status != YUUKA_OK) {
+                return status;
+            }
         }
     }
     return YUUKA_OK;
@@ -293,7 +414,8 @@ yuuka_status validate_gemm_swiglu_plan_op(const yuuka_op & op) {
     return YUUKA_OK;
 }
 
-yuuka_status launch_gemm_dispatch(yuuka_op const & op, yuuka_stream * owner) {
+yuuka_status launch_gemm_dispatch(yuuka_op const & op, yuuka_stream * owner,
+                                  uint32_t position) {
     const hipStream_t stream = owner->stream;
     auto * out = op_ptr<float>(op, 2);
     const void * w = op_ptr<const void>(op, 0);
@@ -315,8 +437,44 @@ yuuka_status launch_gemm_dispatch(yuuka_op const & op, yuuka_stream * owner) {
         return YUUKA_OK;
     }
     if (path == YUUKA_GEMM_PATH_F16_128) {
+        const bool attn_norm_rope = (op.flags & YUUKA_OP_FLAG_ATTN_NORM_ROPE) != 0;
+        const bool attn_kv_store = (op.flags & YUUKA_OP_FLAG_ATTN_KV_STORE) != 0;
         bool launched;
-        if ((op.flags & YUUKA_OP_FLAG_SSM_CONV) != 0) {
+        if (attn_norm_rope || attn_kv_store) {
+            uint64_t displacement = 0;
+            if (!float_exact_uint(op.f[2], &displacement)) {
+                return fail(YUUKA_ERR_INVALID_ARGUMENT,
+                            "attention projection token displacement is invalid");
+            }
+            const uint64_t first = uint64_t(position) + displacement;
+            if (attn_kv_store) {
+                const uint64_t capacity = op.u[2];
+                if (first > INT32_MAX || first + batch > capacity) {
+                    return fail(YUUKA_ERR_INVALID_ARGUMENT,
+                                "attention KV store at %u exceeds capacity %llu",
+                                position, static_cast<unsigned long long>(capacity));
+                }
+            } else if (first > INT32_MAX || uint64_t(batch) - 1 > uint64_t(INT32_MAX) - first) {
+                return fail(YUUKA_ERR_INVALID_ARGUMENT,
+                            "attention RoPE position range exceeds int32");
+            }
+            const float * norm_weight =
+                attn_norm_rope ? op_ptr<const float>(op, attn_kv_store ? 4 : 3) : nullptr;
+            const int32_t * table = attn_kv_store ? op_ptr<const int32_t>(op, 3) : nullptr;
+            const int head_dim = attn_norm_rope ? static_cast<int>(op.n[3]) : 0;
+            const int head_stride = attn_norm_rope
+                ? (attn_kv_store ? static_cast<int>(op.n[3]) : static_cast<int>(op.n[4]))
+                : 0;
+            const int rot_dim = attn_norm_rope
+                ? static_cast<int>(attn_kv_store ? op.n[4] : op.n[5]) : 0;
+            launched = yuuka::launch_gemm_f16_attn(
+                op_ptr<void>(op, 2), op_ptr<const void>(op, 1), w, norm_weight, table,
+                n_in, n_out, batch, dtype, attn_norm_rope, attn_kv_store, head_dim,
+                head_stride, rot_dim, op.f[0], op.f[1],
+                attn_kv_store ? static_cast<int>(op.n[5]) : 0,
+                attn_kv_store ? op.u[2] : 0, attn_kv_store ? op.u[3] : 0,
+                static_cast<uint32_t>(displacement), position, stream);
+        } else if ((op.flags & YUUKA_OP_FLAG_SSM_CONV) != 0) {
             launched = yuuka::launch_gemm_f16_ssm_conv(
                 out, op_ptr<float>(op, 3), op_ptr<const void>(op, 1), w,
                 op_ptr<const float>(op, 4), n_in, n_out, batch, dtype, stream);
@@ -421,7 +579,7 @@ yuuka_status dispatch_gemm(const yuuka_op & op, const OpContext & ctx) {
     (void)position;
     (void)dynamic;
     (void)op;
-    yuuka_status status = launch_gemm_dispatch(op, owner);
+    yuuka_status status = launch_gemm_dispatch(op, owner, position);
     if (status != YUUKA_OK) {
         return status;
     }

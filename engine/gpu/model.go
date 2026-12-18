@@ -334,6 +334,13 @@ type Qwen4ExpOptions struct {
 	// bit-identical and is the measured default on the fast prefill route.
 	DisablePrefillHCCombineNorm bool
 
+	// DisablePrefillAttentionFusion keeps the split RMSNorm-heads, RoPE, and
+	// paged KV store passes for QSA attention projections instead of fusing
+	// them into the wide F16 projection epilogue. It exists so the two forms
+	// can be compared on identical plan inputs; the fused form is bit-identical
+	// and is the measured default on the fast prefill route.
+	DisablePrefillAttentionFusion bool
+
 	// DisablePrefillReduceCombine keeps the routed-expert reduce, the
 	// hyper-connection residual update, and the next mixer's norm, Q8_1
 	// quantization, and injection as three separate passes instead of the one

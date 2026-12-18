@@ -284,6 +284,30 @@ round trips, following gufo's producer formats.
 - Acceptance target: bit-identical to the split operators (same norm reduction
   order and RoPE arithmetic); `hip_qsa_correctness` and the real-model
   fast-vs-exact gates pass.
+- Landed 2026-12-18: ABI 40 adds `YUUKA_OP_FLAG_ATTN_NORM_ROPE` and
+  `YUUKA_OP_FLAG_ATTN_KV_STORE` to the wide F16 dense GEMM. The query and
+  indexer query projections apply head RMSNorm and RoPE in the 32-token
+  epilogue window; the key projection applies norm, RoPE, and the paged KV
+  store; the value projection stores directly to its KV pool. The head
+  reduction reproduces `block_reduce_sum<256>` bit for bit and the RoPE uses
+  the split expressions; native tests compare all outputs and F32/F16/Q8_0
+  pools over 128/129 rows and nonzero positions, and real 128/512/2048-token
+  fast logits are bit-identical to the split A/B arm. The 2048-row attribution
+  median fell 917.73 -> 901.47 ms (-16.26 ms, -1.77%; alternating wall median
+  926.27 -> 908.97 ms), and prompt-2048 wall p50 moved 0.905 -> 0.888 s
+  (2306.86 tok/s). The split `rmsnorm_heads_batch` (6.54 ms), `rope_batch`
+  (6.35 ms), and `kv_write_batch_paged` (0.73 ms) passes are removed at 2048
+  rows (plan ops 2114 -> 2044); the query projection accounts for most of the
+  gain (32.71 -> 24.74 ms total across the three query weight dtypes), while
+  the fused key/value projections are individually slower (3.24 -> 4.82 ms and
+  2.95 -> 4.26 ms) and only selected as the all-or-nothing pair that removes
+  the shared KV write. `Options.DisablePrefillAttentionFusion` /
+  `YUUKA_QWEN4_NO_ATTENTION_FUSION=1` keeps the split route for A/B. The
+  128-wide `indexer.k_proj` and its block pooling (`QSA_INDEXER_WRITE`) stay
+  split because the BF16 projection takes rocBLAS and the pool mean crosses
+  arbitrary chunk starts and projection-tile boundaries. Details are recorded
+  in the
+  [GSQ-RCO benchmark](../benchmarks/qwen4_35b_a3b_gsq_rco_iq3_xxs.md#prefill-p23-attention-projection-epilogues-2026-12-18).
 
 **P2.4 Shared-expert SwiGLU format output**
 

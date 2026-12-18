@@ -12,7 +12,7 @@
 extern "C" {
 #endif
 
-#define YUUKA_HIP_ABI_VERSION 39
+#define YUUKA_HIP_ABI_VERSION 40
 
 #if defined(_WIN32)
 #define YUUKA_API __declspec(dllexport)
@@ -430,6 +430,11 @@ static inline int yuuka_moe_padded_rows(uint64_t rows, uint64_t experts,
  * convolution: buf2 is the convolved output, buf3 the raw boundary rows, and
  * buf4 the FP32 taps; u[2] must be 0 or 256 and u[3] 0 or 512. */
 #define YUUKA_GEMM_PATH_F16_128 5u
+/* The F16_128 path also carries the two QSA attention projection epilogue flags
+ * YUUKA_OP_FLAG_ATTN_NORM_ROPE and YUUKA_OP_FLAG_ATTN_KV_STORE. See their
+ * definitions in yuuka_types.h: with F16_ACT they fold head RMSNorm, RoPE,
+ * and paged KV store into the projection tile with the split operators'
+ * arithmetic. */
 
 #define YUUKA_MOE_GATE_UP_MMQ_SPLIT 0u
 #define YUUKA_MOE_GATE_UP_MMQ_SWIGLU_Q8 1u
@@ -782,6 +787,22 @@ YUUKA_API yuuka_status yuuka_gemv_batch(yuuka_stream * stream, yuuka_buffer * ou
  *                        buf2 FP32 out, buf3 float2 block scales;
  *                        n={n_in,n_out,rows}; u[0]=Q4_K/Q5_K/Q6_K;
  *                        n_in must be a multiple of 256
+ *   GEMM path F16_128 with ATTN_NORM_ROPE: buf0 packed weights, buf1 F16
+ *                        activation, buf2 FP32 out, buf3 FP32 head norm
+ *                        weights; n[3]=head_dim, n[4]=head_stride,
+ *                        n[5]=rot_dim; f[0]=eps, f[1]=rope_base,
+ *                        f[2]=token displacement (exact integer); u[2]=u[3]=0.
+ *                        Requires F16_ACT, the production 256-channel tile,
+ *                        N%256 == 0, and head fields that tile the output.
+ *   GEMM path F16_128 with ATTN_KV_STORE: buf0 packed weights, buf1 F16
+ *                        activation, buf2 KV pool, buf3 block table, and buf4
+ *                        FP32 head norm weights when ATTN_NORM_ROPE is also
+ *                        set; without it n[3]=n[4]=0. With ATTN_NORM_ROPE,
+ *                        n[3]=head_dim, n[4]=rot_dim; both forms set
+ *                        n[5]=block_size, u[2]=capacity, u[3]=pool dtype
+ *                        (F32/F16/Q8_0), and f[2]=token displacement. Requires
+ *                        F16_ACT, N%256 == 0, and position+displacement+rows
+ *                        <= capacity at execution.
  *   GEMM with YUUKA_OP_FLAG_F32_ROUTER_LEGACY: path AUTO or WMMA, F32
  *                        weights of 2048 input by 256 output channels, up to
  *                        4096 rows, and buf1 FP32 activations; keeps the legacy
