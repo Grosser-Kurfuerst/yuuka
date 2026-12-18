@@ -60,6 +60,25 @@ func (m *Qwen4Model) usePrefillHCFusionQ8(prefix string, rows int64) bool {
 	return width%256 == 0 && c.HCLowRank%256 == 0
 }
 
+// usePrefillHCWriteNormQuant reports whether the residual update and the next
+// mixer's norm/quant/inject may run as one fused op. It needs the fused Q8
+// hyper-connection route on the consuming mixer (so the injection layout and
+// width alignment are admitted), the 4-stream LDS stage to fit the 56 KiB
+// budget, and the explicit A/B opt-out to be off.
+func (m *Qwen4Model) usePrefillHCWriteNormQuant(prefix string, rows int64) bool {
+	if m.opts.DisablePrefillHCCombineNorm || m.usePrefillHCFusion(prefix, rows) {
+		return false
+	}
+	if !m.usePrefillHCFusionQ8(prefix, rows) {
+		return false
+	}
+	c := m.config
+	if c.HiddenSize <= 0 || c.HiddenSize%4 != 0 || c.HCCount != 4 {
+		return false
+	}
+	return uint64(c.HiddenSize)*uint64(c.HCCount)*4 <= hip.MaxHCNormQuantStageBytes
+}
+
 // addQwen4HCMixQ8 runs the prefill hyper-connection mix with the fused Q8_0
 // pair. The norm/inject/Q8_1 kernel feeds the int8 down and records one scale
 // per (row,stream); the fused up/read-mix rebuilds each stream lane from the
@@ -85,6 +104,16 @@ func (m *Qwen4Model) addQwen4HCMixQ8(p *hip.Plan, a *qwen4Activations, prefix st
 // injection gates, so the norm/quant launch is skipped.
 func (m *Qwen4Model) addQwen4HCMixQ8Rows(p *hip.Plan, a *qwen4Activations, prefix string,
 	row0, rows int64, normReady bool) error {
+	return m.addQwen4HCMixQ8RowsUpdate(p, a, prefix, row0, rows, normReady, nil)
+}
+
+// addQwen4HCMixQ8RowsUpdate is addQwen4HCMixQ8Rows with an optional pending
+// residual update. With update non-nil and normReady false, the update and the
+// following norm/quant/inject run as the fused HC_WRITE_NORM_QUANT_Q8 op when
+// the route is admitted; the split write-combine and norm/quant remain the
+// fallback and the A/B arm.
+func (m *Qwen4Model) addQwen4HCMixQ8RowsUpdate(p *hip.Plan, a *qwen4Activations, prefix string,
+	row0, rows int64, normReady bool, update *qwen4HCUpdate) error {
 	pf, c := &m.prefill, m.config
 	width := m.width.hc
 	down := m.weights[prefix+"down.weight"]
@@ -97,14 +126,44 @@ func (m *Qwen4Model) addQwen4HCMixQ8Rows(p *hip.Plan, a *qwen4Activations, prefi
 	dsBytes := uint64(row0) * uint64(width/32) * 8
 	lowBytes := uint64(row0) * uint64(c.HCLowRank) * 4
 	subBytes := uint64(row0) * uint64(c.HiddenSize) * 4
+	if update != nil && normReady {
+		return fmt.Errorf("gpu: %s hyper-connection update cannot combine with a ready norm", prefix)
+	}
 	// The fused norm/quant writes the Q8_1 activation for the int8 down, the
 	// per-stream scales for the up/mix, and the injection gates in one kernel,
 	// so the FP32 normalized matrix is never materialized.
 	if !normReady {
-		if err := p.AddHCNormQuantQ8TypedAt(a.residual, normW, injectW.buf, a.hcInject, pf.hcNormScales,
-			pf.xQ8, pf.xDS, [7]uint64{residualBytes, 0, 0, streamBytes, streamBytes, q8Bytes, dsBytes},
-			c.HiddenSize, c.HCCount, rows, float32(c.RMSNormEps), injectW.dtype); err != nil {
-			return fmt.Errorf("gpu: %sQ8 norm/quant: %w", prefix, err)
+		updateResidual := uint64(0)
+		updateSub := uint64(0)
+		updateInject := uint64(0)
+		if update != nil {
+			updateResidual = update.residualOff + uint64(row0)*uint64(width)*4
+			updateSub = update.subOff + uint64(row0)*uint64(c.HiddenSize)*4
+			updateInject = update.injectOff + uint64(row0)*uint64(c.HCCount)*4
+		}
+		if update != nil && m.usePrefillHCWriteNormQuant(prefix, rows) {
+			stageRow := os.Getenv("YUUKA_QWEN4_HC_COMBINE_NORM_RESTAGE") != "1"
+			if err := p.AddHCWriteNormQuantQ8Mode(a.residual, pf.subOut, update.inject,
+				normW, injectW.buf, a.hcInject, pf.hcNormScales, pf.xQ8, pf.xDS,
+				[9]uint64{updateResidual, updateSub, updateInject, 0, 0,
+					streamBytes, streamBytes, q8Bytes, dsBytes},
+				c.HiddenSize, c.HCCount, rows, float32(c.RMSNormEps), injectW.dtype,
+				stageRow); err != nil {
+				return fmt.Errorf("gpu: %s fused write+norm/quant: %w", prefix, err)
+			}
+		} else {
+			if update != nil {
+				if err := p.AddHCWriteCombineAt(a.residual, pf.subOut, update.inject,
+					updateResidual, updateSub, updateInject, c.HiddenSize, c.HCCount,
+					rows); err != nil {
+					return err
+				}
+			}
+			if err := p.AddHCNormQuantQ8TypedAt(a.residual, normW, injectW.buf, a.hcInject, pf.hcNormScales,
+				pf.xQ8, pf.xDS, [7]uint64{residualBytes, 0, 0, streamBytes, streamBytes, q8Bytes, dsBytes},
+				c.HiddenSize, c.HCCount, rows, float32(c.RMSNormEps), injectW.dtype); err != nil {
+				return fmt.Errorf("gpu: %sQ8 norm/quant: %w", prefix, err)
+			}
 		}
 	}
 	if err := p.AddGemmMmqOffAt(down.buf, 0, pf.xQ8, q8Bytes, pf.xDS, dsBytes,
@@ -274,6 +333,14 @@ func (m *Qwen4Model) addQwen4PrefillHCMixAfterUpdate(p *hip.Plan, prefix string,
 	pf, c := &m.prefill, m.config
 	if rows <= qwen4HCMixTileMaxRows || normReady || update.inject == nil ||
 		!m.usePrefillHCFusionQ8(prefix, rows) {
+		if !normReady && update.inject != nil && m.usePrefillHCFusionQ8(prefix, rows) &&
+			!m.usePrefillHCFusion(prefix, rows) {
+			if err := m.addQwen4HCMixQ8RowsUpdate(p, &pf.qwen4Activations, prefix, 0, rows,
+				false, &update); err != nil {
+				return nil, err
+			}
+			return pf.hcInject, nil
+		}
 		if err := p.AddHCWriteCombineAt(pf.residual, pf.subOut, update.inject,
 			update.residualOff, update.subOff, update.injectOff, c.HiddenSize, c.HCCount, rows); err != nil {
 			return nil, err
@@ -287,14 +354,8 @@ func (m *Qwen4Model) addQwen4PrefillHCMixAfterUpdate(p *hip.Plan, prefix string,
 		if n <= 0 {
 			break
 		}
-		if err := p.AddHCWriteCombineAt(pf.residual, pf.subOut, update.inject,
-			update.residualOff+uint64(row)*uint64(m.width.hc)*4,
-			update.subOff+uint64(row)*uint64(c.HiddenSize)*4,
-			update.injectOff+uint64(row)*uint64(c.HCCount)*4,
-			c.HiddenSize, c.HCCount, n); err != nil {
-			return nil, err
-		}
-		if err := m.addQwen4HCMixQ8Rows(p, &pf.qwen4Activations, prefix, row, n, false); err != nil {
+		if err := m.addQwen4HCMixQ8RowsUpdate(p, &pf.qwen4Activations, prefix, row, n, false,
+			&update); err != nil {
 			return nil, err
 		}
 	}

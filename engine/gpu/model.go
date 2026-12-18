@@ -327,6 +327,13 @@ type Qwen4ExpOptions struct {
 	// two routes; production sessions leave it false.
 	MoEF16ReferenceRoute bool
 
+	// DisablePrefillHCCombineNorm keeps the split HC_WRITE_COMBINE and
+	// HC_NORM_QUANT_Q8 passes for the residual update that precedes the next
+	// hyper-connection mixer instead of the fused pass. It exists so the two
+	// forms can be compared on identical plan inputs; the fused form is
+	// bit-identical and is the measured default on the fast prefill route.
+	DisablePrefillHCCombineNorm bool
+
 	// DisablePrefillReduceCombine keeps the routed-expert reduce, the
 	// hyper-connection residual update, and the next mixer's norm, Q8_1
 	// quantization, and injection as three separate passes instead of the one

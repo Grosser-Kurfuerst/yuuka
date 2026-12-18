@@ -140,6 +140,44 @@ func (p *Plan) AddHCNormQuantQ8TypedAt(residual, normWeight, injectW, injectOut,
 		scales, qs, ds)
 }
 
+// AddHCWriteNormQuantQ8Mode appends the prefill-only fusion of HC_WRITE_COMBINE
+// and HC_NORM_QUANT_Q8. residual holds [rows,streams,hidden] FP32 updated in
+// place; subOut holds the [rows,hidden] sublayer output; inject is the
+// [rows,streams] gate of the sublayer being added; normWeight is the next
+// [streams,hidden] norm; injectW is the next injection matrix in injectDType;
+// injectOut, scales, qs, and ds receive the same outputs as HC_NORM_QUANT_Q8.
+// stageRow keeps the updated residual row in LDS for the norm pass; without
+// it the norm pass re-reads the row. offsets holds the byte offsets of the
+// nine buffers in the listed order. All outputs are bit-identical to the
+// split HC_WRITE_COMBINE plus HC_NORM_QUANT_Q8 sequence.
+func (p *Plan) AddHCWriteNormQuantQ8Mode(residual, subOut, inject, normWeight, injectW,
+	injectOut, scales, qs, ds *Buffer, offsets [9]uint64, hidden, streams, rows int64,
+	eps float32, injectDType tensor.DType, stageRow bool) error {
+	if hidden <= 0 || streams != 4 || rows <= 0 || hidden%4 != 0 {
+		return errors.New("hip: invalid HC write/norm/quant Q8 dimensions")
+	}
+	switch injectDType {
+	case tensor.Q8_0, tensor.Q4_K, tensor.Q5_K, tensor.Q6_K:
+	default:
+		return fmt.Errorf("hip: HC write/norm/quant Q8 does not support %s inject weights", injectDType)
+	}
+	if err := p.check(residual, subOut, inject, normWeight, injectW, injectOut,
+		scales, qs, ds); err != nil {
+		return err
+	}
+	op := C.yuuka_op{code: C.YUUKA_OP_HC_WRITE_NORM_QUANT_Q8}
+	op.n[0], op.n[1], op.n[2] = C.uint64_t(hidden), C.uint64_t(streams), C.uint64_t(rows)
+	op.u[0] = C.uint32_t(injectDType)
+	stage := uint32(0)
+	if !stageRow {
+		stage = 1
+	}
+	op.u[1] = C.uint32_t(stage)
+	op.f[0] = C.float(eps)
+	return p.addWithBuffers(op, offsets[:], residual, subOut, inject, normWeight,
+		injectW, injectOut, scales, qs, ds)
+}
+
 // AddHCWriteNormScalesAt is AddHCWriteNormAt without the FP32 norm matrix: the
 // producer writes one FP32 scale per (row,stream) to scales, keeps the BF16
 // norm for the down projection, and fuses the injection. The matching consumer

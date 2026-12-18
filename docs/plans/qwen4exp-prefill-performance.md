@@ -206,6 +206,12 @@ attribution delta before the next package builds on it.
 - If `moe_route` remains visible after P1.1, compare the existing warp-per-row
   top-k against a block-per-token form with shared probabilities (gufo's
   `RouterTopKKernel` shape). Keep the current top-k arithmetic and tie-break.
+- Evaluated 2026-12-18, not landed: the warp-per-row top-k measured 20.95 µs
+  per launch and the 256-thread block-per-token form 52.89 µs at 2048 rows
+  (256 experts, top-8), so the top-k pass is about 0.82 ms over 39 layers and
+  the block form is 2.5× slower. The planner keeps the warp-per-row form; the
+  rejection is recorded in the
+  [GSQ-RCO benchmark](../benchmarks/qwen4_35b_a3b_gsq_rco_iq3_xxs.md#prefill-p13-and-p21-evaluations-2026-12-18).
 
 Estimated P1 total: **50–60 ms**.
 
@@ -227,6 +233,15 @@ round trips, following gufo's producer formats.
 - Acceptance target: bit-identical F16/Q8 conversion values against the
   standalone cast/quantize paths; check all consumers see the same buffer and
   prefix/checkpoint paths still work.
+- Evaluated 2026-12-18, not landed: the extended epilogue produced bit-identical
+  F16/Q8 conversions and 2048-token logits, and removed about 14 ms of
+  `cast_f16` and `quant_q8_1`, but the 512-row block loops and interleaved
+  residual/norm/down ops evict the copies from the 32 MiB MALL. Consumers then
+  pay more cold-activation time than the removed casts saved: the alternating
+  2048-row attribution regressed from 916 ms legacy to 944 ms default
+  (`dense_gemm` 333 to 366 ms) and real wall moved 919 to 952 ms. The
+  experimental epilogue was reverted; the measurement is recorded in the
+  [GSQ-RCO benchmark](../benchmarks/qwen4_35b_a3b_gsq_rco_iq3_xxs.md#prefill-p13-and-p21-evaluations-2026-12-18).
 
 **P2.2 Attention residual update + next HC norm/quant fusion**
 
@@ -240,6 +255,22 @@ round trips, following gufo's producer formats.
 - Acceptance target: about 28–32 ms combined (10–12 ms saved), bit-identical
   to the split kernels, verified by a native correctness case and the
   real-model greedy/PPL gates.
+- Landed 2026-12-18: ABI 39 adds `HC_WRITE_NORM_QUANT_Q8` (opcode 78), which
+  stages the updated residual row in LDS and reproduces the split
+  `HC_WRITE_COMBINE` + `HC_NORM_QUANT_Q8` arithmetic bit for bit; the planner
+  selects it for the attention residual update and next mixer on the fast Q8
+  route, behind `Options.DisablePrefillHCCombineNorm` /
+  `YUUKA_QWEN4_NO_HC_COMBINE_NORM=1`. Native correctness covers 1/64/129/512
+  rows, row offsets, stage/restage, injection alias, and all four injection
+  dtypes; repeated/default-vs-legacy 2048-token logits are bit-identical and
+  all greedy/PPL gates are unchanged. The 10–12 ms target is not met: the fused
+  op measured 37.9 ms against the 39.5–39.9 ms split pair, but the unfused
+  call sites keep the total pair at 39.7–39.9 ms, so the attribution total
+  (915.9 vs 916.2 ms median) and wall cells stay neutral. The 512-row block
+  loop already keeps the 16 MiB updated residual block inside the 32 MiB MALL,
+  so the split norm/quant pass's residual re-read is an L2 hit rather than a
+  67 MiB DRAM read per layer. Details are recorded in the
+  [GSQ-RCO benchmark](../benchmarks/qwen4_35b_a3b_gsq_rco_iq3_xxs.md#prefill-p22-fused-hc-write--normquant-2026-12-18).
 
 **P2.3 Attention projection epilogue fusion**
 
@@ -498,6 +529,13 @@ Rejected or do not repeat:
 - Our MoE F16 row placement is currently order-sensitive; do not switch to
   nondeterministic atomic scatter until the kernel passes a row-placement
   invariance test, otherwise repeated prefill can flip greedy tokens.
+- The P2.1 producer multi-format epilogue is rejected: the copies are evicted
+  by the 512-row block loops and interleaved projections, and consumers pay
+  more cold-activation time than the removed cast/quantize passes saved. The
+  plan keeps the standalone cast/quantize passes; see the P2.1 note above.
+- The P1.3 block-per-token top-k is rejected: 52.89 µs versus 20.95 µs per
+  2048-row launch for the warp-per-row router; keep the current warp-per-row
+  top-k and tie-break.
 
 ## 7. Reproduction references
 

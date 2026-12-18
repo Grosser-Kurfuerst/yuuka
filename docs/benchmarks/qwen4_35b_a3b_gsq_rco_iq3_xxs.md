@@ -1079,8 +1079,136 @@ Short cells on the P1.2 tree: prompt 128 measures 0.114 s (1125.52 tok/s p50)
 and prompt 512 measures 0.259 s (1974.42 tok/s p50), against the P1.1
 0.113 s and 0.258 s cells, within run spread.
 
+## Prefill P1.3 and P2.1 evaluations (2026-12-18)
+
+Evaluations performed while continuing the
+[Qwen4exp prefill performance plan](../plans/qwen4exp-prefill-performance.md) on
+the same checkpoint, PLE shard, host, and protocol. Neither change was landed.
+
+- **P1.3 top-k shape:** a standalone gfx1151 microbenchmark at 2048 rows, 256
+  experts, and top-8 compared the production warp-per-row router against a
+  256-thread block-per-token router that stages the row in shared memory and
+  keeps the same arithmetic and tie-break. Warp-per-row measured 20.95 µs per
+  launch (0.82 ms across 39 layers); block-per-token measured 52.89 µs
+  (2.5× slower). The planner keeps the warp-per-row top-k.
+- **P2.1 multi-format HC mix epilogue:** an experimental
+  `HC_UP_READ_MIX_Q8` epilogue wrote the FP32 mixed row plus its F16 and Q8_1
+  copies (bit-identical to `CAST_F16` and `QUANT_Q8_1` in native tests, and
+  2048-token logits bit-identical to the legacy route), and the planner fed
+  those copies to the following projections. It removed about 12.5 ms of
+  `cast_f16` and 1.9 ms of `quant_q8_1`, but the 512-row block loops and
+  interleaved residual/norm/down ops evicted the copies from the 32 MiB MALL.
+  The first dense projection and MoE consumer after each mix then read cold
+  activation: in alternating 2048-row attribution runs the legacy route
+  measured 912–924 ms wall (909–916 ms event sum) with `dense_gemm` 331–335 ms,
+  while the multi-format route measured 947–954 ms (939–947 ms) with
+  `dense_gemm` 360–368 ms, despite `cast_f16` falling 22.4 to 10.1 ms and
+  `quant_q8_1` 2.4 to 0.52 ms. The experimental epilogue was reverted and the
+  standalone cast/quantize passes remain.
+
+## Prefill P2.2: fused HC write + norm/quant (2026-12-18)
+
+Continuation of the [plan](../plans/qwen4exp-prefill-performance.md) on the same
+checkpoint, PLE shard, host, and protocol (F16 KV, greedy, single GPU process,
+one warmup and three timed repetitions, p50); power and clocks were not pinned.
+Changes on this tree:
+
+- ABI 39 adds `HC_WRITE_NORM_QUANT_Q8` (opcode 78), a prefill-only fusion of
+  `HC_WRITE_COMBINE` and `HC_NORM_QUANT_Q8`. One workgroup owns one row: it
+  updates the four residual streams with the split write-combine expression,
+  stages the row in LDS (32 KiB at hidden 2048), and runs the split norm
+  reduction tree, 128-value quantization chunks, and injection dot
+  accumulation. `u[1]=0` stages the row and `u[1]=1` re-reads it for A/B;
+  `Options.DisablePrefillHCCombineNorm` and
+  `YUUKA_QWEN4_NO_HC_COMBINE_NORM=1` keep the split pair for A/B.
+- The planner uses the op for the attention residual update and the next FFN
+  mixer (single-block and 512-row-block loops); the injection input and output
+  may alias one buffer range because the gates are read before the new
+  injection is written. `YUUKA_QWEN4_HC_COMBINE_NORM_RESTAGE=1` selects the
+  re-read stage arm.
+- The fused route replaces 156 `HC_WRITE_COMBINE` and 156 `HC_NORM_QUANT_Q8`
+  ops with 156 fused ops in the 2048-row plan (2270 to 2114 total plan ops);
+  three write-combine and two norm/quant calls outside the update path remain.
+
+Correctness evidence on this tree:
+
+- `ctest --test-dir build --output-on-failure`: 30/30 pass, including the new
+  `hip_hc_correctness` cases for `HC_WRITE_NORM_QUANT_Q8` vs the two split ops
+  at 1/64/129/512 rows, row offsets 7/512, stage and restage modes, aliased and
+  distinct injection ranges, and Q8_0/Q4_K/Q5_K/Q6_K injection weights; every
+  residual slice, injection, scale, Q8_1 digit and block-scale byte is
+  bit-identical. `hip_plan_validation` sweeps the new opcode through descriptor
+  coverage, null/undersized/unknown-dtype rejections, and invalid overlap
+  checks; `TestHCWriteNormQuantPlan` pins Go plan marshalling.
+- `go build ./...`, `go build -tags hip ./...`, `go vet ./...`,
+  `go vet -tags hip ./...`, `go test ./...`, `go test -race ./...`, and
+  `go test -tags hip -short ./engine/gpu ./backend/hip` pass.
+- `TestRealQwen4ExpGSQCPUPrefill`: unchanged maxima (max logit abs
+  1.32561e-4, logit relative RMS 1.06967e-5, layer relative RMS 2.323e-5) and
+  identical 6-token greedy continuations.
+- `TestRealQwen4ExpGPUPrefillFastNumerics`: top-10 overlap 10/10, identical
+  64-token greedy continuations on every cell, teacher-forced PPL 1.852894 vs
+  1.852894 (0.0000% drift), and the recorded logit cosine 0.988940-0.997433;
+  the recorded 0.999 criterion remains unmet and the test still exits nonzero
+  on that criterion alone.
+- Repeated 2048-token fast prefill logits are bit-identical (max diff 0), and
+  the split A/B arm matches the fused route bit for bit on the same prompt.
+- `TestRealQwen4MTPMatchesGreedy`: repetitive depths 2/3, adaptive depth 4, and
+  diverse depths 2/3/4/adaptive match plain greedy 32/32 tokens; MTP prefill is
+  119.2-133.5 ms.
+
+2048-row attribution (`BenchmarkRealQwen4GPUAttribution`, `YUUKA_QWEN4_HC_DETAIL=1`,
+alternating split and fused arms; event ms):
+
+| Pair | Split `hc_write_combine` + `hc_norm_quant_q8` (ms) | Fused arm: `hc_write_norm_quant_q8` + remaining split ops (ms) | Fused op alone (ms) |
+| --- | ---: | ---: | ---: |
+| 1 | 39.5417 | 39.7357 | 37.8799 |
+| 2 | 39.8974 | 39.7553 | 37.8487 |
+| 3 | 39.5966 | 39.8875 | 37.9889 |
+| Median | 39.5966 | 39.7553 | 37.8799 |
+
+The fused op itself is 37.85-37.99 ms against the 39.54-39.90 ms split pair,
+but the two paths keep the same small unfused call sites, so the combined pair
+is 39.74-39.89 ms and does not improve. Whole-prefill attribution totals were
+916.18 / 914.18 / 918.31 ms (split) vs 919.97 / 915.90 / 915.94 ms (fused),
+medians 916.18 vs 915.94 ms. The plan's 10-12 ms target is not met: the
+512-row block loop already keeps the 16 MiB updated residual block inside the
+32 MiB MALL, so the split norm/quant pass's residual re-read is an L2 hit
+rather than the assumed 67 MiB DRAM read per layer; the fused kernel adds no
+new global round trip to remove, and its update and quant phases measure about
+the sum of the split kernels. The stage/restage A/B measured 37.9 ms staged
+vs 38.2 ms re-read on the same host.
+
+Real wall cells (prompt 2048, chunk 2048, context 2176 unless noted):
+
+| Cell | P1.2 tree (2026-12-17) | P2.2 tree |
+| --- | ---: | ---: |
+| Prompt 2048 prefill p50 | 0.908 s (2255.32 tok/s) | 0.905 s (2262.45 tok/s) |
+| Prompt 512 prefill p50 | 0.259 s (1974.42 tok/s) | 0.263 s (1948.51 tok/s) |
+| Prompt 128 prefill p50 | 0.114 s (1125.52 tok/s) | 0.114 s (1126.11 tok/s) |
+
+The 2048 and 128 cells are unchanged within run spread, and the 512 cell is
+within the same spread; the fusion's measured pair change is neutral.
+
 ## Decisions and rejected routes
 
+- **Landed (target unmet):** the ABI 39 `HC_WRITE_NORM_QUANT_Q8` fusion of
+  `HC_WRITE_COMBINE` + `HC_NORM_QUANT_Q8` (P2.2 of the prefill plan) removes
+  156 plan ops and repeats the split arithmetic bit for bit, with the split
+  pair kept behind `YUUKA_QWEN4_NO_HC_COMBINE_NORM=1`. The fused op is
+  37.9 ms vs the 39.5-39.9 ms split pair but the total pair (including the
+  unfused call sites) and wall cells stay neutral; the 10-12 ms target is not
+  met because the 512-row block loop already keeps the residual in MALL. The
+  measurement and the L2-residency explanation are recorded in the P2.2
+  section above.
+- **Rejected:** the multi-format `HC_UP_READ_MIX_Q8` epilogue (P2.1):
+  bit-identical F16/Q8 copies and logits, but the copies are evicted from the
+  32 MiB MALL by the block loops and interleaved projections, and consumers
+  pay +25-35 ms more cold-activation time than the removed cast/quantize
+  passes save. Reverted.
+- **Rejected:** the block-per-token top-k router shape (P1.3): 52.89 µs vs
+  20.95 µs per 2048-row launch for the warp-per-row top-k; the current
+  top-k and tie-break stay.
 - **Selected:** the ordered warp-per-expert MoE scatter and the ABI 37
   16-row-padded F16 expert work-tile schedule (P1.1 of the prefill performance
   plan): `moe_route` fell 43.24 to 5.51 ms and the F16 experts 245.4 to

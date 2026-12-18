@@ -177,6 +177,7 @@ yuuka_status dispatch_gemv_pair(const yuuka_op & op, const OpContext & ctx);
 yuuka_status dispatch_gemv_q8_1(const yuuka_op & op, const OpContext & ctx);
 yuuka_status dispatch_gemv_residual(const yuuka_op & op, const OpContext & ctx);
 yuuka_status dispatch_hc_concat(const yuuka_op & op, const OpContext & ctx);
+yuuka_status dispatch_hc_write_norm_quant_q8(const yuuka_op & op, const OpContext & ctx);
 yuuka_status dispatch_hc_norm(const yuuka_op & op, const OpContext & ctx);
 yuuka_status dispatch_hc_norm_quant_q8(const yuuka_op & op, const OpContext & ctx);
 yuuka_status dispatch_hc_read_mix(const yuuka_op & op, const OpContext & ctx);

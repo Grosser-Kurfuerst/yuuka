@@ -813,9 +813,31 @@ weight tile. The plan selects the pair on gfx1151 for the Qwen4 fast prefill at
 128 rows or more when the down, injection, and up weights are Q8_0/Q4_K/Q5_K/
 Q6_K and the widths meet the 32- or 256-value block alignment; the Q4_K
 outlier layer uses the same fused norm/quant, up/read-mix, and reduce/combine
-path as Q8_0. `Options.DisablePrefillHCQ8` and
+path as Q8_0. On the residual update that precedes the next mixer, the planner
+pairs `HC_NORM_QUANT_Q8` with `HC_WRITE_COMBINE` through the ABI 39
+`HC_WRITE_NORM_QUANT_Q8` op; `Options.DisablePrefillHCCombineNorm` keeps the
+split pair. `Options.DisablePrefillHCQ8` and
 `--prefill-exact` keep the split route, and other dtypes or shapes fall back
 to the split projection and read-mix.
+
+`HC_WRITE_NORM_QUANT_Q8` (ABI 39) fuses the hyper-connection residual update
+(`HC_WRITE_COMBINE`) with the next mixer's norm, Q8_1 quantization, and
+injection (`HC_NORM_QUANT_Q8`). One workgroup owns one token row: it forms the
+updated four-stream residual row, stages it in LDS for the default path, and
+runs the same per-stream RMS reduction tree, 128-value quantization chunks,
+and four-channel injection dot accumulation as `HC_NORM_QUANT_Q8`. The update
+uses the same `r + gate * sub_out` expression as `HC_WRITE_COMBINE`, and the
+injection input and output may be the same buffer range because the gates are
+read before the new injection is written. Every output (updated residual,
+scales, Q8_1 digits and block scales, injection) is bit-identical to the split
+sequence. The planner uses it for the attention residual update and the next
+FFN mixer when the fused Q8 hyper-connection route applies; the single-block
+and 512-row-block loops both take it. `Options.DisablePrefillHCCombineNorm` and
+`YUUKA_QWEN4_NO_HC_COMBINE_NORM=1` keep the split ops for A/B measurement, and
+`YUUKA_QWEN4_HC_COMBINE_NORM_RESTAGE=1` selects the re-read operand for the
+norm stage. `hip_hc_correctness` compares the fused and split routes at
+1/64/129/512 rows, row offsets 7/512, stage and restage modes, aliased
+injection ranges, and Q8_0/Q4_K/Q5_K/Q6_K injection weights.
 
 ABI 28 adds `MOE_REDUCE_HC_COMBINE_Q8`, the Phase 7 fusion of the routed-expert
 reduce, the hyper-connection residual update, and the next mixer's norm, Q8_1
@@ -844,11 +866,21 @@ faster on F16 rows and the flag moves the fast-route cosine. The op requires
 four streams, `hidden % 4 == 0`, `(hidden * streams) % 128 == 0`, and a row that
 fits the 56 KiB LDS stage.
 
-ABI 38 is the current version. It adds `YUUKA_OP_FLAG_F32_ROUTER_LEGACY` on
-the F32 2048->256 GEMM on path AUTO or WMMA for 1..4096 rows: the op keeps the
-legacy 64x64 FP32 router tile instead of the wide 104x256 tile selected from
-256 rows. Both tiles are bit-identical; the flag is an A/B measurement switch
-and adds no opcode.
+ABI 39 is the current version. It adds `HC_WRITE_NORM_QUANT_Q8` (opcode 78),
+the prefill-only fusion of `HC_WRITE_COMBINE` and `HC_NORM_QUANT_Q8` described
+above. `n={hidden,streams,rows}`, `f[0]=eps`, `u[0]` selects Q8_0 or the
+K-quant injection layout, and `u[1]` selects the LDS stage (`0`) or the re-read
+A/B mode (`1`). It takes the nine buffers in order: FP32 residual in place,
+FP32 sublayer output, FP32 injection gates, FP32 norm weights, packed injection
+weights, FP32 injection output, FP32 scales, int8 Q8_1 digits, and float2 Q8_1
+block scales. The injection input and output may share the same buffer range;
+every other writable overlap is rejected. Its native correctness test compares
+every output bit for bit with the two split ops.
+
+ABI 38 adds `YUUKA_OP_FLAG_F32_ROUTER_LEGACY` on the F32 2048->256 GEMM on path
+AUTO or WMMA for 1..4096 rows: the op keeps the legacy 64x64 FP32 router tile
+instead of the wide 104x256 tile selected from 256 rows. Both tiles are
+bit-identical; the flag is an A/B measurement switch and adds no opcode.
 
 ABI 37 adds the padded-bucket F16 routed-expert schedule: `MOE_ROUTE` writes
 16-row-padded buckets and a `buf[9]` F16 work-tile descriptor list, and the F16

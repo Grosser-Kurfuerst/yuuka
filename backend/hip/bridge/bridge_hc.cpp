@@ -188,6 +188,80 @@ yuuka_status validate_hc_plan_op(const yuuka_op & op) {
         return validate_plan_spans(op, {{out_bytes, 16, true}, {input_bytes, 16},
             {weights, 16}, {residual, 16}, {scale_bytes, 4}, {norm_bytes, 4}});
     }
+    if (op.code == YUUKA_OP_HC_WRITE_NORM_QUANT_Q8) {
+        uint64_t row_el = 0, stream_el = 0, groups = 0, elements = 0;
+        const uint32_t inject_dtype = op.u[0] == 0 ? YUUKA_DTYPE_Q8_0 : op.u[0];
+        const yuuka::QuantTrait * trait = yuuka::quant_trait(inject_dtype);
+        const bool inject_ok =
+            trait != nullptr && trait->hip_dense && trait->dense_k_align > 0 &&
+            (inject_dtype == YUUKA_DTYPE_Q8_0 || inject_dtype == YUUKA_DTYPE_Q4_K ||
+             inject_dtype == YUUKA_DTYPE_Q5_K || inject_dtype == YUUKA_DTYPE_Q6_K);
+        if (hidden == 0 || streams != 4 || rows == 0 || hidden % 4 != 0 ||
+            op.u[1] > 1 || !inject_ok ||
+            (op.flags & ~YUUKA_OP_FLAG_TAIL) != 0 ||
+            __builtin_mul_overflow(rows, hidden, &row_el) ||
+            __builtin_mul_overflow(streams, hidden, &stream_el) ||
+            __builtin_mul_overflow(rows, streams, &groups) ||
+            __builtin_mul_overflow(groups, hidden, &elements) ||
+            stream_el % 128 != 0 ||
+            stream_el % static_cast<uint64_t>(trait->block_elements) != 0 ||
+            stream_el > 56 * 1024 / 4 ||
+            elements > UINT64_MAX / 4) {
+            return fail(YUUKA_ERR_INVALID_ARGUMENT,
+                        "invalid HC write/norm/quant Q8 dimensions");
+        }
+        uint64_t inject_row_bytes = 0;
+        uint64_t inject_w_bytes = 0;
+        if (!checked_row_bytes(stream_el, inject_dtype, &inject_row_bytes) ||
+            __builtin_mul_overflow(inject_row_bytes, uint64_t(4), &inject_w_bytes)) {
+            return fail(YUUKA_ERR_INVALID_ARGUMENT,
+                        "HC write/norm/quant Q8 injection size overflow");
+        }
+        for (int i = 0; i < 9; ++i) {
+            if (op.buf[i] == nullptr) {
+                return fail(YUUKA_ERR_INVALID_ARGUMENT,
+                            "HC write/norm/quant Q8 buffer %d is null", i);
+            }
+        }
+        const uint64_t residual_bytes = elements * 4;
+        const uint64_t norm_bytes = stream_el * 4;
+        const uint64_t group_bytes = groups * 4;
+        const uint64_t ds_bytes = (elements / 32) * 8;
+        const plan_span spans[9] = {
+            {residual_bytes, 16, true},
+            {row_el * 4, 16, false},
+            {group_bytes, 4, false},
+            {norm_bytes, 16, false},
+            {inject_w_bytes, 16, false},
+            {group_bytes, 4, true},
+            {group_bytes, 4, true},
+            {elements, 4, true},
+            {ds_bytes, 8, true},
+        };
+        for (int i = 0; i < 9; ++i) {
+            if (!aligned_op_range(op, i, spans[i].bytes, spans[i].alignment)) {
+                return fail(YUUKA_ERR_INVALID_ARGUMENT,
+                            "HC write/norm/quant Q8 has an invalid buffer %d", i);
+            }
+        }
+        const bool inject_alias = op.buf[2] == op.buf[5] && op.off[2] == op.off[5];
+        for (int i = 0; i < 9; ++i) {
+            for (int j = 0; j < i; ++j) {
+                if ((!spans[i].writable && !spans[j].writable) ||
+                    op.buf[i] != op.buf[j] ||
+                    op.off[i] >= op.off[j] + spans[j].bytes ||
+                    op.off[j] >= op.off[i] + spans[i].bytes) {
+                    continue;
+                }
+                if (inject_alias && ((i == 5 && j == 2) || (i == 2 && j == 5))) {
+                    continue;
+                }
+                return fail(YUUKA_ERR_INVALID_ARGUMENT,
+                            "HC write/norm/quant Q8 buffers %d and %d overlap", i, j);
+            }
+        }
+        return YUUKA_OK;
+    }
     if (op.code == YUUKA_OP_HC_NORM_QUANT_Q8) {
         uint64_t row_el = 0, stream_el = 0, groups = 0, elements = 0;
         const uint32_t inject_dtype = op.u[0] == 0 ? YUUKA_DTYPE_Q8_0 : op.u[0];
@@ -750,6 +824,21 @@ yuuka_status dispatch_hc_scale_silu(const yuuka_op & op, const OpContext & ctx) 
     (void)op;
     yuuka::launch_hc_scale_silu(op_ptr<float>(op, 0), op.n[0], op.f[0], stream);
                 return YUUKA_OK;
+}
+
+yuuka_status dispatch_hc_write_norm_quant_q8(const yuuka_op & op, const OpContext & ctx) {
+    const hipStream_t stream = ctx.owner->stream;
+    const uint32_t inject_dtype = op.u[0] == 0 ? YUUKA_DTYPE_Q8_0 : op.u[0];
+    const auto error = yuuka::launch_hc_write_norm_quant_q8(
+        op_ptr<float>(op, 0), op_ptr<const float>(op, 1),
+        op_ptr<const float>(op, 2), op_ptr<const float>(op, 3),
+        op_ptr<const void>(op, 4), op_ptr<float>(op, 5), op_ptr<float>(op, 6),
+        op_ptr<void>(op, 7), op_ptr<void>(op, 8), op.n[0], op.n[1], op.n[2],
+        op.f[0], inject_dtype, op.u[1] == 0, stream);
+    if (error != hipSuccess) {
+        return fail(YUUKA_ERR_DEVICE, "HC write/norm/quant Q8: %s", hip_error(error));
+    }
+    return YUUKA_OK;
 }
 
 yuuka_status dispatch_hc_norm_quant_q8(const yuuka_op & op, const OpContext & ctx) {

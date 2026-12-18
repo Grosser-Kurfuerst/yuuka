@@ -335,6 +335,25 @@ hipError_t launch_hc_norm_quant_q8(float * inject_out, float * scales, void * qs
     const float * residual, const float * norm_w, const void * inject_w,
     uint64_t hidden, uint64_t streams, uint64_t rows, float eps, uint32_t dtype,
     hipStream_t stream);
+/* launch_hc_write_norm_quant_q8 fuses the hyper-connection residual update
+ * (HC_WRITE_COMBINE) with the next mixer's norm, Q8_1 quantization, and
+ * injection dots (HC_NORM_QUANT_Q8). residual is the [rows,streams,hidden]
+ * FP32 residual updated in place, sub_out is the [rows,hidden] sublayer output,
+ * inject is the [rows,streams] gate of the sublayer being added, norm_w is the
+ * next [streams,hidden] norm weight, and inject_w is the next
+ * [streams,streams*hidden] injection weight in dtype (Q8_0, Q4_K, Q5_K, or
+ * Q6_K). It writes inject_out [rows,streams], scales [rows,streams], Q8_1
+ * digits qs [rows,streams*hidden], and block scales ds
+ * [rows,streams*hidden/32]. stage_row keeps the updated residual row in LDS
+ * for the norm pass; without it the norm re-reads the row. Every output is
+ * bit-identical to the two split kernels. Requires streams == 4, hidden
+ * divisible by 4, streams*hidden divisible by 128 (and by 256 for K-quant
+ * injection), and streams*hidden*4 <= 56 KiB when staging. */
+hipError_t launch_hc_write_norm_quant_q8(
+    float * residual, const float * sub_out, const float * inject, const float * norm_w,
+    const void * inject_w, float * inject_out, float * scales, void * qs, void * ds,
+    uint64_t hidden, uint64_t streams, uint64_t rows, float eps, uint32_t dtype,
+    bool stage_row, hipStream_t stream);
 /* launch_moe_reduce_hc_combine_q8 fuses the routed-expert reduce, the gated
  * shared expert, the hyper-connection residual update, and the next mixer's
  * norm, Q8_1 quantization, and Q8_0/K-quant injection dots into one pass over

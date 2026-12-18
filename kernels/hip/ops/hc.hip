@@ -462,6 +462,174 @@ __global__ void hc_norm_quant_q8(float * inject_out, float * scales, int8_t * qs
     }
 }
 
+// hc_write_norm_quant_q8 fuses the attention or FFN residual update
+// (HC_WRITE_COMBINE) with the next mixer's norm, Q8_1 quantization, and
+// injection (HC_NORM_QUANT_Q8). Each CTA owns one row: it forms the updated
+// four-stream residual row, optionally stages it in LDS, and then runs the
+// same RMS reduction, 128-value quantization chunks, and injection dot
+// accumulation as hc_norm_quant_q8. Every arithmetic expression and reduction
+// order follows the two split kernels, so the updated residual, Q8_1 digits,
+// block scales, scales, and injection gates are bit-identical. The inject
+// gates are read into registers before the new injection output is written,
+// which allows the input and output injection ranges to alias.
+template <uint32_t InjectDType, bool kStageRow>
+__global__ void hc_write_norm_quant_q8(
+    float * residual, const float * sub_out, const float * inject, const float * norm_w,
+    const uint8_t * inject_w, float * inject_out, float * scales, int8_t * qs,
+    float2 * ds, uint64_t hidden, uint64_t streams, float eps,
+    uint64_t inject_row_bytes) {
+    extern __shared__ float4 stage[];
+    const uint64_t row = blockIdx.x;
+    const uint64_t width = hidden * streams;
+    const uint64_t w4 = hidden / 4;
+    const float inv_streams = 1.0f / float(streams);
+    const float4 * sub_row = reinterpret_cast<const float4 *>(sub_out + row * hidden);
+    __shared__ float4 scratch[kStreamsPerRow][kNormThreads];
+    __shared__ float scale[kStreamsPerRow];
+    __shared__ float warp_inject[kThreads / kWave][4];
+
+    float gates[kStreamsPerRow];
+    #pragma unroll
+    for (unsigned st = 0; st < kStreamsPerRow; ++st) {
+        gates[st] = 2.0f * gate_activation(inject[row * streams + st] * inv_streams,
+                                            YUUKA_GATE_SIGMOID);
+    }
+    for (uint64_t c = threadIdx.x; c < w4; c += kThreads) {
+        const float4 sub = sub_row[c];
+        float4 * base = reinterpret_cast<float4 *>(residual) +
+                        row * streams * w4 + c;
+        // Load every stream before storing so the four memory streams overlap
+        // in flight instead of serializing behind a possible alias.
+        const float4 r0 = base[0 * w4];
+        const float4 r1 = base[1 * w4];
+        const float4 r2 = base[2 * w4];
+        const float4 r3 = base[3 * w4];
+        const float4 v0 = make_float4(r0.x + gates[0] * sub.x, r0.y + gates[0] * sub.y,
+                                      r0.z + gates[0] * sub.z, r0.w + gates[0] * sub.w);
+        const float4 v1 = make_float4(r1.x + gates[1] * sub.x, r1.y + gates[1] * sub.y,
+                                      r1.z + gates[1] * sub.z, r1.w + gates[1] * sub.w);
+        const float4 v2 = make_float4(r2.x + gates[2] * sub.x, r2.y + gates[2] * sub.y,
+                                      r2.z + gates[2] * sub.z, r2.w + gates[2] * sub.w);
+        const float4 v3 = make_float4(r3.x + gates[3] * sub.x, r3.y + gates[3] * sub.y,
+                                      r3.z + gates[3] * sub.z, r3.w + gates[3] * sub.w);
+        base[0 * w4] = v0;
+        base[1 * w4] = v1;
+        base[2 * w4] = v2;
+        base[3 * w4] = v3;
+        if constexpr (kStageRow) {
+            stage[0 * w4 + c] = v0;
+            stage[1 * w4 + c] = v1;
+            stage[2 * w4 + c] = v2;
+            stage[3 * w4 + c] = v3;
+        }
+    }
+    __syncthreads();
+
+    const unsigned s = threadIdx.x / kNormThreads;
+    const unsigned tid = threadIdx.x % kNormThreads;
+    float4 sq{};
+    for (uint64_t c = tid; c < w4; c += kNormThreads) {
+        const float4 v = kStageRow
+            ? stage[s * w4 + c]
+            : reinterpret_cast<const float4 *>(residual + row * width + s * hidden)[c];
+        sq.x = fmaf(v.x, v.x, sq.x);
+        sq.y = fmaf(v.y, v.y, sq.y);
+        sq.z = fmaf(v.z, v.z, sq.z);
+        sq.w = fmaf(v.w, v.w, sq.w);
+    }
+    scratch[s][tid] = sq;
+    __syncthreads();
+    if (tid < kWave) {
+        const float4 hi = scratch[s][tid + kWave];
+        sq.x += hi.x;
+        sq.y += hi.y;
+        sq.z += hi.z;
+        sq.w += hi.w;
+        #pragma unroll
+        for (int stride = kWave / 2; stride > 0; stride >>= 1) {
+            sq.x += __shfl_down(sq.x, stride);
+            sq.y += __shfl_down(sq.y, stride);
+            sq.z += __shfl_down(sq.z, stride);
+            sq.w += __shfl_down(sq.w, stride);
+        }
+        if (tid == 0) {
+            const float sum = (sq.x + sq.z) + (sq.y + sq.w);
+            scale[s] = rsqrtf(__fadd_rn(sum / float(hidden), eps));
+        }
+    }
+    __syncthreads();
+    const float norm_scale = scale[s];
+    if (tid == 0) {
+        scales[row * streams + s] = norm_scale;
+    }
+
+    const int warp = threadIdx.x / kWave;
+    const int lane = threadIdx.x % kWave;
+    const uint64_t warps_per_row = width / 128;
+    float injection[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (uint64_t chunk = static_cast<uint64_t>(warp); chunk < warps_per_row;
+         chunk += kThreads / kWave) {
+        const uint64_t col0 = chunk * 128 + lane * 4;
+        const unsigned st = static_cast<unsigned>(col0 / hidden);
+        const uint64_t c0 = col0 % hidden;
+        const float chunk_scale = scale[st];
+        const float4 v = kStageRow
+            ? stage[st * w4 + c0 / 4]
+            : *reinterpret_cast<const float4 *>(residual + row * width + st * hidden + c0);
+        const float4 w = *reinterpret_cast<const float4 *>(norm_w + st * hidden + c0);
+        const float4 value = make_float4(v.x * chunk_scale * w.x, v.y * chunk_scale * w.y,
+                                         v.z * chunk_scale * w.z, v.w * chunk_scale * w.w);
+        #pragma unroll
+        for (int out = 0; out < 4; ++out) {
+            const uint8_t * irow = inject_w + static_cast<uint64_t>(out) * inject_row_bytes;
+            hc_inject4<InjectDType>(irow, col0, value, injection[out]);
+        }
+
+        float amax = fmaxf(fmaxf(fabsf(value.x), fabsf(value.y)),
+                           fmaxf(fabsf(value.z), fabsf(value.w)));
+        #pragma unroll
+        for (int offset = 1; offset < 8; offset <<= 1) {
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffffffffffull, amax, offset));
+        }
+        const float d = amax / 127.0f;
+        const float inv = amax > 0.0f ? 127.0f / amax : 0.0f;
+        const int q0 = static_cast<int>(fmaxf(-127.0f, fminf(127.0f, rintf(value.x * inv))));
+        const int q1 = static_cast<int>(fmaxf(-127.0f, fminf(127.0f, rintf(value.y * inv))));
+        const int q2 = static_cast<int>(fmaxf(-127.0f, fminf(127.0f, rintf(value.z * inv))));
+        const int q3 = static_cast<int>(fmaxf(-127.0f, fminf(127.0f, rintf(value.w * inv))));
+        *reinterpret_cast<int32_t *>(qs + row * width + col0) = pack4_i8(q0, q1, q2, q3);
+        float sum = static_cast<float>(q0 + q1 + q2 + q3);
+        #pragma unroll
+        for (int offset = 1; offset < 8; offset <<= 1) {
+            sum += __shfl_xor_sync(0xffffffffffffffffull, sum, offset);
+        }
+        if ((lane & 7) == 0) {
+            ds[row * (width / 32) + col0 / 32] = make_float2(d, d * sum);
+        }
+    }
+
+    #pragma unroll
+    for (int out = 0; out < 4; ++out) {
+        float value = injection[out];
+        #pragma unroll
+        for (int stride = kWave / 2; stride > 0; stride >>= 1) {
+            value += __shfl_down(value, stride);
+        }
+        if (lane == 0) {
+            warp_inject[warp][out] = value;
+        }
+    }
+    __syncthreads();
+    if (threadIdx.x < 4) {
+        float total = 0.0f;
+        #pragma unroll
+        for (unsigned source = 0; source < kThreads / kWave; ++source) {
+            total += warp_inject[source][threadIdx.x];
+        }
+        inject_out[row * streams + threadIdx.x] = total;
+    }
+}
+
 __global__ void scale_silu_vec4(float4 * x, uint64_t elements, float scale) {
     for (uint64_t i = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
          i < elements; i += uint64_t(gridDim.x) * blockDim.x) {
@@ -808,6 +976,65 @@ hipError_t launch_hc_norm_quant_q8(float * inject_out, float * scales, void * qs
         default:
             launch(std::integral_constant<uint32_t, YUUKA_DTYPE_Q6_K>{});
             break;
+    }
+    return hipGetLastError();
+}
+
+hipError_t launch_hc_write_norm_quant_q8(
+    float * residual, const float * sub_out, const float * inject, const float * norm_w,
+    const void * inject_w, float * inject_out, float * scales, void * qs, void * ds,
+    uint64_t hidden, uint64_t streams, uint64_t rows, float eps, uint32_t dtype,
+    bool stage_row, hipStream_t stream) {
+    const uint64_t width = hidden * streams;
+    const bool kquant_inject = dtype == YUUKA_DTYPE_Q4_K || dtype == YUUKA_DTYPE_Q5_K ||
+                               dtype == YUUKA_DTYPE_Q6_K;
+    const size_t stage_bytes = stage_row ? static_cast<size_t>(width) * sizeof(float) : 0;
+    if (residual == nullptr || sub_out == nullptr || inject == nullptr || norm_w == nullptr ||
+        inject_w == nullptr || inject_out == nullptr || scales == nullptr || qs == nullptr ||
+        ds == nullptr || streams != kStreamsPerRow || hidden == 0 || hidden % 4 != 0 ||
+        rows == 0 || rows > UINT32_MAX || width % 128 != 0 ||
+        (dtype != YUUKA_DTYPE_Q8_0 && !kquant_inject) ||
+        (kquant_inject && width % 256 != 0) || width > 56 * 1024 / sizeof(float) ||
+        !aligned16(residual) || !aligned16(sub_out) || !aligned16(norm_w) ||
+        reinterpret_cast<uintptr_t>(inject) % alignof(float) != 0 ||
+        reinterpret_cast<uintptr_t>(inject_out) % alignof(float) != 0 ||
+        reinterpret_cast<uintptr_t>(scales) % alignof(float) != 0 ||
+        reinterpret_cast<uintptr_t>(qs) % alignof(int32_t) != 0 ||
+        reinterpret_cast<uintptr_t>(ds) % alignof(float2) != 0) {
+        return hipErrorInvalidValue;
+    }
+    const auto * weights = static_cast<const uint8_t *>(inject_w);
+    const uint64_t row_bytes = yuuka_packed_row_bytes(dtype, width);
+    if (row_bytes == 0) {
+        return hipErrorNotSupported;
+    }
+    const auto launch = [&](auto tag, auto stage_tag) {
+        constexpr uint32_t kDType = decltype(tag)::value;
+        hc_write_norm_quant_q8<kDType, decltype(stage_tag)::value>
+            <<<static_cast<unsigned>(rows), kThreads, stage_bytes, stream>>>(
+                residual, sub_out, inject, norm_w, weights, inject_out, scales,
+                static_cast<int8_t *>(qs), static_cast<float2 *>(ds), hidden, streams,
+                eps, row_bytes);
+    };
+    const auto run = [&](auto tag) {
+        if (stage_row) launch(tag, std::true_type{});
+        else launch(tag, std::false_type{});
+    };
+    switch (dtype) {
+        case YUUKA_DTYPE_Q8_0:
+            run(std::integral_constant<uint32_t, YUUKA_DTYPE_Q8_0>{});
+            break;
+        case YUUKA_DTYPE_Q4_K:
+            run(std::integral_constant<uint32_t, YUUKA_DTYPE_Q4_K>{});
+            break;
+        case YUUKA_DTYPE_Q5_K:
+            run(std::integral_constant<uint32_t, YUUKA_DTYPE_Q5_K>{});
+            break;
+        case YUUKA_DTYPE_Q6_K:
+            run(std::integral_constant<uint32_t, YUUKA_DTYPE_Q6_K>{});
+            break;
+        default:
+            return hipErrorNotSupported;
     }
     return hipGetLastError();
 }

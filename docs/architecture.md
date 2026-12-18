@@ -442,6 +442,15 @@ Event -> Go completion -> sampling/streaming
   tile instead of the wide 104x256 tile selected from 256 rows. Both tiles keep
   one ascending-K FP32 accumulator per output and are bit-identical; the flag is
   an A/B measurement switch and adds no opcode.
+- ABI 39 adds `HC_WRITE_NORM_QUANT_Q8` (opcode 78), the prefill-only fusion of
+  `HC_WRITE_COMBINE` and `HC_NORM_QUANT_Q8`: one workgroup updates a
+  four-stream residual row, stages it in LDS, reduces the per-stream norm
+  scales, and emits the Q8_1 digits, block scales, and next-mixer injection
+  gates with the split kernels' arithmetic and reduction order. The updated
+  residual and every output are bit-identical to the split pair. The injection
+  input and output may share a buffer range; every other writable overlap is
+  rejected. `Options.DisablePrefillHCCombineNorm` selects the split pair for
+  A/B measurement.
 ABI 17 lets a prefill HC norm write a packed BF16 copy alongside its FP32
 output. ABI 19 lets both HC norm forms accumulate the four-channel injection
 gate from the exact FP32 normalized registers into a caller-owned ping-pong

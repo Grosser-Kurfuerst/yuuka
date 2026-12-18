@@ -12,7 +12,7 @@
 extern "C" {
 #endif
 
-#define YUUKA_HIP_ABI_VERSION 38
+#define YUUKA_HIP_ABI_VERSION 39
 
 #if defined(_WIN32)
 #define YUUKA_API __declspec(dllexport)
@@ -221,7 +221,8 @@ typedef enum yuuka_op_code {
     YUUKA_OP_HC_CONCAT = 76,
     /* Increments the graph dynamic position slot on the device by n[0]. It is
      * graph-only and has no buffer slots. */
-    YUUKA_OP_DYNAMIC_ADVANCE = 77
+    YUUKA_OP_DYNAMIC_ADVANCE = 77,
+    YUUKA_OP_HC_WRITE_NORM_QUANT_Q8 = 78
 } yuuka_op_code;
 
 /* Route selector for opcodes whose math is shared and only the launch strategy
@@ -490,6 +491,26 @@ static inline int yuuka_moe_padded_rows(uint64_t rows, uint64_t experts,
  *   Q8_1 digits [rows,streams*hidden], buf6 float2 Q8_1 block scales
  *   [rows,streams*hidden/32]. It matches the split norm + quantize + inject
  *   arithmetic and lets the planner drop the FP32 normalized matrix.
+ *
+ * HC_WRITE_NORM_QUANT_Q8: prefill-only fusion of HC_WRITE_COMBINE and
+ *   HC_NORM_QUANT_Q8 for one sublayer residual update followed by the next
+ *   mixer's norm, Q8_1 quantization, and injection. n={hidden,streams,rows},
+ *   f[0]=eps, u[0]=injection weight dtype (0 selects Q8_0; Q4_K, Q5_K, and
+ *   Q6_K are also accepted), u[1]=0 stages the updated residual row in LDS for
+ *   the norm pass and u[1]=1 re-reads it for A/B measurement. buf0 FP32
+ *   residual [rows,streams,hidden] updated in place, buf1 FP32 sublayer output
+ *   [rows,hidden], buf2 FP32 injection gates [rows,streams] of the sublayer
+ *   being added, buf3 FP32 norm weights [streams,hidden], buf4 packed
+ *   injection weights [streams,streams*hidden] in u[0], buf5 FP32 injection
+ *   output [rows,streams], buf6 FP32 per-(row,stream) scales [rows,streams],
+ *   buf7 int8 Q8_1 digits [rows,streams*hidden], buf8 float2 Q8_1 block scales
+ *   [rows,streams*hidden/32]. buf2 and buf5 may be the same buffer range
+ *   because the gates are read before the new injection is written; every
+ *   other writable overlap is rejected. The arithmetic is the split
+ *   HC_WRITE_COMBINE plus HC_NORM_QUANT_Q8 arithmetic, so residual, digits,
+ *   scales, and injection are bit-identical. Requires streams==4, hidden
+ *   divisible by 4, streams*hidden divisible by 128 (and by 256 for K-quant
+ *   injection), and streams*hidden*4 <= 56 KiB for the LDS stage.
  *
  * MOE_REDUCE_HC_COMBINE_Q8: prefill-only fusion of MOE_REDUCE_ADD (with the
  *   shared expert), HC_WRITE_COMBINE, and HC_NORM_QUANT_Q8 into one pass over

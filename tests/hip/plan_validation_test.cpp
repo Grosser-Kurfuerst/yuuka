@@ -350,7 +350,7 @@ bool test_plan_path_guards(yuuka_device * device, yuuka_buffer * roomy) {
         yuuka_stream_destroy(stream);
         return false;
     }
-    for (uint32_t code : {0u, uint32_t(YUUKA_OP_DYNAMIC_ADVANCE) + 1}) {
+    for (uint32_t code : {0u, uint32_t(YUUKA_OP_HC_WRITE_NORM_QUANT_Q8) + 1}) {
         yuuka_op op = make_op(code, roomy);
         ok = expect(yuuka_plan_add(plan, &op), YUUKA_ERR_UNSUPPORTED,
                     code == 0 ? "opcode below range" : "opcode above range") && ok;
@@ -368,7 +368,7 @@ bool test_plan_path_guards(yuuka_device * device, yuuka_buffer * roomy) {
     }
     // Every enum value must own a descriptor row. An unregistered code is the
     // only path that reports "unknown op code" from plan_add.
-    for (uint32_t code = YUUKA_OP_GEMV; code <= YUUKA_OP_DYNAMIC_ADVANCE; ++code) {
+    for (uint32_t code = YUUKA_OP_GEMV; code <= YUUKA_OP_HC_WRITE_NORM_QUANT_Q8; ++code) {
         yuuka_plan * coverage = nullptr;
         if (yuuka_plan_create(device, &coverage) != YUUKA_OK) {
             std::fprintf(stderr, "descriptor coverage create: %s\n", yuuka_last_error());
@@ -434,7 +434,7 @@ bool test_every_opcode_rejection(yuuka_device * device) {
     int rejected_null = 0;
     int rejected_short = 0;
     int rejected_dtype = 0;
-    for (uint32_t code = YUUKA_OP_GEMV; code <= YUUKA_OP_DYNAMIC_ADVANCE; ++code) {
+    for (uint32_t code = YUUKA_OP_GEMV; code <= YUUKA_OP_HC_WRITE_NORM_QUANT_Q8; ++code) {
         if (code == YUUKA_OP_DYNAMIC_ADVANCE) {
             // The graph-only position update has no buffer slots; its own
             // shape and flag admission is checked here.
@@ -527,7 +527,7 @@ bool test_every_opcode_rejection(yuuka_device * device) {
                 rejected_null, rejected_short, rejected_dtype,
                 sizeof(dtype_free) / sizeof(dtype_free[0]));
     // One bufferless opcode (DYNAMIC_ADVANCE) is checked separately above.
-    const int total = YUUKA_OP_DYNAMIC_ADVANCE - YUUKA_OP_GEMV;
+    const int total = YUUKA_OP_HC_WRITE_NORM_QUANT_Q8 - YUUKA_OP_GEMV;
     ok = ok && rejected_null == total && rejected_short == total;
     yuuka_buffer_free(tiny);
     yuuka_buffer_free(roomy);

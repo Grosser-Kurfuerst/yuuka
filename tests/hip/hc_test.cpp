@@ -580,6 +580,149 @@ uint16_t f16_pattern(size_t index) {
 // hyper-connection combine + norm/quantize op against the three split ops it
 // replaces. Every output must be bit-identical, which is the contract that lets
 // the planner drop the intermediate passes without moving the numerics.
+// check_write_norm_quant_q8 compares the fused HC_WRITE_COMBINE +
+// HC_NORM_QUANT_Q8 op with the two split ops it replaces. Every output and the
+// updated residual must be bit-identical, including when the injection input
+// and output share one range and when the block starts at a nonzero row.
+void check_write_norm_quant_q8(yuuka_test::Fixture & f, int rows, int hidden,
+                               bool stage_row = true, int row0 = 0,
+                               uint32_t inject_dtype = YUUKA_DTYPE_Q8_0,
+                               bool alias_inject = false) {
+    using yuuka_test::check;
+    using yuuka_test::compare;
+    constexpr int streams = 4;
+    const int width = streams * hidden;
+    const size_t total_rows = size_t(row0) + rows;
+    const size_t res_size = size_t(rows) * width;
+    const size_t ds_bytes = size_t(rows) * (width / 32) * 8;
+    const uint64_t res_off = uint64_t(row0) * width * sizeof(float);
+    const uint64_t sub_off = uint64_t(row0) * hidden * sizeof(float);
+    const uint64_t stream_off = uint64_t(row0) * streams * sizeof(float);
+    const uint64_t qs_off = uint64_t(row0) * width;
+    const uint64_t ds_off = uint64_t(row0) * (width / 32) * 8;
+
+    std::vector<float> residual(total_rows * width, 91.0f);
+    std::vector<float> sub_out(total_rows * hidden, 92.0f);
+    std::vector<float> inject(total_rows * streams, 93.0f);
+    std::vector<float> normw(size_t(streams) * hidden);
+    for (size_t i = 0; i < residual.size(); ++i) residual[i] = float(int(i % 67) - 33) * 0.019f;
+    for (size_t i = 0; i < sub_out.size(); ++i) sub_out[i] = float(int(i % 41) - 20) * 0.031f;
+    for (size_t i = 0; i < inject.size(); ++i) inject[i] = float(int(i % 17) - 8) * 0.25f;
+    for (size_t i = 0; i < normw.size(); ++i) normw[i] = 0.7f + (i % 31) * 0.09f;
+    const auto inject_weights = inject_dtype == YUUKA_DTYPE_Q8_0
+        ? q8_weights(4, size_t(width))
+        : kquant_weights(inject_dtype, 4, size_t(width), 47);
+
+    auto * expected_res = f.upload(residual);
+    auto * actual_res = f.upload(residual);
+    auto * sub_out_buf = f.upload(sub_out);
+    auto * normw_buf = f.upload(normw);
+    auto * inject_w_buf = f.upload(inject_weights);
+    auto * split_inject_in = f.upload(inject);
+    auto * actual_inject_in = f.upload(inject);
+    auto * split_inject = alias_inject ? split_inject_in : f.alloc(total_rows * streams * sizeof(float));
+    auto * actual_inject = alias_inject ? actual_inject_in : f.alloc(total_rows * streams * sizeof(float));
+    auto * split_scales = f.alloc(total_rows * streams * sizeof(float));
+    auto * actual_scales = f.alloc(total_rows * streams * sizeof(float));
+    auto * split_qs = f.alloc(total_rows * width);
+    auto * actual_qs = f.alloc(total_rows * width);
+    auto * split_ds = f.alloc(total_rows * (width / 32) * 8);
+    auto * actual_ds = f.alloc(total_rows * (width / 32) * 8);
+
+    auto * split = f.plan();
+    yuuka_op combine{};
+    combine.code = YUUKA_OP_HC_WRITE_COMBINE;
+    combine.buf[0] = expected_res; combine.buf[1] = sub_out_buf; combine.buf[2] = split_inject_in;
+    combine.off[0] = res_off; combine.off[1] = sub_off; combine.off[2] = stream_off;
+    combine.n[0] = hidden; combine.n[1] = streams; combine.n[2] = rows;
+    check(yuuka_plan_add(split, &combine), "add split HC write combine");
+    yuuka_op quant{};
+    quant.code = YUUKA_OP_HC_NORM_QUANT_Q8;
+    quant.buf[0] = expected_res; quant.buf[1] = normw_buf; quant.buf[2] = inject_w_buf;
+    quant.buf[3] = split_inject; quant.buf[4] = split_scales;
+    quant.buf[5] = split_qs; quant.buf[6] = split_ds;
+    quant.off[0] = res_off; quant.off[3] = stream_off; quant.off[4] = stream_off;
+    quant.off[5] = qs_off; quant.off[6] = ds_off;
+    quant.n[0] = hidden; quant.n[1] = streams; quant.n[2] = rows; quant.f[0] = 1e-6f;
+    quant.u[0] = inject_dtype;
+    check(yuuka_plan_add(split, &quant), "add split HC norm/quant Q8");
+    f.execute(split);
+
+    auto * fused = f.plan();
+    yuuka_op op{};
+    op.code = YUUKA_OP_HC_WRITE_NORM_QUANT_Q8;
+    op.buf[0] = actual_res; op.buf[1] = sub_out_buf;
+    op.buf[2] = alias_inject ? actual_inject_in : actual_inject_in;
+    op.buf[3] = normw_buf; op.buf[4] = inject_w_buf;
+    op.buf[5] = actual_inject; op.buf[6] = actual_scales;
+    op.buf[7] = actual_qs; op.buf[8] = actual_ds;
+    op.off[0] = res_off; op.off[1] = sub_off; op.off[2] = stream_off;
+    op.off[5] = stream_off; op.off[6] = stream_off;
+    op.off[7] = qs_off; op.off[8] = ds_off;
+    op.n[0] = hidden; op.n[1] = streams; op.n[2] = rows;
+    op.f[0] = 1e-6f;
+    op.u[0] = inject_dtype;
+    op.u[1] = stage_row ? 0 : 1;
+    check(yuuka_plan_add(fused, &op), "add fused HC write/norm/quant Q8");
+    auto bad = op;
+    bad.n[1] = 2;
+    if (yuuka_plan_add(fused, &bad) != YUUKA_ERR_INVALID_ARGUMENT) {
+        throw std::runtime_error("fused HC write/norm/quant accepted a non-four-stream shape");
+    }
+    bad = op;
+    bad.u[0] = YUUKA_DTYPE_F16;
+    if (yuuka_plan_add(fused, &bad) != YUUKA_ERR_INVALID_ARGUMENT) {
+        throw std::runtime_error("fused HC write/norm/quant accepted an unsupported inject dtype");
+    }
+    bad = op;
+    bad.u[1] = 2;
+    if (yuuka_plan_add(fused, &bad) != YUUKA_ERR_INVALID_ARGUMENT) {
+        throw std::runtime_error("fused HC write/norm/quant accepted an unknown stage mode");
+    }
+    bad = op;
+    bad.flags = 2u;
+    if (yuuka_plan_add(fused, &bad) != YUUKA_ERR_INVALID_ARGUMENT) {
+        throw std::runtime_error("fused HC write/norm/quant accepted an unknown flag");
+    }
+    bad = op;
+    bad.buf[8] = nullptr;
+    if (yuuka_plan_add(fused, &bad) != YUUKA_ERR_INVALID_ARGUMENT) {
+        throw std::runtime_error("fused HC write/norm/quant accepted a missing buffer");
+    }
+    bad = op;
+    bad.buf[6] = normw_buf; bad.off[6] = 0;
+    if (yuuka_plan_add(fused, &bad) != YUUKA_ERR_INVALID_ARGUMENT) {
+        throw std::runtime_error("fused HC write/norm/quant accepted overlapping outputs");
+    }
+    f.execute(fused);
+
+    const auto slice_f = [](std::vector<float> values, size_t offset, size_t count) {
+        return std::vector<float>(values.begin() + offset, values.begin() + offset + count);
+    };
+    const auto bytes = [](std::vector<uint8_t> values, size_t offset, size_t count) {
+        return std::vector<uint8_t>(values.begin() + offset, values.begin() + offset + count);
+    };
+    compare("fused write/norm residual",
+            slice_f(f.download<float>(actual_res, total_rows * width), res_off / 4, res_size),
+            slice_f(f.download<float>(expected_res, total_rows * width), res_off / 4, res_size), 0.0f);
+    compare("fused write/norm injection",
+            slice_f(f.download<float>(actual_inject, total_rows * streams), row0 * streams, size_t(rows) * streams),
+            slice_f(f.download<float>(split_inject, total_rows * streams), row0 * streams, size_t(rows) * streams), 0.0f);
+    compare("fused write/norm scales",
+            slice_f(f.download<float>(actual_scales, total_rows * streams), row0 * streams, size_t(rows) * streams),
+            slice_f(f.download<float>(split_scales, total_rows * streams), row0 * streams, size_t(rows) * streams), 0.0f);
+    if (bytes(f.download<uint8_t>(actual_qs, total_rows * width), qs_off, res_size) !=
+        bytes(f.download<uint8_t>(split_qs, total_rows * width), qs_off, res_size)) {
+        throw std::runtime_error("fused write/norm Q8_1 digits differ from the split route");
+    }
+    if (bytes(f.download<uint8_t>(actual_ds, total_rows * (width / 32) * 8), ds_off, ds_bytes) !=
+        bytes(f.download<uint8_t>(split_ds, total_rows * (width / 32) * 8), ds_off, ds_bytes)) {
+        throw std::runtime_error("fused write/norm Q8_1 block scales differ from the split route");
+    }
+    std::printf("fused HC write + norm/quant rows=%d row0=%d hidden=%d stage=%d alias=%d: pass\n",
+                rows, row0, hidden, int(stage_row), int(alias_inject));
+}
+
 void check_reduce_combine_quant_q8(yuuka_test::Fixture & f, int rows, int hidden, int used,
                                    bool expert_f16 = false, bool gate_bf16 = false,
                                    int row0 = 0, uint32_t inject_dtype = YUUKA_DTYPE_Q8_0) {
@@ -1097,6 +1240,21 @@ int main() {
         check_norm_quant_q8(fixture, rows, 2048, YUUKA_DTYPE_Q4_K);
         check_norm_quant_q8(fixture, rows, 2048, YUUKA_DTYPE_Q5_K);
         check_norm_quant_q8(fixture, rows, 2048, YUUKA_DTYPE_Q6_K);
+    }
+    // The fused residual update + next norm/quant pass must reproduce the split
+    // write-combine and norm/quant ops bit for bit, including the LDS stage and
+    // restage modes, row offsets, alias injection, and the K-quant outlier path.
+    for (int rows : {1, 64, 129, 512}) {
+        check_write_norm_quant_q8(fixture, rows, 2048);
+    }
+    check_write_norm_quant_q8(fixture, 129, 2048, false);
+    check_write_norm_quant_q8(fixture, 129, 2048, true, 7);
+    check_write_norm_quant_q8(fixture, 128, 2560, true, 512);
+    check_write_norm_quant_q8(fixture, 64, 2048, true, 0, YUUKA_DTYPE_Q8_0, true);
+    for (uint32_t dtype : {uint32_t(YUUKA_DTYPE_Q4_K), uint32_t(YUUKA_DTYPE_Q5_K),
+                           uint32_t(YUUKA_DTYPE_Q6_K)}) {
+        check_write_norm_quant_q8(fixture, 64, 2048, true, 0, dtype);
+        check_write_norm_quant_q8(fixture, 129, 2048, false, 7, dtype, true);
     }
     // The fused reduce + combine + norm/quant pass must reproduce the three
     // split ops bit for bit, including the F16 expert rows and the BF16 gate.
