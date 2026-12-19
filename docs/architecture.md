@@ -458,6 +458,17 @@ Event -> Go completion -> sampling/streaming
   input and output may share a buffer range; every other writable overlap is
   rejected. `Options.DisablePrefillHCCombineNorm` selects the split pair for
   A/B measurement.
+- ABI 47 adds `YUUKA_ROUTE_GDN_ROWSPLIT` on `RECURRENT_CHUNK`. Route 1 runs
+  the fused per-value-head row-split recurrence with one 256-thread block per
+  value head, two value columns per lane over four 32-row key slices, four-token
+  windows staged in LDS with three windows prefetched in registers, fused q/k
+  L2 normalization and gate activations, and the fused gated RMSNorm epilogue.
+  Its arithmetic is bit-identical to the prepared split-register route. Route 1
+  requires state=128, an 8-byte aligned state offset, and no chunk/prepared
+  scratch slots; route 0 keeps the existing chunkwise, prepared, and
+  split-register selection. `Options.DisablePrefillGDNRowSplit` /
+  `YUUKA_QWEN4_NO_GDN_ROWSPLIT=1` keep the prepared route 0 for A/B, and the
+  chunkwise WY route remains selectable through buf12.
 - ABI 46 adds `YUUKA_ROUTE_QSA_LEGACY` on `QSA_ATTENTION`. Route 0 runs the
   P5.3 software-pipelined packed F16 tiles on the fast 8:1 256-wide prefill
   route: dense windows use 16 query rows by two heads per block and sparse

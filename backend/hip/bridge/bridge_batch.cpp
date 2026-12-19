@@ -130,6 +130,9 @@ yuuka_status validate_attention_prefill_plan_op(const yuuka_op & op) {
 }
 
 yuuka_status validate_recurrent_chunk_plan_op(const yuuka_op & op) {
+    if (op.route != YUUKA_ROUTE_DEFAULT && op.route != YUUKA_ROUTE_GDN_ROWSPLIT) {
+        return fail(YUUKA_ERR_UNSUPPORTED, "unknown recurrent chunk route %u", op.route);
+    }
     if (op.u[1] > YUUKA_GATE_SIGMOID) {
         return fail(YUUKA_ERR_INVALID_ARGUMENT, "invalid recurrent chunk gate mode");
     }
@@ -150,6 +153,25 @@ yuuka_status validate_recurrent_chunk_plan_op(const yuuka_op & op) {
         inner != expected_inner || conv_dim != expected_conv ||
         (state & (state - 1)) != 0 || state > 1024) {
         return fail(YUUKA_ERR_INVALID_ARGUMENT, "invalid recurrent chunk dimensions");
+    }
+    if (op.route == YUUKA_ROUTE_GDN_ROWSPLIT) {
+        if (state != 128) {
+            return fail(YUUKA_ERR_UNSUPPORTED,
+                        "row-split recurrent chunk requires a 128-wide state");
+        }
+        if (op.buf[12] != nullptr || op.buf[13] != nullptr) {
+            return fail(YUUKA_ERR_INVALID_ARGUMENT,
+                        "row-split recurrent chunk cannot use scratch or prepared buffers");
+        }
+        if (op.off[1] % 8 != 0) {
+            return fail(YUUKA_ERR_INVALID_ARGUMENT,
+                        "row-split recurrent chunk state offset is misaligned");
+        }
+        if (rows > INT32_MAX || groups > INT32_MAX || heads > INT32_MAX ||
+            conv_dim > INT32_MAX) {
+            return fail(YUUKA_ERR_INVALID_ARGUMENT,
+                        "row-split recurrent chunk dimensions overflow");
+        }
     }
     for (int i = 0; i < 12; ++i) {
         if (op.buf[i] == nullptr) {
@@ -421,7 +443,8 @@ yuuka_status dispatch_recurrent_chunk(const yuuka_op & op, const OpContext & ctx
         op_ptr<float>(op, 12), op_ptr<float>(op, 13),
         int(op.n[0]), int(op.n[1]), int(op.n[2]), int(op.n[3]),
         int(op.n[4]), int(op.n[5]), int(op.u[0]), op.f[0], op.f[1],
-        op.u[1], (op.flags & YUUKA_OP_FLAG_SSM_CONV_APPLIED) != 0, stream);
+        op.u[1], (op.flags & YUUKA_OP_FLAG_SSM_CONV_APPLIED) != 0,
+        op.route == YUUKA_ROUTE_GDN_ROWSPLIT, stream);
     return YUUKA_OK;
 }
 
@@ -490,12 +513,8 @@ yuuka_status validate_attention_prefill(const yuuka_op * op, bool gfx1151) {
 }
 
 yuuka_status validate_recurrent_chunk(const yuuka_op * op, bool gfx1151) {
-    yuuka_status status = YUUKA_OK;
     (void)gfx1151;
-    (void)status;
-    (void)op;
-    status = validate_recurrent_chunk_plan_op(*op);
-                    return status;
+    return validate_recurrent_chunk_plan_op(*op);
 }
 
 yuuka_status validate_embedding_batch(const yuuka_op * op, bool gfx1151) {

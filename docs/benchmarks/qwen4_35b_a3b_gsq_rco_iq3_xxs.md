@@ -2159,7 +2159,175 @@ Isolation and rejected routes:
   arm; the two-row packed attention tile and wider than four-query packed tile
   remain rejected from earlier work.
 
+## Prefill P5.4: fused per-value-head row-split gated delta-net (2026-12-19)
+
+Next package of the P5 dense/HC/attention/GDN workstream in the
+[Qwen4exp prefill performance plan](../plans/qwen4exp-prefill-performance.md),
+on the same checkpoint, PLE shard, host, and protocol (F16 KV, greedy, single
+GPU process, one warmup and three timed repetitions, p50). Power and clocks were
+not pinned; `rocm-smi --showtemp` immediately after the final wall runs
+reported 59.0 °C.
+
+Changes on this tree:
+
+- ABI 47 adds `YUUKA_ROUTE_GDN_ROWSPLIT` (route 1) on `RECURRENT_CHUNK`. Route 0
+  keeps the existing chunkwise (buf12), prepared, and split-register selection;
+  route 1 runs the P5.4 fused per-value-head row-split recurrence on the
+  qwen4exp fast prefill route. Unknown routes, a non-128 state, the chunk or
+  prepared scratch slots, and a state offset not aligned to 8 bytes are
+  rejected at plan-add time. `Options.DisablePrefillGDNRowSplit` /
+  `YUUKA_QWEN4_NO_GDN_ROWSPLIT=1` keep route 0 for A/B.
+- One 256-thread block owns one value head. Its eight waves split the 128 value
+  columns into sixteen columns per wave; each lane holds two adjacent value
+  columns and one of four contiguous 32-row key slices, so a lane keeps 64
+  state floats in registers and the shared `[key][value]` layout is read with
+  `float2` pairs. A token's state walk reduces across four consecutive lanes
+  with two shuffles.
+- Four tokens per window are staged in LDS: waves 0..3 load and normalize q/k
+  into a stride-36 padded key-slice layout, and waves 4..7 load the value and
+  output-gate rows and compute decay/beta in lane 0. Three windows of global
+  loads stay in flight in registers ahead of the recurrence, so the q/k norm,
+  gate, and epilogue launches of the prepared route disappear. The q/k squares
+  reproduce the prepared route's FMA-contracted warp tree and broadcast lane 0's
+  partial per slice; the state walk keeps the prepared column, slice, and
+  reduction order, and the gated RMSNorm epilogue runs per token in the
+  alternating wave group after each window. The result is bit-identical to the
+  prepared route.
+- The row-split kernel uses 172 VGPR, 54 SGPR, 24,128 B static LDS, zero spills
+  (compiler metadata). It is selected at the fast row floor on the gfx1151
+  qwen4exp route; the legacy `LegacyDeltaNet` reference switch and short plans
+  keep route 0, and the chunkwise WY route remains the buf12 fallback.
+
+Correctness evidence on this tree:
+
+- `ctest --test-dir build --output-on-failure`: 30/30 pass.
+  `hip_prefill_attention_recurrent` reports the row-split route exact against
+  prepared on output, convolution scratch, convolution state, and recurrence
+  state at rows 1/2/3/4/5/7/13/37/128 with 32 heads, rows 37 with 48 heads, and
+  both sigmoid and SiLU gates, with repeated execution bitwise equal; the
+  existing per-token, chunked, and prepared cases remain unchanged.
+  `hip_plan_validation` pins ABI 47 route acceptance and the unknown-route,
+  chunk/prepared-slot, 64-state, and misaligned-state rejections.
+- `go build ./...`, `go build -tags hip ./...`, `go vet ./...`,
+  `go vet -tags hip ./...`, `go test ./...`, `go test -race ./...`, and
+  `go test -tags hip -short ./engine/gpu ./backend/hip` pass.
+  `hip.TestGDNRowSplitPlan` pins the Go plan route fields and rejections;
+  `gpu.TestQwen4PrefillGDNRowSplit` pins the planner variant and fast-route
+  admission.
+- `TestRealQwen4ExpPrefillGDNRowSplitBitwise`: default and legacy arms produce
+  zero differing logits and zero repeated-prefill differences at prompt 128,
+  512, and 2048 and the depth-2048 512-row chunk; recorded plan routes are
+  default `{1: 90}` and legacy `{0: 90}`.
+- `TestRealQwen4ExpGPUPrefillFastNumerics` with
+  `YUUKA_TEST_QWEN4_FAST_NUMERICS=1`: top-10 overlap 10/10 on every cell,
+  identical 64-token greedy continuations, teacher-forced PPL 1.852894 vs
+  1.852894 (0.0000% drift), and the recorded unmet 0.999 logit-cosine range
+  0.989629-0.996879 (unchanged from P5.3). The non-zero exit is solely the
+  existing recorded cosine criterion.
+- `TestRealQwen4ExpGSQCPUPrefill`: unchanged maxima (max logit abs 1.32561e-4,
+  logit relative RMS 1.06967e-5, layer relative RMS 2.323e-5) and identical
+  greedy continuations.
+- `TestRealQwen4MTPMatchesGreedy`: repetitive depths 2/3/adaptive and diverse
+  depths 2/3/4/adaptive match plain greedy 32/32 tokens; MTP prefill measured
+  110.1-122.6 ms.
+
+Isolated `yuuka_prefill_sweep --gdn` cells (median of three independent runs,
+each itself the median of 15 samples after two warmups; diagnostic cell
+timings, not release results). The chunk WY arm is the route-0 buf12 fallback
+with the same convolution and carry-state passes:
+
+| Rows | Prepared legacy (ms) | Row-split default (ms) | Chunk WY fallback (ms) | Default vs legacy |
+| ---: | ---: | ---: | ---: | ---: |
+| 128 | 0.1357 | 0.1385 | 0.7427 | +2.06% (neutral) |
+| 512 | 0.7397 | 0.5810 | 3.1079 | -21.46% |
+| 2048 | 3.3301 | 2.4894 | 14.9003 | -25.25% |
+
+2048-row attribution (`BenchmarkRealQwen4GPUAttribution`, three alternating
+default/legacy pairs; event ms, medians):
+
+| Bucket | Legacy A/B arm (ms) | Default (ms) | Change (ms) |
+| --- | ---: | ---: | ---: |
+| `recurrent_chunk` | 87.9408 | 65.8949 | -22.0459 (-25.1%) |
+| Whole prefill event sum | 778.7388 | 757.6119 | -21.1269 (-2.71%) |
+| Whole prefill wall | 785.0281 | 764.0002 | -21.0279 (-2.68%) |
+
+Legacy runs measured 88.4208 / 87.9408 / 87.2553 ms `recurrent_chunk`,
+780.8941 / 778.7388 / 777.0164 ms event time, and 787.0996 / 785.0281 /
+783.4105 ms wall; default runs measured 66.3360 / 65.8949 / 65.4843 ms
+`recurrent_chunk`, 761.5992 / 757.6119 / 753.0012 ms event time, and 767.8769 /
+764.0002 / 759.6249 ms wall. Pairwise `recurrent_chunk` deltas are -22.0848 /
+-22.0459 / -21.7710 ms (median -22.0459 ms), whole-plan event deltas -19.2949 /
+-21.1269 / -24.0152 ms (median -21.1269 ms), and wall deltas -19.2227 /
+-21.0279 / -23.7856 ms (median -21.0279 ms). Plan op counts stay at 1617.
+
+Long-context attribution (`YUUKA_QWEN4_PROFILE_ROWS=512`,
+`YUUKA_QWEN4_PROFILE_PREFIX=2048,8192`, three alternating default/legacy pairs;
+event ms, medians):
+
+| Prefix / chunk | Bucket | Legacy (ms) | Default (ms) | Change |
+| --- | --- | ---: | ---: | ---: |
+| depth 2048, 512 rows | `recurrent_chunk` | 19.5515 | 16.7981 | -2.7534 (-14.1%) |
+| depth 2048, 512 rows | whole event / wall | 229.6780 / 232.8803 | 227.5345 / 230.7643 | -0.93% / -0.91% |
+| depth 8192, 512 rows | `recurrent_chunk` | 20.6866 | 16.7797 | -3.9069 (-18.9%) |
+| depth 8192, 512 rows | whole event / wall | 251.2793 / 254.4220 | 246.5762 / 250.6063 | -1.87% / -1.50% |
+
+Legacy depth-2048 runs measured 19.5515 / 19.7 / 19.5396 ms `recurrent_chunk`
+and depth-8192 runs 20.6866 / 20.7554 / 20.5251 ms; default depth-2048 runs
+measured 16.6772 / 17.0155 / 16.7981 ms and depth-8192 runs 16.7797 / 16.918 /
+16.7262 ms. Pairwise `recurrent_chunk` deltas are -2.8743 / -2.6845 / -2.7415 ms
+at depth 2048 (median -2.7415 ms) and -3.9069 / -3.8374 / -3.7989 ms at depth
+8192 (median -3.8374 ms). Whole-plan event median pairwise deltas are -1.5102
+ms and -4.4524 ms; wall median pairwise deltas are -1.5484 ms and -3.3272 ms.
+Each chunk is measured after prefilling its 2048/8192-token prefix with
+`Prefill(prefix, false)`.
+
+Real wall cells (prompt 2048, chunk 2048, context 2176 unless noted):
+
+| Cell | Default wall p50 | Default wall p95 | Throughput |
+| --- | ---: | ---: | ---: |
+| Prompt 2048 prefill | 0.748-0.752 s | 0.750-0.756 s | 2723.95-2738.54 tok/s |
+| Prompt 512 prefill | 0.227 s | 0.229 s | 2257.76 tok/s |
+| Prompt 128 prefill | 0.105 s | 0.106 s | 1224.15 tok/s |
+| Prompt 2048 decode | 0.146 s | 0.146 s | 47.86-48.02 tok/s |
+
+The prompt-2048 cell is three independent runs of one warmup and three timed
+repetitions (p50 0.748 / 0.752 / 0.749 s); prompt 512 and 128 are one run each
+(decode p50 0.139 s and 0.137 s respectively). The previous P5.3 tree measured
+0.773-0.776 s at prompt 2048, 0.229 s at 512, 0.105 s at 128, and 0.146 s
+decode.
+
+Isolation notes:
+
+- The production baseline before this package is the prepared split-register
+  route (route 0 with the prepared span); the chunkwise WY route was already
+  implemented and validated but not selected. The sweep keeps all three arms:
+  at 2048 rows the WY fallback measures 14.9003 ms against 3.3301 ms prepared
+  and 2.4894 ms row-split, so it stays a fallback only.
+- The 128-row sweep cell is statistically neutral (+2.06% on 0.138 ms, within
+  the spread); the real prompt-128 wall cell stays 0.105 s. The fast default is
+  kept from the fast row floor so the route table has one recurrence selection
+  rule.
+- `gdnPrepared` scratch is still allocated for route-0 A/B and fallback plans;
+  the route-1 kernel does not consume buf12 or buf13.
+
 ## Decisions and rejected routes
+- **Selected (target met):** the ABI 47 fused per-value-head row-split gated
+  delta-net route (P5.4 of the prefill plan) moved the three-pair 2048-row
+  attribution median `recurrent_chunk` 87.9408 -> 65.8949 ms (-22.0459 ms,
+  -25.1%), whole-plan event 778.7388 -> 757.6119 ms (median pairwise delta
+  -21.1269 ms), and wall 785.0281 -> 764.0002 ms (median pairwise delta
+  -21.0279 ms), while the long-context depth-2048/8192 `recurrent_chunk`
+  medians moved 19.5515 -> 16.7981 ms (-14.1%) and 20.6866 -> 16.7797 ms
+  (-18.9%). Real prompt-2048 wall p50 is 0.748-0.752 s (2723.95-2738.54 tok/s),
+  prompt 512 0.227 s, prompt 128 0.105 s, and decode 0.146 s. The default and
+  legacy arms are bit-identical at 128/512/2048 and the depth-2048 512-row
+  chunk and repeated prefill (zero differing logits, zero repeated
+  differences); tier-1 top-10/greedy/PPL and the recorded cosine range are
+  unchanged. `Options.DisablePrefillGDNRowSplit` /
+  `YUUKA_QWEN4_NO_GDN_ROWSPLIT=1` and ABI 47 route 0 restore the prepared route
+  for A/B, and the chunkwise WY route remains the buf12 fallback with its
+  measured 14.9003 ms 2048-row cell in the P5.4 section above.
+
 - **Selected (target met):** the ABI 46 software-pipelined packed QSA
   attention route (P5.3 of the prefill plan) moved the three-pair 2048-row
   attribution median `qsa_attention` 44.6832 -> 34.6010 ms (-10.0822 ms,
@@ -2362,6 +2530,8 @@ sha256sum "$MODEL" "$PLE"  # must match the hashes above
 ./build/yuuka_prefill_sweep --hc-mix
 # P5.3 software-pipelined QSA dense/sparse legacy/default sweep:
 ./build/yuuka_prefill_sweep --qsa-attn
+# P5.4 recurrent prepared/row-split/chunk sweep:
+./build/yuuka_prefill_sweep --gdn
 ```
 
 Attribution reproduction:
@@ -2396,8 +2566,24 @@ YUUKA_QWEN4_PROFILE_PREFIX=2048,8192 \
 go test -tags hip,profile -run '^$' -bench BenchmarkRealQwen4GPUAttribution \
   -benchtime=1x -v ./engine/gpu
 
+# P5.4 A/B arm: add YUUKA_QWEN4_NO_GDN_ROWSPLIT=1 to attribute the prepared route.
+YUUKA_TEST_QWEN4_MODEL="$MODEL" YUUKA_TEST_QWEN4_SHARD="$PLE" \
+YUUKA_QWEN4_FAST_NUMERICS=1 YUUKA_QWEN4_PROFILE_ROWS=2048 \
+YUUKA_QWEN4_NO_GDN_ROWSPLIT=1 \
+go test -tags hip,profile -run '^$' -bench BenchmarkRealQwen4GPUAttribution \
+  -benchtime=1x -v ./engine/gpu
+# P5.4 long-context A/B cells (add the same env switch to the prefix command):
+YUUKA_TEST_QWEN4_MODEL="$MODEL" YUUKA_TEST_QWEN4_SHARD="$PLE" \
+YUUKA_QWEN4_FAST_NUMERICS=1 YUUKA_QWEN4_PROFILE_ROWS=512 \
+YUUKA_QWEN4_PROFILE_PREFIX=2048,8192 \
+go test -tags hip,profile -run '^$' -bench BenchmarkRealQwen4GPUAttribution \
+  -benchtime=1x -v ./engine/gpu
+
 YUUKA_TEST_QWEN4_MODEL="$MODEL" YUUKA_TEST_QWEN4_SHARD="$PLE" \
 go test -tags hip -run 'TestRealQwen4ExpPrefillQSAVariantNumerics' -v -count=1 ./engine/gpu
+
+YUUKA_TEST_QWEN4_MODEL="$MODEL" YUUKA_TEST_QWEN4_SHARD="$PLE" \
+go test -tags hip -run 'TestRealQwen4ExpPrefillGDNRowSplitBitwise' -v -count=1 ./engine/gpu
 
 YUUKA_TEST_QWEN4_MODEL="$MODEL" YUUKA_TEST_QWEN4_SHARD="$PLE" \
   YUUKA_QWEN4_SERVING_CONCURRENCY=4 YUUKA_QWEN4_SERVING_REQUESTS=8 \
@@ -2444,5 +2630,10 @@ go test -tags 'hip profile' -run '^$' -bench BenchmarkRealQwen4GPUMTP \
   long-context depth-2048/8192 cells (-10.4% / -8.6%); its fast-route rounding
   differs from the legacy arm (top-10 9-10/10, equal argmax/greedy, cosine
   0.9964-0.9983, repeated prefill exact), while top-10/greedy/PPL and the
-  recorded cosine range remain unchanged against tier 1. The P5.4-P5.6 items
-  (GDN comparison, chunk cap, and shared-expert overlap) remain open.
+  recorded cosine range remain unchanged against tier 1. The P5.4 fused
+  per-value-head row-split recurrent route is bit-identical to its prepared A/B
+  arm at 128/512/2048 rows and repeated prefill; it moved `recurrent_chunk`
+  87.94 -> 65.89 ms (-25.1%) at 2048 rows (target met), long-context
+  `recurrent_chunk` medians -14.1% / -18.9% at depth 2048/8192, and prompt-2048
+  wall p50 to 0.748-0.752 s (2723.95-2738.54 tok/s). The P5.5-P5.6 items
+  (chunk cap and shared-expert overlap) remain open.

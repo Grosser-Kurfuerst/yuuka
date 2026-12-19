@@ -108,6 +108,7 @@ if(YUUKA_ENABLE_HIP)
         kernels/hip/prefill/prefill.hip
         kernels/hip/prefill/attention_wmma.hip
         kernels/hip/prefill/gdn_chunk.hip
+        kernels/hip/prefill/gdn_rowsplit.hip
         kernels/hip/prefill/attention_blas.hip
         kernels/hip/ssm/ssm.hip
         kernels/hip/ssm/deltanet.hip

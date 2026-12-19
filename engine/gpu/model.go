@@ -282,6 +282,12 @@ type Qwen4ExpOptions struct {
 	// tiles on the fast 8:1 F16 prefill route. It is the A/B measurement arm.
 	DisablePrefillQSAPipeline bool
 
+	// DisablePrefillGDNRowSplit keeps the prepared split-register recurrent
+	// prefill route (and its standalone preparation and gated RMSNorm passes)
+	// instead of the fused per-value-head row-split kernel on the fast gfx1151
+	// qwen4exp route. Both routes are bit-identical; this is the A/B arm.
+	DisablePrefillGDNRowSplit bool
+
 	// DisablePrefillSSMConv keeps the standalone four-tap convolution before
 	// the gated delta-net recurrence instead of fusing it into the wide F16
 	// input projection's epilogue. It exists so the two routes can be compared

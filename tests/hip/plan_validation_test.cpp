@@ -439,6 +439,37 @@ bool test_ssm_conv_validation(yuuka_device * device, yuuka_plan * plan) {
     bad.flags |= 0x80000000u;
     add(bad, YUUKA_ERR_INVALID_ARGUMENT, "convolved recurrent chunk with unknown flags");
 
+    // ABI 47 adds the fused row-split route to RECURRENT_CHUNK. It is selected
+    // only on the fast qwen4exp planner route but is validated at plan-add time
+    // on every target: it needs the 128-wide state, an 8-byte aligned state
+    // span, and neither of the chunk/prepared scratch slots.
+    yuuka_op split = rec;
+    split.flags = 0;
+    split.buf[13] = nullptr;
+    split.route = YUUKA_ROUTE_GDN_ROWSPLIT;
+    add(split, YUUKA_OK, "row-split recurrent chunk");
+    bad = split;
+    bad.route = 2;
+    add(bad, YUUKA_ERR_UNSUPPORTED, "unknown recurrent chunk route");
+    bad = split;
+    bad.buf[13] = prepared;
+    add(bad, YUUKA_ERR_INVALID_ARGUMENT,
+        "row-split recurrent chunk with prepared scratch");
+    bad = split;
+    bad.buf[12] = prepared;
+    add(bad, YUUKA_ERR_INVALID_ARGUMENT,
+        "row-split recurrent chunk with chunk scratch");
+    bad = split;
+    bad.n[3] = 64;
+    bad.n[5] = 64;
+    bad.n[4] = 2 * groups * 64 + 64;
+    add(bad, YUUKA_ERR_UNSUPPORTED,
+        "row-split recurrent chunk with a 64-wide state");
+    bad = split;
+    bad.off[1] = 4;
+    add(bad, YUUKA_ERR_INVALID_ARGUMENT,
+        "row-split recurrent chunk with a misaligned state");
+
     yuuka_buffer_free(prepared);
     yuuka_buffer_free(conv);
     yuuka_buffer_free(gdn_out);

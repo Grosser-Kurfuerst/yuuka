@@ -628,6 +628,9 @@ func BenchmarkRealQwen4GPUAttribution(b *testing.B) {
 	// YUUKA_QWEN4_NO_QSA_PIPELINE=1 is the P5.3 A/B arm: it keeps the pre-P5.3
 	// dense WMMA attention route and four-query sparse packed tile.
 	q4.DisablePrefillQSAPipeline = os.Getenv("YUUKA_QWEN4_NO_QSA_PIPELINE") == "1"
+	// YUUKA_QWEN4_NO_GDN_ROWSPLIT=1 is the P5.4 A/B arm: it keeps the
+	// prepared split-register recurrence and standalone gated RMSNorm pass.
+	q4.DisablePrefillGDNRowSplit = os.Getenv("YUUKA_QWEN4_NO_GDN_ROWSPLIT") == "1"
 	if text := os.Getenv("YUUKA_QWEN4_DENSE_TILE"); text != "" {
 		n, err := strconv.Atoi(text)
 		require(err)

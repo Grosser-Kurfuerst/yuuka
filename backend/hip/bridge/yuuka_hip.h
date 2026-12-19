@@ -12,7 +12,7 @@
 extern "C" {
 #endif
 
-#define YUUKA_HIP_ABI_VERSION 46
+#define YUUKA_HIP_ABI_VERSION 47
 
 #if defined(_WIN32)
 #define YUUKA_API __declspec(dllexport)
@@ -279,7 +279,14 @@ typedef enum yuuka_route {
     /* QSA_ATTENTION keeps the pre-P5.3 dense WMMA route and four-query sparse
      * tile instead of the software-pipelined dense and sparse packed tiles.
      * A/B measurement only; the fast-tier routes have different rounding. */
-    YUUKA_ROUTE_QSA_LEGACY = 1
+    YUUKA_ROUTE_QSA_LEGACY = 1,
+    /* RECURRENT_CHUNK route 1 runs the fused per-value-head row-split
+     * recurrence with its windowed LDS prefetch and fused gate epilogue. It
+     * requires a 128-wide state and rejects the chunk/prepared scratch slots;
+     * route 0 keeps the existing chunkwise, prepared, and split-register
+     * selection. The qwen4exp planner selects it on the gfx1151 fast prefill
+     * route. */
+    YUUKA_ROUTE_GDN_ROWSPLIT = 1
 } yuuka_route;
 
 /* HC_UP_READ_MIX_Q8 u[1] input selector: apply the HC_SCALE_SILU expression
@@ -797,6 +804,13 @@ YUUKA_API yuuka_status yuuka_gemv_batch(yuuka_stream * stream, yuuka_buffer * ou
  *                        projection's raw boundary rows and buf11 its convolved
  *                        rows; the op patches the first three rows of each
  *                        32-token tile instead of running the convolution.
+ *                        Route 0 keeps the chunk/prepared/split-register
+ *                        selection from buf12/buf13. Route
+ *                        YUUKA_ROUTE_GDN_ROWSPLIT runs the fused
+ *                        per-value-head row-split kernel, needs state=128 and
+ *                        rejects buf12/buf13, and requires an 8-byte aligned
+ *                        state offset; its arithmetic matches the prepared
+ *                        route bit for bit.
  *   EMBEDDING route BATCH: buf0 weight table, buf1 out, buf2 int32 tokens;
  *                        n={cols,rows,row_bytes,vocab}; u[0]=dtype
  *   CAST_F16:            buf0 FP32 src, buf1 FP16 dst; n[0]=elements

@@ -712,6 +712,174 @@ bool test_attention_prefill_split(yuuka_device * device, yuuka_stream * stream,
 }
 
 
+// test_recurrent_rowsplit_exact compares the P5.4 fused row-split route
+// against the prepared split-register route bitwise over full and partial
+// windows, gate modes, and non-zero carried state.
+bool test_recurrent_rowsplit_exact(yuuka_device * device, yuuka_stream * stream,
+                                   yuuka_event * event, std::mt19937 & rng,
+                                   int rows, int groups, int heads, int state,
+                                   uint32_t gate_mode) {
+    const int kernel = 4;
+    const int inner = heads * state;
+    const int key_dim = groups * state;
+    const int conv_dim = 2 * key_dim + inner;
+    std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
+    std::vector<float> qkv(size_t(rows * conv_dim)), z(size_t(rows * inner));
+    std::vector<float> alpha(size_t(rows * heads)), beta(size_t(rows * heads));
+    std::vector<float> conv_w(size_t(conv_dim * kernel)), dt(heads), a(heads), norm(state);
+    for (float & v : qkv) v = dist(rng);
+    for (float & v : z) v = dist(rng);
+    for (float & v : alpha) v = dist(rng);
+    for (float & v : beta) v = dist(rng);
+    for (float & v : conv_w) v = dist(rng);
+    for (float & v : dt) v = dist(rng) * 0.1f;
+    for (float & v : a) v = -std::fabs(dist(rng)) - 0.05f;
+    for (float & v : norm) v = dist(rng);
+    std::vector<float> conv_state0(size_t(conv_dim * (kernel - 1)));
+    std::vector<float> rec_state0(size_t(heads * state * state));
+    for (float & v : conv_state0) v = dist(rng);
+    for (float & v : rec_state0) v = dist(rng);
+
+    Buffer qb, zb, ab, bb, cwb, dtb, avb, nb;
+    bool ok = alloc(device, qb, qkv.size() * 4) && alloc(device, zb, z.size() * 4) &&
+              alloc(device, ab, alpha.size() * 4) && alloc(device, bb, beta.size() * 4) &&
+              alloc(device, cwb, conv_w.size() * 4) && alloc(device, dtb, dt.size() * 4) &&
+              alloc(device, avb, a.size() * 4) && alloc(device, nb, norm.size() * 4) &&
+              upload_vec(qb, qkv) && upload_vec(zb, z) && upload_vec(ab, alpha) &&
+              upload_vec(bb, beta) && upload_vec(cwb, conv_w) && upload_vec(dtb, dt) &&
+              upload_vec(avb, a) && upload_vec(nb, norm);
+
+    const auto run_arm = [&](bool rowsplit, std::vector<float> & out_values,
+                             std::vector<float> & conv_values,
+                             std::vector<float> & conv_state_values,
+                             std::vector<float> & rec_state_values) {
+        Buffer csb, rsb, convb, ob, pb;
+        const size_t prepared_width = size_t(conv_dim - inner + 2 * heads);
+        bool arm_ok = alloc(device, csb, conv_state0.size() * 4) &&
+                      alloc(device, rsb, rec_state0.size() * 4) &&
+                      alloc(device, convb, qkv.size() * 4) &&
+                      alloc(device, ob, z.size() * 4) &&
+                      (rowsplit || alloc(device, pb, size_t(rows) * prepared_width * 4)) &&
+                      upload_vec(csb, conv_state0) && upload_vec(rsb, rec_state0);
+        yuuka_plan * plan = nullptr;
+        if (arm_ok) {
+            arm_ok = check_status(yuuka_plan_create(device, &plan), "plan create");
+        }
+        if (arm_ok) {
+            yuuka_op op{};
+            op.code = YUUKA_OP_RECURRENT_CHUNK;
+            op.buf[0] = csb.buf;
+            op.buf[1] = rsb.buf;
+            op.buf[2] = qb.buf;
+            op.buf[3] = zb.buf;
+            op.buf[4] = ab.buf;
+            op.buf[5] = bb.buf;
+            op.buf[6] = cwb.buf;
+            op.buf[7] = dtb.buf;
+            op.buf[8] = avb.buf;
+            op.buf[9] = nb.buf;
+            op.buf[10] = ob.buf;
+            op.buf[11] = convb.buf;
+            op.n[0] = rows;
+            op.n[1] = groups;
+            op.n[2] = heads;
+            op.n[3] = state;
+            op.n[4] = conv_dim;
+            op.n[5] = inner;
+            op.u[0] = kernel;
+            op.u[1] = gate_mode;
+            op.f[0] = 1e-6f;
+            op.f[1] = 1.0f / std::sqrt(float(state));
+            if (rowsplit) {
+                op.route = YUUKA_ROUTE_GDN_ROWSPLIT;
+            } else {
+                op.buf[13] = pb.buf;
+            }
+            arm_ok = check_status(yuuka_plan_add(plan, &op), "add recurrent row-split");
+        }
+        if (arm_ok) {
+            arm_ok = execute(plan, stream, event, 0) &&
+                     download_vec(ob, out_values) &&
+                     download_vec(convb, conv_values) &&
+                     download_vec(csb, conv_state_values) &&
+                     download_vec(rsb, rec_state_values);
+            if (arm_ok && rowsplit) {
+                std::vector<float> repeat_out(out_values.size());
+                std::vector<float> repeat_conv(conv_values.size());
+                std::vector<float> repeat_cs(conv_state_values.size());
+                std::vector<float> repeat_rs(rec_state_values.size());
+                arm_ok = upload_vec(csb, conv_state0) && upload_vec(rsb, rec_state0) &&
+                         execute(plan, stream, event, 0) &&
+                         download_vec(ob, repeat_out) && download_vec(convb, repeat_conv) &&
+                         download_vec(csb, repeat_cs) && download_vec(rsb, repeat_rs);
+                if (arm_ok) {
+                    arm_ok = std::memcmp(out_values.data(), repeat_out.data(),
+                                         out_values.size() * sizeof(float)) == 0 &&
+                             std::memcmp(conv_values.data(), repeat_conv.data(),
+                                         conv_values.size() * sizeof(float)) == 0 &&
+                             std::memcmp(conv_state_values.data(), repeat_cs.data(),
+                                         conv_state_values.size() * sizeof(float)) == 0 &&
+                             std::memcmp(rec_state_values.data(), repeat_rs.data(),
+                                         rec_state_values.size() * sizeof(float)) == 0;
+                }
+            }
+        }
+        if (plan != nullptr) yuuka_plan_destroy(plan);
+        release(pb);
+        release(ob);
+        release(convb);
+        release(rsb);
+        release(csb);
+        return arm_ok;
+    };
+
+    std::vector<float> ref_out(size_t(rows * inner)), ref_conv(qkv.size());
+    std::vector<float> ref_cs(conv_state0.size()), ref_rs(rec_state0.size());
+    std::vector<float> got_out(size_t(rows * inner)), got_conv(qkv.size());
+    std::vector<float> got_cs(conv_state0.size()), got_rs(rec_state0.size());
+    ok = ok && run_arm(false, ref_out, ref_conv, ref_cs, ref_rs) &&
+         run_arm(true, got_out, got_conv, got_cs, got_rs);
+    auto exact = [&](const std::vector<float> & want, const std::vector<float> & got,
+                     const char * name) {
+        if (std::memcmp(want.data(), got.data(), want.size() * sizeof(float)) == 0) {
+            return true;
+        }
+        double max_diff = 0.0;
+        size_t first = 0;
+        for (size_t i = 0; i < want.size(); ++i) {
+            const double diff = std::fabs(double(want[i]) - double(got[i]));
+            if (diff > max_diff) {
+                max_diff = diff;
+                first = i;
+            }
+        }
+        std::fprintf(stderr,
+                     "recurrent row-split %s mismatch rows=%d state=%d gate=%u: "
+                     "max %.6g at %zu (want %.9g got %.9g)\n",
+                     name, rows, state, gate_mode, max_diff, first,
+                     want[first], got[first]);
+        return false;
+    };
+    if (ok) {
+        const bool out_ok = exact(ref_out, got_out, "output");
+        const bool conv_ok = exact(ref_conv, got_conv, "conv");
+        const bool cs_ok = exact(ref_cs, got_cs, "conv state");
+        const bool rs_ok = exact(ref_rs, got_rs, "recurrence state");
+        ok = out_ok && conv_ok && cs_ok && rs_ok;
+        std::printf("recurrent row-split exact rows=%d heads=%d gate=%u: %s\n",
+                    rows, heads, gate_mode, ok ? "ok" : "FAILED");
+    }
+    release(nb);
+    release(avb);
+    release(dtb);
+    release(cwb);
+    release(bb);
+    release(ab);
+    release(zb);
+    release(qb);
+    return ok;
+}
+
 enum class RecurrentPath { PerToken, Chunkwise, Prepared };
 
 
@@ -1137,6 +1305,14 @@ int main() {
     }
     ok = test_recurrent_chunk(device, stream, event, rng, 64,
                               RecurrentPath::PerToken, YUUKA_GATE_SIGMOID) && ok;
+    for (int rows : {1, 2, 3, 4, 5, 7, 13, 37, 128}) {
+        ok = test_recurrent_rowsplit_exact(device, stream, event, rng, rows, 16, 32, 128,
+                                           YUUKA_GATE_SIGMOID) && ok;
+    }
+    ok = test_recurrent_rowsplit_exact(device, stream, event, rng, 37, 16, 48, 128,
+                                       YUUKA_GATE_SIGMOID) && ok;
+    ok = test_recurrent_rowsplit_exact(device, stream, event, rng, 37, 16, 32, 128,
+                                       YUUKA_GATE_SILU) && ok;
     yuuka_event_destroy(event);
     yuuka_stream_destroy(stream);
     yuuka_device_close(device);

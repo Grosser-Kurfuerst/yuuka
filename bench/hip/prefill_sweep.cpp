@@ -429,6 +429,105 @@ bool run_wide_f16(yuuka_device * device, yuuka_stream * stream, yuuka_event * ev
     return ok;
 }
 
+// run_gdn_sweep compares the prepared split-register recurrent prefill route,
+// the fused per-value-head row-split route, and the chunkwise WY route at the
+// 128, 512, and 2048 row cells of the GSQ geometry. Every arm includes the
+// convolution and carry-state passes the recurrent chunk op owns.
+bool run_gdn_sweep(yuuka_device * device, yuuka_stream * stream,
+                   yuuka_event * event) {
+    (void)event;
+    constexpr size_t groups = 16, heads = 32, state = 128, kernel = 4;
+    constexpr size_t inner = heads * state, conv = 2 * groups * state + inner;
+    const struct {
+        const char * name;
+        uint32_t route;
+        bool prepared;
+        bool chunk;
+    } arms[] = {
+        {"legacy", YUUKA_ROUTE_DEFAULT, true, false},
+        {"default", YUUKA_ROUTE_GDN_ROWSPLIT, false, false},
+        {"chunk", YUUKA_ROUTE_DEFAULT, false, true},
+    };
+    bool ok = true;
+    for (int64_t rows : {128, 512, 2048}) {
+        if (!ok) break;
+        const size_t m = static_cast<size_t>(rows);
+        const size_t chunks = (m + 31) / 32;
+        const size_t prepared_width = conv - inner + 2 * heads;
+        size_t elements[14] = {
+            conv * (kernel - 1), heads * state * state, m * conv, m * inner,
+            m * heads, m * heads, conv * kernel, heads, heads, state, m * inner,
+            m * conv, 0, 0,
+        };
+        for (const auto & arm : arms) {
+            if (!ok) break;
+            elements[12] = arm.chunk ? chunks * 2 * 32 * 32 * heads : 0;
+            elements[13] = arm.prepared ? m * prepared_width : 0;
+            Buffer buffers[14];
+            yuuka_op op{};
+            op.code = YUUKA_OP_RECURRENT_CHUNK;
+            op.route = arm.route;
+            op.n[0] = m;
+            op.n[1] = groups;
+            op.n[2] = heads;
+            op.n[3] = state;
+            op.n[4] = conv;
+            op.n[5] = inner;
+            op.u[0] = kernel;
+            op.u[1] = YUUKA_GATE_SIGMOID;
+            op.f[0] = 1e-6f;
+            op.f[1] = 1.0f / std::sqrt(float(state));
+            for (size_t i = 0; i < 14 && ok; ++i) {
+                if (elements[i] == 0) continue;
+                ok = alloc(device, buffers[i], elements[i] * sizeof(float));
+                op.buf[i] = buffers[i].buf;
+                if (ok && i >= 2 && i <= 9) {
+                    const std::vector<float> data(elements[i], i == 8 ? -0.1f : 0.02f);
+                    ok = check_status(yuuka_memcpy_h2d(buffers[i].buf, data.data(),
+                                                       buffers[i].bytes),
+                                      "gdn input");
+                }
+            }
+            yuuka_plan * plan = nullptr;
+            if (ok) {
+                ok = check_status(yuuka_plan_create(device, &plan), "gdn plan") &&
+                     check_status(yuuka_plan_add(plan, &op), "add gdn chunk");
+            }
+            const std::vector<float> zeros(elements[1], 0.0f);
+            std::vector<uint64_t> samples;
+            for (int rep = 0; rep < 17 && ok; ++rep) {
+                uint64_t ns = 0, count = 0;
+                uint32_t code = 0;
+                ok = check_status(yuuka_memcpy_h2d(buffers[0].buf, zeros.data(),
+                                                   buffers[0].bytes),
+                                  "reset gdn convolution state") &&
+                     check_status(yuuka_memcpy_h2d(buffers[1].buf, zeros.data(),
+                                                   buffers[1].bytes),
+                                  "reset gdn matrix state") &&
+                     check_status(yuuka_plan_execute_profiled(plan, stream, 0, 0, 1,
+                                                              &code, &ns, 1, &count, nullptr),
+                                  "profile gdn chunk") &&
+                     count == 1 && code == YUUKA_OP_RECURRENT_CHUNK;
+                if (ok && rep >= 2) samples.push_back(ns);
+            }
+            if (ok && samples.size() == 15) {
+                std::sort(samples.begin(), samples.end());
+                std::printf("GDN M=%lld %-7s median=%.4fms samples=",
+                            static_cast<long long>(rows), arm.name,
+                            double(samples[7]) / 1e6);
+                for (size_t i = 0; i < samples.size(); ++i) {
+                    std::printf("%s%.4f", i == 0 ? "" : ",",
+                                double(samples[i]) / 1e6);
+                }
+                std::printf("\n");
+            }
+            if (plan != nullptr) yuuka_plan_destroy(plan);
+            for (auto & buffer : buffers) release(buffer);
+        }
+    }
+    return ok;
+}
+
 bool run_recurrent(yuuka_device * device, yuuka_stream * stream, int64_t rows) {
     constexpr size_t groups = 16, heads = 32, state = 128, kernel = 4;
     constexpr size_t inner = heads * state, conv = 2 * groups * state + inner;
@@ -1080,7 +1179,7 @@ int run_moe_dense_cells(yuuka_device * device, yuuka_stream * stream,
 
 int main(int argc, char ** argv) {
     bool dense = false, direct = false, qwen4_direct = false, sub128 = false;
-    bool wide_f16 = false, hc_mix = false, qsa_attn = false;
+    bool wide_f16 = false, hc_mix = false, qsa_attn = false, gdn = false;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--moe-dense") == 0) {
             dense = true;
@@ -1090,6 +1189,8 @@ int main(int argc, char ** argv) {
             hc_mix = true;
         } else if (std::strcmp(argv[i], "--qsa-attn") == 0) {
             qsa_attn = true;
+        } else if (std::strcmp(argv[i], "--gdn") == 0) {
+            gdn = true;
         } else if (std::strcmp(argv[i], "--direct-mmq") == 0) {
             direct = true;
         } else if (std::strcmp(argv[i], "--qwen4-direct-mmq") == 0) {
@@ -1098,7 +1199,7 @@ int main(int argc, char ** argv) {
             sub128 = true;
         } else {
             std::fprintf(stderr, "usage: %s [--moe-dense] [--wide-f16] [--hc-mix] [--qsa-attn] "
-                                 "[--direct-mmq] [--qwen4-direct-mmq] [--sub128]\n",
+                                 "[--gdn] [--direct-mmq] [--qwen4-direct-mmq] [--sub128]\n",
                          argc == 0 ? "prefill_sweep" : argv[0]);
             return 2;
         }
@@ -1137,6 +1238,13 @@ int main(int argc, char ** argv) {
     }
     if (qsa_attn) {
         const int status = run_qsa_attention_sweep(device, stream, event);
+        yuuka_event_destroy(event);
+        yuuka_stream_destroy(stream);
+        yuuka_device_close(device);
+        return status;
+    }
+    if (gdn) {
+        const int status = run_gdn_sweep(device, stream, event) ? 0 : 1;
         yuuka_event_destroy(event);
         yuuka_stream_destroy(stream);
         yuuka_device_close(device);

@@ -128,6 +128,10 @@ const (
 	// RouteQSALegacy keeps the pre-P5.3 dense WMMA and four-query sparse QSA
 	// routes; route 0 runs the software-pipelined packed tiles.
 	RouteQSALegacy uint32 = 1
+	// RouteGDNRowSplit selects the fused per-value-head row-split recurrent
+	// chunk kernel; route 0 keeps the existing chunk/prepared/split-register
+	// selection.
+	RouteGDNRowSplit uint32 = 1
 )
 
 // OpRole names what a plan operation holds in one of its buffer slots. The role

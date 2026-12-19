@@ -805,6 +805,18 @@ void launch_gdn_chunked_f32(float * rec, float * conv, float * alpha,
                             int heads, int state, int conv_dim, int inner,
                             float eps, float q_scale, hipStream_t stream);
 
+// launch_gdn_rowsplit_f32 runs the fused per-value-head row-split recurrence
+// of one recurrent layer: q/k L2 normalization, gate activations, the 128-wide
+// state walk with its windowed LDS prefetch, and the gated RMSNorm epilogue.
+// The state layout is [head][key][value] like every other recurrent route.
+void launch_gdn_rowsplit_f32(float * rec, const float * conv, const float * z,
+                             const float * alpha, const float * beta,
+                             const float * dt, const float * a,
+                             const float * norm, float * out, int rows,
+                             int groups, int heads, int state, int conv_dim,
+                             int inner, float eps, float q_scale,
+                             uint32_t mode, hipStream_t stream);
+
 // launch_recurrent_chunk_f32 runs the convolution, the gated delta-net
 // recurrence, and the gated RMSNorm of one recurrent layer chunk. alpha and
 // beta are overwritten only on the triangular path selected by scratch.
@@ -814,6 +826,9 @@ void launch_gdn_chunked_f32(float * rec, float * conv, float * alpha,
 // except the first three of each 32-token tile, which it left raw in qkv; the
 // launcher then patches those tiles instead of running the standalone
 // convolution. The carry state is always updated from the raw qkv rows.
+// row_split replaces the prepared recurrence and its standalone normalization
+// epilogue with the fused per-value-head route; it requires a 128-wide state
+// and does not use the prepared scratch buffer.
 void launch_recurrent_chunk_f32(float * conv_state, float * rec_state,
                                 const float * qkv, const float * z,
                                 float * alpha, float * beta,
@@ -823,7 +838,8 @@ void launch_recurrent_chunk_f32(float * conv_state, float * rec_state,
                                 int groups, int heads, int state_size,
                                 int conv_dim, int inner, int conv_kernel,
                                 float eps, float q_scale, uint32_t mode,
-                                bool conv_applied, hipStream_t stream);
+                                bool conv_applied, bool row_split,
+                                hipStream_t stream);
 
 } // namespace yuuka
 

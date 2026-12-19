@@ -65,6 +65,27 @@ func qwen4QSAVariant(disable bool) hip.QSAVariant {
 	return hip.QSADefault
 }
 
+// qwen4GDNVariant selects the fast-prefill recurrent route: the default runs
+// the fused per-value-head row-split kernel, while the opt-out keeps the
+// prepared split-register route for A/B measurement.
+func qwen4GDNVariant(disable bool) hip.GDNVariant {
+	if disable {
+		return hip.GDNDefault
+	}
+	return hip.GDNRowSplit
+}
+
+// qwen4PrefillGDNRowSplitEligible reports whether one recurrent layer on the
+// qwen4exp fast gfx1151 route uses the fused row-split kernel. The kernel
+// keeps the prepared route's arithmetic bit for bit; the option and the
+// LegacyDeltaNet reference switch keep the existing route reachable.
+func (m *Qwen4Model) qwen4PrefillGDNRowSplitEligible(rows int64) bool {
+	c := m.config
+	return qwen4GDNVariant(m.opts.DisablePrefillGDNRowSplit) == hip.GDNRowSplit &&
+		m.device != nil && m.fastPrefill(rows) && !m.opts.LegacyDeltaNet &&
+		c.SSMStateSize == 128 && m.DeviceArchitecture() == "gfx1151"
+}
+
 // verifyStreamingRows reports whether the plan currently being built is an
 // all-logits verification block of two or more rows and the packed-span verify
 // route is enabled. The fast prefill row floor does not apply to it: a
@@ -731,17 +752,23 @@ func (m *Qwen4Model) addQwen4PrefillGDN(p *hip.Plan, s *Qwen4Session, layer int,
 			return fmt.Errorf("gpu: %s beta/alpha verify pair: %w", prefix, err)
 		}
 	}
+	rowSplit := m.qwen4PrefillGDNRowSplitEligible(rows)
 	var prepared *hip.Buffer
-	if m.DeviceArchitecture() == "gfx1151" && c.SSMStateSize == 128 && rows >= gdnPreparedMinRows && !m.opts.LegacyDeltaNet {
+	if !rowSplit && m.DeviceArchitecture() == "gfx1151" && c.SSMStateSize == 128 && rows >= gdnPreparedMinRows && !m.opts.LegacyDeltaNet {
 		prepared = pf.gdnPrepared
 		if prepared == nil {
 			prepared = pf.q
 		}
 	}
+	variant := hip.GDNDefault
+	if rowSplit {
+		variant = hip.GDNRowSplit
+	}
 	if err := p.AddRecurrentChunkWithGate(hip.RecurrentChunkArgs{
 		ConvState: s.conv[layer], State: s.recState[layer], QKV: pf.qkv, Z: pf.z, Alpha: pf.alpha,
 		Beta: pf.beta, ConvWeights: weight("ssm_conv1d.weight"), DT: weight("ssm_dt.bias"),
-		A: weight("ssm_a"), Norm: weight("ssm_norm.weight"), Conv: pf.conv, Out: pf.gdnNorm, Prepared: prepared,
+		A: weight("ssm_a"), Norm: weight("ssm_norm.weight"), Conv: pf.conv, Out: pf.gdnNorm,
+		Prepared: prepared, Variant: variant,
 		Rows: rows, Groups: c.SSMGroupCount, Heads: c.SSMTimeStepRank, StateSize: c.SSMStateSize,
 		ConvDim: w.conv, Inner: c.SSMInnerSize, Kernel: c.SSMConvKernel,
 		Eps: float32(c.RMSNormEps), QScale: float32(1 / math.Sqrt(float64(c.SSMStateSize))),

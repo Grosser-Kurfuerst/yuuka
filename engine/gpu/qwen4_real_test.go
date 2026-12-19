@@ -776,6 +776,9 @@ func TestRealQwen4ExpGPUPrefillFastNumerics(t *testing.T) {
 		// YUUKA_QWEN4_NO_QSA_PIPELINE=1 is the P5.3 A/B arm: it keeps the pre-P5.3
 		// dense WMMA attention route and four-query sparse packed tile.
 		q4.DisablePrefillQSAPipeline = os.Getenv("YUUKA_QWEN4_NO_QSA_PIPELINE") == "1"
+		// YUUKA_QWEN4_NO_GDN_ROWSPLIT=1 is the P5.4 A/B arm: it keeps the
+		// prepared split-register recurrence and standalone gated RMSNorm pass.
+		q4.DisablePrefillGDNRowSplit = os.Getenv("YUUKA_QWEN4_NO_GDN_ROWSPLIT") == "1"
 		if text := os.Getenv("YUUKA_QWEN4_DENSE_TILE"); text != "" {
 			n, err := strconv.Atoi(text)
 			qwen4OK(t, err)
@@ -1315,6 +1318,112 @@ func TestRealQwen4ExpPrefillHCMixRetileBitwise(t *testing.T) {
 				n, bad, maxDiff, repeated)
 		}
 	}
+}
+
+// TestRealQwen4ExpPrefillGDNRowSplitBitwise gates the P5.4 fused
+// per-value-head row-split recurrent prefill route against the prepared
+// split-register A/B arm at the production 128, 512, and 2048 prompt cells and
+// one 512-row chunk at prefix 2048. Every logit and state result must match
+// bit for bit; the recorded plan routes also distinguish the two arms.
+func TestRealQwen4ExpPrefillGDNRowSplitBitwise(t *testing.T) {
+	path := os.Getenv("YUUKA_TEST_QWEN4_MODEL")
+	if path == "" {
+		t.Skip("set YUUKA_TEST_QWEN4_MODEL to the first model shard")
+	}
+	if testing.Short() {
+		t.Skip("skipping real-model GPU P5.4 gate in -short mode")
+	}
+	const capacity = 2560 + 64
+	reader := openQwen4TestReader(t, path)
+	defer func() { qwen4OK(t, reader.Close()) }()
+	spec, err := qwen4exp.Load(reader)
+	qwen4OK(t, err)
+	tok, err := tokenizer.NewFromGGUF(reader)
+	qwen4OK(t, err)
+	stream, err := tok.Encode(strings.Repeat(
+		"The quick brown fox jumps over the lazy dog. ", capacity))
+	qwen4OK(t, err)
+	if len(stream) < capacity {
+		t.Fatalf("tokenized prompt too short: %d < %d", len(stream), capacity)
+	}
+	type gdnArm struct {
+		logits map[string][]float32
+		routes map[uint32]int
+	}
+	collect := func(legacy bool) gdnArm {
+		opts := Options{PrefillChunk: qwen4FastPrefillRowCap}
+		q4 := Qwen4ExpOptions{
+			PrefillRowLimit: qwen4FastPrefillRowCap, PrefillFastNumerics: true,
+			DisablePrefillGDNRowSplit: legacy,
+		}
+		r, err := NewQwen4RuntimeWithOptions(reader, spec, capacity, opts, q4)
+		qwen4OK(t, err)
+		defer func() { qwen4OK(t, r.Close()) }()
+		out := gdnArm{
+			logits: make(map[string][]float32, 4),
+			routes: make(map[uint32]int),
+		}
+		for _, n := range []int{128, 512, 2048} {
+			qwen4OK(t, r.session.Reset())
+			logits, err := r.Forward(stream[:n])
+			qwen4OK(t, err)
+			out.logits[fmt.Sprintf("prompt=%d", n)] = slices.Clone(logits)
+		}
+		qwen4OK(t, r.session.Reset())
+		_, err = r.session.Prefill(stream[:2048], false)
+		qwen4OK(t, err)
+		logits, err := r.Forward(stream[2048:2560])
+		qwen4OK(t, err)
+		out.logits["depth=2048 chunk=512"] = slices.Clone(logits)
+		for _, plans := range []map[int]*hip.Plan{
+			r.session.prefillPlans, r.session.prefillPlansAlt, r.session.logitsPlans,
+		} {
+			for _, plan := range plans {
+				for _, op := range plan.Ops() {
+					if op.Code == hip.OpRecurrentChunk {
+						out.routes[op.Route]++
+					}
+				}
+			}
+		}
+		return out
+	}
+	current := collect(false)
+	legacyArm := collect(true)
+	currentAgain := collect(false)
+	for _, name := range []string{"prompt=128", "prompt=512", "prompt=2048", "depth=2048 chunk=512"} {
+		bad := 0
+		repeated := 0
+		var maxDiff float32
+		for i := range current.logits[name] {
+			if current.logits[name][i] != legacyArm.logits[name][i] {
+				bad++
+				d := current.logits[name][i] - legacyArm.logits[name][i]
+				if d < 0 {
+					d = -d
+				}
+				if d > maxDiff {
+					maxDiff = d
+				}
+			}
+			if currentAgain.logits[name][i] != current.logits[name][i] {
+				repeated++
+			}
+		}
+		t.Logf("P5.4 A/B %s differing_logits=%d repeated_different=%d max_abs=%g",
+			name, bad, repeated, maxDiff)
+		if bad != 0 || repeated != 0 {
+			t.Fatalf("P5.4 GDN row-split logits differ at %s (%d values, max %g; repeated %d)",
+				name, bad, maxDiff, repeated)
+		}
+	}
+	if current.routes[hip.RouteGDNRowSplit] == 0 || current.routes[0] != 0 {
+		t.Fatalf("default GDN plan routes = %v, want only row-split", current.routes)
+	}
+	if legacyArm.routes[0] == 0 || legacyArm.routes[hip.RouteGDNRowSplit] != 0 {
+		t.Fatalf("legacy GDN plan routes = %v, want only default route 0", legacyArm.routes)
+	}
+	t.Logf("P5.4 GDN routes: default=%v legacy=%v", current.routes, legacyArm.routes)
 }
 
 // TestRealQwen4ExpPrefillQSAVariantNumerics gates the P5.3 software-pipelined

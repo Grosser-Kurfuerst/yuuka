@@ -124,6 +124,18 @@ variant remains recorded as rejected, and aligned F16 selection shares its
 staged key tile across strips of two or more rows. The pre-P5.3 four-query
 packed tile uses 198 VGPR / 30,152 B LDS; the P5.3 dense/sparse pipeline tiles
 use 182/187 VGPR and 26,368/34,612 B static LDS.
+The fast gfx1151 qwen4exp recurrent route runs the fused per-value-head
+row-split prefill kernel (ABI 47, `RECURRENT_CHUNK` route 1): one 256-thread
+block per value head splits the 128 value columns into sixteen columns per
+wave, each lane holding two adjacent value columns and one of four 32-row key
+slices in registers; the q/k L2 normalization, gate activations, four-token
+window LDS staging with three prefetched windows in registers, state walk, and
+gated RMSNorm epilogue run in one launch. Its arithmetic matches the prepared
+split-register route bit for bit, including the lane-0 reduction partials and
+scale order; `Options.DisablePrefillGDNRowSplit` /
+`YUUKA_QWEN4_NO_GDN_ROWSPLIT=1` keep the prepared route for A/B, and the
+chunkwise WY route remains the scratch-buffer fallback. The kernel uses 172
+VGPR, 54 SGPR, 24,128 B static LDS, and zero spills.
 The `qwen4exp` fast prefill route also fuses the routed-expert reduce, the gated
 shared expert, the hyper-connection residual update, and the next mixer's
 norm/Q8_1/injection into one pass (`MOE_REDUCE_HC_COMBINE_Q8`, ABI 28), which is

@@ -589,6 +589,36 @@ saved; first milestone 15–25%).
   epilogue. Require identical tier-1 gates or a documented fast-route-only
   admission; keep the chunk route as fallback.
 - Target: 83.8 ms improved by 10–20% if the measured kernel wins.
+- Landed 2026-12-19: ABI 47 adds `YUUKA_ROUTE_GDN_ROWSPLIT` (route 1) on
+  `RECURRENT_CHUNK`; route 0 keeps the existing chunkwise/prepared/split-register
+  selection and the buf12 WY chunk path remains the fallback. The row-split
+  kernel uses one 256-thread block per value head: eight waves split the 128
+  value columns into sixteen columns per wave, each lane holds two adjacent
+  value columns and one of four 32-row key slices in registers, four-token
+  windows stage q/k (36-float padded key-slice stride), value, gate row, and
+  decay/beta in LDS, and three windows of loads stay in flight in registers.
+  q/k L2 normalization, gates, the state walk, and the gated RMSNorm epilogue
+  run in one launch and match the prepared route bit for bit, including the
+  FMA-contracted q/k reduction's lane-0 partial broadcast and scale order. The
+  kernel uses 172 VGPR, 54 SGPR, 24,128 B static LDS, and zero spills.
+  `Options.DisablePrefillGDNRowSplit` / `YUUKA_QWEN4_NO_GDN_ROWSPLIT=1` keep
+  route 0 for A/B; route 1 requires state=128, an 8-byte aligned state offset,
+  and no chunk/prepared scratch slots. Three alternating 2048-row attribution
+  pairs moved `recurrent_chunk` 87.94 -> 65.89 ms (-22.05 ms, -25.1%),
+  whole-plan event median 778.74 -> 757.61 ms (median pairwise delta -21.13 ms),
+  and wall 785.03 -> 764.00 ms (median pairwise delta -21.03 ms). Long-context
+  512-row chunk `recurrent_chunk` medians moved 19.55 -> 16.80 ms at depth
+  2048 (-14.1%) and 20.69 -> 16.78 ms at depth 8192 (-18.9%), with wall
+  medians -0.91% / -1.50%. The isolated `yuuka_prefill_sweep --gdn` medians at
+  128/512/2048 rows are legacy prepared 0.1357/0.7397/3.3301 ms, default
+  row-split 0.1385/0.5810/2.4894 ms, and WY chunk fallback
+  0.7427/3.1079/14.9003 ms. Real prompt-2048 wall p50 measured 0.748-0.752 s
+  (2723.95-2738.54 tok/s), prompt 512 0.227 s, prompt 128 0.105 s, and decode
+  0.146 s. The row-split route is bit-identical to the prepared arm on the real
+  model at 128/512/2048 and the depth-2048 512-row chunk and repeated prefill;
+  tier-1 gates, top-10/greedy/PPL, and the recorded cosine range are unchanged.
+  Details are recorded in the
+  [GSQ-RCO benchmark](../benchmarks/qwen4_35b_a3b_gsq_rco_iq3_xxs.md#prefill-p54-fused-per-value-head-row-split-gated-delta-net-2026-12-19).
 
 **P5.5 Prefill chunk cap and long context**
 

@@ -401,6 +401,18 @@ func (p *Plan) addAttentionPrefillPagedFlag(q *Buffer, qOff uint64, kPool, vPool
 	return p.add(op)
 }
 
+// GDNVariant selects the RECURRENT_CHUNK route for a 128-wide recurrence.
+type GDNVariant uint32
+
+const (
+	// GDNDefault keeps the existing chunkwise (scratch), prepared, and
+	// split-register selection.
+	GDNDefault GDNVariant = 0
+	// GDNRowSplit runs the fused per-value-head row-split kernel with its
+	// windowed LDS prefetch and fused gated RMSNorm epilogue.
+	GDNRowSplit GDNVariant = GDNVariant(RouteGDNRowSplit)
+)
+
 // RecurrentChunkArgs groups the per-layer tensors used by a gated delta-net
 // prompt chunk.
 type RecurrentChunkArgs struct {
@@ -425,6 +437,10 @@ type RecurrentChunkArgs struct {
 	// Prepared holds FP32 Q, K, decay and beta during a 128-state recurrence.
 	// With no scratch buffers, preparation runs inside the per-token core.
 	Prepared *Buffer
+	// Variant selects the row-split route. The default keeps the existing
+	// chunk/prepared/split-register selection; GDNRowSplit runs the fused
+	// per-value-head kernel and cannot be combined with Scratch or Prepared.
+	Variant GDNVariant
 	// ConvApplied reports that QKV holds the fused SSM projection's output:
 	// every row is already convolved except the first three of each 32-token
 	// tile, which stay raw, and Conv holds the convolved rows. The op patches
@@ -457,6 +473,18 @@ func (p *Plan) AddRecurrentChunkWithGate(a RecurrentChunkArgs, mode uint32) erro
 		a.StateSize&(a.StateSize-1) != 0 || a.StateSize > 1024 {
 		return errors.New("hip: invalid recurrent chunk dimensions")
 	}
+	switch a.Variant {
+	case GDNDefault:
+	case GDNRowSplit:
+		if a.StateSize != 128 {
+			return errors.New("hip: row-split recurrent chunk requires a 128-wide state")
+		}
+		if a.Scratch != nil || a.Prepared != nil {
+			return errors.New("hip: row-split recurrent chunk cannot use scratch or prepared buffers")
+		}
+	default:
+		return fmt.Errorf("hip: unknown recurrent chunk variant %d", a.Variant)
+	}
 	if a.ConvState == nil || a.State == nil || a.QKV == nil || a.Z == nil || a.Alpha == nil ||
 		a.Beta == nil || a.ConvWeights == nil || a.DT == nil || a.A == nil || a.Norm == nil ||
 		a.Conv == nil || a.Out == nil {
@@ -485,6 +513,7 @@ func (p *Plan) AddRecurrentChunkWithGate(a RecurrentChunkArgs, mode uint32) erro
 		}
 	}
 	op := C.yuuka_op{code: C.YUUKA_OP_RECURRENT_CHUNK}
+	op.route = C.uint32_t(a.Variant)
 	op.u[1] = C.uint32_t(mode)
 	if a.ConvApplied {
 		op.flags |= C.YUUKA_OP_FLAG_SSM_CONV_APPLIED

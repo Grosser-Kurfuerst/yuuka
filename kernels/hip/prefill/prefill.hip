@@ -865,7 +865,8 @@ void launch_recurrent_chunk_f32(float * conv_state, float * rec_state,
                                 int groups, int heads, int state_size,
                                 int conv_dim, int inner, int conv_kernel,
                                 float eps, float q_scale, uint32_t mode,
-                                bool conv_applied, hipStream_t stream) {
+                                bool conv_applied, bool row_split,
+                                hipStream_t stream) {
     if (rows <= 0 || groups <= 0 || heads <= 0 || state_size <= 0) {
         return;
     }
@@ -885,7 +886,7 @@ void launch_recurrent_chunk_f32(float * conv_state, float * rec_state,
         }();
         // The row-pair convolution has no chunk-size dependence; the upper
         // bound is the planner's largest prefill submission.
-        const bool use_row_pair = row_pair_enabled && prepared != nullptr &&
+        const bool use_row_pair = row_pair_enabled && (prepared != nullptr || row_split) &&
             scratch == nullptr && mode == YUUKA_GATE_SIGMOID && state_size == 128 &&
             conv_kernel == 4 && conv_dim % kThreads == 0 && rows >= 2 && rows <= 4096;
         if (use_row_pair) {
@@ -905,6 +906,12 @@ void launch_recurrent_chunk_f32(float * conv_state, float * rec_state,
     const int state_blocks = (state_total + kThreads - 1) / kThreads;
     conv1d_state_f32_kernel<<<state_blocks, kThreads, 0, stream>>>(
         conv_state, qkv, conv_dim, conv_kernel, rows);
+    if (row_split) {
+        launch_gdn_rowsplit_f32(rec_state, conv, z, alpha, beta, dt, a, norm,
+                                out, rows, groups, heads, state_size, conv_dim,
+                                inner, eps, q_scale, mode, stream);
+        return;
+    }
     if (state_size == 128) {
         if (scratch != nullptr) {
             launch_gdn_chunked_f32(rec_state, conv, alpha, beta, dt, a, out,

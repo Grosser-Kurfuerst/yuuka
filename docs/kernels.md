@@ -166,6 +166,7 @@ deliberately not split per directory.
 | `prefill/attention_blas.hip` | prefill attention | Long-prefix rocBLAS attention |
 | `prefill/prefill.hip` | prefill support | Batch norm/RoPE, dense attention prefill, and the chunked recurrence entry points |
 | `prefill/gdn_chunk.hip` | recurrent prefill | The chunked gated delta-net recurrence |
+| `prefill/gdn_rowsplit.hip` | recurrent prefill | The fused per-value-head row-split gated delta-net recurrence |
 | `ssm/deltanet.hip` | recurrent decode | Fused convolution+L2 norm and the per-token state update |
 | `ssm/ssm.hip` | SSM | `CONV1D` and `GDN` operators |
 | `ops/norm.hip` | norm | RMSNorm, head RMSNorm, L2 norm, gated RMSNorm, copy, scale, SiLU·mul (FP32 or F16 output) |
@@ -843,24 +844,47 @@ sigmoid output gate through the standalone, token, and chunk plan operators.
   route's wide F16 shape table when the prepared 128-state, four-tap geometry
   holds; `Options.DisablePrefillSSMConv` and the channel-tile/thread-layout
   measurement overrides keep the split route.
+- **Fused row-split prefill.** On the fast gfx1151 qwen4exp route, `RECURRENT_CHUNK`
+  route `YUUKA_ROUTE_GDN_ROWSPLIT` (ABI 47) runs the fused per-value-head
+  recurrence. One 256-thread block owns one value head; its eight waves split
+  the 128 value columns into sixteen columns per wave, and each lane holds two
+  adjacent value columns and one of four contiguous 32-row key slices, so the
+  shared `[key][value]` state layout is read with `float2` pairs and 64 state
+  floats per lane. Four tokens per window are staged in LDS by waves 0..3
+  (normalized q/k, stride-36 padded per key slice) and waves 4..7 (value, gate
+  row, and decay/beta), with three windows of global loads prefetched in
+  registers ahead of the recurrence. The q/k squares reproduce the prepared
+  route's FMA-contracted warp tree and broadcast lane 0's partial per slice;
+  the state walk keeps the prepared column, slice, and reduction order, and the
+  gated RMSNorm epilogue runs per token in the other wave group after each
+  window. The route uses 172 VGPR, 54 SGPR, 24,128 B static LDS, zero spills,
+  and is bit-identical to the prepared route on full and partial windows, both
+  gate modes, and the real model. It is selected for fast plans at the fast row
+  floor; `Options.DisablePrefillGDNRowSplit` / `YUUKA_QWEN4_NO_GDN_ROWSPLIT=1`
+  keep route 0. Route 1 requires state=128, an 8-byte aligned state offset, and
+  no chunk/prepared scratch slots; unknown routes and a non-128 state are
+  rejected at plan-add time.
 - The chunkwise WY (triangular-inverse) form of the same recurrence is
-  implemented and validated, but it is not the selected path.
-- The prepared prefill recurrence keeps four row parts per column, a contiguous
-  row block per part, and the state slice in registers; that split and the
-  separate convolution and preparation kernels are the measured optimum for the
-  qwen4 geometry at 512 rows. Two or sixteen row parts, one part with the whole
+  implemented and validated, but it is not the selected path; it remains
+  available as the buf12 scratch fallback and measures 14.90 ms at 2048 rows in
+  the isolated sweep.
+- The prepared prefill recurrence (route 0) keeps four row parts per column, a
+  contiguous row block per part, and the state slice in registers; that split
+  and the separate convolution and preparation kernels remain the route-0
+  fallback and the A/B arm. Two or sixteen row parts, one part with the whole
   column in registers, two state columns per thread, wider row loads, and four
-  partial folds all measure neutral or slower. Folding the q/k convolution into
-  the preparation pass removes a scratch write and read but leaves the following
-  recurrence in a colder cache, which costs more than the pass it replaces; the
-  value-segment convolution either costs four times its standalone form inside
-  the serial row loop or, shared through LDS with one barrier per row, exactly
-  the write and read it saves. The fused projection epilogue removes the raw
-  qkv read and the convolved-row write without touching the recurrence; the
-  decomposition's remaining scratch round trip is not recoverable inside the
-  recurrence. A side-stream overlap of the gate projection with the convolution
-  and recurrence needs a second plan stream and a norm split first. The numbers
-  behind these decisions, and the deferred work, are in the Qwen4 model report.
+  partial folds all measure neutral or slower in that split. Folding the q/k
+  convolution into the preparation pass removes a scratch write and read but
+  leaves the following recurrence in a colder cache, which costs more than the
+  pass it replaces; the value-segment convolution either costs four times its
+  standalone form inside the serial row loop or, shared through LDS with one
+  barrier per row, exactly the write and read it saves. The fused projection
+  epilogue removes the raw qkv read and the convolved-row write without touching
+  the recurrence; the decomposition's remaining scratch round trip is not
+  recoverable inside the recurrence. A side-stream overlap of the gate
+  projection with the convolution and recurrence needs a second plan stream and
+  a norm split first. The numbers behind these decisions, and the deferred
+  work, are in the Qwen4 model report.
 
 ### 5.7 Hyper-connections
 
@@ -1030,7 +1054,22 @@ faster on F16 rows and the flag moves the fast-route cosine. The op requires
 four streams, `hidden % 4 == 0`, `(hidden * streams) % 128 == 0`, and a row that
 fits the 56 KiB LDS stage.
 
-ABI 46 is the current version. It adds `YUUKA_ROUTE_QSA_LEGACY` (route 1) on
+ABI 47 is the current version. It adds `YUUKA_ROUTE_GDN_ROWSPLIT` (route 1) on
+`RECURRENT_CHUNK`; route 0 keeps the existing chunkwise, prepared, and
+split-register selection. Route 1 is the fused per-value-head row-split kernel
+and is bit-identical to the prepared route. It requires a 128-wide state, an
+8-byte aligned state offset, and rejects the buf12/buf13 chunk and prepared
+slots; unknown routes and a non-128 state are rejected at plan-add time.
+`Options.DisablePrefillGDNRowSplit` / `YUUKA_QWEN4_NO_GDN_ROWSPLIT=1` keep
+route 0 for A/B. `hip_prefill_attention_recurrent` compares row-split against
+prepared bit for bit on output, convolution scratch, and both carried states
+over rows 1/2/3/4/5/7/13/37/128 with both gate modes and 32/48 heads, plus
+repeated-row determinism; `hip_plan_validation` and `hip.TestGDNRowSplitPlan`
+pin the route and rejections; `gpu.TestQwen4PrefillGDNRowSplit` pins the planner
+admission; and `TestRealQwen4ExpPrefillGDNRowSplitBitwise` records the
+bit-identical real-model 128/512/2048 and depth-2048 chunk-512 gate.
+
+ABI 46 adds `YUUKA_ROUTE_QSA_LEGACY` (route 1) on
 `QSA_ATTENTION`; route 0 is the P5.3 software-pipelined dense and sparse packed
 F16 route, and route 1 keeps the pre-P5.3 dense WMMA route and four-query sparse
 tile for A/B measurement. Unknown QSA routes and a nonzero route on the selector
@@ -1535,6 +1574,7 @@ declaration. The per-shape cells and the achieved rate of each route are in
 | Wide F16 dense, 256ch x 128tok, 512 threads | Q8_0/BF16/F16/Q4_K/Q5_K/Q6_K/IQ4_XS | `GEMM` path `F16_128` (+ `F16_ACT`, route `YUUKA_ROUTE_GEMM_F16_LEGACY`) | 184-191 prefetched (F16 239) / 158-179 legacy | 49,152 static | Bit-identical across tile widths, launch routes, and to the in-tile F16 conversion; prefetched K-quant/Q8/BF16/IQ4 forms stay at 8 waves/SIMD and the F16 form drops to 6 |
 | Fused SSM convolution epilogue | Q8_0/BF16/F16/Q4_K/Q5_K/Q6_K/IQ4_XS, N%256 == 0 | `GEMM` path `F16_128` + `SSM_CONV` | 186-190 prefetched (F16 241) / 158-179 legacy | 49,152 static | Bit-identical to the split projection plus standalone convolution; prefetched K-quant/Q8/BF16/IQ4 forms stay at 8 waves/SIMD and the F16 form drops to 5 |
 | Fused attention projection epilogues | Q8_0/BF16/F16/Q4_K/Q5_K/Q6_K/IQ4_XS, N%256 == 0 | `GEMM` path `F16_128` + `F16_ACT` + `ATTN_NORM_ROPE` / `ATTN_KV_STORE` | 243-248 query/key, 187-192 value | 49,152 static | Bit-identical to the split norm/RoPE/KV sequence; the query/key epilogue runs at 5 waves/SIMD and the value epilogue at 8 |
+| GDN fused row-split recurrence | FP32, 128-wide state, sigmoid/SiLU gate | `RECURRENT_CHUNK` route `YUUKA_ROUTE_GDN_ROWSPLIT` | 172 (54 SGPR) | 24,128 static | Bit-identical to the prepared route on output, convolution scratch, and carried states at rows 1/2/3/4/5/7/13/37/128, 32/48 heads, both gates, and repeated prefill; 0 spills |
 | SSM convolution boundary pass | FP32, four taps | `RECURRENT_CHUNK` + `SSM_CONV_APPLIED` | 66 | 0 | Same `ssm_conv4_value` order as every convolution route |
 | HC up/read-mix Q8 | Q8_0/Q4_K/Q5_K/Q6_K, rank 256, hidden 2048 | `HC_UP_READ_MIX_Q8` (+ `YUUKA_ROUTE_HC_MIX_LEGACY`, `YUUKA_HC_MIX_INPUT_SCALED_SILU`) | 179-191 staged (Q8_0 181-184) / 178-192 legacy with 1-8 spills on some modes | 32,768 static | Bit-identical across routes, F16/FP32 and scaled-SiLU inputs, and partial row tiles; both routes run at 8 waves/SIMD; staged uses zero spills |
 | Packed QSA pipeline, 8:1 | F16 KV, 256-wide heads | `QSA_ATTENTION` route 0 (+ `QSA_SINGLE_ROW`) | 182 dense / 187 sparse | 26,368 dense / 34,612 sparse static | Dense within 6.9e-6 of host and 1.8e-8 of legacy at 64/79/128 rows and positions 0/1920/1985; sparse within 4.0e-6 of host and 1.0e-8 of legacy at 2/3/4/5/64 rows |
