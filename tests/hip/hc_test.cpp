@@ -391,6 +391,49 @@ std::vector<uint8_t> q8_weights(size_t rows, size_t width) {
     return packed;
 }
 
+// check_tiled_q8_layout compares a tiled Q8 buffer at byte offset off against
+// the row-major digits and float2 block scales the split quantize produced.
+void check_tiled_q8_layout(yuuka_test::Fixture & f, yuuka_buffer * tiled_buf,
+                           uint64_t tiled_off, int rows, int width,
+                           yuuka_buffer * split_qs, uint64_t qs_off,
+                           yuuka_buffer * split_ds, uint64_t ds_off) {
+    uint64_t tiled_bytes = 0;
+    if (!yuuka_q8_tiled_bytes(uint64_t(rows), uint64_t(width), &tiled_bytes)) {
+        throw std::runtime_error("tiled Q8 layout overflow");
+    }
+    const auto got = f.download<uint8_t>(tiled_buf, tiled_off + tiled_bytes);
+    const size_t qbytes = size_t(rows) * size_t(width);
+    const size_t ds_bytes = size_t(rows) * size_t(width / 32) * 8;
+    const auto digits_full = f.download<uint8_t>(split_qs, qs_off + qbytes);
+    const auto scales_full = f.download<uint8_t>(split_ds, ds_off + ds_bytes);
+    const uint8_t * digits = digits_full.data() + qs_off;
+    const uint8_t * scales = scales_full.data() + ds_off;
+    const size_t blocks = size_t(width / 32);
+    for (int r = 0; r < rows; ++r) {
+        const size_t tt = size_t(r / 16);
+        const size_t tl = size_t(r % 16);
+        for (size_t b = 0; b < blocks; ++b) {
+            const size_t base = tiled_off + ((tt * blocks) + b) * YUUKA_Q8_TILED_BYTES;
+            for (size_t k = 0; k < 32; ++k) {
+                const uint8_t want = digits[size_t(r) * size_t(width) + b * 32 + k];
+                if (got[base + (k / 16) * 256 + tl * 16 + (k % 16)] != want) {
+                    std::fprintf(stderr, "tiled mismatch r=%d w=%d b=%zu k=%zu got=%u want=%u off=%llu bytes=%llu\n",
+                        r, width, b, k, unsigned(got[base + (k / 16) * 256 + tl * 16 + (k % 16)]), unsigned(want),
+                        (unsigned long long)tiled_off, (unsigned long long)tiled_bytes);
+                    throw std::runtime_error("tiled Q8 digits differ from the row-major producer");
+                }
+            }
+            float want_scale = 0.0f;
+            std::memcpy(&want_scale, scales + (size_t(r) * blocks + b) * 8, 4);
+            float got_scale = 0.0f;
+            std::memcpy(&got_scale, got.data() + base + YUUKA_Q8_TILED_SCALE_OFFSET + tl * 4, 4);
+            if (std::memcmp(&got_scale, &want_scale, sizeof(float)) != 0) {
+                throw std::runtime_error("tiled Q8 scales differ from the row-major producer");
+            }
+        }
+    }
+}
+
 void check_up_mix_q8(yuuka_test::Fixture & f, int rows, int hidden, int rank,
                      uint32_t weight_dtype = YUUKA_DTYPE_Q8_0) {
     using yuuka_test::check;
@@ -475,7 +518,8 @@ void check_up_mix_q8(yuuka_test::Fixture & f, int rows, int hidden, int rank,
 }
 
 void check_norm_quant_q8(yuuka_test::Fixture & f, int rows, int hidden,
-                         uint32_t inject_dtype = YUUKA_DTYPE_Q8_0) {
+                         uint32_t inject_dtype = YUUKA_DTYPE_Q8_0,
+                         bool tiled = false) {
     using yuuka_test::check;
     constexpr int streams = 4;
     const int width = streams * hidden;
@@ -497,7 +541,11 @@ void check_norm_quant_q8(yuuka_test::Fixture & f, int rows, int hidden,
     auto * split_ds = f.alloc(ds_bytes);
     auto * actual_inject = f.alloc(size_t(rows) * streams * sizeof(float));
     auto * actual_scales = f.alloc(size_t(rows) * streams * sizeof(float));
-    auto * actual_qs = f.alloc(size);
+    uint64_t tiled_bytes = 0;
+    if (tiled && !yuuka_q8_tiled_bytes(uint64_t(rows), uint64_t(width), &tiled_bytes)) {
+        throw std::runtime_error("tiled Q8 layout overflow");
+    }
+    auto * actual_qs = f.alloc(tiled ? tiled_bytes : size);
     auto * actual_ds = f.alloc(ds_bytes);
 
     // Split reference: the FP32 fused-inject norm then the standalone Q8_1
@@ -530,6 +578,7 @@ void check_norm_quant_q8(yuuka_test::Fixture & f, int rows, int hidden,
     op.buf[0] = residual_buf; op.buf[1] = normw_buf; op.buf[2] = inject_w_buf;
     op.buf[3] = actual_inject; op.buf[4] = actual_scales; op.buf[5] = actual_qs;
     op.buf[6] = actual_ds;
+    if (tiled) op.flags = YUUKA_OP_FLAG_Q8_TILED_OUT;
     op.u[0] = inject_dtype;
     op.n[0] = hidden; op.n[1] = streams; op.n[2] = rows; op.f[0] = 1e-6f;
     check(yuuka_plan_add(fused, &op), "add fused HC norm/quant Q8");
@@ -540,15 +589,19 @@ void check_norm_quant_q8(yuuka_test::Fixture & f, int rows, int hidden,
     }
     f.execute(fused);
 
-    const auto got_qs = f.download<uint8_t>(actual_qs, size);
-    const auto want_qs = f.download<uint8_t>(split_qs, size);
-    if (got_qs != want_qs) {
-        throw std::runtime_error("HC norm/quant Q8 digits differ from the split quantize");
-    }
-    const auto got_ds = f.download<uint8_t>(actual_ds, ds_bytes);
-    const auto want_ds = f.download<uint8_t>(split_ds, ds_bytes);
-    if (got_ds != want_ds) {
-        throw std::runtime_error("HC norm/quant Q8 block scales differ from the split quantize");
+    if (tiled) {
+        check_tiled_q8_layout(f, actual_qs, 0, rows, width, split_qs, 0, split_ds, 0);
+    } else {
+        const auto got_qs = f.download<uint8_t>(actual_qs, size);
+        const auto want_qs = f.download<uint8_t>(split_qs, size);
+        if (got_qs != want_qs) {
+            throw std::runtime_error("HC norm/quant Q8 digits differ from the split quantize");
+        }
+        const auto got_ds = f.download<uint8_t>(actual_ds, ds_bytes);
+        const auto want_ds = f.download<uint8_t>(split_ds, ds_bytes);
+        if (got_ds != want_ds) {
+            throw std::runtime_error("HC norm/quant Q8 block scales differ from the split quantize");
+        }
     }
     const auto got_inject = f.download<float>(actual_inject, size_t(rows) * streams);
     const auto want_inject = f.download<float>(split_inject, size_t(rows) * streams);
@@ -587,7 +640,7 @@ uint16_t f16_pattern(size_t index) {
 void check_write_norm_quant_q8(yuuka_test::Fixture & f, int rows, int hidden,
                                bool stage_row = true, int row0 = 0,
                                uint32_t inject_dtype = YUUKA_DTYPE_Q8_0,
-                               bool alias_inject = false) {
+                               bool alias_inject = false, bool tiled = false) {
     using yuuka_test::check;
     using yuuka_test::compare;
     constexpr int streams = 4;
@@ -624,8 +677,12 @@ void check_write_norm_quant_q8(yuuka_test::Fixture & f, int rows, int hidden,
     auto * actual_inject = alias_inject ? actual_inject_in : f.alloc(total_rows * streams * sizeof(float));
     auto * split_scales = f.alloc(total_rows * streams * sizeof(float));
     auto * actual_scales = f.alloc(total_rows * streams * sizeof(float));
+    uint64_t tiled_bytes = 0;
+    if (tiled && !yuuka_q8_tiled_bytes(uint64_t(rows), uint64_t(width), &tiled_bytes)) {
+        throw std::runtime_error("tiled Q8 layout overflow");
+    }
     auto * split_qs = f.alloc(total_rows * width);
-    auto * actual_qs = f.alloc(total_rows * width);
+    auto * actual_qs = f.alloc(tiled ? qs_off + tiled_bytes : total_rows * width);
     auto * split_ds = f.alloc(total_rows * (width / 32) * 8);
     auto * actual_ds = f.alloc(total_rows * (width / 32) * 8);
 
@@ -656,6 +713,7 @@ void check_write_norm_quant_q8(yuuka_test::Fixture & f, int rows, int hidden,
     op.buf[3] = normw_buf; op.buf[4] = inject_w_buf;
     op.buf[5] = actual_inject; op.buf[6] = actual_scales;
     op.buf[7] = actual_qs; op.buf[8] = actual_ds;
+    if (tiled) op.flags = YUUKA_OP_FLAG_Q8_TILED_OUT;
     op.off[0] = res_off; op.off[1] = sub_off; op.off[2] = stream_off;
     op.off[5] = stream_off; op.off[6] = stream_off;
     op.off[7] = qs_off; op.off[8] = ds_off;
@@ -711,13 +769,17 @@ void check_write_norm_quant_q8(yuuka_test::Fixture & f, int rows, int hidden,
     compare("fused write/norm scales",
             slice_f(f.download<float>(actual_scales, total_rows * streams), row0 * streams, size_t(rows) * streams),
             slice_f(f.download<float>(split_scales, total_rows * streams), row0 * streams, size_t(rows) * streams), 0.0f);
-    if (bytes(f.download<uint8_t>(actual_qs, total_rows * width), qs_off, res_size) !=
-        bytes(f.download<uint8_t>(split_qs, total_rows * width), qs_off, res_size)) {
-        throw std::runtime_error("fused write/norm Q8_1 digits differ from the split route");
-    }
-    if (bytes(f.download<uint8_t>(actual_ds, total_rows * (width / 32) * 8), ds_off, ds_bytes) !=
-        bytes(f.download<uint8_t>(split_ds, total_rows * (width / 32) * 8), ds_off, ds_bytes)) {
-        throw std::runtime_error("fused write/norm Q8_1 block scales differ from the split route");
+    if (tiled) {
+        check_tiled_q8_layout(f, actual_qs, qs_off, rows, width, split_qs, qs_off, split_ds, ds_off);
+    } else {
+        if (bytes(f.download<uint8_t>(actual_qs, total_rows * width), qs_off, res_size) !=
+            bytes(f.download<uint8_t>(split_qs, total_rows * width), qs_off, res_size)) {
+            throw std::runtime_error("fused write/norm Q8_1 digits differ from the split route");
+        }
+        if (bytes(f.download<uint8_t>(actual_ds, total_rows * (width / 32) * 8), ds_off, ds_bytes) !=
+            bytes(f.download<uint8_t>(split_ds, total_rows * (width / 32) * 8), ds_off, ds_bytes)) {
+            throw std::runtime_error("fused write/norm Q8_1 block scales differ from the split route");
+        }
     }
     std::printf("fused HC write + norm/quant rows=%d row0=%d hidden=%d stage=%d alias=%d: pass\n",
                 rows, row0, hidden, int(stage_row), int(alias_inject));
@@ -725,7 +787,8 @@ void check_write_norm_quant_q8(yuuka_test::Fixture & f, int rows, int hidden,
 
 void check_reduce_combine_quant_q8(yuuka_test::Fixture & f, int rows, int hidden, int used,
                                    bool expert_f16 = false, bool gate_bf16 = false,
-                                   int row0 = 0, uint32_t inject_dtype = YUUKA_DTYPE_Q8_0) {
+                                   int row0 = 0, uint32_t inject_dtype = YUUKA_DTYPE_Q8_0,
+                                   bool tiled = false) {
     using yuuka_test::check;
     using yuuka_test::compare;
     constexpr int streams = 4;
@@ -790,11 +853,15 @@ void check_reduce_combine_quant_q8(yuuka_test::Fixture & f, int rows, int hidden
     auto * sub_out = f.alloc(total_rows * hidden * sizeof(float));
     auto * split_inject = f.alloc(total_rows * streams * sizeof(float));
     auto * split_scales = f.alloc(total_rows * streams * sizeof(float));
+    uint64_t tiled_bytes = 0;
+    if (tiled && !yuuka_q8_tiled_bytes(uint64_t(rows), uint64_t(width), &tiled_bytes)) {
+        throw std::runtime_error("tiled Q8 layout overflow");
+    }
     auto * split_qs = f.alloc(total_rows * width);
     auto * split_ds = f.alloc(total_rows * (width / 32) * 8);
     auto * actual_inject = f.alloc(total_rows * streams * sizeof(float));
     auto * actual_scales = f.alloc(total_rows * streams * sizeof(float));
-    auto * actual_qs = f.alloc(total_rows * width);
+    auto * actual_qs = f.alloc(tiled ? qs_off + tiled_bytes : total_rows * width);
     auto * actual_ds = f.alloc(total_rows * (width / 32) * 8);
 
     // Split reference: reduce + shared, residual update, then norm/quantize.
@@ -844,6 +911,7 @@ void check_reduce_combine_quant_q8(yuuka_test::Fixture & f, int rows, int hidden
     op.u[0] = gate_dtype;
     op.u[2] = inject_dtype;
     if (expert_f16) op.flags = YUUKA_OP_FLAG_MOE_OUT_F16;
+    if (tiled) op.flags |= YUUKA_OP_FLAG_Q8_TILED_OUT;
     check(yuuka_plan_add(fused, &op), "add fused MoE reduce + HC combine");
     auto bad = op;
     bad.n[1] = 2;
@@ -874,13 +942,17 @@ void check_reduce_combine_quant_q8(yuuka_test::Fixture & f, int rows, int hidden
     compare("fused MoE reduce scales",
             slice(f.download<float>(actual_scales, total_rows * streams), row0 * streams, size_t(rows) * streams),
             slice(f.download<float>(split_scales, total_rows * streams), row0 * streams, size_t(rows) * streams), 0.0f);
-    if (bytes(f.download<uint8_t>(actual_qs, total_rows * width), qs_off, res_size) !=
-        bytes(f.download<uint8_t>(split_qs, total_rows * width), qs_off, res_size)) {
-        throw std::runtime_error("fused MoE reduce Q8_1 digits differ from the split route");
-    }
-    if (bytes(f.download<uint8_t>(actual_ds, total_rows * (width / 32) * 8), ds_off, ds_bytes) !=
-        bytes(f.download<uint8_t>(split_ds, total_rows * (width / 32) * 8), ds_off, ds_bytes)) {
-        throw std::runtime_error("fused MoE reduce Q8_1 block scales differ from the split route");
+    if (tiled) {
+        check_tiled_q8_layout(f, actual_qs, qs_off, rows, width, split_qs, qs_off, split_ds, ds_off);
+    } else {
+        if (bytes(f.download<uint8_t>(actual_qs, total_rows * width), qs_off, res_size) !=
+            bytes(f.download<uint8_t>(split_qs, total_rows * width), qs_off, res_size)) {
+            throw std::runtime_error("fused MoE reduce Q8_1 digits differ from the split route");
+        }
+        if (bytes(f.download<uint8_t>(actual_ds, total_rows * (width / 32) * 8), ds_off, ds_bytes) !=
+            bytes(f.download<uint8_t>(split_ds, total_rows * (width / 32) * 8), ds_off, ds_bytes)) {
+            throw std::runtime_error("fused MoE reduce Q8_1 block scales differ from the split route");
+        }
     }
     std::printf("fused MoE reduce + HC combine rows=%d row0=%d hidden=%d used=%d f16=%d bf16gate=%d: pass\n",
                 rows, row0, hidden, used, int(expert_f16), int(gate_bf16));
@@ -1236,6 +1308,9 @@ int main() {
         check_norm_quant_q8(fixture, rows, 2048);
     }
     check_norm_quant_q8(fixture, 73, 2560);
+    for (int rows : {64, 129, 512}) {
+        check_norm_quant_q8(fixture, rows, 2048, YUUKA_DTYPE_Q8_0, true);
+    }
     for (int rows : {128, 512}) {
         check_norm_quant_q8(fixture, rows, 2048, YUUKA_DTYPE_Q4_K);
         check_norm_quant_q8(fixture, rows, 2048, YUUKA_DTYPE_Q5_K);
@@ -1249,6 +1324,8 @@ int main() {
     }
     check_write_norm_quant_q8(fixture, 129, 2048, false);
     check_write_norm_quant_q8(fixture, 129, 2048, true, 7);
+    check_write_norm_quant_q8(fixture, 129, 2048, true, 0, YUUKA_DTYPE_Q8_0, false, true);
+    check_write_norm_quant_q8(fixture, 64, 2048, false, 7, YUUKA_DTYPE_Q8_0, true, true);
     check_write_norm_quant_q8(fixture, 128, 2560, true, 512);
     check_write_norm_quant_q8(fixture, 64, 2048, true, 0, YUUKA_DTYPE_Q8_0, true);
     for (uint32_t dtype : {uint32_t(YUUKA_DTYPE_Q4_K), uint32_t(YUUKA_DTYPE_Q5_K),
@@ -1270,6 +1347,8 @@ int main() {
     check_reduce_combine_quant_q8(fixture, 512, 2048, 8, false, false, 512);
     check_reduce_combine_quant_q8(fixture, 512, 2048, 8, true, true, 1024);
     check_reduce_combine_quant_q8(fixture, 129, 2048, 8, false, false, 7);
+    check_reduce_combine_quant_q8(fixture, 64, 2048, 8, false, false, 0, YUUKA_DTYPE_Q8_0, true);
+    check_reduce_combine_quant_q8(fixture, 129, 2048, 8, true, false, 7, YUUKA_DTYPE_Q8_0, true);
     // The mixed checkpoint's K-quant hyper-connection injection keeps the same
     // fused reduce/combine route as Q8_0.
     for (uint32_t dtype : {uint32_t(YUUKA_DTYPE_Q4_K), uint32_t(YUUKA_DTYPE_Q5_K),

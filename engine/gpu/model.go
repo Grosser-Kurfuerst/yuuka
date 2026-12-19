@@ -348,6 +348,13 @@ type Qwen4ExpOptions struct {
 	// bit-identical to the split route on the fast prefill route.
 	DisablePrefillSharedExpertFusion bool
 
+	// DisablePrefillW8A8 keeps the P2.4 row-major Q8_1 activation path and the
+	// legacy direct Q8_0 MMQ tiles instead of the P3 W8A8 blocked kernel,
+	// tiled Q8 HC producers, and fused HC F16 output. It exists so the P3
+	// routes can be compared on identical plan inputs; the default fast
+	// gfx1151 route is bit-identical.
+	DisablePrefillW8A8 bool
+
 	// DisablePrefillReduceCombine keeps the routed-expert reduce, the
 	// hyper-connection residual update, and the next mixer's norm, Q8_1
 	// quantization, and injection as three separate passes instead of the one

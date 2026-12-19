@@ -12,7 +12,7 @@
 extern "C" {
 #endif
 
-#define YUUKA_HIP_ABI_VERSION 41
+#define YUUKA_HIP_ABI_VERSION 42
 
 #if defined(_WIN32)
 #define YUUKA_API __declspec(dllexport)
@@ -783,10 +783,15 @@ YUUKA_API yuuka_status yuuka_gemv_batch(yuuka_stream * stream, yuuka_buffer * ou
  *   DEQUANT_F16:         buf0 packed weights, buf1 FP16 dst;
  *                        n[0]=n_in, n[1]=n_out, u[0]=dtype
  *   QUANT_Q8_1:          buf0 FP32 src, buf1 int8 dst, buf2 float2 block
- *                        scales; n={n, batch}; n must be a multiple of 128
+ *                        scales; n={n, batch}; n must be a multiple of 128.
+ *                        With YUUKA_OP_FLAG_Q8_TILED_OUT buf1 receives the
+ *                        tiled Q8 layout (16-byte aligned) and buf2 is not
+ *                        written.
  *   SILU_MUL_QUANT_Q8_1: buf0 FP32 gate, buf1 FP32 up, buf2 int8 dst,
  *                        buf3 float2 block scales; n={width,rows}; offsets
- *                        must be aligned to 16, 16, 4 and 8 bytes
+ *                        must be aligned to 16, 16, 4 and 8 bytes. With
+ *                        YUUKA_OP_FLAG_Q8_TILED_OUT buf2 receives the tiled
+ *                        Q8 layout (16-byte aligned) and buf3 is not written.
  *   PREFILL_Q8_0_PAIR:   buf0/1 equal-shaped narrow weights, buf2 shared
  *                        FP32 inputs, buf3/4 FP32 outputs;
  *                        n={n_in,n_out,rows}; u[0]=u[1] selects Q8_0, BF16,
@@ -802,6 +807,12 @@ YUUKA_API yuuka_status yuuka_gemv_batch(yuuka_stream * stream, yuuka_buffer * ou
  *                        With YUUKA_OP_FLAG_MMQ_TILED_ACT buf1 is the tiled
  *                        Q8 layout and buf3 must be null; requires Q8_0,
  *                        K%128 and N%128 == 0, gfx1151, and at least 64 rows.
+ *                        The default consumer is the W8A8 blocked kernel;
+ *                        YUUKA_OP_FLAG_MMQ_TILED_LEGACY selects the direct
+ *                        tile for A/B. YUUKA_OP_FLAG_MMQ_SILU_F16 writes F16
+ *                        round-to-nearest silu(v * f[0]) output instead of
+ *                        FP32 and requires at least 96 rows and a 16-byte
+ *                        aligned output offset.
  *   GEMM path F16_128 with ATTN_NORM_ROPE: buf0 packed weights, buf1 F16
  *                        activation, buf2 FP32 out, buf3 FP32 head norm
  *                        weights; n[3]=head_dim, n[4]=head_stride,

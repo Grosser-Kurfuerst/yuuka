@@ -47,7 +47,7 @@ type Device struct {
 }
 
 // RequiredABI is the shared-library ABI this package was compiled against.
-const RequiredABI = 41
+const RequiredABI = 42
 
 // Open opens a HIP device by index after checking the library ABI version.
 func Open(index int) (*Device, error) {
@@ -526,10 +526,22 @@ const (
 	// projection and alone it is the value projection.
 	GemmFlagAttnKVStore uint32 = C.YUUKA_OP_FLAG_ATTN_KV_STORE
 	// GemmFlagMMQTiledAct makes a Q8_0 MMQ GEMM read its activation operand
-	// as the tiled Q8 layout produced by GEMM_SWIGLU_Q8_TILED.
+	// as the tiled Q8 layout produced by GEMM_SWIGLU_Q8_TILED or the tiled
+	// quantizers. The default consumer is the W8A8 blocked kernel.
 	GemmFlagMMQTiledAct uint32 = C.YUUKA_OP_FLAG_MMQ_TILED_ACT
+	// GemmFlagMMQTiledLegacy keeps the direct Q8_0 tile for tiled activations
+	// for A/B measurement instead of the W8A8 blocked kernel.
+	GemmFlagMMQTiledLegacy uint32 = C.YUUKA_OP_FLAG_MMQ_TILED_LEGACY
+	// GemmFlagMMQSiluF16 writes round-to-nearest F16 silu(v*f[0]) output from
+	// a tiled Q8_0 MMQ GEMM instead of FP32.
+	GemmFlagMMQSiluF16 uint32 = C.YUUKA_OP_FLAG_MMQ_SILU_F16
 	// GemmSwigluFlagOutF16 makes GEMM_SWIGLU write its SwiGLU result as F16.
 	GemmSwigluFlagOutF16 uint32 = C.YUUKA_OP_FLAG_SWIGLU_OUT_F16
 	// SiluMulFlagOutF16 makes SILU_MUL write its output as F16.
 	SiluMulFlagOutF16 uint32 = C.YUUKA_OP_FLAG_SILU_OUT_F16
+	// QuantFlagQ8TiledOut makes the Q8 quantizers and HC norm/quant producers
+	// write the tiled Q8 activation layout instead of row-major Q8_1.
+	QuantFlagQ8TiledOut uint32 = C.YUUKA_OP_FLAG_Q8_TILED_OUT
+	// HCFlagInputF16 makes HC_UP_READ_MIX_Q8 read its low-rank input as F16.
+	HCFlagInputF16 uint32 = C.YUUKA_OP_FLAG_HC_INPUT_F16
 )

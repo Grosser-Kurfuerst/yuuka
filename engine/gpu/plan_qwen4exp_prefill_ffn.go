@@ -69,7 +69,10 @@ func (m *Qwen4Model) addQwen4PrefillSharedExpert(p *hip.Plan, prefix string, row
 	}
 	switch {
 	case sharedQ8Pair:
-		err = p.AddGemmMmqTiledAt(shDown.buf, 0, pf.sharedQ8, 0, pf.sharedOut, 0,
+		// The shared down output is FP32 write-bound at 2048 rows; the direct
+		// Q8_0 tile measured faster than the W8A8 blocked kernel there, so the
+		// P2.4 fused pair keeps the legacy tiled consumer.
+		err = p.AddGemmMmqTiledLegacyAt(shDown.buf, 0, pf.sharedQ8, 0, pf.sharedOut, 0,
 			shared, h, rows, shDown.dtype)
 	case sharedF16Ready:
 		err = p.AddGemmF16ActAt(shDown.buf, 0, pf.xF16, 0, pf.sharedOut, 0,

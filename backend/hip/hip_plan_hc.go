@@ -124,6 +124,22 @@ func (p *Plan) AddHCNormQuantQ8At(residual, normWeight, injectW, injectOut, scal
 // path.
 func (p *Plan) AddHCNormQuantQ8TypedAt(residual, normWeight, injectW, injectOut, scales, qs, ds *Buffer,
 	offsets [7]uint64, hidden, streams, rows int64, eps float32, injectDType tensor.DType) error {
+	return p.addHCNormQuantQ8TypedAt(residual, normWeight, injectW, injectOut, scales, qs, ds,
+		offsets, hidden, streams, rows, eps, injectDType, false)
+}
+
+// AddHCNormQuantQ8TiledAt is AddHCNormQuantQ8At with the tiled Q8 activation
+// destination instead of row-major Q8_1 digits and block scales. qs must hold
+// Q8TiledLayoutBytes(rows, hidden*streams); ds is validated but not written.
+func (p *Plan) AddHCNormQuantQ8TiledAt(residual, normWeight, injectW, injectOut, scales, qs, ds *Buffer,
+	offsets [7]uint64, hidden, streams, rows int64, eps float32, injectDType tensor.DType) error {
+	return p.addHCNormQuantQ8TypedAt(residual, normWeight, injectW, injectOut, scales, qs, ds,
+		offsets, hidden, streams, rows, eps, injectDType, true)
+}
+
+func (p *Plan) addHCNormQuantQ8TypedAt(residual, normWeight, injectW, injectOut, scales, qs, ds *Buffer,
+	offsets [7]uint64, hidden, streams, rows int64, eps float32, injectDType tensor.DType,
+	tiled bool) error {
 	if hidden <= 0 || streams != 4 || rows <= 0 {
 		return errors.New("hip: invalid hyper-connection norm/quant dimensions")
 	}
@@ -132,7 +148,22 @@ func (p *Plan) AddHCNormQuantQ8TypedAt(residual, normWeight, injectW, injectOut,
 	default:
 		return fmt.Errorf("hip: hyper-connection norm/quant does not support %s inject weights", injectDType)
 	}
+	if err := p.check(residual, normWeight, injectW, injectOut, scales, qs, ds); err != nil {
+		return err
+	}
+	if tiled {
+		need, err := Q8TiledLayoutBytes(rows, int64(hidden*streams))
+		if err != nil {
+			return err
+		}
+		if offsets[5]%16 != 0 || offsets[5] > qs.bytes || need > qs.bytes-offsets[5] {
+			return errors.New("hip: HC norm/quant tiled Q8 buffer is too small or misaligned")
+		}
+	}
 	op := C.yuuka_op{code: C.YUUKA_OP_HC_NORM_QUANT_Q8}
+	if tiled {
+		op.flags = C.uint32_t(QuantFlagQ8TiledOut)
+	}
 	op.n[0], op.n[1], op.n[2] = C.uint64_t(hidden), C.uint64_t(streams), C.uint64_t(rows)
 	op.u[0] = C.uint32_t(injectDType)
 	op.f[0] = C.float(eps)
@@ -153,6 +184,25 @@ func (p *Plan) AddHCNormQuantQ8TypedAt(residual, normWeight, injectW, injectOut,
 func (p *Plan) AddHCWriteNormQuantQ8Mode(residual, subOut, inject, normWeight, injectW,
 	injectOut, scales, qs, ds *Buffer, offsets [9]uint64, hidden, streams, rows int64,
 	eps float32, injectDType tensor.DType, stageRow bool) error {
+	return p.addHCWriteNormQuantQ8Mode(residual, subOut, inject, normWeight, injectW,
+		injectOut, scales, qs, ds, offsets, hidden, streams, rows, eps, injectDType,
+		stageRow, false)
+}
+
+// AddHCWriteNormQuantQ8TiledMode is AddHCWriteNormQuantQ8Mode with the tiled
+// Q8 activation destination; qs must hold Q8TiledLayoutBytes(rows,
+// hidden*streams) and ds is validated but not written.
+func (p *Plan) AddHCWriteNormQuantQ8TiledMode(residual, subOut, inject, normWeight, injectW,
+	injectOut, scales, qs, ds *Buffer, offsets [9]uint64, hidden, streams, rows int64,
+	eps float32, injectDType tensor.DType, stageRow bool) error {
+	return p.addHCWriteNormQuantQ8Mode(residual, subOut, inject, normWeight, injectW,
+		injectOut, scales, qs, ds, offsets, hidden, streams, rows, eps, injectDType,
+		stageRow, true)
+}
+
+func (p *Plan) addHCWriteNormQuantQ8Mode(residual, subOut, inject, normWeight, injectW,
+	injectOut, scales, qs, ds *Buffer, offsets [9]uint64, hidden, streams, rows int64,
+	eps float32, injectDType tensor.DType, stageRow, tiled bool) error {
 	if hidden <= 0 || streams != 4 || rows <= 0 || hidden%4 != 0 {
 		return errors.New("hip: invalid HC write/norm/quant Q8 dimensions")
 	}
@@ -165,7 +215,19 @@ func (p *Plan) AddHCWriteNormQuantQ8Mode(residual, subOut, inject, normWeight, i
 		scales, qs, ds); err != nil {
 		return err
 	}
+	if tiled {
+		need, err := Q8TiledLayoutBytes(rows, int64(hidden*streams))
+		if err != nil {
+			return err
+		}
+		if offsets[7]%16 != 0 || offsets[7] > qs.bytes || need > qs.bytes-offsets[7] {
+			return errors.New("hip: HC write/norm/quant tiled Q8 buffer is too small or misaligned")
+		}
+	}
 	op := C.yuuka_op{code: C.YUUKA_OP_HC_WRITE_NORM_QUANT_Q8}
+	if tiled {
+		op.flags = C.uint32_t(QuantFlagQ8TiledOut)
+	}
 	op.n[0], op.n[1], op.n[2] = C.uint64_t(hidden), C.uint64_t(streams), C.uint64_t(rows)
 	op.u[0] = C.uint32_t(injectDType)
 	stage := uint32(0)
@@ -264,6 +326,26 @@ func (p *Plan) AddHCUpReadMixAt(weight, x, norm, dst, scratch *Buffer, offsets [
 // Q4_K, and Q5_K.
 func (p *Plan) AddHCUpReadMixQ8At(out, x, weight, residual, scales, normWeight *Buffer,
 	offsets [6]uint64, rank, hidden, streams, rows int64, dtype tensor.DType) error {
+	return p.addHCUpReadMixQ8At(out, x, weight, residual, scales, normWeight, offsets,
+		rank, hidden, streams, rows, dtype, false)
+}
+
+// AddHCUpReadMixQ8F16At is AddHCUpReadMixQ8At with the low-rank input in F16
+// instead of FP32. x must hold rows*rank halves and offsets[1] must be
+// 16-byte aligned; the output matches the FP32-input route bit for bit.
+func (p *Plan) AddHCUpReadMixQ8F16At(out, x, weight, residual, scales, normWeight *Buffer,
+	offsets [6]uint64, rank, hidden, streams, rows int64, dtype tensor.DType) error {
+	if offsets[1]%16 != 0 || offsets[1] > x.bytes ||
+		uint64(rows)*uint64(rank)*2 > x.bytes-offsets[1] {
+		return errors.New("hip: hyper-connection F16 Q8 up/mix input buffer is too small or misaligned")
+	}
+	return p.addHCUpReadMixQ8At(out, x, weight, residual, scales, normWeight, offsets,
+		rank, hidden, streams, rows, dtype, true)
+}
+
+func (p *Plan) addHCUpReadMixQ8At(out, x, weight, residual, scales, normWeight *Buffer,
+	offsets [6]uint64, rank, hidden, streams, rows int64, dtype tensor.DType,
+	inputF16 bool) error {
 	if rank <= 0 || hidden <= 0 || streams != 4 || rows <= 0 {
 		return errors.New("hip: invalid hyper-connection Q8 up/mix dimensions")
 	}
@@ -276,6 +358,9 @@ func (p *Plan) AddHCUpReadMixQ8At(out, x, weight, residual, scales, normWeight *
 		return fmt.Errorf("hip: hyper-connection Q8 up/mix rank %d is not a multiple of %d", rank, align)
 	}
 	op := C.yuuka_op{code: C.YUUKA_OP_HC_UP_READ_MIX_Q8}
+	if inputF16 {
+		op.flags = C.uint32_t(HCFlagInputF16)
+	}
 	op.n[0], op.n[1] = C.uint64_t(rank), C.uint64_t(hidden)
 	op.n[2], op.n[3] = C.uint64_t(streams), C.uint64_t(rows)
 	op.u[0] = C.uint32_t(dtype)

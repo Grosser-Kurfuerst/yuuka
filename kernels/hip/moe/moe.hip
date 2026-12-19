@@ -1668,7 +1668,8 @@ __device__ __forceinline__ float4 unpack_f16x4(uint2 packed) {
 // Only the memory round trips between the stages are removed. The updated
 // residual row is staged in LDS, so the norm pass never re-reads it from global
 // memory, and the sublayer output is never materialized.
-template <bool kExpertF16, bool kStageRow, uint32_t kInjectDType>
+template <bool kExpertF16, bool kStageRow, uint32_t kInjectDType,
+          bool kTiledOut = false>
 __global__ void moe_reduce_hc_combine_q8(
     float * residual, const void * expert_out, const float * weights,
     const float * shared_out, const void * shared_gate, const float * shared_norm,
@@ -1817,14 +1818,19 @@ __global__ void moe_reduce_hc_combine_q8(
         const int q1 = static_cast<int>(fmaxf(-127.0f, fminf(127.0f, rintf(value.y * inv))));
         const int q2 = static_cast<int>(fmaxf(-127.0f, fminf(127.0f, rintf(value.z * inv))));
         const int q3 = static_cast<int>(fmaxf(-127.0f, fminf(127.0f, rintf(value.w * inv))));
-        *reinterpret_cast<int32_t *>(qs + row * width + col0) = pack4_i8(q0, q1, q2, q3);
-        float sum = static_cast<float>(q0 + q1 + q2 + q3);
-        #pragma unroll
-        for (int offset = 1; offset < 8; offset <<= 1) {
-            sum += __shfl_xor_sync(0xffffffffffffffffull, sum, offset);
-        }
-        if ((lane & 7) == 0) {
-            ds[row * (width / 32) + col0 / 32] = make_float2(d, d * sum);
+        const int32_t packed = pack4_i8(q0, q1, q2, q3);
+        if constexpr (kTiledOut) {
+            store_q8_tiled_lane(qs, row, width, col0, lane, packed, d);
+        } else {
+            *reinterpret_cast<int32_t *>(qs + row * width + col0) = packed;
+            float sum = static_cast<float>(q0 + q1 + q2 + q3);
+            #pragma unroll
+            for (int offset = 1; offset < 8; offset <<= 1) {
+                sum += __shfl_xor_sync(0xffffffffffffffffull, sum, offset);
+            }
+            if ((lane & 7) == 0) {
+                ds[row * (width / 32) + col0 / 32] = make_float2(d, d * sum);
+            }
         }
     }
 
@@ -2671,7 +2677,7 @@ hipError_t launch_moe_reduce_hc_combine_q8(
     float * inject_out, float * scales, void * qs, void * ds,
     uint64_t hidden, uint64_t streams, uint64_t rows, uint64_t used, float eps,
     hipStream_t stream, bool expert_f16, uint32_t shared_gate_dtype,
-    uint32_t inject_dtype, bool stage_row) {
+    uint32_t inject_dtype, bool stage_row, bool tiled_out) {
     const uint64_t width = hidden * streams;
     const bool inject_is_q8 = inject_dtype == YUUKA_DTYPE_Q8_0;
     const bool inject_is_kquant = inject_dtype == YUUKA_DTYPE_Q4_K ||
@@ -2706,9 +2712,9 @@ hipError_t launch_moe_reduce_hc_combine_q8(
     }
     const auto launch_dtype = [&](auto dtype_tag) {
         constexpr uint32_t kInjectDType = decltype(dtype_tag)::value;
-        const auto launch = [&](auto f16_tag, auto stage_tag) {
+        const auto launch = [&](auto f16_tag, auto stage_tag, auto tiled_tag) {
             moe_reduce_hc_combine_q8<decltype(f16_tag)::value, decltype(stage_tag)::value,
-                                     kInjectDType>
+                                     kInjectDType, decltype(tiled_tag)::value>
                 <<<static_cast<unsigned>(rows), kThreads, stage_bytes, stream>>>(
                 residual, expert_out, weights, shared_out, shared_gate, shared_norm,
                 inject, norm_w, static_cast<const uint8_t *>(inject_w), inject_out,
@@ -2716,13 +2722,17 @@ hipError_t launch_moe_reduce_hc_combine_q8(
                 static_cast<int>(used), static_cast<int>(hidden),
                 static_cast<int>(streams), eps, shared_gate_dtype, inject_row_bytes);
         };
-        if (expert_f16) {
-            if (stage_row) launch(std::true_type{}, std::true_type{});
-            else launch(std::true_type{}, std::false_type{});
-        } else {
-            if (stage_row) launch(std::false_type{}, std::true_type{});
-            else launch(std::false_type{}, std::false_type{});
-        }
+        const auto run = [&](auto f16_tag) {
+            if (tiled_out) {
+                if (stage_row) launch(f16_tag, std::true_type{}, std::true_type{});
+                else launch(f16_tag, std::false_type{}, std::true_type{});
+            } else {
+                if (stage_row) launch(f16_tag, std::true_type{}, std::false_type{});
+                else launch(f16_tag, std::false_type{}, std::false_type{});
+            }
+        };
+        if (expert_f16) run(std::true_type{});
+        else run(std::false_type{});
     };
     switch (inject_dtype) {
         case YUUKA_DTYPE_Q8_0:

@@ -195,6 +195,22 @@ void launch_gemm_mmq_f32out(float * out, const void * qs, const void * ds,
                             const void * w, uint64_t n_in, uint64_t n_out,
                             uint64_t batch, uint32_t dtype, bool direct, int tile_j,
                             bool tiled_act, hipStream_t stream);
+void launch_quantize_q8_1_tiled(void * out_tiled, const float * x, uint64_t n,
+                                uint64_t batch, hipStream_t stream);
+void launch_silu_mul_quantize_q8_1_tiled(void * out_tiled, const float * gate,
+                                         const float * up, uint64_t n, uint64_t batch,
+                                         hipStream_t stream);
+/* launch_w8a8_q8_f32out runs the W8A8 blocked Q8_0 GEMM over tiled Q8
+ * activations and writes FP32 rows bit-identical to the direct Q8_0 tile.
+ * launch_w8a8_q8_silu_f16 writes the round-to-nearest F16 image of
+ * silu(v*scale) into out and requires at least 96 rows. Both need n_in and
+ * n_out multiples of 128 and at least 64 rows (96 for the F16 form). */
+void launch_w8a8_q8_f32out(float * out, const void * x_tiled, const void * w,
+                           uint64_t n_in, uint64_t n_out, uint64_t batch,
+                           hipStream_t stream);
+void launch_w8a8_q8_silu_f16(void * out, const void * x_tiled, const void * w,
+                             uint64_t n_in, uint64_t n_out, uint64_t batch,
+                             float scale, hipStream_t stream);
 
 /* Streaming LM head for the prefill graph.
  *
@@ -355,7 +371,7 @@ hipError_t launch_hc_write_norm(float * residual, const float * sub_out, const f
 hipError_t launch_hc_norm_quant_q8(float * inject_out, float * scales, void * qs, void * ds,
     const float * residual, const float * norm_w, const void * inject_w,
     uint64_t hidden, uint64_t streams, uint64_t rows, float eps, uint32_t dtype,
-    hipStream_t stream);
+    bool tiled_out, hipStream_t stream);
 /* launch_hc_write_norm_quant_q8 fuses the hyper-connection residual update
  * (HC_WRITE_COMBINE) with the next mixer's norm, Q8_1 quantization, and
  * injection dots (HC_NORM_QUANT_Q8). residual is the [rows,streams,hidden]
@@ -374,7 +390,7 @@ hipError_t launch_hc_write_norm_quant_q8(
     float * residual, const float * sub_out, const float * inject, const float * norm_w,
     const void * inject_w, float * inject_out, float * scales, void * qs, void * ds,
     uint64_t hidden, uint64_t streams, uint64_t rows, float eps, uint32_t dtype,
-    bool stage_row, hipStream_t stream);
+    bool stage_row, bool tiled_out, hipStream_t stream);
 /* launch_moe_reduce_hc_combine_q8 fuses the routed-expert reduce, the gated
  * shared expert, the hyper-connection residual update, and the next mixer's
  * norm, Q8_1 quantization, and Q8_0/K-quant injection dots into one pass over
@@ -399,7 +415,7 @@ hipError_t launch_moe_reduce_hc_combine_q8(
     float * inject_out, float * scales, void * qs, void * ds,
     uint64_t hidden, uint64_t streams, uint64_t rows, uint64_t used, float eps,
     hipStream_t stream, bool expert_f16, uint32_t shared_gate_dtype,
-    uint32_t inject_dtype, bool stage_row = true);
+    uint32_t inject_dtype, bool stage_row = true, bool tiled_out = false);
 hipError_t launch_hc_up_read_mix(float * out, const uint16_t * x, const uint16_t * w,
     const void * normed, float * scratch, uint64_t rank, uint64_t hidden,
     uint64_t streams, uint64_t rows, hipStream_t stream, bool norm_bf16 = false,
@@ -416,7 +432,7 @@ hipError_t launch_hc_up_read_mix(float * out, const uint16_t * x, const uint16_t
 hipError_t launch_hc_up_read_mix_q8(float * out, const float * x, const void * w,
     const float * residual, const float * scales, const float * norm_w,
     uint64_t rank, uint64_t hidden, uint64_t streams, uint64_t rows,
-    uint32_t dtype, hipStream_t stream);
+    uint32_t dtype, hipStream_t stream, bool input_f16 = false);
 void launch_hc_scale_silu(float * x, uint64_t elements, float scale, hipStream_t stream);
 void launch_hc_read_mix(float * out, const float * normed, const float * gate,
                          uint64_t hidden, uint64_t streams, uint64_t rows, hipStream_t stream);

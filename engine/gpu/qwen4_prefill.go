@@ -195,7 +195,11 @@ func (m *Qwen4Model) prefillSpecs(rows int) []bufferSpec {
 	add(&p.sharedDS, uint64(r*((c.SharedFFNSize+31)/32))*8)
 
 	maxIn := max(w.hc, c.HiddenSize, w.query, c.SSMInnerSize, c.SharedFFNSize, c.HCLowRank)
-	add(&p.xQ8, uint64(r*maxIn))
+	xQ8Bytes := uint64(r * maxIn)
+	if tiled, err := hip.Q8TiledLayoutBytes(r, maxIn); err == nil && tiled > xQ8Bytes {
+		xQ8Bytes = tiled
+	}
+	add(&p.xQ8, xQ8Bytes)
 	add(&p.xDS, uint64(r*((maxIn+31)/32))*8)
 	if m.prefillBLAS || m.qwen4MoEF16Available() || m.qwen4DenseF16Available() {
 		maxOut := max(maxIn, w.conv, 2*w.query, w.indexer, c.ExpertCount)

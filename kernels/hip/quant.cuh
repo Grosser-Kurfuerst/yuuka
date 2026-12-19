@@ -379,6 +379,29 @@ __device__ __forceinline__ int32_t pack4_i8(int a, int b, int c, int d) {
     return (a & 0xFF) | ((b & 0xFF) << 8) | ((c & 0xFF) << 16) | ((d & 0xFF) << 24);
 }
 
+// store_q8_tiled_lane writes the four adjacent quantized values owned by one
+// lane of a 128-value warp chunk into the tiled Q8 activation layout. Each
+// 16-token x 32-value tile stores two 256-byte WMMA-fragment halves and 16
+// FP32 token scales; callers keep their existing quantization arithmetic and
+// only route the finished word and block scale here. `lane` is the lane within
+// the warp and `col0` the global column of its first value.
+__device__ __forceinline__ void store_q8_tiled_lane(
+    int8_t * out_tiled, uint64_t row, uint64_t width, uint64_t col0, int lane,
+    int32_t packed, float scale) {
+    const uint64_t num_blocks = width / 32u;
+    const uint64_t tile_index = (row / YUUKA_Q8_TILED_TOKENS) * num_blocks +
+                                col0 / 32u;
+    int8_t * tile = out_tiled + tile_index * YUUKA_Q8_TILED_BYTES;
+    const uint64_t token_lane = row % YUUKA_Q8_TILED_TOKENS;
+    const uint32_t pos = static_cast<uint32_t>(col0 & 31u);
+    *reinterpret_cast<int32_t *>(
+        tile + ((pos >> 4u) * 256u) + token_lane * 16u + (pos & 15u)) = packed;
+    if ((lane & 7) == 0) {
+        *reinterpret_cast<float *>(
+            tile + YUUKA_Q8_TILED_SCALE_OFFSET + token_lane * sizeof(float)) = scale;
+    }
+}
+
 // decode_span4_i8 decodes the four consecutive values of one packed weight row
 // that start at k into the int8 form dp4a consumes, and returns the affine
 // (scale, bias) of the sub-block that contains them, so that the four values are

@@ -371,6 +371,33 @@ already use int8 MMQ (HC down, shared expert, narrow attention projections):
   prefill-only dense/expert subset at 2048 rows with admission accounting; keep
   the re-encode option off unless the real-model gain and memory cost are
   recorded.
+- Landed 2026-12-19: ABI 42 adds the W8A8 blocked Q8_0 WMMA kernel and its
+  short-tail kernel (`kernels/hip/gemm/mmq_gemm.hip`) plus the flags
+  `YUUKA_OP_FLAG_MMQ_TILED_LEGACY`, `YUUKA_OP_FLAG_MMQ_SILU_F16`,
+  `YUUKA_OP_FLAG_Q8_TILED_OUT`, and `YUUKA_OP_FLAG_HC_INPUT_F16`. The tiled Q8
+  producers `QUANT_Q8_1`, `SILU_MUL_QUANT_Q8_1`, `HC_NORM_QUANT_Q8`,
+  `HC_WRITE_NORM_QUANT_Q8`, and `MOE_REDUCE_HC_COMBINE_Q8` now write the
+  576-byte layout directly, the HC down projection fuses scaled-SiLU and F16
+  output, and `HC_UP_READ_MIX_Q8` consumes the F16 low-rank rows. Every native
+  W8A8/tiled-producer output is bit-identical to the P2.4 route, and real
+  128/512/2048-token fast logits are bit-identical to the P2.4 A/B arm
+  (`Options.DisablePrefillW8A8`, `YUUKA_QWEN4_NO_W8A8=1`). Three alternating
+  2048-row attribution pairs moved the whole-plan event median 886.66 ->
+  873.54 ms (pairwise deltas -12.35/-17.19/-11.67 ms, median -12.35 ms) and
+  wall median 893.55 -> 879.47 ms (-13.18 ms); plan ops fell 1927 -> 1617 as
+  the independent `HC_SCALE_SILU` passes were removed. `hc_down` fell 42.54 ->
+  33.85 ms (-8.69 ms), `hc_scale_silu` 2.02 -> 0.01 ms,
+  `hc_write_norm_quant_q8` 38.02 -> 36.24 ms, and `hc_up_read_mix_q8` 68.79 ->
+  68.25 ms. Repeated wall p50 cells measured 0.874-0.876 s at prompt 2048,
+  0.257 s at 512, and 0.109 s at 128. The targets are only partially met:
+  `hc_down` remained above the <=25 ms target at 33.85 ms (the 512-row block
+  grid on 20 CUs bounds occupancy), the shared expert did not reach <=15 ms,
+  and W8A8 shared-expert variants measured slower (fused shared down 9.06 ms
+  vs 6.9-7.0 ms direct/legacy; split shared block 23.1 ms vs 20.1 ms), so the
+  shared Q8 pair keeps the legacy direct tiled down consumer. The Q8 prefill
+  re-encode option stays off; no dense/expert subset re-encode was admitted.
+  Details are recorded in the
+  [GSQ-RCO benchmark](../benchmarks/qwen4_35b_a3b_gsq_rco_iq3_xxs.md#prefill-p3-w8a8-tiled-q8-wmma-2026-12-19).
 
 Estimated P3 total: **15–25 ms** (HC down plus shared expert; re-encode is a
 separate go/no-go experiment).

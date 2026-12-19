@@ -116,7 +116,7 @@ include the format so blocks are never reused across formats.
 | Batched matvec | Prefill, small row blocks | Reuses each decoded weight element across the row block |
 | rocWMMA GEMM | Prefill | FP16 operands, FP32 accumulate, every matvec weight dtype |
 | BLAS GEMM route | Prefill, `F16` or `BF16` weights | Matching 16-bit activations and FP32 compute. F16 uses rocBLAS and a cast. BF16 can use gfx1151 native WMMA, or rocBLAS where the native shape and alignment guards fail |
-| Int8 MMQ GEMM | Prefill | Q8_1 activations, exact int32 products, FP32 weight scales. Supports K-quants, IQ4_NL, and IQ4_XS |
+| Int8 MMQ GEMM | Prefill | Q8_1 or tiled Q8 activations, exact int32 products, FP32 weight scales. Supports K-quants, Q8_0, IQ4_NL, and IQ4_XS, including the W8A8 blocked tile and its fused HC F16 epilogue |
 | Embedding | Both | Row gather of packed weights into FP32 |
 | Norm, RoPE, elementwise | Both | RMSNorm, head RMSNorm, L2 norm, gated RMSNorm, RoPE, SiLU·mul, add, copy, scale, row argmax |
 | Prefill attention | Prefill | Causal GQA with online softmax; tiled, FP16 MMA, and long-prefix split-key forms |
@@ -153,7 +153,7 @@ deliberately not split per directory.
 | `gemm/gemm_blas.hip` | BLAS GEMM | F16/BF16 BLAS GEMM and the F32↔F16/BF16 casts |
 | `gemm/wmma_gemm.hip` | FP16 WMMA prefill | Wide and clustered tiles, SwiGLU epilogue (FP32 or F16), SSM-convolution fusion, Q8_0 pair |
 | `gemm/gemm_bf16_wmma.hip` | BF16 WMMA prefill | Direct BF16 WMMA and the packed-input form |
-| `gemm/mmq_gemm.hip` | int8 MMQ | Generic and direct tiles, tiled Q8 activations, the Q8_1 quantizer, the SwiGLU+Q8_1 and Q8_0 pair+tiled-Q8 fusions |
+| `gemm/mmq_gemm.hip` | int8 MMQ | Generic, direct, and W8A8 blocked/tail tiles, tiled Q8 activations, row-major and tiled Q8_1 quantizers, the SwiGLU+Q8_1 and Q8_0 pair+tiled-Q8 fusions |
 | `gemm/mmq_tile.cuh` | int8 MMQ | Fragment layout and the `stage_weights_with` hook |
 | `gemm/lm_head.hip` | LM head | Streaming row-block head over every weight dtype |
 | `gemm/lm_head_ws.hip` | LM head | The 512-row wide-streaming form |
@@ -345,9 +345,11 @@ blocks in place. Two tiers sit above the 16-row streaming matvec family:
   BF16 projection classes, the paired narrow beta/alpha projection (Q8_0,
   BF16, F16, Q4_K, Q5_K, Q6_K, IQ4_XS), BF16 rocBLAS for the remaining BF16
   weights, the fused shared-expert Q8_0 gate/up MMQ pair writing the tiled Q8
-  activation consumed by its down projection, the fused SwiGLU gate/up pair
-  when the shared-expert projection class selects WMMA (with the F16 output
-  form when the shared down projection takes the wide F16 route), the fused hyper-connection mix (including the mixed
+  activation consumed by its down projection, the ABI 42 W8A8 blocked Q8_0
+  tile (with tiled Q8 producers and the fused HC scaled-SiLU F16 epilogue),
+  the fused SwiGLU gate/up pair when the shared-expert projection class selects
+  WMMA (with the F16 output form when the shared down projection takes the wide
+  F16 route), the fused hyper-connection mix (including the mixed
   checkpoint's Q4_K down/inject/up outlier layer), the F16 WMMA assignment
   tiles for Q4_K/Q5_K/Q6_K/Q8_0 routed experts, and the int8 WMMA assignment
   tiles for the remaining IQ4_XS and IQ experts. On the GSQ expert geometry the
@@ -423,19 +425,23 @@ warp's K order and FP32 scale expression match the split direct MMQ kernels,
 and the epilogue publishes gate results in LDS, computes `silu(gate)*up` in
 place, and quantizes each 32-channel block with the same absmax, scale, and
 `rintf` arithmetic as `SILU_MUL_QUANT_Q8_1`. The output is the tiled Q8 layout
-also planned for P3: one 576-byte tile per `(token tile of 16, 32-value K
-block)`, holding two 256-byte WMMA-fragment halves for the 16 tokens followed
-by 16 FP32 token scales, token-tile-major then K-block-major. The fused path
-writes the result directly there and the down projection reads it with
-`GEMM` path MMQ plus `YUUKA_OP_FLAG_MMQ_TILED_ACT`; the direct Q8_0 tile stages
-the two 16-byte halves and scale with no row-major intermediate, and the
-Q8_0 output is bit-identical to the split pair plus separate
-`SILU_MUL`/`QUANT_Q8_1` and row-major Q8_0 MMQ consumer. At 2048 rows the
-shared block's plan drops from five ops per layer to three (input Q8_1
+shared with the ABI 42 W8A8 kernel: one 576-byte tile per `(token tile of 16,
+32-value K block)`,
+holding two 256-byte WMMA-fragment halves for the 16 tokens followed by 16 FP32
+token scales, token-tile-major then K-block-major. The fused path writes the
+result directly there and the down projection reads it with `GEMM` path MMQ
+plus `YUUKA_OP_FLAG_MMQ_TILED_ACT` and the legacy direct tiled flag; the direct
+Q8_0 tile stages the two 16-byte halves and scale with no row-major
+intermediate, and the Q8_0 output is bit-identical to the split pair plus
+separate `SILU_MUL`/`QUANT_Q8_1` and row-major Q8_0 MMQ consumer. At 2048 rows
+the shared block's plan drops from five ops per layer to three (input Q8_1
 quantize, fused pair, tiled down), and real 128/512/2048-token fast logits are
-bit-identical to the split arm. The tiled down staging currently measured
-0.55 ms slower than the row-major direct tile at 2048 rows; P3's blocked W8A8
-kernel is the planned consumer that removes that overhead.
+bit-identical to the split arm. At P2.4 the tiled down staging measured 0.55 ms
+slower than the row-major direct tile at 2048 rows; ABI 42 adds the W8A8
+blocked consumer for the same layout, but on the shared down shape the W8A8
+kernel measured 9.06 ms against 6.9-7.0 ms for the direct tiled consumer, so
+the shared Q8 pair keeps `YUUKA_OP_FLAG_MMQ_TILED_LEGACY` and the W8A8 kernel
+serves the HC down and eligible generic Q8_0 projections instead.
 
 The F16 counterpart is available for shared-expert routes whose down
 projection takes the wide F16 route: `YUUKA_OP_FLAG_SWIGLU_OUT_F16` on
@@ -532,25 +538,65 @@ only the consumer without the producer was measured slower and is not used.
 
 The fast-route cells and the row cap are measured in
 [docs/benchmarks/qwen4_35b_a3b.md](benchmarks/qwen4_35b_a3b.md). The Q8_0 dense
-weights use the same direct int8 tile as the K-quants. Q8_0 has no generic MMQ
-tile, so the ABI admits only its 128-aligned shapes at 64 or more rows and
-every other Q8_0 shape stays on the FP16 WMMA route. The measured
-`8192 → 256` hyper-connection down cell uses a 32-token direct tile, which
-doubles the CTA count at 512 rows; every other measured Q8_0 cell keeps the
-64-token tile. Q8_0 and the IQ4 codebooks carry one scale per 32 values and no
+weights use the int8 MMQ tile family. Q8_0 has no generic K-quant MMQ tile, so
+the ABI admits only its 128-aligned shapes at 64 or more rows and every other
+Q8_0 shape stays on the FP16 WMMA route. The legacy direct Q8_0 tile uses a
+32-token tile for the measured `8192 → 256` hyper-connection down cell (which
+doubles the CTA count at 512 rows), and a 64-token tile for the other measured
+Q8_0 cells. Q8_0 and the IQ4 codebooks carry one scale per 32 values and no
 minimum, so the direct and generic epilogues skip the second scale slot, its
 LDS read, and the extra FMA that the Q4_K/Q5_K minimum or the Q6_K second
 16-value scale needs; the Q8_0 weight stage also no longer writes the unused
 zero slot. The skipped term is `fmaf(0, ds, sum)`, which adds no rounding, so
 the output matches the two-term form bit for bit except that an exactly
 negative-zero partial sum would become positive zero.
-`YUUKA_OP_FLAG_MMQ_TILED_ACT` makes the Q8_0 direct tile read the ABI 41 tiled
-Q8 activation layout in `buf[1]` with no scale buffer (`buf[3]` null): each
-staging slot copies the two 16-byte WMMA halves and loads the token's FP32
-scale from the 576-byte tile, leaving the per-output K accumulation order and
-scale application unchanged. Its FP32 output is bit-identical to the row-major
-Q8_1 form; the shared-expert down projection uses it after the fused pair
-while P3's W8A8 blocked kernel is the planned faster consumer.
+
+ABI 42 adds the W8A8 blocked Q8_0 GEMM on gfx1151. `w8a8_blocked_kernel` is a
+256-thread, eight-wave int8 WMMA CTA over the 576-byte tiled Q8 activation
+layout. It prefetches the next stage's packed weights and activation tiles into
+registers while the current stage's WMMA work runs, stages the weight scales
+in swizzled LDS slots so a lane's eight scales load as two `float4`s, and
+applies the same ascending 32-value-block FP32 scale FMA order as the direct
+Q8_0 tile. Its grouped 2D block raster keeps a 4096-token window per group
+unless the HC F16 route selects a rows-fastest grid. The epilogue reuses the
+staging LDS to transpose wave output and writes contiguous 128-byte FP32 lines
+(or 64-byte F16 lines for the fused HC output). `w8a8_tail_kernel` handles a
+1..16-row tail after a 128-row tile for K up to 10240 by replaying the same
+ascending-block FMA order, so blocked, tail, legacy direct, and row-major direct
+outputs are bit-identical. The launcher selects:
+
+- FP32 output at 96 or more rows: `BM=64 BN=128 BK=4` with `WM=2 WN=4` when
+  `n_out <= 512`, and `BM=128 BN=128 BK=2` with `WM=4 WN=2` otherwise; below
+  96 rows it uses `BM=128 BN=64 BK=4` with `WM=4 WN=2`.
+- F16 scaled-SiLU output (`YUUKA_OP_FLAG_MMQ_SILU_F16`, scale in `f[0]`):
+  `BM=32 BN=128 BK=8` with `WM=1 WN=8` and a rows-fastest grid for 96..1024
+  rows when `n_in % 256 == 0`, and `BM=64 BN=128 BK=4` with `WM=2 WN=4`
+  otherwise. It requires Q8_0 weights, `n_in % 128 == 0`, `n_out % 128 == 0`,
+  at least 96 rows, and a 16-byte-aligned output. Its epilogue applies the
+  shared `hc_scaled_silu` expression (the `HC_SCALE_SILU` arithmetic) and
+  rounds once to F16, matching `HC_SCALE_SILU` followed by `CAST_F16` bit for
+  bit. `YUUKA_OP_FLAG_MMQ_TILED_LEGACY` selects the direct tiled consumer for
+  A/B and is mutually exclusive with `MMQ_SILU_F16`.
+
+`YUUKA_OP_FLAG_MMQ_TILED_ACT` on `GEMM` path MMQ with Q8_0 weights reads
+`buf[1]` in the tiled layout with `buf[3]` null. Without
+`YUUKA_OP_FLAG_MMQ_TILED_LEGACY` it dispatches the W8A8 blocked kernel; with
+that flag the ABI 41 direct Q8_0 tile stages the two 16-byte halves and token
+scale and leaves the per-output K accumulation order and scale application
+unchanged. Both produce the same FP32 bytes as the row-major Q8_1 direct route,
+and `MMQ_SILU_F16` produces the same F16 bytes as `HC_SCALE_SILU` +
+`CAST_F16`.
+
+The ABI 42 flag `YUUKA_OP_FLAG_Q8_TILED_OUT` makes `QUANT_Q8_1`,
+`SILU_MUL_QUANT_Q8_1`, `HC_NORM_QUANT_Q8`, `HC_WRITE_NORM_QUANT_Q8`, and
+`MOE_REDUCE_HC_COMBINE_Q8` write the 576-byte tiles directly into their digit
+destination. The destination must be 16-byte aligned and hold
+`yuuka_q8_tiled_bytes(rows, width)` bytes with a 128-aligned width; the
+row-major scale buffer stays required and validated but is not written. The
+producers keep their existing absmax/scale/`rintf` arithmetic and route only
+the finished word and block scale through `store_q8_tiled_lane`, so tiled
+digits and scales match the row-major producer bit for bit.
+
 The narrow FP32-activation BF16 GEMM tile keeps aligned outputs
 between 8 and 60 channels divisible by four reusing each activation vector
 across four channels. The wave evaluates four rows at a time and preserves the
@@ -912,6 +958,24 @@ norm stage. `hip_hc_correctness` compares the fused and split routes at
 1/64/129/512 rows, row offsets 7/512, stage and restage modes, aliased
 injection ranges, and Q8_0/Q4_K/Q5_K/Q6_K injection weights.
 
+On the fast gfx1151 route, an eligible Q8_0 hyper-connection layer at the fast
+row floor (128 rows or more) uses the ABI 42 W8A8 sequence: the norm/quant
+producer writes tiled Q8 (`YUUKA_OP_FLAG_Q8_TILED_OUT`), the down projection
+runs `MMQ_SILU_F16` with scale `1/streams` and writes F16 low-rank rows, and
+`HC_UP_READ_MIX_Q8` reads those rows with `YUUKA_OP_FLAG_HC_INPUT_F16` inside
+its existing up/read-mix kernel. The independent `HC_SCALE_SILU` pass is
+removed; the fused down epilogue rounds its `hc_scaled_silu` result once to
+F16, so the final sublayer output is bit-identical to the P2.4 route.
+`qwen4PrefillHCW8A8Eligible` requires Q8_0 down/up/inject weights, 128-aligned
+width and rank, at least the fast row floor, and sufficient tiled Q8 and
+low-rank scratch at the block row offset; the 512-row block loop is unchanged.
+K-quant outlier layers, short plans, and `Options.DisablePrefillW8A8` /
+`YUUKA_QWEN4_NO_W8A8=1` keep the P2.4 FP32 low-rank path and row-major
+producers. Native `hip_prefill_mmq_test` compares the fused F16 down output
+and F16-input up/read-mix bit for bit with the split route, and
+`hip_hc_correctness` compares the tiled HC/MoE producers with the row-major
+route including a nonzero row offset.
+
 ABI 28 adds `MOE_REDUCE_HC_COMBINE_Q8`, the Phase 7 fusion of the routed-expert
 reduce, the hyper-connection residual update, and the next mixer's norm, Q8_1
 quantization, and injection into one pass over the expert rows. One workgroup
@@ -939,7 +1003,29 @@ faster on F16 rows and the flag moves the fast-route cosine. The op requires
 four streams, `hidden % 4 == 0`, `(hidden * streams) % 128 == 0`, and a row that
 fits the 56 KiB LDS stage.
 
-ABI 41 is the current version. It adds `GEMM_SWIGLU_Q8_TILED` (opcode 79),
+ABI 42 is the current version. It adds the W8A8 blocked Q8_0 GEMM and its
+short-tail kernel for tiled Q8 activations, the flags
+`YUUKA_OP_FLAG_MMQ_TILED_LEGACY` (0x8000000),
+`YUUKA_OP_FLAG_MMQ_SILU_F16` (0x10000000),
+`YUUKA_OP_FLAG_Q8_TILED_OUT` (0x20000000), and
+`YUUKA_OP_FLAG_HC_INPUT_F16` (0x40000000), and the tiled-output extension of
+`QUANT_Q8_1`, `SILU_MUL_QUANT_Q8_1`, `HC_NORM_QUANT_Q8`,
+`HC_WRITE_NORM_QUANT_Q8`, and `MOE_REDUCE_HC_COMBINE_Q8`. With
+`MMQ_TILED_ACT`, `GEMM` path MMQ Q8_0 now selects W8A8 by default;
+`MMQ_TILED_LEGACY` keeps the ABI 41 direct tiled tile, `MMQ_SILU_F16` requires
+at least 96 rows, a 16-byte-aligned output, and a positive finite `f[0]`, and
+`HC_INPUT_F16` reads `buf[1]` of `HC_UP_READ_MIX_Q8` as `rows*rank` halves
+instead of floats. The tiled quantizer destination needs 16-byte alignment,
+`yuuka_q8_tiled_bytes` bytes, and a 128-aligned width, while its row-major
+scale buffer remains required and validated but is not written. Every native
+W8A8, tiled-producer, and F16 consumer output is bit-identical to the split
+route (`hip_prefill_mmq_test`, `hip_hc_correctness`); `hip_plan_validation`
+sweeps the descriptor, field, alignment, and flag rejections; Go tests pin the
+plan marshalling, planner eligibility, and opt-outs; and real 128/512/2048-token
+fast logits match the P2.4 A/B arm. `Options.DisablePrefillW8A8` /
+`YUUKA_QWEN4_NO_W8A8=1` restores the P2.4 route.
+
+ABI 41 adds `GEMM_SWIGLU_Q8_TILED` (opcode 79),
 `YUUKA_OP_FLAG_MMQ_TILED_ACT` on the Q8_0 MMQ GEMM, and the F16 output flags
 `YUUKA_OP_FLAG_SWIGLU_OUT_F16` (on `GEMM_SWIGLU`) and
 `YUUKA_OP_FLAG_SILU_OUT_F16` (on `SILU_MUL`), plus the shared tiled Q8 layout
@@ -1333,7 +1419,8 @@ dispatch benefits.
 | Prefill FFN, MMQ | SwiGLU plus Q8_1 quantization of the product; the qwen4exp shared Q8_0 pair writes the tiled Q8 activation directly and the wide F16 case writes F16 directly |
 | Qwen4 routed experts, MMQ | Grouped gate/up, SwiGLU, and Q8_1 output for eligible 16- and 32-assignment tiles |
 | Qwen4 routed experts, F16 | Grouped gate/up pair and the F16 SwiGLU product for the F16 down kernel |
-| Qwen4 hyper-connections | Residual update plus norm, BF16 conversion, and the next sublayer's four-channel injection; BF16 up projection plus read-mix; Q8_0/Q4_K/Q5_K/Q6_K norm/inject/Q8_1 quantize and up projection plus read-mix on the fast prefill |
+| Qwen4 hyper-connections | Residual update plus norm, BF16 conversion, and the next sublayer's four-channel injection; BF16 up projection plus read-mix; Q8_0/Q4_K/Q5_K/Q6_K norm/inject/Q8_1 quantize and up projection plus read-mix on the fast prefill; the Q8_0 W8A8 route writes tiled Q8, fuses scaled-SiLU into the F16 down epilogue, and feeds F16 low-rank rows to the up/read-mix |
+| Q8_0 W8A8 prefill | Tiled Q8 producers feed the blocked int8 WMMA GEMM, its short-tail kernel, and the optional fused HC scaled-SiLU F16 output; the legacy direct tiled tile stays behind the A/B flag |
 | Prefill pair | Two equal-shaped narrow projections over one activation tile; Q8_0, BF16, F16, Q4_K, Q5_K, Q6_K, IQ4_XS |
 | Prefill Q8_1 reuse | One activation quantization per projection group; the shared-expert pair reuses the routed experts' tile |
 | Prefill norms and RoPE | Row/head batching of RMSNorm, head RMSNorm, and RoPE over a chunk |

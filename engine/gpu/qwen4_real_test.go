@@ -782,6 +782,7 @@ func TestRealQwen4ExpGPUPrefillFastNumerics(t *testing.T) {
 		q4.DisablePrefillHCCombineNorm = os.Getenv("YUUKA_QWEN4_NO_HC_COMBINE_NORM") == "1"
 		q4.DisablePrefillAttentionFusion = os.Getenv("YUUKA_QWEN4_NO_ATTENTION_FUSION") == "1"
 		q4.DisablePrefillSharedExpertFusion = os.Getenv("YUUKA_QWEN4_NO_SHARED_EXPERT_FUSION") == "1"
+		q4.DisablePrefillW8A8 = os.Getenv("YUUKA_QWEN4_NO_W8A8") == "1"
 		q4.PrefillMoEOutF16 = os.Getenv("YUUKA_QWEN4_MOE_OUT_F16") == "1"
 		r, err := NewQwen4RuntimeWithOptions(reader, spec, capacity, opts, q4)
 		qwen4OK(t, err)
@@ -1081,5 +1082,70 @@ func TestRealQwen4MTPMatchesGreedy(t *testing.T) {
 		float64(gen)/adaptDecode.Seconds())
 	if err := r.SetMTPAdaptiveDepth(false); err != nil {
 		t.Fatalf("disable adaptive depth after diverse prompt: %v", err)
+	}
+}
+
+// TestRealQwen4ExpPrefillW8A8Bitwise gates the P3 fast gfx1151 route against
+// its P2.4 A/B arm at the production 128, 512, and 2048 prompt cells. The
+// tiled Q8 producers, fused HC F16 down projection, and F16 up/read-mix input
+// must leave every logit bit-identical to the row-major direct plan.
+func TestRealQwen4ExpPrefillW8A8Bitwise(t *testing.T) {
+	path := os.Getenv("YUUKA_TEST_QWEN4_MODEL")
+	if path == "" {
+		t.Skip("set YUUKA_TEST_QWEN4_MODEL to the first model shard")
+	}
+	if testing.Short() {
+		t.Skip("skipping real-model GPU P3 gate in -short mode")
+	}
+	const capacity = 2048 + 64
+	reader := openQwen4TestReader(t, path)
+	defer func() { qwen4OK(t, reader.Close()) }()
+	spec, err := qwen4exp.Load(reader)
+	qwen4OK(t, err)
+	tok, err := tokenizer.NewFromGGUF(reader)
+	qwen4OK(t, err)
+	stream, err := tok.Encode(strings.Repeat(
+		"The quick brown fox jumps over the lazy dog. ", capacity))
+	qwen4OK(t, err)
+	collect := func(disable bool) map[int][]float32 {
+		opts := Options{PrefillChunk: qwen4FastPrefillRowCap}
+		q4 := Qwen4ExpOptions{
+			PrefillRowLimit: qwen4FastPrefillRowCap, PrefillFastNumerics: true,
+			DisablePrefillW8A8: disable,
+		}
+		r, err := NewQwen4RuntimeWithOptions(reader, spec, capacity, opts, q4)
+		qwen4OK(t, err)
+		defer func() { qwen4OK(t, r.Close()) }()
+		out := make(map[int][]float32, 3)
+		for _, n := range []int{128, 512, 2048} {
+			qwen4OK(t, r.session.Reset())
+			logits, err := r.Forward(stream[:n])
+			qwen4OK(t, err)
+			out[n] = slices.Clone(logits)
+		}
+		return out
+	}
+	fast := collect(false)
+	direct := collect(true)
+	for _, n := range []int{128, 512, 2048} {
+		bad := 0
+		var maxDiff float32
+		for i := range fast[n] {
+			if fast[n][i] != direct[n][i] {
+				bad++
+				d := fast[n][i] - direct[n][i]
+				if d < 0 {
+					d = -d
+				}
+				if d > maxDiff {
+					maxDiff = d
+				}
+			}
+		}
+		t.Logf("P3 A/B prompt=%d differing logits=%d max_abs=%g", n, bad, maxDiff)
+		if bad != 0 {
+			t.Fatalf("P3 fast logits differ from the P2.4 arm at prompt %d (%d values, max %g)",
+				n, bad, maxDiff)
+		}
 	}
 }

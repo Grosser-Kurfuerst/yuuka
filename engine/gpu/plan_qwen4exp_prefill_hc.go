@@ -79,6 +79,55 @@ func (m *Qwen4Model) usePrefillHCWriteNormQuant(prefix string, rows int64) bool 
 	return uint64(c.HiddenSize)*uint64(c.HCCount)*4 <= hip.MaxHCNormQuantStageBytes
 }
 
+// qwen4PrefillW8A8Available reports whether the fast gfx1151 prefill route may
+// use the P3 W8A8 tiled Q8 kernels. DisablePrefillW8A8 keeps the P2.4
+// row-major/direct route for A/B measurement.
+func (m *Qwen4Model) qwen4PrefillW8A8Available(rows int64) bool {
+	if m.opts.DisablePrefillW8A8 || m.device == nil || !m.fastPrefill(rows) {
+		return false
+	}
+	arch, _, _ := strings.Cut(m.DeviceArchitecture(), ":")
+	return arch == "gfx1151"
+}
+
+// qwen4PrefillHCW8A8Eligible reports whether one HC mixer row block can use
+// the tiled Q8 producer, the fused F16 scaled-SiLU down projection, and the
+// F16-input up/read-mix. Every Q8 hyper-connection projection must be Q8_0,
+// the row block must be at least the fused Q8 floor, and the scratch must hold
+// the tiled activation span at this block's offset.
+func (m *Qwen4Model) qwen4PrefillHCW8A8Eligible(prefix string, row0, rows, width, rank int64) bool {
+	if !m.qwen4PrefillW8A8Available(rows) || rows < 96 || row0 < 0 ||
+		width <= 0 || rank <= 0 || width%128 != 0 || rank%128 != 0 {
+		return false
+	}
+	down := m.weights[prefix+"down.weight"]
+	up := m.weights[prefix+"up.weight"]
+	inject := m.weights[prefix+"inject.weight"]
+	if down.dtype != tensor.Q8_0 || up.dtype != tensor.Q8_0 || inject.dtype != tensor.Q8_0 {
+		return false
+	}
+	if !m.usePrefillHCFusionQ8(prefix, rows) {
+		return false
+	}
+	pf := &m.prefill
+	if pf.xQ8 == nil || pf.xDS == nil || pf.hcLowRank == nil {
+		return false
+	}
+	tiled, err := hip.Q8TiledLayoutBytes(rows, width)
+	if err != nil {
+		return false
+	}
+	qsOff := uint64(row0) * uint64(width)
+	if qsOff > pf.xQ8.Bytes() || tiled > pf.xQ8.Bytes()-qsOff {
+		return false
+	}
+	if uint64(row0+rows)*uint64(width/32)*8 > pf.xDS.Bytes() ||
+		uint64(row0+rows)*uint64(rank)*2 > pf.hcLowRank.Bytes() {
+		return false
+	}
+	return true
+}
+
 // addQwen4HCMixQ8 runs the prefill hyper-connection mix with the fused Q8_0
 // pair. The norm/inject/Q8_1 kernel feeds the int8 down and records one scale
 // per (row,stream); the fused up/read-mix rebuilds each stream lane from the
@@ -125,7 +174,9 @@ func (m *Qwen4Model) addQwen4HCMixQ8RowsUpdate(p *hip.Plan, a *qwen4Activations,
 	q8Bytes := uint64(row0) * uint64(width)
 	dsBytes := uint64(row0) * uint64(width/32) * 8
 	lowBytes := uint64(row0) * uint64(c.HCLowRank) * 4
+	lowF16Bytes := uint64(row0) * uint64(c.HCLowRank) * 2
 	subBytes := uint64(row0) * uint64(c.HiddenSize) * 4
+	tiledHC := m.qwen4PrefillHCW8A8Eligible(prefix, row0, rows, width, c.HCLowRank)
 	if update != nil && normReady {
 		return fmt.Errorf("gpu: %s hyper-connection update cannot combine with a ready norm", prefix)
 	}
@@ -143,12 +194,21 @@ func (m *Qwen4Model) addQwen4HCMixQ8RowsUpdate(p *hip.Plan, a *qwen4Activations,
 		}
 		if update != nil && m.usePrefillHCWriteNormQuant(prefix, rows) {
 			stageRow := os.Getenv("YUUKA_QWEN4_HC_COMBINE_NORM_RESTAGE") != "1"
-			if err := p.AddHCWriteNormQuantQ8Mode(a.residual, pf.subOut, update.inject,
-				normW, injectW.buf, a.hcInject, pf.hcNormScales, pf.xQ8, pf.xDS,
-				[9]uint64{updateResidual, updateSub, updateInject, 0, 0,
-					streamBytes, streamBytes, q8Bytes, dsBytes},
-				c.HiddenSize, c.HCCount, rows, float32(c.RMSNormEps), injectW.dtype,
-				stageRow); err != nil {
+			baseOffsets := [9]uint64{updateResidual, updateSub, updateInject, 0, 0,
+				streamBytes, streamBytes, q8Bytes, dsBytes}
+			var err error
+			if tiledHC {
+				err = p.AddHCWriteNormQuantQ8TiledMode(a.residual, pf.subOut, update.inject,
+					normW, injectW.buf, a.hcInject, pf.hcNormScales, pf.xQ8, pf.xDS,
+					baseOffsets, c.HiddenSize, c.HCCount, rows, float32(c.RMSNormEps),
+					injectW.dtype, stageRow)
+			} else {
+				err = p.AddHCWriteNormQuantQ8Mode(a.residual, pf.subOut, update.inject,
+					normW, injectW.buf, a.hcInject, pf.hcNormScales, pf.xQ8, pf.xDS,
+					baseOffsets, c.HiddenSize, c.HCCount, rows, float32(c.RMSNormEps),
+					injectW.dtype, stageRow)
+			}
+			if err != nil {
 				return fmt.Errorf("gpu: %s fused write+norm/quant: %w", prefix, err)
 			}
 		} else {
@@ -159,12 +219,35 @@ func (m *Qwen4Model) addQwen4HCMixQ8RowsUpdate(p *hip.Plan, a *qwen4Activations,
 					return err
 				}
 			}
-			if err := p.AddHCNormQuantQ8TypedAt(a.residual, normW, injectW.buf, a.hcInject, pf.hcNormScales,
-				pf.xQ8, pf.xDS, [7]uint64{residualBytes, 0, 0, streamBytes, streamBytes, q8Bytes, dsBytes},
-				c.HiddenSize, c.HCCount, rows, float32(c.RMSNormEps), injectW.dtype); err != nil {
+			normOffsets := [7]uint64{residualBytes, 0, 0, streamBytes, streamBytes, q8Bytes, dsBytes}
+			var err error
+			if tiledHC {
+				err = p.AddHCNormQuantQ8TiledAt(a.residual, normW, injectW.buf, a.hcInject,
+					pf.hcNormScales, pf.xQ8, pf.xDS, normOffsets, c.HiddenSize,
+					c.HCCount, rows, float32(c.RMSNormEps), injectW.dtype)
+			} else {
+				err = p.AddHCNormQuantQ8TypedAt(a.residual, normW, injectW.buf, a.hcInject,
+					pf.hcNormScales, pf.xQ8, pf.xDS, normOffsets, c.HiddenSize,
+					c.HCCount, rows, float32(c.RMSNormEps), injectW.dtype)
+			}
+			if err != nil {
 				return fmt.Errorf("gpu: %sQ8 norm/quant: %w", prefix, err)
 			}
 		}
+	}
+	if tiledHC {
+		if err := p.AddGemmMmqHcSiluF16At(down.buf, 0, pf.xQ8, q8Bytes,
+			a.hcLowRank, lowF16Bytes, width, c.HCLowRank, rows,
+			1/float32(c.HCCount)); err != nil {
+			return fmt.Errorf("gpu: %sQ8 down: %w", prefix, err)
+		}
+		if err := p.AddHCUpReadMixQ8F16At(a.subIn, a.hcLowRank, up.buf, a.residual,
+			pf.hcNormScales, normW,
+			[6]uint64{subBytes, lowF16Bytes, 0, residualBytes, streamBytes, 0},
+			c.HCLowRank, c.HiddenSize, c.HCCount, rows, up.dtype); err != nil {
+			return fmt.Errorf("gpu: %sQ8 up/mix: %w", prefix, err)
+		}
+		return nil
 	}
 	if err := p.AddGemmMmqOffAt(down.buf, 0, pf.xQ8, q8Bytes, pf.xDS, dsBytes,
 		a.hcLowRank, lowBytes, width, c.HCLowRank, rows, down.dtype); err != nil {
@@ -288,10 +371,22 @@ func (m *Qwen4Model) addQwen4ReduceCombineRows(p *hip.Plan, layerPrefix, nextPre
 	// norm operand: the norm pass re-reads the residual row instead of taking it
 	// from the LDS stage.
 	stageRow := os.Getenv("YUUKA_QWEN4_REDUCE_COMBINE_RESTAGE") != "1"
-	if err := p.AddMoEReduceHCCombineQ8Mode(pf.residual, pf.moeOut, pf.moeWeights, pf.sharedOut,
-		gateVec.buf, pf.subIn, inject, m.weights[nextPrefix+"norm.weight"].buf, injectW.buf,
-		nextInject, pf.hcNormScales, pf.xQ8, pf.xDS, offsets, h, c.HCCount, rows, u,
-		float32(c.RMSNormEps), gateVec.dtype, injectW.dtype, expertF16, stageRow); err != nil {
+	tiledHC := m.qwen4PrefillHCW8A8Eligible(nextPrefix, row0, rows, width, c.HCLowRank)
+	var err error
+	if tiledHC {
+		err = p.AddMoEReduceHCCombineQ8TiledMode(pf.residual, pf.moeOut, pf.moeWeights,
+			pf.sharedOut, gateVec.buf, pf.subIn, inject, m.weights[nextPrefix+"norm.weight"].buf,
+			injectW.buf, nextInject, pf.hcNormScales, pf.xQ8, pf.xDS, offsets, h,
+			c.HCCount, rows, u, float32(c.RMSNormEps), gateVec.dtype, injectW.dtype,
+			expertF16, stageRow)
+	} else {
+		err = p.AddMoEReduceHCCombineQ8Mode(pf.residual, pf.moeOut, pf.moeWeights,
+			pf.sharedOut, gateVec.buf, pf.subIn, inject, m.weights[nextPrefix+"norm.weight"].buf,
+			injectW.buf, nextInject, pf.hcNormScales, pf.xQ8, pf.xDS, offsets, h,
+			c.HCCount, rows, u, float32(c.RMSNormEps), gateVec.dtype, injectW.dtype,
+			expertF16, stageRow)
+	}
+	if err != nil {
 		return fmt.Errorf("gpu: %s fused reduce/combine: %w", layerPrefix, err)
 	}
 	return nil

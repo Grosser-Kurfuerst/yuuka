@@ -325,7 +325,14 @@ whose row cap stays at `qwen4PrefillRowCap` (128). The fast route drifts from
 the FP32 reference on the checkpoints measured so far, so it is gated on
 numerics rather than on bitwise equality, and `--prefill-exact` (or
 `Options.PrefillFastNumerics` left false) keeps the tier-1 route for A/B and
-parity runs. `Options.PrefillRowLimit` overrides the cap for measurement only.
+parity runs. Within the fast route, ABI 42's W8A8 blocked Q8_0 WMMA kernel
+consumes tiled Q8 activations from the HC, SwiGLU, and quantize producers for
+eligible Q8_0 dense projections, with a fused scaled-SiLU F16 epilogue for the
+hyper-connection down projection and an F16-input up/read-mix; the shared Q8_0
+pair keeps the legacy direct tiled down consumer because W8A8 measured slower
+on that shape. `Options.DisablePrefillW8A8` (and `YUUKA_QWEN4_NO_W8A8=1` in the
+real-model and attribution tests) keeps the P2.4 row-major/direct route for A/B
+measurement. `Options.PrefillRowLimit` overrides the cap for measurement only.
 The final layer of the last chunk still crops its
 feed-forward network to the single row that can reach the returned logits,
 while its sequence mixer runs over the whole chunk. Chunk `i` runs on staging
@@ -451,6 +458,19 @@ Event -> Go completion -> sampling/streaming
   input and output may share a buffer range; every other writable overlap is
   rejected. `Options.DisablePrefillHCCombineNorm` selects the split pair for
   A/B measurement.
+- ABI 42 adds the W8A8 blocked Q8_0 WMMA GEMM and short-tail kernel for tiled
+  Q8 activations, plus `YUUKA_OP_FLAG_MMQ_TILED_LEGACY`,
+  `YUUKA_OP_FLAG_MMQ_SILU_F16`, `YUUKA_OP_FLAG_Q8_TILED_OUT`, and
+  `YUUKA_OP_FLAG_HC_INPUT_F16`. With `MMQ_TILED_ACT`, `GEMM` path MMQ with
+  Q8_0 weights now dispatches the blocked kernel by default; the legacy flag
+  keeps the direct tiled tile for A/B, the SILU flag fuses the HC scaled-SiLU
+  F16 epilogue, and the HC flag makes `HC_UP_READ_MIX_Q8` read F16 low-rank
+  rows. The tiled-output flag extends `QUANT_Q8_1`, `SILU_MUL_QUANT_Q8_1`,
+  `HC_NORM_QUANT_Q8`, `HC_WRITE_NORM_QUANT_Q8`, and
+  `MOE_REDUCE_HC_COMBINE_Q8` to write the 576-byte tiled layout directly while
+  leaving the validated row-major scale buffer unwritten. Every native W8A8,
+  tiled-producer, and F16 consumer output is bit-identical to the split route,
+  and `Options.DisablePrefillW8A8` selects the P2.4 route for A/B.
 - ABI 41 adds `GEMM_SWIGLU_Q8_TILED` (opcode 79), the fused Q8_0 shared-expert
   gate/up MMQ pair writing `silu(gate*x)*up` directly in the 576-byte tiled Q8
   activation layout (16 tokens x 32 values: two 256-byte WMMA-fragment halves

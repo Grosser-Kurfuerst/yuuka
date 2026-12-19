@@ -216,7 +216,8 @@ func TestQwen4PrefillSharedExpertPlan(t *testing.T) {
 		}
 		if ops[0].Code != hip.OpQuantQ8_1 ||
 			ops[1].Code != hip.OpGemmSwigluQ8Tiled ||
-			ops[2].Code != hip.OpGemm || ops[2].Flags&hip.GemmFlagMMQTiledAct == 0 {
+			ops[2].Code != hip.OpGemm || ops[2].Flags&hip.GemmFlagMMQTiledAct == 0 ||
+			ops[2].Flags&hip.GemmFlagMMQTiledLegacy == 0 {
 			t.Fatalf("unexpected shared Q8 plan: %v", qwen4SharedOpNames(ops))
 		}
 		if ops[1].N[0] != hidden || ops[1].N[1] != shared || ops[1].N[2] != rows ||

@@ -10,6 +10,14 @@ __device__ __forceinline__ float gate_activation(float value, uint32_t mode) {
     return (mode == YUUKA_GATE_SIGMOID ? 1.0f : value) / (1.0f + expf(-value));
 }
 
+// hc_scaled_silu is the one scaled-SiLU expression shared by HC_SCALE_SILU and
+// the fused W8A8 hyper-connection down epilogue, so the F16 image of the
+// fused output matches the split scale/SiLU pass followed by CAST_F16 bit for
+// bit.
+__device__ __forceinline__ float hc_scaled_silu(float value, float scale) {
+    return gate_activation(value * scale, YUUKA_GATE_SILU);
+}
+
 // kSsmConvTileTokens is the depthwise-convolution tile of the fused gated
 // delta-net input projection. The projection epilogue convolves tokens
 // 3..31 of every tile from its LDS window and leaves the first three raw for

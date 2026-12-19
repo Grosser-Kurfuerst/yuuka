@@ -197,6 +197,8 @@ func (m *Qwen4Model) addQwen4ProjectionsQ8(p *hip.Plan, x *hip.Buffer, off uint6
 	// in this loop is only the rocBLAS BF16/F16 cast. Keying it on the group's
 	// (x, off, rows, nIn) is enough because the whole group reads one span.
 	f16Ready := false
+	rowReady := ready
+	var tiledReadyWidth int64
 	for _, proj := range projections {
 		if rows == 1 {
 			if err := m.addDecodeMatvecAt(p, proj.name, x, off, proj.out, 0, nIn, proj.width); err != nil {
@@ -223,13 +225,33 @@ func (m *Qwen4Model) addQwen4ProjectionsQ8(p *hip.Plan, x *hip.Buffer, off uint6
 		case hip.PrefillStreamingWS:
 			err = m.addQwen4ProjectionWS(p, proj, x, off, nIn, rows)
 		case hip.PrefillMMQ:
-			if !ready {
-				if err := p.AddQuantizeQ8_1At(x, off, qs, ds, nIn, rows); err != nil {
-					return err
-				}
-				ready = true
+			useW8A8 := m.qwen4PrefillW8A8Available(rows) && w.dtype == tensor.Q8_0 &&
+				rows >= 64 && nIn%128 == 0 && nOut%128 == 0 &&
+				qs != nil && ds != nil &&
+				uint64(rows)*uint64(nIn/32)*8 <= ds.Bytes()
+			if useW8A8 {
+				tiledBytes, tiledErr := hip.Q8TiledLayoutBytes(rows, nIn)
+				useW8A8 = tiledErr == nil && tiledBytes <= qs.Bytes()
 			}
-			err = p.AddGemmMmqAt(w.buf, 0, qs, ds, proj.out, 0, nIn, nOut, rows, w.dtype)
+			if useW8A8 {
+				if tiledReadyWidth != nIn {
+					if err := p.AddQuantizeQ8TiledAt(x, off, qs, ds, nIn, rows); err != nil {
+						return err
+					}
+					tiledReadyWidth = nIn
+					rowReady = false
+				}
+				err = p.AddGemmMmqTiledAt(w.buf, 0, qs, 0, proj.out, 0, nIn, nOut, rows, w.dtype)
+			} else {
+				if !rowReady {
+					if err := p.AddQuantizeQ8_1At(x, off, qs, ds, nIn, rows); err != nil {
+						return err
+					}
+					rowReady = true
+					tiledReadyWidth = 0
+				}
+				err = p.AddGemmMmqAt(w.buf, 0, qs, ds, proj.out, 0, nIn, nOut, rows, w.dtype)
+			}
 		case hip.PrefillF16:
 			if !f16Ready {
 				if pf.xF16 == nil {

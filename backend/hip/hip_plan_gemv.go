@@ -704,6 +704,73 @@ func (p *Plan) AddSiluMulQuantQ8_1At(gate *Buffer, gateOff uint64, up *Buffer, u
 	return p.add(op)
 }
 
+// AddQuantizeQ8TiledAt writes the tiled Q8 activation layout instead of
+// row-major Q8_1 digits and block scales. The FP32 source must hold batch*nIn
+// values, qs must hold the tiled bytes, and ds must remain a valid row-major
+// scale buffer although no scales are written there in tiled mode.
+func (p *Plan) AddQuantizeQ8TiledAt(x *Buffer, xOff uint64, qs, ds *Buffer, nIn, batch int64) error {
+	if nIn <= 0 || batch <= 0 {
+		return errors.New("hip: tiled Q8_1 dimensions must be positive")
+	}
+	if nIn%128 != 0 {
+		return fmt.Errorf("hip: tiled Q8_1 width %d is not a multiple of 128", nIn)
+	}
+	if err := p.check(x, qs, ds); err != nil {
+		return err
+	}
+	tiled, err := Q8TiledLayoutBytes(batch, nIn)
+	if err != nil {
+		return err
+	}
+	if xOff%4 != 0 || qs.bytes < tiled || ds.bytes < uint64(batch*(nIn/32))*8 ||
+		xOff > x.bytes || uint64(batch)*uint64(nIn)*4 > x.bytes-xOff {
+		return fmt.Errorf("hip: tiled Q8_1 buffer is too small or misaligned")
+	}
+	op := C.yuuka_op{code: C.YUUKA_OP_QUANT_Q8_1,
+		flags: C.uint32_t(QuantFlagQ8TiledOut)}
+	op.off[0], op.buf[0] = C.uint64_t(xOff), x.ptr
+	op.buf[1] = qs.ptr
+	op.buf[2] = ds.ptr
+	op.n[0], op.n[1] = C.uint64_t(nIn), C.uint64_t(batch)
+	return p.add(op)
+}
+
+// AddSiluMulQuantQ8TiledAt writes the tiled Q8 layout of SiLU(gate)*up. The
+// gate and up inputs are FP32, qs receives the tiled layout, and ds remains a
+// valid row-major scale buffer that is not written in tiled mode.
+func (p *Plan) AddSiluMulQuantQ8TiledAt(gate *Buffer, gateOff uint64, up *Buffer, upOff uint64,
+	qs, ds *Buffer, qsOff uint64, width, rows int64) error {
+	if width <= 0 || rows <= 0 {
+		return errors.New("hip: tiled SwiGLU Q8 dimensions must be positive")
+	}
+	if width%128 != 0 {
+		return fmt.Errorf("hip: tiled SwiGLU Q8 width %d is not a multiple of 128", width)
+	}
+	if err := p.check(gate, up, qs, ds); err != nil {
+		return err
+	}
+	tiled, err := Q8TiledLayoutBytes(rows, width)
+	if err != nil {
+		return err
+	}
+	f32Bytes := uint64(width) * uint64(rows) * 4
+	if gateOff%16 != 0 || upOff%16 != 0 || qsOff%16 != 0 ||
+		gateOff > gate.bytes || f32Bytes > gate.bytes-gateOff ||
+		upOff > up.bytes || f32Bytes > up.bytes-upOff ||
+		qsOff > qs.bytes || tiled > qs.bytes-qsOff ||
+		ds.bytes < uint64(rows*(width/32))*8 {
+		return errors.New("hip: tiled SwiGLU Q8 buffer is too small or misaligned")
+	}
+	op := C.yuuka_op{code: C.YUUKA_OP_SILU_MUL_QUANT_Q8_1,
+		flags: C.uint32_t(QuantFlagQ8TiledOut)}
+	op.buf[0], op.off[0] = gate.ptr, C.uint64_t(gateOff)
+	op.buf[1], op.off[1] = up.ptr, C.uint64_t(upOff)
+	op.buf[2], op.off[2] = qs.ptr, C.uint64_t(qsOff)
+	op.buf[3] = ds.ptr
+	op.n[0], op.n[1] = C.uint64_t(width), C.uint64_t(rows)
+	return p.add(op)
+}
+
 // AddSiluMulF16At writes F16 SiLU(gate)*up directly from FP32 gate and up
 // inputs. The output is the round-to-nearest image of the FP32 SwiGLU result,
 // matching AddSiluMul followed by AddCastF16At, and the three offsets are byte
@@ -810,6 +877,38 @@ func (p *Plan) AddGemmMmqOffAt(w *Buffer, wOff uint64, qs *Buffer, qsOff uint64,
 // be at least 64; the result is bit-identical to the row-major Q8_0 MMQ path.
 func (p *Plan) AddGemmMmqTiledAt(w *Buffer, wOff uint64, xTiled *Buffer, xTiledOff uint64,
 	out *Buffer, outOff uint64, nIn, nOut, batch int64, dtype tensor.DType) error {
+	return p.addGemmMmqTiled(w, wOff, xTiled, xTiledOff, out, outOff, nIn, nOut,
+		batch, dtype, GemmFlagMMQTiledAct, 4, 4, 0)
+}
+
+// AddGemmMmqTiledLegacyAt is AddGemmMmqTiledAt with the legacy direct Q8_0
+// tile selected for A/B measurement instead of the W8A8 blocked kernel.
+func (p *Plan) AddGemmMmqTiledLegacyAt(w *Buffer, wOff uint64, xTiled *Buffer, xTiledOff uint64,
+	out *Buffer, outOff uint64, nIn, nOut, batch int64, dtype tensor.DType) error {
+	return p.addGemmMmqTiled(w, wOff, xTiled, xTiledOff, out, outOff, nIn, nOut,
+		batch, dtype, GemmFlagMMQTiledAct|GemmFlagMMQTiledLegacy, 4, 4, 0)
+}
+
+// AddGemmMmqHcSiluF16At appends the W8A8 Q8_0 GEMM with a fused scaled-SiLU
+// F16 epilogue: out[token,n] = half_rn(silu(v * scale)), matching
+// AddHCScaleSiLUAt followed by AddCastF16At bit for bit. The tiled activation
+// is read from xTiled, and out must hold batch*nOut F16 values with a 16-byte
+// aligned offset. The fast hyper-connection down projection uses this op.
+func (p *Plan) AddGemmMmqHcSiluF16At(w *Buffer, wOff uint64, xTiled *Buffer, xTiledOff uint64,
+	out *Buffer, outOff uint64, nIn, nOut, batch int64, scale float32) error {
+	if batch < 96 {
+		return fmt.Errorf("hip: HC SILU_F16 GEMM needs at least 96 rows, got %d", batch)
+	}
+	if outOff%16 != 0 {
+		return errors.New("hip: HC SILU_F16 output offset is misaligned")
+	}
+	return p.addGemmMmqTiled(w, wOff, xTiled, xTiledOff, out, outOff, nIn, nOut,
+		batch, tensor.Q8_0, GemmFlagMMQTiledAct|GemmFlagMMQSiluF16, 16, 2, scale)
+}
+
+func (p *Plan) addGemmMmqTiled(w *Buffer, wOff uint64, xTiled *Buffer, xTiledOff uint64,
+	out *Buffer, outOff uint64, nIn, nOut, batch int64, dtype tensor.DType,
+	flags uint32, outAlign, outElementBytes uint64, scale float32) error {
 	if dtype != tensor.Q8_0 {
 		return fmt.Errorf("hip: tiled Q8 MMQ supports Q8_0 weights, got %s", dtype)
 	}
@@ -823,7 +922,7 @@ func (p *Plan) AddGemmMmqTiledAt(w *Buffer, wOff uint64, xTiled *Buffer, xTiledO
 	if err := p.check(w, xTiled, out); err != nil {
 		return err
 	}
-	if wOff%16 != 0 || xTiledOff%16 != 0 || outOff%4 != 0 {
+	if wOff%16 != 0 || xTiledOff%16 != 0 || outOff%outAlign != 0 {
 		return errors.New("hip: tiled Q8 GEMM offsets are misaligned")
 	}
 	rowBytes, err := dtype.RowBytes(nIn)
@@ -842,18 +941,21 @@ func (p *Plan) AddGemmMmqTiledAt(w *Buffer, wOff uint64, xTiled *Buffer, xTiledO
 		return fmt.Errorf("hip: tiled Q8 GEMM activation buffer holds %d bytes, want %d at offset %d",
 			xTiled.bytes, tiledBytes, xTiledOff)
 	}
-	outBytes := uint64(batch) * uint64(nOut) * 4
+	outBytes := uint64(batch) * uint64(nOut) * outElementBytes
 	if outOff > out.bytes || outBytes > out.bytes-outOff {
 		return fmt.Errorf("hip: tiled Q8 GEMM output buffer holds %d bytes, want %d",
 			out.bytes-outOff, outBytes)
 	}
-	op := C.yuuka_op{code: C.YUUKA_OP_GEMM, flags: C.uint32_t(GemmFlagMMQTiledAct)}
+	op := C.yuuka_op{code: C.YUUKA_OP_GEMM, flags: C.uint32_t(flags)}
 	op.buf[0], op.off[0] = w.ptr, C.uint64_t(wOff)
 	op.buf[1], op.off[1] = xTiled.ptr, C.uint64_t(xTiledOff)
 	op.buf[2], op.off[2] = out.ptr, C.uint64_t(outOff)
 	op.n[0], op.n[1], op.n[2] = C.uint64_t(nIn), C.uint64_t(nOut), C.uint64_t(batch)
 	op.u[0] = C.uint32_t(dtype)
 	op.u[1] = C.uint32_t(GemmMMQ)
+	if flags&GemmFlagMMQSiluF16 != 0 {
+		op.f[0] = C.float(scale)
+	}
 	return p.add(op)
 }
 

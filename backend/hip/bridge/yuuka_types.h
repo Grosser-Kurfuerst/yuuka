@@ -162,9 +162,30 @@ typedef enum yuuka_dtype {
 /* GEMM path MMQ with Q8_0 weights reads buf[1] as the tiled Q8 activation
  * layout instead of row-major Q8_1 digits plus scales: one 576-byte tile per
  * (16-token tile, 32-value K block), holding two 256-byte WMMA-fragment-order
- * halves followed by 16 FP32 token scales. buf[3] must be null. The layout is
- * produced by GEMM_SWIGLU_Q8_TILED and matches the planned W8A8 route. */
+ * halves followed by 16 FP32 token scales. buf[3] must be null. The default
+ * consumer is the W8A8 blocked kernel. */
 #define YUUKA_OP_FLAG_MMQ_TILED_ACT 0x4000000u
+/* With YUUKA_OP_FLAG_MMQ_TILED_ACT, keeps the legacy direct Q8_0 tile for A/B
+ * measurement instead of the W8A8 blocked kernel. Both produce bit-identical
+ * FP32 output. */
+#define YUUKA_OP_FLAG_MMQ_TILED_LEGACY 0x8000000u
+/* With YUUKA_OP_FLAG_MMQ_TILED_ACT, writes one F16 value per output element
+ * holding round-to-nearest silu(v * f[0]) where v is the FP32 GEMM result.
+ * The bytes match HC_SCALE_SILU followed by CAST_F16. Requires Q8_0 weights,
+ * n_in%128 and n_out%128 == 0, 16-byte aligned output, and at least 96 rows.
+ * Mutually exclusive with YUUKA_OP_FLAG_MMQ_TILED_LEGACY. */
+#define YUUKA_OP_FLAG_MMQ_SILU_F16 0x10000000u
+/* QUANT_Q8_1, SILU_MUL_QUANT_Q8_1, HC_NORM_QUANT_Q8, HC_WRITE_NORM_QUANT_Q8,
+ * and MOE_REDUCE_HC_COMBINE_Q8 write the 576-byte tiled Q8 layout into their
+ * digit destination instead of row-major Q8_1 digits plus block scales. The
+ * scale buffer must still be a valid buffer of the row-major size but is not
+ * written. The tiled destination needs 16-byte alignment and the tiled layout
+ * byte size. */
+#define YUUKA_OP_FLAG_Q8_TILED_OUT 0x20000000u
+/* HC_UP_READ_MIX_Q8 reads buf[1] as F16 low-rank rows instead of FP32. The
+ * F16 values are the round-to-nearest image of the FP32 rows the split route
+ * would consume, so the up/read-mix result is bit-identical. */
+#define YUUKA_OP_FLAG_HC_INPUT_F16 0x40000000u
 
 /* Tiled Q8 activation layout shared by the dense Q8_0 projections. Each
  * (16-token tile, 32-value K block) tile is 576 bytes: 16 tokens x 16 bytes

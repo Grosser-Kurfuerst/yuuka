@@ -428,6 +428,279 @@ bool test_gemm_swiglu_q8_tiled(yuuka_device * device, yuuka_stream * stream,
     return ok;
 }
 
+
+// test_gemm_w8a8_q8_tiled checks the P3 tiled Q8 producers and the W8A8
+// blocked Q8_0 GEMM against the split P2.4 routes bit for bit: the tiled
+// quantizer layout and untouched scale buffer, the blocked FP32 output against
+// the direct tile (including short-tail splits), the fused scaled-SiLU F16
+// epilogue against HC_SCALE_SILU plus CAST_F16, and the F16 low-rank
+// up/read-mix input against the FP32 input route.
+bool test_gemm_w8a8_q8_tiled(yuuka_device * device, yuuka_stream * stream,
+                             yuuka_event * event, std::mt19937 & rng) {
+    std::uniform_real_distribution<float> dist(-0.7f, 0.7f);
+    bool ok = true;
+    const int64_t fp32_cases[][2] = {
+        {64, 128}, {95, 128}, {129, 128}, {143, 128}, {512, 128},
+        {129, 640}, {512, 640},
+    };
+    for (const auto & fp32_case : fp32_cases) {
+        const int64_t rows = fp32_case[0], n_out = fp32_case[1];
+        const int64_t n_in = 256;
+        std::vector<float> x(size_t(rows * n_in));
+        for (float & v : x) v = dist(rng);
+        std::vector<uint8_t> w = pack_weights(YUUKA_DTYPE_Q8_0, rng, n_in, n_out);
+        uint64_t tiled_bytes = 0;
+        if (!yuuka_q8_tiled_bytes(uint64_t(rows), uint64_t(n_in), &tiled_bytes)) return false;
+        const uint64_t ds_bytes = uint64_t(rows) * uint64_t(n_in / 32) * 8;
+        Buffer wb, xb, qs, ds, ds_direct, tiled, direct_out, new_out, legacy_out;
+        bool case_ok = alloc(device, wb, w.size()) && alloc(device, xb, x.size() * 4) &&
+            alloc(device, qs, uint64_t(rows) * uint64_t(n_in)) &&
+            alloc(device, ds, ds_bytes) && alloc(device, ds_direct, ds_bytes) &&
+            alloc(device, tiled, tiled_bytes) &&
+            alloc(device, direct_out, size_t(rows * n_out) * 4) &&
+            alloc(device, new_out, size_t(rows * n_out) * 4) &&
+            alloc(device, legacy_out, size_t(rows * n_out) * 4) &&
+            upload(wb, w.data(), w.size()) && upload_vec(xb, x);
+        std::vector<uint8_t> sentinel(ds_bytes, 0xA5);
+        case_ok = case_ok && upload(ds, sentinel.data(), sentinel.size());
+        yuuka_plan * direct = nullptr;
+        yuuka_plan * blocked = nullptr;
+        yuuka_plan * legacy = nullptr;
+        if (case_ok) {
+            case_ok = check_status(yuuka_plan_create(device, &direct), "direct plan") &&
+                check_status(yuuka_plan_create(device, &blocked), "blocked plan") &&
+                check_status(yuuka_plan_create(device, &legacy), "legacy plan");
+        }
+        auto add = [&](yuuka_plan * plan, const yuuka_op & op, const char * what) {
+            return check_status(yuuka_plan_add(plan, &op), what);
+        };
+        if (case_ok) {
+            yuuka_op q{};
+            q.code = YUUKA_OP_QUANT_Q8_1;
+            q.buf[0] = xb.buf; q.buf[1] = qs.buf; q.buf[2] = ds_direct.buf;
+            q.n[0] = uint64_t(n_in); q.n[1] = uint64_t(rows);
+            case_ok = add(direct, q, "direct quant");
+            yuuka_op qt = q;
+            qt.flags = YUUKA_OP_FLAG_Q8_TILED_OUT;
+            qt.buf[1] = tiled.buf;
+            case_ok = case_ok && add(blocked, qt, "tiled quant");
+        }
+        if (case_ok) {
+            yuuka_op g{};
+            g.code = YUUKA_OP_GEMM;
+            g.buf[0] = wb.buf; g.buf[1] = qs.buf; g.buf[2] = direct_out.buf; g.buf[3] = ds_direct.buf;
+            g.n[0] = uint64_t(n_in); g.n[1] = uint64_t(n_out); g.n[2] = uint64_t(rows);
+            g.u[0] = YUUKA_DTYPE_Q8_0; g.u[1] = YUUKA_GEMM_PATH_MMQ;
+            case_ok = add(direct, g, "direct mmq");
+            yuuka_op gt = g;
+            gt.flags = YUUKA_OP_FLAG_MMQ_TILED_ACT;
+            gt.buf[1] = tiled.buf; gt.buf[2] = new_out.buf; gt.buf[3] = nullptr;
+            case_ok = case_ok && add(blocked, gt, "blocked mmq");
+            yuuka_op gl = gt;
+            gl.flags = YUUKA_OP_FLAG_MMQ_TILED_ACT | YUUKA_OP_FLAG_MMQ_TILED_LEGACY;
+            gl.buf[2] = legacy_out.buf;
+            case_ok = case_ok && add(legacy, gl, "legacy tiled mmq");
+        }
+        case_ok = case_ok && execute(direct, stream, event, 0) &&
+            execute(blocked, stream, event, 0) && execute(legacy, stream, event, 0);
+        std::vector<float> want(size_t(rows * n_out)), got(size_t(rows * n_out)),
+            leg(size_t(rows * n_out));
+        std::vector<uint8_t> got_ds(ds_bytes), got_tiled(tiled_bytes);
+        std::vector<int8_t> digits(size_t(rows * n_in));
+        case_ok = case_ok && download_vec(direct_out, want) && download_vec(new_out, got) &&
+            download_vec(legacy_out, leg) && download_vec(qs, digits) &&
+            download_vec(tiled, got_tiled) && download(ds, got_ds.data(), got_ds.size());
+        if (case_ok) {
+            if (got_ds != sentinel) {
+                std::fprintf(stderr, "tiled quant wrote the untouched scale buffer at %lld rows\n",
+                             static_cast<long long>(rows));
+                case_ok = false;
+            }
+            const size_t blocks = size_t(n_in / 32);
+            for (int64_t r = 0; r < rows && case_ok; ++r) {
+                for (size_t b = 0; b < blocks && case_ok; ++b) {
+                    const size_t base = ((size_t(r / 16) * blocks) + b) *
+                        YUUKA_Q8_TILED_BYTES;
+                    const size_t tl = size_t(r % 16);
+                    for (size_t k = 0; k < 32; ++k) {
+                        if (got_tiled[base + (k / 16) * 256 + tl * 16 + (k % 16)] !=
+                            uint8_t(digits[size_t(r) * size_t(n_in) + b * 32 + k])) {
+                            case_ok = false;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (case_ok && (std::memcmp(want.data(), got.data(), want.size() * 4) != 0 ||
+                            std::memcmp(want.data(), leg.data(), want.size() * 4) != 0)) {
+                std::fprintf(stderr, "W8A8 blocked/legacy output differs from direct at %lld rows\n",
+                             static_cast<long long>(rows));
+                case_ok = false;
+            }
+        }
+        std::printf("W8A8 Q8 tiled GEMM M=%lld N=%lld: %s\n",
+                    static_cast<long long>(rows), static_cast<long long>(n_out),
+                    case_ok ? "ok" : "FAILED");
+        ok = ok && case_ok;
+        if (legacy != nullptr) yuuka_plan_destroy(legacy);
+        if (blocked != nullptr) yuuka_plan_destroy(blocked);
+        if (direct != nullptr) yuuka_plan_destroy(direct);
+        release(legacy_out); release(new_out); release(direct_out); release(tiled);
+        release(ds_direct); release(ds); release(qs); release(xb); release(wb);
+    }
+    for (int64_t rows : {128, 512, 1152}) {
+        const int64_t n_in = 8192, n_out = 256;
+        std::vector<float> x(size_t(rows * n_in));
+        for (float & v : x) v = dist(rng);
+        std::vector<uint8_t> w = pack_weights(YUUKA_DTYPE_Q8_0, rng, n_in, n_out);
+        const uint64_t q8_bytes = uint64_t(rows) * uint64_t(n_in);
+        const uint64_t ds_bytes = uint64_t(rows) * uint64_t(n_in / 32) * 8;
+        uint64_t tiled_bytes = 0;
+        if (!yuuka_q8_tiled_bytes(uint64_t(rows), uint64_t(n_in), &tiled_bytes)) return false;
+        Buffer wb, xb, qs, ds, tiled, low_f, low_h, ref_h, new_h;
+        bool case_ok = alloc(device, wb, w.size()) && alloc(device, xb, x.size() * 4) &&
+            alloc(device, qs, q8_bytes) && alloc(device, ds, ds_bytes) &&
+            alloc(device, tiled, tiled_bytes) &&
+            alloc(device, low_f, size_t(rows * n_out) * 4) &&
+            alloc(device, low_h, size_t(rows * n_out) * 2) &&
+            alloc(device, ref_h, size_t(rows * n_out) * 2) &&
+            alloc(device, new_h, size_t(rows * n_out) * 2) &&
+            upload(wb, w.data(), w.size()) && upload_vec(xb, x);
+        yuuka_plan * split = nullptr;
+        yuuka_plan * fused = nullptr;
+        if (case_ok) {
+            case_ok = check_status(yuuka_plan_create(device, &split), "hc split plan") &&
+                check_status(yuuka_plan_create(device, &fused), "hc fused plan");
+        }
+        auto add = [&](yuuka_plan * plan, const yuuka_op & op, const char * what) {
+            return check_status(yuuka_plan_add(plan, &op), what);
+        };
+        if (case_ok) {
+            yuuka_op q{};
+            q.code = YUUKA_OP_QUANT_Q8_1;
+            q.buf[0] = xb.buf; q.buf[1] = qs.buf; q.buf[2] = ds.buf;
+            q.n[0] = uint64_t(n_in); q.n[1] = uint64_t(rows);
+            case_ok = add(split, q, "hc split quant");
+            yuuka_op qt = q;
+            qt.flags = YUUKA_OP_FLAG_Q8_TILED_OUT;
+            qt.buf[1] = tiled.buf;
+            case_ok = case_ok && add(fused, qt, "hc fused tiled quant");
+        }
+        if (case_ok) {
+            yuuka_op g{};
+            g.code = YUUKA_OP_GEMM;
+            g.buf[0] = wb.buf; g.buf[1] = qs.buf; g.buf[2] = low_f.buf; g.buf[3] = ds.buf;
+            g.n[0] = uint64_t(n_in); g.n[1] = uint64_t(n_out); g.n[2] = uint64_t(rows);
+            g.u[0] = YUUKA_DTYPE_Q8_0; g.u[1] = YUUKA_GEMM_PATH_MMQ;
+            case_ok = add(split, g, "hc split down");
+            yuuka_op s{};
+            s.code = YUUKA_OP_HC_SCALE_SILU;
+            s.buf[0] = low_f.buf; s.n[0] = uint64_t(rows * n_out); s.f[0] = 0.25f;
+            case_ok = case_ok && add(split, s, "hc scale silu");
+            yuuka_op c{};
+            c.code = YUUKA_OP_CAST_F16;
+            c.buf[0] = low_f.buf; c.buf[1] = ref_h.buf;
+            c.n[0] = uint64_t(rows * n_out);
+            case_ok = case_ok && add(split, c, "hc cast f16");
+        }
+        if (case_ok) {
+            yuuka_op g{};
+            g.code = YUUKA_OP_GEMM;
+            g.flags = YUUKA_OP_FLAG_MMQ_TILED_ACT | YUUKA_OP_FLAG_MMQ_SILU_F16;
+            g.buf[0] = wb.buf; g.buf[1] = tiled.buf; g.buf[2] = new_h.buf;
+            g.n[0] = uint64_t(n_in); g.n[1] = uint64_t(n_out); g.n[2] = uint64_t(rows);
+            g.u[0] = YUUKA_DTYPE_Q8_0; g.u[1] = YUUKA_GEMM_PATH_MMQ;
+            g.f[0] = 0.25f;
+            case_ok = add(fused, g, "hc fused silu f16");
+        }
+        case_ok = case_ok && execute(split, stream, event, 0) &&
+            execute(fused, stream, event, 0);
+        std::vector<uint16_t> want(size_t(rows * n_out)), got(size_t(rows * n_out));
+        case_ok = case_ok && download_vec(ref_h, want) && download_vec(new_h, got);
+        if (case_ok && std::memcmp(want.data(), got.data(), want.size() * 2) != 0) {
+            std::fprintf(stderr, "HC fused F16 differs from split route at %lld rows\n",
+                         static_cast<long long>(rows));
+            case_ok = false;
+        }
+        std::printf("W8A8 HC SILU_F16 M=%lld: %s\n", static_cast<long long>(rows),
+                    case_ok ? "ok" : "FAILED");
+        ok = ok && case_ok;
+        if (fused != nullptr) yuuka_plan_destroy(fused);
+        if (split != nullptr) yuuka_plan_destroy(split);
+        release(new_h); release(ref_h); release(low_h); release(low_f);
+        release(tiled); release(ds); release(qs); release(xb); release(wb);
+    }
+    {
+        const int64_t rank = 256, hidden = 512, streams = 4, rows = 128;
+        std::vector<uint8_t> w = pack_weights(YUUKA_DTYPE_Q8_0, rng, rank, streams * hidden);
+        std::vector<float> x(size_t(rows * rank)), residual(size_t(rows * streams * hidden)),
+            scales(size_t(rows * streams)), norm(size_t(streams * hidden));
+        for (float & v : x) v = dist(rng);
+        for (float & v : residual) v = dist(rng);
+        for (float & v : scales) v = dist(rng);
+        for (float & v : norm) v = dist(rng);
+        std::vector<uint16_t> x16(x.size());
+        for (size_t i = 0; i < x.size(); ++i) {
+            const float v = x[i];
+            // Use the device cast as the shared oracle below; this host copy is
+            // only a placeholder that is overwritten by CAST_F16 in the plan.
+            uint32_t bits = 0;
+            std::memcpy(&bits, &v, 4);
+            x16[i] = uint16_t(bits >> 16);
+        }
+        Buffer wb, xb, xf, residual_b, scales_b, norm_b, out_f, out_h;
+        bool case_ok = alloc(device, wb, w.size()) && alloc(device, xb, x.size() * 4) &&
+            alloc(device, xf, x16.size() * 2) &&
+            alloc(device, residual_b, residual.size() * 4) &&
+            alloc(device, scales_b, scales.size() * 4) &&
+            alloc(device, norm_b, norm.size() * 4) &&
+            alloc(device, out_f, size_t(rows * hidden) * 4) &&
+            alloc(device, out_h, size_t(rows * hidden) * 4) &&
+            upload(wb, w.data(), w.size()) && upload_vec(xb, x) &&
+            upload_vec(residual_b, residual) && upload_vec(scales_b, scales) &&
+            upload_vec(norm_b, norm);
+        yuuka_plan * plan = nullptr;
+        if (case_ok) case_ok = check_status(yuuka_plan_create(device, &plan), "up plan");
+        auto add = [&](const yuuka_op & op, const char * what) {
+            return check_status(yuuka_plan_add(plan, &op), what);
+        };
+        if (case_ok) {
+            yuuka_op c{};
+            c.code = YUUKA_OP_CAST_F16;
+            c.buf[0] = xb.buf; c.buf[1] = xf.buf; c.n[0] = uint64_t(rows * rank);
+            case_ok = add(c, "up cast f16");
+        }
+        auto up = [&](Buffer & out, Buffer & in, uint32_t flags, const char * what) {
+            yuuka_op op{};
+            op.code = YUUKA_OP_HC_UP_READ_MIX_Q8;
+            op.flags = flags;
+            op.buf[0] = out.buf; op.buf[1] = in.buf; op.buf[2] = wb.buf;
+            op.buf[3] = residual_b.buf; op.buf[4] = scales_b.buf; op.buf[5] = norm_b.buf;
+            op.n[0] = uint64_t(rank); op.n[1] = uint64_t(hidden);
+            op.n[2] = uint64_t(streams); op.n[3] = uint64_t(rows);
+            op.u[0] = YUUKA_DTYPE_Q8_0;
+            return add(op, what);
+        };
+        if (case_ok) {
+            case_ok = up(out_f, xb, 0, "up fp32") &&
+                up(out_h, xf, YUUKA_OP_FLAG_HC_INPUT_F16, "up f16 input");
+        }
+        case_ok = case_ok && execute(plan, stream, event, 0);
+        std::vector<float> want(size_t(rows * hidden)), got(size_t(rows * hidden));
+        case_ok = case_ok && download_vec(out_f, want) && download_vec(out_h, got);
+        if (case_ok && std::memcmp(want.data(), got.data(), want.size() * 4) != 0) {
+            std::fprintf(stderr, "HC up F16 input differs from FP32 input\n");
+            case_ok = false;
+        }
+        std::printf("HC up F16 input: %s\n", case_ok ? "ok" : "FAILED");
+        ok = ok && case_ok;
+        if (plan != nullptr) yuuka_plan_destroy(plan);
+        release(out_h); release(out_f); release(norm_b); release(scales_b);
+        release(residual_b); release(xf); release(xb); release(wb);
+    }
+    return ok;
+}
+
 } // namespace
 
 int main() {
@@ -546,6 +819,8 @@ int main() {
     ok = test_gemm_swiglu_q8_tiled(device, stream, event, 256, 128, 256, 129, shared_rng) && ok;
     ok = test_gemm_swiglu_q8_tiled(device, stream, event, 2048, 512, 2048, 129, shared_rng) && ok;
     ok = test_gemm_swiglu_q8_tiled(device, stream, event, 2048, 512, 2048, 512, shared_rng) && ok;
+    std::mt19937 w8a8_rng(8311);
+    ok = test_gemm_w8a8_q8_tiled(device, stream, event, w8a8_rng) && ok;
 
     std::mt19937 q6_rng(732);
     ok = test_direct_q6_mmq(device, stream, event, 9216, 2560, q6_rng) && ok;

@@ -412,7 +412,7 @@ __device__ __forceinline__ void stage_direct_activations_tiled(
 // values, four values per lane. Each 32-value block keeps its amax-derived FP32
 // scale and the scaled integer sum, which is what the Q4_K/Q5_K minimum term
 // needs. n is a multiple of 128, so a warp never crosses a row.
-template <bool SwiGLU>
+template <bool SwiGLU, bool TiledOut = false>
 __global__ void quantize_q8_1_kernel(int8_t * qs, float2 * ds, const float * x,
                                      const float * up, int64_t n, int64_t warps) {
     const int64_t warp =
@@ -445,14 +445,20 @@ __global__ void quantize_q8_1_kernel(int8_t * qs, float2 * ds, const float * x,
     const int q1 = static_cast<int>(fmaxf(-127.0f, fminf(127.0f, rintf(value.y * inv))));
     const int q2 = static_cast<int>(fmaxf(-127.0f, fminf(127.0f, rintf(value.z * inv))));
     const int q3 = static_cast<int>(fmaxf(-127.0f, fminf(127.0f, rintf(value.w * inv))));
-    *reinterpret_cast<int32_t *>(qs + index) = pack4_i8(q0, q1, q2, q3);
-    float sum = static_cast<float>(q0 + q1 + q2 + q3);
-    #pragma unroll
-    for (int offset = 1; offset < 8; offset <<= 1) {
-        sum += __shfl_xor_sync(0xffffffffffffffffull, sum, offset);
-    }
-    if ((lane & 7) == 0) {
-        ds[row * (n / 32) + col0 / 32] = make_float2(d, d * sum);
+    const int32_t packed = pack4_i8(q0, q1, q2, q3);
+    if constexpr (TiledOut) {
+        store_q8_tiled_lane(qs, uint64_t(row), uint64_t(n), uint64_t(col0), lane,
+                            packed, d);
+    } else {
+        *reinterpret_cast<int32_t *>(qs + index) = packed;
+        float sum = static_cast<float>(q0 + q1 + q2 + q3);
+        #pragma unroll
+        for (int offset = 1; offset < 8; offset <<= 1) {
+            sum += __shfl_xor_sync(0xffffffffffffffffull, sum, offset);
+        }
+        if ((lane & 7) == 0) {
+            ds[row * (n / 32) + col0 / 32] = make_float2(d, d * sum);
+        }
     }
 }
 
@@ -863,6 +869,610 @@ void launch_direct_q8_tiled(float * out, const uint8_t * xt, const uint8_t * w,
 }
 
 
+// ---------------------------------------------------------------------------
+// W8A8 blocked Q8_0 GEMM with tiled Q8 activations.
+//
+// The activation operand is the 576-byte tiled layout shared with ABI 41:
+// one tile per 16 tokens by 32 K values, holding two 256-byte WMMA-fragment
+// halves followed by 16 FP32 token scales. A 256-thread CTA (eight wave32
+// waves) computes a BM x BN output tile from BK K blocks per LDS stage. The
+// next stage is fetched into registers while the current stage's WMMA work
+// runs, the weight scales use a swizzled slot order for conflict-free
+// vector loads, and the epilogue transposes 16x32 result tiles through LDS
+// so every global store covers a contiguous 128-byte line (or 64 bytes for
+// the F16 hyper-connection output). The FP32 result is bit-identical to the
+// direct Q8_0 MMQ tile: both apply the same ascending K-block FMAs with the
+// same exact int32 WMMA partial sums and FP32 scale expression.
+constexpr int kW8Threads = 256;
+constexpr int kW8Warps = kW8Threads / 32;
+using W8Vec4 = int32_t __attribute__((ext_vector_type(4)));
+constexpr int kW8RasterTokens = 4096;
+constexpr int kW8OutStride = 36;
+constexpr int kW8TailMaxK = 10240;
+[[maybe_unused]] constexpr int kW8TailMaxSteps = kW8TailMaxK / 32 / 32;
+
+[[maybe_unused]] __device__ __forceinline__ int w8a8_scale_slot(int row_in_frag) {
+    return ((row_in_frag & 1) * 8) + (row_in_frag >> 1);
+}
+
+// w8a8_grouped_tile maps a linear block id to the grouped 2D raster order:
+// token tiles are grouped in windows of kRasterTokens / BN tiles, and each
+// group sweeps all row tiles before the next token window. The mapping is a
+// bijection of (blockIdx.x, blockIdx.y) so every output tile has one owner.
+template <int BN>
+__device__ __forceinline__ void w8a8_grouped_tile(unsigned & row_tile,
+                                                  unsigned & token_tile) {
+    constexpr unsigned kGroupTiles = kW8RasterTokens / BN;
+    const unsigned per_group = kGroupTiles * gridDim.y;
+    const unsigned linear = blockIdx.y * gridDim.x + blockIdx.x;
+    const unsigned group = linear / per_group;
+    const unsigned first = group * kGroupTiles;
+    const unsigned width = min(kGroupTiles, gridDim.x - first);
+    const unsigned rem = linear - group * per_group;
+    token_tile = first + (rem % width);
+    row_tile = rem / width;
+}
+
+template <int BM, int BN, int BK, int WM, int WN, bool kSiluF16,
+          bool kRowsFastest>
+__global__ void w8a8_blocked_kernel(
+    void * out_raw, const uint8_t * x_tiled, const uint8_t * w,
+    int64_t n_in, int64_t n_out, int64_t rows, uint64_t row_bytes, float scale) {
+#if defined(__gfx1151__)
+    static_assert(WM * WN == kW8Warps, "eight wave32 waves own the CTA");
+    static_assert(BM % (16 * WM) == 0 && BN % (16 * WN) == 0,
+                  "wave grid must divide the output tile");
+    static_assert(BN / 16 <= kW8Warps,
+                  "one wave stages each token subtile");
+    constexpr int kRowTiles = BM / 16;
+    constexpr int kTokTiles = BN / 16;
+    constexpr int kWaveRowTiles = kRowTiles / WM;
+    constexpr int kWaveTokTiles = kTokTiles / WN;
+    static_assert(kWaveRowTiles == 1 || kWaveRowTiles % 2 == 0,
+                  "the epilogue transposes pairs of row tiles");
+    constexpr int kPrefetch = (BM * BK + kW8Threads - 1) / kW8Threads;
+    constexpr bool kPartialFetch = (kPrefetch * kW8Threads) != BM * BK;
+    constexpr int kABytes = BK * kRowTiles * 32 * 16;
+    constexpr int kDwBytes = BK * kRowTiles * 16 * 4;
+    constexpr int kBBytes = BK * kTokTiles * 32 * 16;
+    constexpr int kDxBytes = BK * kTokTiles * 16 * 4;
+    constexpr int kLdsBytes = kABytes + kDwBytes + kBBytes + kDxBytes;
+    constexpr int kScratchBytes = kW8Warps * 16 * kW8OutStride * 4;
+    static_assert(kLdsBytes >= kScratchBytes,
+                  "the epilogue reuses the full staging LDS");
+
+    extern __shared__ __align__(16) unsigned char smem[];
+    auto * s_a = reinterpret_cast<W8Vec4 (*)[kRowTiles][32]>(smem);
+    auto * s_dw = reinterpret_cast<float (*)[kRowTiles][16]>(smem + kABytes);
+    auto * s_b = reinterpret_cast<W8Vec4 (*)[kTokTiles][32]>(
+        smem + kABytes + kDwBytes);
+    auto * s_dx = reinterpret_cast<float (*)[kTokTiles][16]>(
+        smem + kABytes + kDwBytes + kBBytes);
+
+    const int tid = threadIdx.x;
+    const int warp = tid / 32;
+    const int lane = tid % 32;
+    const int sub_lane = lane & 15;
+    const int half = lane >> 4;
+    const int wave_row = warp / WN;
+    const int wave_tok = warp % WN;
+
+    unsigned row_tile = 0;
+    unsigned token_tile = 0;
+    if constexpr (kRowsFastest) {
+        row_tile = blockIdx.x;
+        token_tile = blockIdx.y;
+    } else {
+        w8a8_grouped_tile<BN>(row_tile, token_tile);
+    }
+    const int64_t r_block = static_cast<int64_t>(row_tile) * BM;
+    const int64_t t_block = static_cast<int64_t>(token_tile) * BN;
+    const int64_t num_blocks = n_in / 32;
+    const int64_t tt_block = t_block / YUUKA_Q8_TILED_TOKENS;
+    const int64_t num_act_tiles =
+        (rows + YUUKA_Q8_TILED_TOKENS - 1) / YUUKA_Q8_TILED_TOKENS;
+
+    float acc[kWaveRowTiles][kWaveTokTiles][8];
+    #pragma unroll
+    for (int i = 0; i < kWaveRowTiles; ++i) {
+        #pragma unroll
+        for (int j = 0; j < kWaveTokTiles; ++j) {
+            #pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                acc[i][j][e] = 0.0f;
+            }
+        }
+    }
+
+    // Weight fetch registers: each thread owns kPrefetch (row, K-block) units
+    // per stage. The row pointers stay fixed across the K loop.
+    const uint8_t * w_row[kPrefetch];
+    float row_live[kPrefetch];
+    int row_rr[kPrefetch];
+    int row_kk[kPrefetch];
+    #pragma unroll
+    for (int p = 0; p < kPrefetch; ++p) {
+        const int idx = p * kW8Threads + tid;
+        const bool valid = !kPartialFetch || idx < BM * BK;
+        const int rr = valid ? idx % BM : 0;
+        const int kk = valid ? idx / BM : 0;
+        row_rr[p] = rr;
+        row_kk[p] = kk;
+        const int64_t r = r_block + rr;
+        const bool live = valid && r < n_out;
+        row_live[p] = live ? 1.0f : 0.0f;
+        const int64_t clamped = live ? r : (n_out > 0 ? n_out - 1 : 0);
+        w_row[p] = w + static_cast<uint64_t>(clamped) * row_bytes;
+    }
+
+    W8Vec4 r_q0[kPrefetch];
+    W8Vec4 r_q1[kPrefetch];
+    float r_dw[kPrefetch];
+    W8Vec4 r_b[BK];
+    float r_dx[BK];
+    const int b_tile = warp;
+    const bool b_active = b_tile < kTokTiles;
+    const int64_t wanted_tile = tt_block + b_tile;
+    const bool b_live = b_active && wanted_tile < num_act_tiles;
+    const uint8_t * b_base = b_live
+        ? x_tiled + static_cast<uint64_t>(wanted_tile * num_blocks) *
+                        YUUKA_Q8_TILED_BYTES
+        : nullptr;
+
+    const auto fetch_stage = [&](int kb0) {
+        #pragma unroll
+        for (int p = 0; p < kPrefetch; ++p) {
+            if constexpr (kPartialFetch) {
+                if (p * kW8Threads + tid >= BM * BK) {
+                    continue;
+                }
+            }
+            const int kb = kb0 + row_kk[p];
+            if (row_live[p] == 0.0f) {
+                r_q0[p] = W8Vec4{};
+                r_q1[p] = W8Vec4{};
+                r_dw[p] = 0.0f;
+                continue;
+            }
+            const uint8_t * block = w_row[p] + static_cast<uint64_t>(kb) * 34;
+            __builtin_memcpy(&r_q0[p], block + 2, sizeof(W8Vec4));
+            __builtin_memcpy(&r_q1[p], block + 18, sizeof(W8Vec4));
+            r_dw[p] = load_f16_device(block);
+        }
+        if (b_active) {
+            #pragma unroll
+            for (int i = 0; i < BK; ++i) {
+                if (!b_live) {
+                    r_b[i] = W8Vec4{};
+                    r_dx[i] = 0.0f;
+                    continue;
+                }
+                const uint8_t * tile =
+                    b_base + static_cast<uint64_t>(kb0 + i) *
+                                 YUUKA_Q8_TILED_BYTES;
+                r_b[i] = *reinterpret_cast<const W8Vec4 *>(
+                    tile + static_cast<uint64_t>(lane) * 16);
+                const int64_t gm = t_block +
+                    static_cast<int64_t>(b_tile) * YUUKA_Q8_TILED_TOKENS + lane;
+                r_dx[i] = (lane < 16 && gm < rows)
+                    ? *reinterpret_cast<const float *>(
+                          tile + YUUKA_Q8_TILED_SCALE_OFFSET +
+                          static_cast<uint64_t>(lane) * sizeof(float))
+                    : 0.0f;
+            }
+        }
+    };
+
+    const auto commit_stage = [&]() {
+        #pragma unroll
+        for (int p = 0; p < kPrefetch; ++p) {
+            if constexpr (kPartialFetch) {
+                if (p * kW8Threads + tid >= BM * BK) {
+                    continue;
+                }
+            }
+            const int rr = row_rr[p];
+            const int kk = row_kk[p];
+            const int rs = rr / 16;
+            const int rl = rr % 16;
+            // Swizzled weight-scale slots put the eight scales a lane reads
+            // for one half wave in two consecutive float4s.
+            s_a[kk][rs][rl] = r_q0[p];
+            s_a[kk][rs][16 + rl] = r_q1[p];
+            s_dw[kk][rs][w8a8_scale_slot(rl)] = r_dw[p];
+        }
+        if (b_active) {
+            #pragma unroll
+            for (int i = 0; i < BK; ++i) {
+                s_b[i][b_tile][lane] = r_b[i];
+                if (lane < 16) {
+                    s_dx[i][b_tile][lane] = r_dx[i];
+                }
+            }
+        }
+    };
+
+    using Accum = int32_t __attribute__((ext_vector_type(8)));
+    fetch_stage(0);
+    for (int kb0 = 0; kb0 < static_cast<int>(num_blocks); kb0 += BK) {
+        commit_stage();
+        __syncthreads();
+        if (kb0 + BK < static_cast<int>(num_blocks)) {
+            fetch_stage(kb0 + BK);
+        }
+        #pragma unroll
+        for (int kb = 0; kb < BK; ++kb) {
+            W8Vec4 a0[kWaveRowTiles];
+            W8Vec4 a1[kWaveRowTiles];
+            float wd[kWaveRowTiles][8];
+            #pragma unroll
+            for (int i = 0; i < kWaveRowTiles; ++i) {
+                const int rs = wave_row * kWaveRowTiles + i;
+                a0[i] = s_a[kb][rs][sub_lane];
+                a1[i] = s_a[kb][rs][16 + sub_lane];
+                const float4 lo = *reinterpret_cast<const float4 *>(
+                    &s_dw[kb][rs][half * 8]);
+                const float4 hi = *reinterpret_cast<const float4 *>(
+                    &s_dw[kb][rs][half * 8 + 4]);
+                wd[i][0] = lo.x;
+                wd[i][1] = lo.y;
+                wd[i][2] = lo.z;
+                wd[i][3] = lo.w;
+                wd[i][4] = hi.x;
+                wd[i][5] = hi.y;
+                wd[i][6] = hi.z;
+                wd[i][7] = hi.w;
+            }
+            #pragma unroll
+            for (int j = 0; j < kWaveTokTiles; ++j) {
+                const int ts = wave_tok * kWaveTokTiles + j;
+                const W8Vec4 b0 = s_b[kb][ts][sub_lane];
+                const W8Vec4 b1 = s_b[kb][ts][16 + sub_lane];
+                const float dx = s_dx[kb][ts][sub_lane];
+                #pragma unroll
+                for (int i = 0; i < kWaveRowTiles; ++i) {
+                    Accum c{};
+                    c = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(
+                        true, a0[i], true, b0, c, true);
+                    c = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(
+                        true, a1[i], true, b1, c, true);
+                    #pragma unroll
+                    for (int e = 0; e < 8; ++e) {
+                        acc[i][j][e] = __fmaf_rn(
+                            __fmul_rn(wd[i][e], dx),
+                            static_cast<float>(c[e]), acc[i][j][e]);
+                    }
+                }
+            }
+#if defined(__clang_major__) && __clang_major__ >= 23
+            // Keep the next K block's prefetched operands from being hoisted
+            // above this block's WMMA sequence, which spills on gfx1151.
+            __builtin_amdgcn_sched_barrier(0);
+#endif
+        }
+        __syncthreads();
+    }
+
+    // All warps have finished reading the operand stage; reuse the staging
+    // LDS as a wave-private transpose scratch. Stride 36 floats keeps the
+    // row writes and float4 row reads out of one bank group.
+    __syncthreads();
+    float * scratch = reinterpret_cast<float *>(smem) +
+                      warp * 16 * kW8OutStride;
+    if constexpr (kWaveRowTiles == 1) {
+        #pragma unroll
+        for (int j = 0; j < kWaveTokTiles; ++j) {
+            #pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                scratch[sub_lane * kW8OutStride + 2 * e + half] =
+                    acc[0][j][e];
+            }
+            __syncwarp();
+            const int64_t r0 = r_block +
+                static_cast<int64_t>(wave_row * 16);
+            const int64_t t0 = t_block +
+                static_cast<int64_t>((wave_tok * kWaveTokTiles + j) * 16);
+            const int tok_l = lane >> 1;
+            const int row_l = (lane & 1) * 8;
+            const int64_t tok = t0 + tok_l;
+            if (tok < rows) {
+                const float * src =
+                    scratch + tok_l * kW8OutStride + row_l;
+                if (r0 + 16 <= n_out) {
+                    if constexpr (kSiluF16) {
+                        auto * dst = static_cast<__half *>(out_raw) +
+                            tok * n_out + r0 + row_l;
+                        const float4 v0 =
+                            *reinterpret_cast<const float4 *>(src);
+                        const float4 v1 =
+                            *reinterpret_cast<const float4 *>(src + 4);
+                        const __half2 h0 = __floats2half2_rn(
+                            hc_scaled_silu(v0.x, scale),
+                            hc_scaled_silu(v0.y, scale));
+                        const __half2 h1 = __floats2half2_rn(
+                            hc_scaled_silu(v0.z, scale),
+                            hc_scaled_silu(v0.w, scale));
+                        const __half2 h2 = __floats2half2_rn(
+                            hc_scaled_silu(v1.x, scale),
+                            hc_scaled_silu(v1.y, scale));
+                        const __half2 h3 = __floats2half2_rn(
+                            hc_scaled_silu(v1.z, scale),
+                            hc_scaled_silu(v1.w, scale));
+                        *reinterpret_cast<uint4 *>(dst) =
+                            make_uint4(__builtin_bit_cast(uint32_t, h0),
+                                       __builtin_bit_cast(uint32_t, h1),
+                                       __builtin_bit_cast(uint32_t, h2),
+                                       __builtin_bit_cast(uint32_t, h3));
+                    } else {
+                        auto * dst = static_cast<float *>(out_raw) +
+                            tok * n_out + r0 + row_l;
+                        reinterpret_cast<float4 *>(dst)[0] =
+                            reinterpret_cast<const float4 *>(src)[0];
+                        reinterpret_cast<float4 *>(dst)[1] =
+                            reinterpret_cast<const float4 *>(src)[1];
+                    }
+                } else {
+                    #pragma unroll
+                    for (int q = 0; q < 8; ++q) {
+                        const int64_t r = r0 + row_l + q;
+                        if (r < n_out) {
+                            const float value = src[q];
+                            if constexpr (kSiluF16) {
+                                static_cast<__half *>(out_raw)[tok * n_out + r] =
+                                    __float2half_rn(hc_scaled_silu(value, scale));
+                            } else {
+                                static_cast<float *>(out_raw)[tok * n_out + r] =
+                                    value;
+                            }
+                        }
+                    }
+                }
+            }
+            __syncwarp();
+        }
+    } else {
+    #pragma unroll
+    for (int i = 0; i < kWaveRowTiles; i += 2) {
+        #pragma unroll
+        for (int j = 0; j < kWaveTokTiles; ++j) {
+            #pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                scratch[sub_lane * kW8OutStride + 2 * e + half] =
+                    acc[i][j][e];
+                scratch[sub_lane * kW8OutStride + 16 + 2 * e + half] =
+                    acc[i + 1][j][e];
+            }
+            __syncwarp();
+            const int64_t r0 = r_block +
+                static_cast<int64_t>((wave_row * kWaveRowTiles + i) * 16);
+            const int64_t t0 = t_block +
+                static_cast<int64_t>((wave_tok * kWaveTokTiles + j) * 16);
+            const int tok_l = lane >> 1;
+            const int row_l = (lane & 1) * 16;
+            const int64_t tok = t0 + tok_l;
+            if (tok < rows) {
+                const float * src =
+                    scratch + tok_l * kW8OutStride + row_l;
+                if (r0 + 32 <= n_out) {
+                    if constexpr (kSiluF16) {
+                        auto * dst = static_cast<__half *>(out_raw) +
+                            tok * n_out + r0 + row_l;
+                        #pragma unroll
+                        for (int blk = 0; blk < 2; ++blk) {
+                            const float4 v0 =
+                                *reinterpret_cast<const float4 *>(src + blk * 8);
+                            const float4 v1 =
+                                *reinterpret_cast<const float4 *>(src + blk * 8 + 4);
+                            const __half2 h0 = __floats2half2_rn(
+                                hc_scaled_silu(v0.x, scale),
+                                hc_scaled_silu(v0.y, scale));
+                            const __half2 h1 = __floats2half2_rn(
+                                hc_scaled_silu(v0.z, scale),
+                                hc_scaled_silu(v0.w, scale));
+                            const __half2 h2 = __floats2half2_rn(
+                                hc_scaled_silu(v1.x, scale),
+                                hc_scaled_silu(v1.y, scale));
+                            const __half2 h3 = __floats2half2_rn(
+                                hc_scaled_silu(v1.z, scale),
+                                hc_scaled_silu(v1.w, scale));
+                            *reinterpret_cast<uint4 *>(dst + blk * 8) =
+                                make_uint4(__builtin_bit_cast(uint32_t, h0),
+                                           __builtin_bit_cast(uint32_t, h1),
+                                           __builtin_bit_cast(uint32_t, h2),
+                                           __builtin_bit_cast(uint32_t, h3));
+                        }
+                    } else {
+                        auto * dst = static_cast<float *>(out_raw) +
+                            tok * n_out + r0 + row_l;
+                        #pragma unroll
+                        for (int q = 0; q < 4; ++q) {
+                            reinterpret_cast<float4 *>(dst)[q] =
+                                reinterpret_cast<const float4 *>(src)[q];
+                        }
+                    }
+                } else {
+                    #pragma unroll
+                    for (int q = 0; q < 16; ++q) {
+                        const int64_t r = r0 + row_l + q;
+                        if (r < n_out) {
+                            const float value = src[q];
+                            if constexpr (kSiluF16) {
+                                static_cast<__half *>(out_raw)[tok * n_out + r] =
+                                    __float2half_rn(hc_scaled_silu(value, scale));
+                            } else {
+                                static_cast<float *>(out_raw)[tok * n_out + r] =
+                                    value;
+                            }
+                        }
+                    }
+                }
+            }
+            __syncwarp();
+        }
+    }
+    }
+#else
+    (void)out_raw; (void)x_tiled; (void)w; (void)n_in; (void)n_out;
+    (void)rows; (void)row_bytes; (void)scale;
+#endif
+}
+
+// Short-tail kernel for the tokens past the last full 128-token tile. Each
+// wave owns one output row of one token, computes the exact int32 dot of every
+// 32-value K block with dp4a, and replays the blocked kernel's ascending-block
+// FMA order through lane reads so the tail output is bit-identical.
+template <bool kSiluF16>
+__launch_bounds__(256) __global__ void w8a8_tail_kernel(
+    void * out_raw, const uint8_t * x_tiled, const uint8_t * w,
+    int64_t first, int64_t rows, int64_t n_in, int64_t n_out,
+    uint64_t row_bytes, float scale) {
+#if defined(__gfx1151__)
+    const int warp = threadIdx.x / 32;
+    const int lane = threadIdx.x % 32;
+    const int64_t row = static_cast<int64_t>(blockIdx.x) * kW8Warps + warp;
+    const int64_t tok = first + blockIdx.y;
+    if (row >= n_out || tok >= rows) {
+        return;
+    }
+    const int num_kb = static_cast<int>(n_in / 32);
+    const uint64_t tl = static_cast<uint64_t>(tok) % YUUKA_Q8_TILED_TOKENS;
+    const int64_t tt = tok / YUUKA_Q8_TILED_TOKENS;
+    const uint8_t * w_row = w + static_cast<uint64_t>(row) * row_bytes;
+    float prod[kW8TailMaxSteps];
+    float value[kW8TailMaxSteps];
+    #pragma unroll
+    for (int s = 0; s < kW8TailMaxSteps; ++s) {
+        const int kb = s * 32 + lane;
+        float p = 0.0f;
+        float v = 0.0f;
+        if (kb < num_kb) {
+            const uint8_t * block = w_row + static_cast<uint64_t>(kb) * 34;
+            const uint8_t * tile = x_tiled +
+                (static_cast<uint64_t>(tt) * static_cast<uint64_t>(num_kb) +
+                 static_cast<uint64_t>(kb)) * YUUKA_Q8_TILED_BYTES;
+            const int4 lo = *reinterpret_cast<const int4 *>(tile + tl * 16);
+            const int4 hi = *reinterpret_cast<const int4 *>(tile + 256 + tl * 16);
+            const int32_t xw[8] = {lo.x, lo.y, lo.z, lo.w,
+                                   hi.x, hi.y, hi.z, hi.w};
+            int c = 0;
+            #pragma unroll
+            for (int q = 0; q < 8; ++q) {
+                const int32_t ww = static_cast<int32_t>(
+                    load_u32_pair(block + 2 + 4 * q));
+                c = __builtin_amdgcn_sudot4(true, ww, true, xw[q], c, false);
+            }
+            const float dw = load_f16_device(block);
+            const float dx = *reinterpret_cast<const float *>(
+                tile + YUUKA_Q8_TILED_SCALE_OFFSET + tl * sizeof(float));
+            p = __fmul_rn(dw, dx);
+            v = static_cast<float>(c);
+        }
+        prod[s] = p;
+        value[s] = v;
+    }
+    float acc = 0.0f;
+    #pragma unroll
+    for (int s = 0; s < kW8TailMaxSteps; ++s) {
+        #pragma unroll
+        for (int l = 0; l < 32; ++l) {
+            if (s * 32 + l < num_kb) {
+                const float p = __shfl_sync(0xffffffffffffffffull, prod[s], l);
+                const float v = __shfl_sync(0xffffffffffffffffull, value[s], l);
+                acc = __fmaf_rn(p, v, acc);
+            }
+        }
+    }
+    if (lane == 0) {
+        if constexpr (kSiluF16) {
+            static_cast<__half *>(out_raw)[tok * n_out + row] =
+                __float2half_rn(hc_scaled_silu(acc, scale));
+        } else {
+            static_cast<float *>(out_raw)[tok * n_out + row] = acc;
+        }
+    }
+#else
+    (void)out_raw; (void)x_tiled; (void)w; (void)first; (void)rows;
+    (void)n_in; (void)n_out; (void)row_bytes; (void)scale;
+#endif
+}
+
+template <int BM, int BN, int BK, int WM, int WN, bool kSiluF16,
+          bool kRowsFastest>
+void launch_w8a8_blocked(void * out, const uint8_t * x_tiled, const uint8_t * w,
+                         int64_t n_in, int64_t n_out, int64_t rows,
+                         uint64_t row_bytes, float scale, hipStream_t stream) {
+    constexpr int kRowTiles = BM / 16;
+    constexpr int kTokTiles = BN / 16;
+    constexpr int kLdsBytes = BK * (kRowTiles * 32 * 16 + kRowTiles * 16 * 4 +
+                                    kTokTiles * 32 * 16 + kTokTiles * 16 * 4);
+    static_assert(kLdsBytes >= kW8Warps * 16 * kW8OutStride * 4,
+                  "epilogue scratch must fit the staging LDS");
+    static const hipError_t attribute = hipFuncSetAttribute(
+        reinterpret_cast<const void *>(
+            &w8a8_blocked_kernel<BM, BN, BK, WM, WN, kSiluF16, kRowsFastest>),
+        hipFuncAttributeMaxDynamicSharedMemorySize, kLdsBytes);
+    (void)attribute;
+    const unsigned row_blocks =
+        static_cast<unsigned>((n_out + BM - 1) / BM);
+    const unsigned token_blocks =
+        static_cast<unsigned>((rows + BN - 1) / BN);
+    const dim3 grid = kRowsFastest ? dim3(row_blocks, token_blocks)
+                                   : dim3(token_blocks, row_blocks);
+    w8a8_blocked_kernel<BM, BN, BK, WM, WN, kSiluF16, kRowsFastest>
+        <<<grid, kW8Threads, kLdsBytes, stream>>>(
+            out, x_tiled, w, n_in, n_out, rows, row_bytes, scale);
+}
+
+template <bool kSiluF16>
+void launch_w8a8_tail(void * out, const uint8_t * x_tiled, const uint8_t * w,
+                      int64_t first, int64_t rows, int64_t n_in, int64_t n_out,
+                      uint64_t row_bytes, float scale, hipStream_t stream) {
+    if (first >= rows) {
+        return;
+    }
+    const dim3 grid(static_cast<unsigned>((n_out + kW8Warps - 1) / kW8Warps),
+                    static_cast<unsigned>(rows - first));
+    w8a8_tail_kernel<kSiluF16><<<grid, kW8Threads, 0, stream>>>(
+        out, x_tiled, w, first, rows, n_in, n_out, row_bytes, scale);
+}
+
+template <bool kSiluF16>
+void launch_w8a8_q8(void * out, const uint8_t * x_tiled, const uint8_t * w,
+                    int64_t n_in, int64_t n_out, int64_t batch, float scale,
+                    hipStream_t stream) {
+    const uint64_t row_bytes = static_cast<uint64_t>((n_in / 32) * 34);
+    const int64_t tail = batch % 128;
+    const bool split_tail = batch > 128 && tail != 0 && tail <= 16 &&
+                            n_in <= kW8TailMaxK;
+    const int64_t main_rows = split_tail ? batch - tail : batch;
+    if constexpr (kSiluF16) {
+        if (main_rows <= 1024 && n_in % 256 == 0) {
+            launch_w8a8_blocked<32, 128, 8, 1, 8, true, true>(
+                out, x_tiled, w, n_in, n_out, main_rows, row_bytes, scale, stream);
+        } else {
+            launch_w8a8_blocked<64, 128, 4, 2, 4, true, false>(
+                out, x_tiled, w, n_in, n_out, main_rows, row_bytes, scale, stream);
+        }
+    } else {
+        if (main_rows >= 96) {
+            if (n_out <= 512) {
+                launch_w8a8_blocked<64, 128, 4, 2, 4, false, false>(
+                    out, x_tiled, w, n_in, n_out, main_rows, row_bytes, scale, stream);
+            } else {
+                launch_w8a8_blocked<128, 128, 2, 4, 2, false, false>(
+                    out, x_tiled, w, n_in, n_out, main_rows, row_bytes, scale, stream);
+            }
+        } else {
+            launch_w8a8_blocked<128, 64, 4, 4, 2, false, false>(
+                out, x_tiled, w, n_in, n_out, main_rows, row_bytes, scale, stream);
+        }
+    }
+    if (split_tail) {
+        launch_w8a8_tail<kSiluF16>(out, x_tiled, w, main_rows, batch, n_in,
+                                   n_out, row_bytes, scale, stream);
+    }
+}
+
 // Fused Q8_0 gate/up pair with SwiGLU and tiled Q8 output. Four waves own
 // 64 gate channels and four waves own the corresponding 64 up channels for a
 // 64-token tile, so the activation stage is shared and each warp keeps one
@@ -1104,6 +1714,33 @@ void launch_silu_mul_quantize_q8_1(void * qs, void * ds, const float * gate,
         static_cast<int64_t>(n), warps);
 }
 
+void launch_quantize_q8_1_tiled(void * out_tiled, const float * x, uint64_t n,
+                                uint64_t batch, hipStream_t stream) {
+    if (n == 0 || batch == 0 || n % 128 != 0) {
+        return;
+    }
+    const int64_t warps = static_cast<int64_t>((n * batch) / 128);
+    const int64_t blocks = (warps + kWarps - 1) / kWarps;
+    quantize_q8_1_kernel<false, true>
+        <<<static_cast<unsigned>(blocks), kThreads, 0, stream>>>(
+            static_cast<int8_t *>(out_tiled), nullptr, x, nullptr,
+            static_cast<int64_t>(n), warps);
+}
+
+void launch_silu_mul_quantize_q8_1_tiled(void * out_tiled, const float * gate,
+                                         const float * up, uint64_t n, uint64_t batch,
+                                         hipStream_t stream) {
+    if (n == 0 || batch == 0 || n % 128 != 0) {
+        return;
+    }
+    const int64_t warps = static_cast<int64_t>((n * batch) / 128);
+    const int64_t blocks = (warps + kWarps - 1) / kWarps;
+    quantize_q8_1_kernel<true, true>
+        <<<static_cast<unsigned>(blocks), kThreads, 0, stream>>>(
+            static_cast<int8_t *>(out_tiled), nullptr, gate, up,
+            static_cast<int64_t>(n), warps);
+}
+
 void launch_gemm_swiglu_q8_tiled(void * out_tiled, const void * qs, const void * ds,
                                  const void * gate_w, const void * up_w,
                                  uint64_t n_in, uint64_t n_out, uint64_t batch,
@@ -1128,6 +1765,30 @@ void launch_gemm_swiglu_q8_tiled(void * out_tiled, const void * qs, const void *
         launch_swiglu_q8_tiled_tile<false>(
             out, xs, xds, gate, up, in, on, m, row_bytes, stream);
     }
+}
+
+void launch_w8a8_q8_f32out(float * out, const void * x_tiled, const void * w,
+                           uint64_t n_in, uint64_t n_out, uint64_t batch,
+                           hipStream_t stream) {
+    if (n_in == 0 || n_out == 0 || batch < 64 || n_in % 128 != 0 || n_out % 128 != 0) {
+        return;
+    }
+    launch_w8a8_q8<false>(out, static_cast<const uint8_t *>(x_tiled),
+                          static_cast<const uint8_t *>(w),
+                          static_cast<int64_t>(n_in), static_cast<int64_t>(n_out),
+                          static_cast<int64_t>(batch), 1.0f, stream);
+}
+
+void launch_w8a8_q8_silu_f16(void * out, const void * x_tiled, const void * w,
+                             uint64_t n_in, uint64_t n_out, uint64_t batch,
+                             float scale, hipStream_t stream) {
+    if (n_in == 0 || n_out == 0 || batch < 96 || n_in % 128 != 0 || n_out % 128 != 0) {
+        return;
+    }
+    launch_w8a8_q8<true>(out, static_cast<const uint8_t *>(x_tiled),
+                         static_cast<const uint8_t *>(w),
+                         static_cast<int64_t>(n_in), static_cast<int64_t>(n_out),
+                         static_cast<int64_t>(batch), scale, stream);
 }
 
 void launch_gemm_mmq_f32out(float * out, const void * qs, const void * ds,

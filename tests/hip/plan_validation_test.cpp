@@ -1015,6 +1015,124 @@ bool test_router_flag_validation(yuuka_device * device) {
     return ok;
 }
 
+
+// test_p3_tiled_validation covers the ABI 42 tiled quantizers, the W8A8
+// legacy/SILU_F16 GEMM flags, and the tiled HC/MoE producer flags.
+bool test_p3_tiled_validation(yuuka_device * device, yuuka_plan * plan) {
+    constexpr uint64_t rows = 64, n_in = 128, n_out = 128;
+    constexpr uint64_t weight_bytes = 136 * n_out;
+    constexpr uint64_t ds_bytes = rows * (n_in / 32) * 8;
+    constexpr uint64_t x_bytes = rows * n_in * 4;
+    constexpr uint64_t tiled64 = 4 * 4 * 576;
+    constexpr uint64_t tiled128 = 8 * 4 * 576;
+    constexpr uint64_t out_bytes = rows * n_out * 4;
+    yuuka_buffer * w = nullptr;
+    yuuka_buffer * x = nullptr;
+    yuuka_buffer * ds = nullptr;
+    yuuka_buffer * tiled = nullptr;
+    yuuka_buffer * tiled_big = nullptr;
+    yuuka_buffer * out = nullptr;
+    yuuka_buffer * tiny = nullptr;
+    bool ok = yuuka_buffer_alloc(device, weight_bytes, &w) == YUUKA_OK &&
+              yuuka_buffer_alloc(device, x_bytes, &x) == YUUKA_OK &&
+              yuuka_buffer_alloc(device, ds_bytes, &ds) == YUUKA_OK &&
+              yuuka_buffer_alloc(device, tiled64, &tiled) == YUUKA_OK &&
+              yuuka_buffer_alloc(device, tiled128, &tiled_big) == YUUKA_OK &&
+              yuuka_buffer_alloc(device, out_bytes, &out) == YUUKA_OK &&
+              yuuka_buffer_alloc(device, 4, &tiny) == YUUKA_OK;
+    if (!ok) {
+        std::fprintf(stderr, "P3 tiled validation setup: %s\n", yuuka_last_error());
+        return false;
+    }
+    yuuka_device_info info{};
+    ok = expect(yuuka_device_info_get(device, &info), YUUKA_OK, "P3 device info") && ok;
+    const bool gfx1151 = std::strncmp(info.gcn_arch, "gfx1151", 7) == 0;
+    const auto add = [&](const yuuka_op & desc, yuuka_status status, const char * name) {
+        ok = expect(yuuka_plan_add(plan, &desc), status, name) && ok;
+    };
+    yuuka_op quant{};
+    quant.code = YUUKA_OP_QUANT_Q8_1;
+    quant.flags = YUUKA_OP_FLAG_Q8_TILED_OUT;
+    quant.buf[0] = x; quant.buf[1] = tiled; quant.buf[2] = ds;
+    quant.n[0] = n_in; quant.n[1] = rows;
+    add(quant, YUUKA_OK, "tiled QUANT_Q8_1");
+    yuuka_op bad = quant;
+    bad.flags |= 0x80000000u;
+    add(bad, YUUKA_ERR_UNSUPPORTED, "tiled QUANT_Q8_1 unknown flag");
+    bad = quant;
+    bad.buf[1] = tiny;
+    add(bad, YUUKA_ERR_INVALID_ARGUMENT, "tiled QUANT_Q8_1 short output");
+    bad = quant;
+    bad.off[1] = 8;
+    add(bad, YUUKA_ERR_INVALID_ARGUMENT, "tiled QUANT_Q8_1 misaligned output");
+
+    yuuka_op silu{};
+    silu.code = YUUKA_OP_SILU_MUL_QUANT_Q8_1;
+    silu.flags = YUUKA_OP_FLAG_Q8_TILED_OUT;
+    silu.buf[0] = x; silu.buf[1] = x; silu.buf[2] = tiled; silu.buf[3] = ds;
+    silu.n[0] = n_in; silu.n[1] = rows;
+    add(silu, YUUKA_OK, "tiled SILU_MUL_QUANT_Q8_1");
+    bad = silu;
+    bad.flags |= 0x80000000u;
+    add(bad, YUUKA_ERR_UNSUPPORTED, "tiled SILU_MUL unknown flag");
+    bad = silu;
+    bad.buf[2] = tiny;
+    add(bad, YUUKA_ERR_INVALID_ARGUMENT, "tiled SILU_MUL short output");
+    bad = silu;
+    bad.off[2] = 8;
+    add(bad, YUUKA_ERR_INVALID_ARGUMENT, "tiled SILU_MUL misaligned output");
+
+    yuuka_op gemm{};
+    gemm.code = YUUKA_OP_GEMM;
+    gemm.flags = YUUKA_OP_FLAG_MMQ_TILED_ACT;
+    gemm.buf[0] = w; gemm.buf[1] = tiled; gemm.buf[2] = out;
+    gemm.n[0] = n_in; gemm.n[1] = n_out; gemm.n[2] = rows;
+    gemm.u[0] = YUUKA_DTYPE_Q8_0; gemm.u[1] = YUUKA_GEMM_PATH_MMQ;
+    add(gemm, gfx1151 ? YUUKA_OK : YUUKA_ERR_UNSUPPORTED, "W8A8 tiled MMQ default");
+    yuuka_op legacy = gemm;
+    legacy.flags |= YUUKA_OP_FLAG_MMQ_TILED_LEGACY;
+    add(legacy, gfx1151 ? YUUKA_OK : YUUKA_ERR_UNSUPPORTED, "W8A8 tiled MMQ legacy");
+    bad = gemm;
+    bad.flags = YUUKA_OP_FLAG_MMQ_TILED_LEGACY;
+    add(bad, YUUKA_ERR_UNSUPPORTED, "legacy tiled flag without tiled activation");
+    bad = gemm;
+    bad.flags = YUUKA_OP_FLAG_MMQ_SILU_F16;
+    add(bad, YUUKA_ERR_UNSUPPORTED, "SILU_F16 flag without tiled activation");
+
+    yuuka_op hc{};
+    hc.code = YUUKA_OP_GEMM;
+    hc.flags = YUUKA_OP_FLAG_MMQ_TILED_ACT | YUUKA_OP_FLAG_MMQ_SILU_F16;
+    hc.buf[0] = w; hc.buf[1] = tiled_big; hc.buf[2] = out;
+    hc.n[0] = n_in; hc.n[1] = n_out; hc.n[2] = 128;
+    hc.u[0] = YUUKA_DTYPE_Q8_0; hc.u[1] = YUUKA_GEMM_PATH_MMQ;
+    hc.f[0] = 0.25f;
+    add(hc, gfx1151 ? YUUKA_OK : YUUKA_ERR_UNSUPPORTED, "W8A8 HC SILU_F16");
+    bad = hc;
+    bad.flags |= YUUKA_OP_FLAG_MMQ_TILED_LEGACY;
+    add(bad, YUUKA_ERR_UNSUPPORTED, "W8A8 HC legacy and SILU_F16");
+    bad = hc;
+    bad.n[2] = 95;
+    add(bad, YUUKA_ERR_INVALID_ARGUMENT, "W8A8 HC SILU_F16 below 96 rows");
+    bad = hc;
+    bad.f[0] = 0.0f;
+    add(bad, YUUKA_ERR_INVALID_ARGUMENT, "W8A8 HC SILU_F16 zero scale");
+    bad = hc;
+    bad.off[2] = 8;
+    add(bad, YUUKA_ERR_INVALID_ARGUMENT, "W8A8 HC SILU_F16 misaligned output");
+    bad = hc;
+    bad.buf[1] = tiled;
+    add(bad, YUUKA_ERR_INVALID_ARGUMENT, "W8A8 HC SILU_F16 short activations");
+
+    yuuka_buffer_free(tiny);
+    yuuka_buffer_free(out);
+    yuuka_buffer_free(tiled_big);
+    yuuka_buffer_free(tiled);
+    yuuka_buffer_free(ds);
+    yuuka_buffer_free(x);
+    yuuka_buffer_free(w);
+    return ok;
+}
+
 int main() {
     yuuka_device * device = nullptr;
     if (yuuka_device_open(0, &device) != YUUKA_OK) {
@@ -1037,6 +1155,7 @@ int main() {
     ok = test_dynamic_advance_graph(device) && ok;
     ok = test_router_flag_validation(device) && ok;
     ok = test_shared_format_validation(device, plan) && ok;
+    ok = test_p3_tiled_validation(device, plan) && ok;
     if (yuuka_buffer_ptr(roomy) == nullptr) {
         std::fprintf(stderr, "yuuka_buffer_ptr returned null for a live buffer\n");
         ok = false;

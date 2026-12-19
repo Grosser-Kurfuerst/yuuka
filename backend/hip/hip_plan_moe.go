@@ -816,6 +816,27 @@ func (p *Plan) AddMoEReduceHCCombineQ8Mode(residual, expertOut, weights, sharedO
 	inject, normWeight, injectW, injectOut, scales, qs, ds *Buffer, offsets [13]uint64,
 	hidden, streams, rows, used int64, eps float32, sharedGateDType, injectDType tensor.DType,
 	expertF16, stageRow bool) error {
+	return p.addMoEReduceHCCombineQ8Mode(residual, expertOut, weights, sharedOut, sharedGate, sharedNorm,
+		inject, normWeight, injectW, injectOut, scales, qs, ds, offsets, hidden, streams,
+		rows, used, eps, sharedGateDType, injectDType, expertF16, stageRow, false)
+}
+
+// AddMoEReduceHCCombineQ8TiledMode is AddMoEReduceHCCombineQ8Mode with the
+// tiled Q8 activation destination; qs must hold Q8TiledLayoutBytes(rows,
+// hidden*streams) and ds is validated but not written.
+func (p *Plan) AddMoEReduceHCCombineQ8TiledMode(residual, expertOut, weights, sharedOut, sharedGate, sharedNorm,
+	inject, normWeight, injectW, injectOut, scales, qs, ds *Buffer, offsets [13]uint64,
+	hidden, streams, rows, used int64, eps float32, sharedGateDType, injectDType tensor.DType,
+	expertF16, stageRow bool) error {
+	return p.addMoEReduceHCCombineQ8Mode(residual, expertOut, weights, sharedOut, sharedGate, sharedNorm,
+		inject, normWeight, injectW, injectOut, scales, qs, ds, offsets, hidden, streams,
+		rows, used, eps, sharedGateDType, injectDType, expertF16, stageRow, true)
+}
+
+func (p *Plan) addMoEReduceHCCombineQ8Mode(residual, expertOut, weights, sharedOut, sharedGate, sharedNorm,
+	inject, normWeight, injectW, injectOut, scales, qs, ds *Buffer, offsets [13]uint64,
+	hidden, streams, rows, used int64, eps float32, sharedGateDType, injectDType tensor.DType,
+	expertF16, stageRow, tiled bool) error {
 	if hidden <= 0 || streams != 4 || rows <= 0 || used <= 0 {
 		return errors.New("hip: invalid fused MoE reduce + hyper-connection dimensions")
 	}
@@ -833,9 +854,21 @@ func (p *Plan) AddMoEReduceHCCombineQ8Mode(residual, expertOut, weights, sharedO
 		inject, normWeight, injectW, injectOut, scales, qs, ds); err != nil {
 		return err
 	}
+	if tiled {
+		need, err := Q8TiledLayoutBytes(rows, int64(hidden*streams))
+		if err != nil {
+			return err
+		}
+		if offsets[11]%16 != 0 || offsets[11] > qs.bytes || need > qs.bytes-offsets[11] {
+			return errors.New("hip: fused MoE reduce/combine tiled Q8 buffer is too small or misaligned")
+		}
+	}
 	op := C.yuuka_op{code: C.YUUKA_OP_MOE_REDUCE_HC_COMBINE_Q8}
 	if expertF16 {
 		op.flags = C.YUUKA_OP_FLAG_MOE_OUT_F16
+	}
+	if tiled {
+		op.flags |= C.uint32_t(QuantFlagQ8TiledOut)
 	}
 	stage := uint32(0)
 	if !stageRow {

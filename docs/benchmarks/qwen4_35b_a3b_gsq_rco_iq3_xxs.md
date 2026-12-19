@@ -1405,8 +1405,179 @@ respectively. The measured shared-block gain is below the plan's rough P2
 range, and the P2.4/whole-P2 target is recorded as only partially met; the
 remaining shared-expert cost is deferred to P3.
 
+## Prefill P3: W8A8 tiled Q8 WMMA (2026-12-19)
+
+Continuation of the [plan](../plans/qwen4exp-prefill-performance.md) on the same
+checkpoint, PLE shard, host, and protocol as P2.4 (Ryzen AI Max+ 395, 20-CU
+gfx1151, 120 GiB UMA, ROCm 10.1.0 / HIP 7.16.26385, F16 KV, greedy, single GPU
+process, one warmup and three timed repetitions, p50 unless noted); power and
+clocks were not pinned. Changes on this tree:
+
+- ABI 42 adds the W8A8 blocked Q8_0 WMMA kernel and short-tail kernel
+  (`kernels/hip/gemm/mmq_gemm.hip`) and four flags:
+  `YUUKA_OP_FLAG_MMQ_TILED_LEGACY` (0x8000000),
+  `YUUKA_OP_FLAG_MMQ_SILU_F16` (0x10000000),
+  `YUUKA_OP_FLAG_Q8_TILED_OUT` (0x20000000), and
+  `YUUKA_OP_FLAG_HC_INPUT_F16` (0x40000000). `GEMM` path MMQ with Q8_0
+  weights and `MMQ_TILED_ACT` now dispatches the blocked kernel by default;
+  `MMQ_TILED_LEGACY` keeps the ABI 41 direct Q8_0 tile for A/B and
+  `MMQ_SILU_F16` runs the fused scaled-SiLU F16 epilogue.
+- The blocked kernel is a 256-thread, eight-wave int8 WMMA CTA over the
+  576-byte tiled Q8 activation layout. It prefetches the next K stage's packed
+  weights and activation tiles into registers while the current stage runs,
+  stages weight scales in swizzled LDS slots (a lane's eight scales load as
+  two `float4`s), uses a grouped 2D block raster (`kW8RasterTokens = 4096`) or a
+  rows-fastest grid for the HC F16 route, and transposes output tiles through
+  the reused staging LDS so global stores are contiguous 128-byte FP32 lines
+  (64-byte F16 lines for the HC output). `w8a8_tail_kernel` handles a 1..16-row
+  tail after a 128-row tile for K up to 10240 by replaying the same
+  ascending-block FP32 scale FMA order, so the blocked, tail, legacy, and
+  direct outputs are bit-identical. The launcher selects:
+  - FP32 output at 96 or more rows: `BM=64 BN=128 BK=4` with `WM=2 WN=4` when
+    `n_out <= 512`, and `BM=128 BN=128 BK=2` with `WM=4 WN=2` otherwise; below
+    96 rows it uses `BM=128 BN=64 BK=4` with `WM=4 WN=2`.
+  - F16 scaled-SiLU output (`MMQ_SILU_F16`, scale `f[0]`): `BM=32 BN=128 BK=8`
+    with `WM=1 WN=8` and a rows-fastest grid for 96..1024 rows when
+    `n_in % 256 == 0`, and `BM=64 BN=128 BK=4` with `WM=2 WN=4` otherwise. The
+    epilogue applies the shared `hc_scaled_silu` expression and rounds once to
+    F16, matching `HC_SCALE_SILU` + `CAST_F16` bit for bit.
+- `QUANT_Q8_1`, `SILU_MUL_QUANT_Q8_1`, `HC_NORM_QUANT_Q8`,
+  `HC_WRITE_NORM_QUANT_Q8`, and `MOE_REDUCE_HC_COMBINE_Q8` accept
+  `YUUKA_OP_FLAG_Q8_TILED_OUT` and write the 576-byte tiles directly through
+  `store_q8_tiled_lane`; the row-major scale buffer stays required and
+  validated but is not written. Their quantization arithmetic is unchanged, so
+  the tiled digits and scales match the row-major producer bit for bit.
+- On the fast gfx1151 Q8_0 hyper-connection route, the producer writes tiled Q8,
+  the down projection runs `MMQ_SILU_F16` with scale `1/HCCount`, and
+  `HC_UP_READ_MIX_Q8` reads the low-rank rows as F16 with `HC_INPUT_F16`; the
+  independent `HC_SCALE_SILU` launch is removed. `qwen4PrefillHCW8A8Eligible`
+  admits the block at the fast row floor with Q8_0 down/up/inject, 128-aligned
+  width and rank, and enough tiled/low-rank scratch at the block's row offset.
+  The 512-row hyper-connection block loop is unchanged.
+- Generic Q8_0 dense projections whose activation path is MMQ use a tiled Q8
+  producer and the blocked kernel when eligible. The shared-expert Q8_0 pair
+  keeps the P2.4 fused gate/up pair and uses `AddGemmMmqTiledLegacyAt` for the
+  down projection: the W8A8 blocked kernel measured slower on the shared down
+  shape (9.06 ms vs 6.9-7.0 ms for the direct/legacy tiled tile), and a split
+  shared route with W8A8 measured 23.1 ms against 20.1 ms for the P2.4 route.
+  `Options.DisablePrefillW8A8` / `YUUKA_QWEN4_NO_W8A8=1` restores the P2.4
+  row-major producers and legacy direct route.
+
+Correctness evidence on this tree:
+
+- `ctest --test-dir build --output-on-failure`: 30/30 pass. New cases in
+  `hip_prefill_mmq_test` compare the tiled quantizer layout and untouched scale
+  buffer, and blocked, legacy, and direct FP32 outputs byte for byte at
+  64/95/129/143/512 rows for 256->128 and 129/512 rows for 256->640; compare
+  the fused HC `MMQ_SILU_F16` output byte for byte against
+  `HC_SCALE_SILU` + `CAST_F16` at 128/512/1152 rows; and compare the F16-input
+  `HC_UP_READ_MIX_Q8` output byte for byte against the FP32-input route.
+  `hip_hc_correctness` compares the tiled `HC_NORM_QUANT_Q8`,
+  `HC_WRITE_NORM_QUANT_Q8`, and `MOE_REDUCE_HC_COMBINE_Q8` outputs against the
+  split row-major routes bit for bit at 64/129/512, 129, and 64/129 rows,
+  including a nonzero row offset of 7. `hip_plan_validation` sweeps the ABI 42
+  tiled quantizers, W8A8 legacy/SILU_F16 flags, and rejection combinations.
+- New Go tests: `hip.TestP3TiledFormatPlan` pins plan marshalling and client-side
+  rejections for `AddQuantizeQ8TiledAt`, `AddSiluMulQuantQ8TiledAt`,
+  `AddGemmMmqTiledLegacyAt`, `AddGemmMmqHcSiluF16At`, the tiled HC/MoE
+  producers, and `AddHCUpReadMixQ8F16At`;
+  `gpu.TestQwen4PrefillHCW8A8` pins the HC admission, recorded three-op plan,
+  row offsets, and `DisablePrefillW8A8` A/B arm;
+  `gpu.TestQwen4PrefillGenericW8A8Plan` pins the generic Q8 projection tiled
+  producer/W8A8 GEMM selection and opt-out; `gpu.TestQwen4PrefillSharedExpertPlan`
+  pins the legacy tiled shared down flag.
+- `go build ./...`, `go build -tags hip ./...`, `go vet ./...`,
+  `go vet -tags hip ./...`, `go test ./...`, `go test -race ./...`, and
+  `go test -tags hip -short ./engine/gpu ./backend/hip` pass.
+- `TestRealQwen4ExpGSQCPUPrefill`: unchanged maxima (max logit abs
+  1.32561e-4, logit relative RMS 1.06967e-5, layer relative RMS 2.323e-5) and
+  identical greedy continuations.
+- `TestRealQwen4ExpGPUPrefillFastNumerics`: top-10 overlap 10/10, identical
+  64-token greedy continuations on every cell, teacher-forced PPL 1.852894 vs
+  1.852894 (0.0000% drift), and the same recorded unmet 0.999 logit-cosine
+  range 0.988940-0.997433. `TestRealQwen4ExpPrefillW8A8Bitwise` compares the
+  default fast route with `DisablePrefillW8A8` at 128, 512, and 2048 prompt
+  rows and records zero differing logits.
+- `TestRealQwen4MTPMatchesGreedy`: repetitive depths 2/3/adaptive and diverse
+  depths 2/3/4/adaptive match plain greedy 32/32 tokens.
+
+2048-row attribution (`BenchmarkRealQwen4GPUAttribution`, `YUUKA_QWEN4_HC_DETAIL=1`,
+three alternating default/`YUUKA_QWEN4_NO_W8A8=1` pairs; event ms, medians):
+
+| Bucket | P2.4 A/B arm (ms) | P3 arm (ms) | Change (ms) |
+| --- | ---: | ---: | ---: |
+| `hc_down` | 42.5389 | 33.8514 | -8.6875 |
+| `hc_scale_silu` | 2.0246 | 0.0103 | -2.0143 |
+| `hc_write_norm_quant_q8` | 38.0179 | 36.2351 | -1.7828 |
+| `hc_up_read_mix_q8` | 68.7947 | 68.2467 | -0.5480 |
+| `hc_norm_quant_q8` | 1.2346 | 1.2970 | +0.0624 |
+| `gemm_swiglu_q8_tiled` | 12.9122 | 12.8307 | -0.0815 |
+| `ffn_down_shexp` | 6.9989 | 6.9489 | -0.0500 |
+| `quant_q8_1` | 1.7955 | 1.7178 | -0.0777 |
+| Whole prefill event sum | 886.6594 | 873.5360 | -13.1234 |
+| Whole prefill wall | 893.5477 | 879.4734 | -14.0743 |
+
+The A/B arm runs measured 885.8857 / 889.9469 / 886.6594 ms event time and
+892.6547 / 897.9996 / 893.5477 ms wall; the P3 arm measured 873.5360 / 872.7526
+/ 874.9922 ms event time and 879.4734 / 878.6837 / 881.1825 ms wall. Pairwise
+whole-plan event deltas are -12.3497 / -17.1943 / -11.6672 ms (median
+-12.3497 ms) and wall deltas -13.1813 / -19.3159 / -12.3652 ms (median
+-13.1813 ms). Plan ops fall 1927 -> 1617, removing the independent
+`HC_SCALE_SILU` launches. The clear signals are the fused HC down projection
+(-8.69 ms) and the removed scale/SiLU pass (-2.01 ms); the tiled write producer
+saves about 1.78 ms on `hc_write_norm_quant_q8`, and the F16 up/read-mix input
+saves about 0.55 ms. The shared Q8 pair keeps its legacy tiled down consumer and
+shows no route change.
+
+Targets and rejected routes:
+
+- The planned P3 total was 15-25 ms; this tree measures a -12.35 ms median
+  pairwise event delta (-13.12 ms median-to-median) and -13.18 ms median
+  pairwise wall delta, so the total target is only partially met.
+- The `hc_down` target was 40 -> <=25 ms; measured 42.54 -> 33.85 ms (-8.69 ms),
+  so the >=26 TOPS target is not met. The 512-row block split bounds the grid at
+  few token tiles on the 20-CU part, and isolated W8A8 kernel sweeps measured
+  about 20-24 TFLOPS on the HC shapes.
+- The shared-expert target was 20 -> <=15 ms. It is not met: the P2.4 shared
+  block remains the default, and W8A8 shared routes were rejected as recorded
+  above. The shared Q8 pair continues to use the legacy tiled direct down
+  consumer.
+
+Real wall cells (prompt 2048, chunk 2048, context 2176 unless noted):
+
+| Cell | P2.4 tree (2026-12-18) | P3 tree |
+| --- | ---: | ---: |
+| Prompt 2048 prefill p50 | 0.890-0.896 s (2284.90-2300.63 tok/s) | 0.874-0.876 s (2337.14-2343.43 tok/s, three runs; median p50 0.874 s / 2342.06 tok/s) |
+| Prompt 512 prefill p50 | 0.258 s (1982.66 tok/s) | 0.257 s (1993.18 tok/s) |
+| Prompt 128 prefill p50 | 0.113 s (1133.61 tok/s) | 0.109 s (1173.12 tok/s) |
+
+The 2048-row wall cell moves from the P2.4 range to 0.874-0.876 s with p95
+0.878-0.879 s across three independent runs; the 512- and 128-token cells are
+0.257 s and 0.109 s with no short-prompt regression. The decode cells measured
+0.146 s (48.04 tok/s) at prompt 2048, 0.138 s (50.83 tok/s) at 512, and 0.137 s
+(51.17 tok/s) at 128.
+
 ## Decisions and rejected routes
 
+- **Selected (targets partially met):** the ABI 42 W8A8 blocked Q8_0 WMMA
+  kernel and tiled Q8 producers (P3 of the prefill plan) use the 576-byte tiled
+  activation layout with register prefetch, swizzled weight-scale LDS slots, a
+  rows-fastest HC F16 tile, a fused `hc_scaled_silu` F16 down epilogue, and a
+  short-tail kernel. The tiled HC/MoE producers and W8A8 outputs are
+  bit-identical to the split/P2.4 routes, and real 128/512/2048-token fast
+  logits match the P2.4 A/B arm with zero differing values. The 2048-row
+  alternating attribution moved the whole-plan event median 886.66 -> 873.54 ms
+  (-12.35 ms median pairwise delta, -13.12 ms median-to-median), wall median
+  893.55 -> 879.47 ms (-13.18 ms median pairwise delta), and plan ops 1927 ->
+  1617; `hc_down` fell 42.54 -> 33.85 ms and `hc_scale_silu` 2.02 -> 0.01 ms.
+  Real prompt-2048 wall p50 measured 0.874-0.876 s (2337-2343 tok/s), 0.257 s
+  at 512, and 0.109 s at 128. Targets are only partially met: the HC down
+  <=25 ms target is missed at 33.85 ms, and the shared-expert <=15 ms target
+  is not reached. W8A8 shared-expert variants were rejected (shared down
+  9.06 ms vs 6.9-7.0 ms direct/legacy; split shared block 23.1 ms vs 20.1 ms),
+  so the shared Q8_0 pair keeps the legacy tiled down consumer.
+  `YUUKA_QWEN4_NO_W8A8=1` and `Options.DisablePrefillW8A8` restore the P2.4
+  route for A/B. Details are in the P3 section above.
 - **Selected (modest gain; tiled consumer pending P3):** the ABI 41 fused
   shared-expert Q8_0 gate/up MMQ pair writes the SwiGLU product directly in
   the tiled Q8 layout (`GEMM_SWIGLU_Q8_TILED`, opcode 79) consumed by the
@@ -1417,11 +1588,11 @@ remaining shared-expert cost is deferred to P3.
   `YUUKA_QWEN4_NO_SHARED_EXPERT_FUSION=1`. The 2048-row shared block measured
   23.74 -> 21.91 ms (-1.83 ms; whole-plan median 901.75 -> 896.78 ms, -4.96 ms,
   pairwise event deltas -1.16/-5.19/-3.18 ms), with plan ops 2044 -> 1927. The
-  tiled down consumer is +0.55 ms over the row-major direct tile and P3's
-  blocked W8A8 kernel is planned to remove that overhead; real prompt-2048
-  wall p50 stayed 0.890-0.896 s (within spread of P2.3's 0.888 s) while 512
-  and 128 improved to 0.258 s and 0.113 s. Details are in the P2.4 section
-  above.
+  tiled down consumer is +0.55 ms over the row-major direct tile; P3 later
+  measured the blocked W8A8 kernel slower on this shared down shape and kept
+  the legacy tiled consumer (see the P3 section). Real prompt-2048 wall p50
+  stayed 0.890-0.896 s (within spread of P2.3's 0.888 s) while 512 and 128
+  improved to 0.258 s and 0.113 s. Details are in the P2.4 section above.
 - **Selected:** the ABI 40 fused QSA attention projection epilogues (P2.3 of the
   prefill plan): query and indexer query norm/RoPE and key/value paged KV store
   run in the wide F16 projection tile, bit-identical to the split operators,
@@ -1563,3 +1734,6 @@ go test -tags 'hip profile' -run '^$' -bench BenchmarkRealQwen4GPUMTP \
   continuation, and teacher-forced PPL pass on every cell.
 - The checkpoint requires the auxiliary Q8_0 PLE shard; the main file alone is
   not a complete model.
+- The P3 W8A8 route is bit-identical to the P2.4 fast arm at 128/512/2048 rows,
+  but its HC down and shared-expert targets remain unmet as recorded in the P3
+  section; the Q8 prefill re-encode option stays off.

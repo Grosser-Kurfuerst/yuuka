@@ -1687,7 +1687,7 @@ __global__ void hc_up_read_mix_q8_kernel(float * out, const float * x, const uin
                                          const float * residual, const float * scales,
                                          const float * norm_w, int64_t rank,
                                          int64_t hidden, int64_t rows,
-                                         uint64_t row_bytes) {
+                                         uint64_t row_bytes, bool input_f16) {
 #if defined(__gfx1151__)
     constexpr int kChannelWaves = kHcMixTileN / 16;          // 8
     constexpr int kTokenFrags = kHcMixTileM / 16;            // 8
@@ -1701,7 +1701,13 @@ __global__ void hc_up_read_mix_q8_kernel(float * out, const float * x, const uin
     __shared__ uint4 inputs[kHcMixTileM * kHcMixStepK / 8];
     DirectAccum accum[kTokenFrags]{};
     for (int64_t k = 0; k < rank; k += kHcMixStepK) {
-        stage_direct_fp16_inputs<kHcMixTileM, kHcMixStepK>(inputs, x, m0, k, rows, rank);
+        if (input_f16) {
+            stage_direct_f16_inputs<kHcMixTileM, kHcMixStepK>(
+                inputs, reinterpret_cast<const __half *>(x), m0, k, rows, rank);
+        } else {
+            stage_direct_fp16_inputs<kHcMixTileM, kHcMixStepK>(
+                inputs, x, m0, k, rows, rank);
+        }
         stage_hc_mix_weights<DType>(weights, w, channel0, k, hidden, row_bytes);
         __syncthreads();
         #pragma unroll
@@ -1753,6 +1759,7 @@ __global__ void hc_up_read_mix_q8_kernel(float * out, const float * x, const uin
     (void)hidden;
     (void)rows;
     (void)row_bytes;
+    (void)input_f16;
 #endif
 }
 #endif
@@ -2459,7 +2466,7 @@ void launch_gemm_wmma_swiglu_f16out(void * out, const float * x,
 hipError_t launch_hc_up_read_mix_q8(float * out, const float * x, const void * w,
     const float * residual, const float * scales, const float * norm_w,
     uint64_t rank, uint64_t hidden, uint64_t streams, uint64_t rows,
-    uint32_t dtype, hipStream_t stream) {
+    uint32_t dtype, hipStream_t stream, bool input_f16) {
 #if defined(YUUKA_DIRECT_FP16_WMMA)
     if (streams != kHcMixStreams || rank == 0 || rank % kHcMixStepK != 0 ||
         hidden == 0 || hidden % 32 != 0 || rows < kHcMixTileM ||
@@ -2484,25 +2491,25 @@ hipError_t launch_hc_up_read_mix_q8(float * out, const float * x, const void * w
             hc_up_read_mix_q8_kernel<YUUKA_DTYPE_Q8_0><<<grid, kThreads, 0, stream>>>(
                 out, x, weights, residual, scales, norm_w,
                 static_cast<int64_t>(rank), static_cast<int64_t>(hidden),
-                static_cast<int64_t>(rows), row_bytes);
+                static_cast<int64_t>(rows), row_bytes, input_f16);
             return hipGetLastError();
         case YUUKA_DTYPE_Q6_K:
             hc_up_read_mix_q8_kernel<YUUKA_DTYPE_Q6_K><<<grid, kThreads, 0, stream>>>(
                 out, x, weights, residual, scales, norm_w,
                 static_cast<int64_t>(rank), static_cast<int64_t>(hidden),
-                static_cast<int64_t>(rows), row_bytes);
+                static_cast<int64_t>(rows), row_bytes, input_f16);
             return hipGetLastError();
         case YUUKA_DTYPE_Q4_K:
             hc_up_read_mix_q8_kernel<YUUKA_DTYPE_Q4_K><<<grid, kThreads, 0, stream>>>(
                 out, x, weights, residual, scales, norm_w,
                 static_cast<int64_t>(rank), static_cast<int64_t>(hidden),
-                static_cast<int64_t>(rows), row_bytes);
+                static_cast<int64_t>(rows), row_bytes, input_f16);
             return hipGetLastError();
         case YUUKA_DTYPE_Q5_K:
             hc_up_read_mix_q8_kernel<YUUKA_DTYPE_Q5_K><<<grid, kThreads, 0, stream>>>(
                 out, x, weights, residual, scales, norm_w,
                 static_cast<int64_t>(rank), static_cast<int64_t>(hidden),
-                static_cast<int64_t>(rows), row_bytes);
+                static_cast<int64_t>(rows), row_bytes, input_f16);
             return hipGetLastError();
         default:
             return hipErrorNotSupported;
@@ -2520,6 +2527,7 @@ hipError_t launch_hc_up_read_mix_q8(float * out, const float * x, const void * w
     (void)rows;
     (void)dtype;
     (void)stream;
+    (void)input_f16;
     return hipErrorNotSupported;
 #endif
 }

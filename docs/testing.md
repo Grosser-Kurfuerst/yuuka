@@ -284,7 +284,29 @@ continuations against the pure-Go CPU reference on three short prompts and
 asserts the CPU parity anchor. `TestRealQwen4ExpGPUPrefillFastNumerics` remains
 the cosine/top-10/greedy/PPL gate for the fast route; on the GSQ checkpoint the
 0.999 cosine criterion is recorded as unmet (0.988-0.997) while top-10,
-greedy-continuation, and teacher-forced PPL criteria pass.
+greedy-continuation, and teacher-forced PPL criteria pass. The P3 bit-exactness
+gate `TestRealQwen4ExpPrefillW8A8Bitwise` compares the default fast route with
+`DisablePrefillW8A8` at 128, 512, and 2048 prompt rows and requires every logit
+to match bit for bit.
+
+The P3 W8A8 route is covered natively by three suites. `hip_prefill_mmq_test`
+compares every tiled `QUANT_Q8_1` digit, token scale, and untouched scale
+buffer with the row-major producer and checks blocked, legacy tiled, and direct
+FP32 outputs byte for byte over 64/95/129/143/512 rows for `256 -> 128` and
+129/512 rows for `256 -> 640`, exercising the `n_out <= 512` and `n_out > 512`
+tiles, the below-96-row tile, and the short-tail kernel; it also compares the
+fused HC `MMQ_SILU_F16` output with `HC_SCALE_SILU` + `CAST_F16` at
+128/512/1152 rows and the F16-input `HC_UP_READ_MIX_Q8` with the FP32-input
+route. `hip_hc_correctness` compares tiled `HC_NORM_QUANT_Q8`,
+`HC_WRITE_NORM_QUANT_Q8`, and `MOE_REDUCE_HC_COMBINE_Q8` with the split
+row-major producers bit for bit at rows 64/129/512, 129, and 64/129
+respectively, including a nonzero row offset of 7. `hip_plan_validation` sweeps
+the ABI 42 tiled quantizer descriptors, W8A8 flag combinations, alignment, and
+span rejections.
+Go tests pin plan marshalling and rejections (`hip.TestP3TiledFormatPlan`),
+planner eligibility and recorded ops for the HC and generic Q8_0 routes
+(`gpu.TestQwen4PrefillHCW8A8`, `gpu.TestQwen4PrefillGenericW8A8Plan`), and the
+shared-expert legacy tiled down selection (`gpu.TestQwen4PrefillSharedExpertPlan`).
 
 The `hip_hc_correctness` suite also covers the mixed K-quant outlier layer:
 `HC_UP_READ_MIX_Q8` and `HC_NORM_QUANT_Q8` accept Q4_K/Q5_K/Q6_K up and
@@ -373,6 +395,7 @@ The Phase 7 plan's bit-exactness gates and the tests that enforce them:
 | Fused HC write/norm/quant | `hip_hc_correctness` | `HC_WRITE_NORM_QUANT_Q8` vs the split `HC_WRITE_COMBINE` + `HC_NORM_QUANT_Q8` pair at 1/64/129/512 rows, row offsets 7/512, stage and restage modes, aliased injection input/output, and Q8_0/Q4_K/Q5_K/Q6_K injection weights; every output bit-identical |
 | Fused attention projection epilogues | `hip_qsa_correctness`, `hip_plan_validation`, `hip.TestAttentionProjectionEpiloguePlan`, `gpu.TestQwen4PrefillAttentionEpilogueEligible/Plan` | query/indexer query norm+RoPE and key/value paged KV epilogues vs the split projection + norm + RoPE + KV write over 128/129 rows and positions 0/37/191/200, F32/F16/Q8_0 pools, descriptor and field rejections, Go plan marshalling, and planner eligibility/A-B switches |
 | Fused shared-expert format output | `hip_prefill_mmq_test`, `hip_prefill_wmma_test`, `hip_plan_validation`, `hip.TestSharedExpertFormatPlan`, `gpu.TestQwen4PrefillSharedExpertEligible/Plan` | fused Q8_0 pair tiled digits/scales and tiled MMQ down output byte-identical to the split route at 64/129/512 rows; F16 SwiGLU/SILU outputs byte-identical to FP32 + `CAST_F16` across all SwiGLU dtypes; descriptor/flag/field/span rejections; planner eligibility, recorded ops, and A/B opt-outs |
+| Tiled Q8 producers and W8A8 GEMM | `hip_prefill_mmq_test`, `hip_hc_correctness`, `hip_plan_validation`, `hip.TestP3TiledFormatPlan`, `gpu.TestQwen4PrefillHCW8A8/GenericW8A8Plan`, `TestRealQwen4ExpPrefillW8A8Bitwise` | tiled quantizer digits/scales and untouched scale buffer; blocked/legacy/direct FP32 outputs byte-identical at 64/95/129/143/512 rows for both output-width routes and 128/512/1152-row F16 HC branches; HC `MMQ_SILU_F16` byte-identical to `HC_SCALE_SILU` + `CAST_F16`; F16 up/read-mix input byte-identical to FP32; tiled HC/MoE producers byte-identical with row offset 7; ABI 42 descriptor/flag/span rejections; Go plan marshalling, planner eligibility/ops, and `DisablePrefillW8A8`; real 128/512/2048 logits bit-identical to the P2.4 arm |
 | Fused HC plan and admission | `hip_plan_validation`, `hip.TestHCWriteNormQuantPlan` | opcode 78 descriptor/rejection sweep and Go plan marshalling of the nine buffers, offsets, dtype, and stage selector |
 | Dense, QSA, expert, HC, SSM plan admission | `hip_plan_validation` | the Phase 7 flags and their rejected combinations |
 | Quantization descriptor and routes | `tensor.TestQuantTraits*`, `opbindings.TestQuantTraitsMatchNative`, `hip.TestRouteCandidateCoverage` | one descriptor across Go/HIP, every supported `(dtype, class)` has a candidate with fallback, measured tables pin their cells |
@@ -552,7 +575,9 @@ selects the legacy 64x64 FP32 router tile for the P1.2 attribution A/B,
 `YUUKA_QWEN4_NO_ATTENTION_FUSION=1` keeps the split QSA projection
 norm/RoPE and paged KV write passes for the P2.3 attribution A/B, and
 `YUUKA_QWEN4_NO_SHARED_EXPERT_FUSION=1` keeps the split shared-expert
-gate/up, SwiGLU, and downstream-format passes for the P2.4 attribution A/B.
+gate/up, SwiGLU, and downstream-format passes for the P2.4 attribution A/B, and
+`YUUKA_QWEN4_NO_W8A8=1` keeps the P2.4 row-major Q8_1 producers and legacy
+direct Q8_0 tiles instead of the ABI 42 tiled/W8A8 route for the P3 A/B.
 `YUUKA_QWEN4_HC_COMBINE_NORM_RESTAGE=1` selects the re-read operand of the
 fused HC write/norm/quant kernel for the stage A/B measurement.
 

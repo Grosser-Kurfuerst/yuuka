@@ -73,6 +73,8 @@ yuuka_status validate_gemm_plan_op(const yuuka_op & op) {
     const bool attn_epi = attn_norm_rope || attn_kv_store;
     const bool router_legacy = (op.flags & YUUKA_OP_FLAG_F32_ROUTER_LEGACY) != 0;
     const bool mmq_tiled = (op.flags & YUUKA_OP_FLAG_MMQ_TILED_ACT) != 0;
+    const bool mmq_tiled_legacy = (op.flags & YUUKA_OP_FLAG_MMQ_TILED_LEGACY) != 0;
+    const bool mmq_silu_f16 = (op.flags & YUUKA_OP_FLAG_MMQ_SILU_F16) != 0;
     const bool input_16bit = path == YUUKA_GEMM_PATH_BLAS || packed_hc;
     if ((op.flags & YUUKA_OP_FLAG_F16_ACT) != 0 && !wide_f16) {
         return fail(YUUKA_ERR_INVALID_ARGUMENT, "F16 activation flag requires the wide F16 path");
@@ -112,15 +114,32 @@ yuuka_status validate_gemm_plan_op(const yuuka_op & op) {
         return fail(YUUKA_ERR_UNSUPPORTED,
                     "legacy FP32 router tile requires F32 2048->256 with 1..4096 rows on AUTO/WMMA");
     }
+    if ((mmq_tiled_legacy || mmq_silu_f16) && !mmq_tiled) {
+        return fail(YUUKA_ERR_UNSUPPORTED,
+                    "tiled Q8 MMQ output flags require YUUKA_OP_FLAG_MMQ_TILED_ACT");
+    }
+    if (mmq_tiled_legacy && mmq_silu_f16) {
+        return fail(YUUKA_ERR_UNSUPPORTED,
+                    "tiled Q8 MMQ cannot combine the legacy tile and SILU_F16 output");
+    }
     if (mmq_tiled) {
         if (path != YUUKA_GEMM_PATH_MMQ || dtype != YUUKA_DTYPE_Q8_0 ||
-            (op.flags & ~(YUUKA_OP_FLAG_TAIL | YUUKA_OP_FLAG_MMQ_TILED_ACT)) != 0) {
+            (op.flags & ~(YUUKA_OP_FLAG_TAIL | YUUKA_OP_FLAG_MMQ_TILED_ACT |
+                          YUUKA_OP_FLAG_MMQ_TILED_LEGACY |
+                          YUUKA_OP_FLAG_MMQ_SILU_F16)) != 0) {
             return fail(YUUKA_ERR_UNSUPPORTED,
                         "tiled Q8 activations require the Q8_0 MMQ route and no other flags");
         }
         if (op.buf[3] != nullptr) {
             return fail(YUUKA_ERR_INVALID_ARGUMENT,
-                        "tiled Q8 MMQ leaves the Q8_1 scale buffer null");
+                        "tiled Q8 MMQ requires the Q8_1 scale buffer to be null");
+        }
+        if (mmq_silu_f16) {
+            if (batch < 96 || op.off[2] % 16 != 0 ||
+                !(op.f[0] > 0.0f && std::isfinite(op.f[0]))) {
+                return fail(YUUKA_ERR_INVALID_ARGUMENT,
+                            "tiled Q8 SILU_F16 needs at least 96 rows, a 16-byte aligned output, and a positive finite scale");
+            }
         }
     }
     const yuuka::QuantTrait * dtype_trait = yuuka::quant_trait(dtype);
@@ -268,8 +287,10 @@ yuuka_status validate_gemm_plan_op(const yuuka_op & op) {
         (input_16bit || wide_f16_act) ? uint64_t(2)
         : path == YUUKA_GEMM_PATH_MMQ ? uint64_t(1)
                                      : uint64_t(sizeof(float));
+    const uint64_t output_element_bytes = mmq_silu_f16 ? uint64_t(sizeof(uint16_t))
+                                                       : uint64_t(sizeof(float));
     if (__builtin_mul_overflow(input_elements, input_element_bytes, &input_bytes) ||
-        __builtin_mul_overflow(output_elements, uint64_t(sizeof(float)), &output_bytes)) {
+        __builtin_mul_overflow(output_elements, output_element_bytes, &output_bytes)) {
         return fail(YUUKA_ERR_INVALID_ARGUMENT, "gemm dimensions overflow");
     }
     if (!buffer_range_ok(op.buf[0], op.off[0], weight_bytes)) {
@@ -308,7 +329,7 @@ yuuka_status validate_gemm_plan_op(const yuuka_op & op) {
                             "tiled Q8 activation layout overflows");
             }
             return validate_plan_spans(op, {{weight_bytes, 16}, {tiled_bytes, 16},
-                {output_bytes, 4, true}});
+                {output_bytes, mmq_silu_f16 ? uint64_t(16) : uint64_t(4), true}});
         }
         yuuka_status status = check_q8_1_layout(n_in, batch, op.buf[1], op.off[1],
                                                 op.buf[3], op.off[3]);
@@ -557,6 +578,26 @@ yuuka_status launch_gemm_dispatch(yuuka_op const & op, yuuka_stream * owner,
         return YUUKA_OK;
     }
     if (path == YUUKA_GEMM_PATH_MMQ) {
+        const bool tiled_act = (op.flags & YUUKA_OP_FLAG_MMQ_TILED_ACT) != 0;
+        if (tiled_act && (op.flags & YUUKA_OP_FLAG_MMQ_SILU_F16) != 0) {
+            yuuka::launch_w8a8_q8_silu_f16(
+                op_ptr<void>(op, 2), op_ptr<const void>(op, 1), w, n_in, n_out,
+                batch, op.f[0], stream);
+            const hipError_t err = hipGetLastError();
+            if (err != hipSuccess) {
+                return fail(YUUKA_ERR_DEVICE, "W8A8 SILU_F16 launch: %s", hip_error(err));
+            }
+            return YUUKA_OK;
+        }
+        if (tiled_act && (op.flags & YUUKA_OP_FLAG_MMQ_TILED_LEGACY) == 0) {
+            yuuka::launch_w8a8_q8_f32out(
+                out, op_ptr<const void>(op, 1), w, n_in, n_out, batch, stream);
+            const hipError_t err = hipGetLastError();
+            if (err != hipSuccess) {
+                return fail(YUUKA_ERR_DEVICE, "W8A8 Q8 launch: %s", hip_error(err));
+            }
+            return YUUKA_OK;
+        }
         const bool direct = yuuka::mmq_measured_direct_shape(
             dtype, static_cast<int64_t>(n_in), static_cast<int64_t>(n_out),
             static_cast<int64_t>(batch));
@@ -564,8 +605,7 @@ yuuka_status launch_gemm_dispatch(yuuka_op const & op, yuuka_stream * owner,
             static_cast<int64_t>(n_in), static_cast<int64_t>(n_out));
         yuuka::launch_gemm_mmq_f32out(out, op_ptr<const void>(op, 1),
                                       op_ptr<const void>(op, 3), w, n_in, n_out,
-                                      batch, dtype, direct, tile_j,
-                                      (op.flags & YUUKA_OP_FLAG_MMQ_TILED_ACT) != 0,
+                                      batch, dtype, direct, tile_j, tiled_act,
                                       stream);
         return YUUKA_OK;
     }

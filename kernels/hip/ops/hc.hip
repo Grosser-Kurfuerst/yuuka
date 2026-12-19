@@ -79,7 +79,7 @@ __global__ void norm(float * dst, uint16_t * bf16, const float * src, const floa
 __global__ void scale_silu(float * x, uint64_t elements, float scale) {
     for (uint64_t i = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
          i < elements; i += uint64_t(gridDim.x) * blockDim.x) {
-        x[i] = gate_activation(x[i] * scale, YUUKA_GATE_SILU);
+        x[i] = hc_scaled_silu(x[i], scale);
     }
 }
 
@@ -347,7 +347,7 @@ __global__ void norm_vec4_row(float4 * dst, uint2 * bf16, const float4 * src,
 // norm, quantize, and injection sequence. One CTA owns one row; the first pass
 // reduces the stream scales, the second pass quantizes 128-value chunks (eight
 // lanes per 32-value block) and folds the inject dot products.
-template <uint32_t InjectDType>
+template <uint32_t InjectDType, bool kTiledOut = false>
 __global__ void hc_norm_quant_q8(float * inject_out, float * scales, int8_t * qs,
                                  float2 * ds, const float * residual, const float * norm_w,
                                  const uint8_t * inject_w, uint64_t hidden,
@@ -429,14 +429,19 @@ __global__ void hc_norm_quant_q8(float * inject_out, float * scales, int8_t * qs
         const int q1 = static_cast<int>(fmaxf(-127.0f, fminf(127.0f, rintf(value.y * inv))));
         const int q2 = static_cast<int>(fmaxf(-127.0f, fminf(127.0f, rintf(value.z * inv))));
         const int q3 = static_cast<int>(fmaxf(-127.0f, fminf(127.0f, rintf(value.w * inv))));
-        *reinterpret_cast<int32_t *>(qs + row * width + col0) = pack4_i8(q0, q1, q2, q3);
-        float sum = static_cast<float>(q0 + q1 + q2 + q3);
-        #pragma unroll
-        for (int offset = 1; offset < 8; offset <<= 1) {
-            sum += __shfl_xor_sync(0xffffffffffffffffull, sum, offset);
-        }
-        if ((lane & 7) == 0) {
-            ds[row * (width / 32) + col0 / 32] = make_float2(d, d * sum);
+        const int32_t packed = pack4_i8(q0, q1, q2, q3);
+        if constexpr (kTiledOut) {
+            store_q8_tiled_lane(qs, row, width, col0, lane, packed, d);
+        } else {
+            *reinterpret_cast<int32_t *>(qs + row * width + col0) = packed;
+            float sum = static_cast<float>(q0 + q1 + q2 + q3);
+            #pragma unroll
+            for (int offset = 1; offset < 8; offset <<= 1) {
+                sum += __shfl_xor_sync(0xffffffffffffffffull, sum, offset);
+            }
+            if ((lane & 7) == 0) {
+                ds[row * (width / 32) + col0 / 32] = make_float2(d, d * sum);
+            }
         }
     }
 
@@ -472,7 +477,7 @@ __global__ void hc_norm_quant_q8(float * inject_out, float * scales, int8_t * qs
 // block scales, scales, and injection gates are bit-identical. The inject
 // gates are read into registers before the new injection output is written,
 // which allows the input and output injection ranges to alias.
-template <uint32_t InjectDType, bool kStageRow>
+template <uint32_t InjectDType, bool kStageRow, bool kTiledOut = false>
 __global__ void hc_write_norm_quant_q8(
     float * residual, const float * sub_out, const float * inject, const float * norm_w,
     const uint8_t * inject_w, float * inject_out, float * scales, int8_t * qs,
@@ -597,14 +602,19 @@ __global__ void hc_write_norm_quant_q8(
         const int q1 = static_cast<int>(fmaxf(-127.0f, fminf(127.0f, rintf(value.y * inv))));
         const int q2 = static_cast<int>(fmaxf(-127.0f, fminf(127.0f, rintf(value.z * inv))));
         const int q3 = static_cast<int>(fmaxf(-127.0f, fminf(127.0f, rintf(value.w * inv))));
-        *reinterpret_cast<int32_t *>(qs + row * width + col0) = pack4_i8(q0, q1, q2, q3);
-        float sum = static_cast<float>(q0 + q1 + q2 + q3);
-        #pragma unroll
-        for (int offset = 1; offset < 8; offset <<= 1) {
-            sum += __shfl_xor_sync(0xffffffffffffffffull, sum, offset);
-        }
-        if ((lane & 7) == 0) {
-            ds[row * (width / 32) + col0 / 32] = make_float2(d, d * sum);
+        const int32_t packed = pack4_i8(q0, q1, q2, q3);
+        if constexpr (kTiledOut) {
+            store_q8_tiled_lane(qs, row, width, col0, lane, packed, d);
+        } else {
+            *reinterpret_cast<int32_t *>(qs + row * width + col0) = packed;
+            float sum = static_cast<float>(q0 + q1 + q2 + q3);
+            #pragma unroll
+            for (int offset = 1; offset < 8; offset <<= 1) {
+                sum += __shfl_xor_sync(0xffffffffffffffffull, sum, offset);
+            }
+            if ((lane & 7) == 0) {
+                ds[row * (width / 32) + col0 / 32] = make_float2(d, d * sum);
+            }
         }
     }
 
@@ -634,10 +644,10 @@ __global__ void scale_silu_vec4(float4 * x, uint64_t elements, float scale) {
     for (uint64_t i = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
          i < elements; i += uint64_t(gridDim.x) * blockDim.x) {
         const float4 v = x[i];
-        x[i] = make_float4(gate_activation(v.x * scale, YUUKA_GATE_SILU),
-                           gate_activation(v.y * scale, YUUKA_GATE_SILU),
-                           gate_activation(v.z * scale, YUUKA_GATE_SILU),
-                           gate_activation(v.w * scale, YUUKA_GATE_SILU));
+        x[i] = make_float4(hc_scaled_silu(v.x, scale),
+                           hc_scaled_silu(v.y, scale),
+                           hc_scaled_silu(v.z, scale),
+                           hc_scaled_silu(v.w, scale));
     }
 }
 
@@ -934,7 +944,7 @@ hipError_t launch_hc_norm_quant_q8(float * inject_out, float * scales, void * qs
                                    const float * residual, const float * norm_w,
                                    const void * inject_w, uint64_t hidden, uint64_t streams,
                                    uint64_t rows, float eps, uint32_t dtype,
-                                   hipStream_t stream) {
+                                   bool tiled_out, hipStream_t stream) {
     const uint64_t width = hidden * streams;
     const bool kquant_inject =
         dtype == YUUKA_DTYPE_Q4_K || dtype == YUUKA_DTYPE_Q5_K ||
@@ -957,24 +967,30 @@ hipError_t launch_hc_norm_quant_q8(float * inject_out, float * scales, void * qs
     if (row_bytes == 0) {
         return hipErrorNotSupported;
     }
-    const auto launch = [&](auto tag) {
+    const auto launch = [&](auto tag, auto tiled_tag) {
         constexpr uint32_t kDType = decltype(tag)::value;
-        hc_norm_quant_q8<kDType><<<static_cast<unsigned>(rows), kThreads, 0, stream>>>(
+        constexpr bool kTiled = decltype(tiled_tag)::value;
+        hc_norm_quant_q8<kDType, kTiled>
+            <<<static_cast<unsigned>(rows), kThreads, 0, stream>>>(
             inject_out, scales, static_cast<int8_t *>(qs), static_cast<float2 *>(ds),
             residual, norm_w, weights, hidden, streams, eps, row_bytes);
     };
+    const auto run = [&](auto tag) {
+        if (tiled_out) launch(tag, std::true_type{});
+        else launch(tag, std::false_type{});
+    };
     switch (dtype) {
         case YUUKA_DTYPE_Q8_0:
-            launch(std::integral_constant<uint32_t, YUUKA_DTYPE_Q8_0>{});
+            run(std::integral_constant<uint32_t, YUUKA_DTYPE_Q8_0>{});
             break;
         case YUUKA_DTYPE_Q4_K:
-            launch(std::integral_constant<uint32_t, YUUKA_DTYPE_Q4_K>{});
+            run(std::integral_constant<uint32_t, YUUKA_DTYPE_Q4_K>{});
             break;
         case YUUKA_DTYPE_Q5_K:
-            launch(std::integral_constant<uint32_t, YUUKA_DTYPE_Q5_K>{});
+            run(std::integral_constant<uint32_t, YUUKA_DTYPE_Q5_K>{});
             break;
         default:
-            launch(std::integral_constant<uint32_t, YUUKA_DTYPE_Q6_K>{});
+            run(std::integral_constant<uint32_t, YUUKA_DTYPE_Q6_K>{});
             break;
     }
     return hipGetLastError();
@@ -984,7 +1000,7 @@ hipError_t launch_hc_write_norm_quant_q8(
     float * residual, const float * sub_out, const float * inject, const float * norm_w,
     const void * inject_w, float * inject_out, float * scales, void * qs, void * ds,
     uint64_t hidden, uint64_t streams, uint64_t rows, float eps, uint32_t dtype,
-    bool stage_row, hipStream_t stream) {
+    bool stage_row, bool tiled_out, hipStream_t stream) {
     const uint64_t width = hidden * streams;
     const bool kquant_inject = dtype == YUUKA_DTYPE_Q4_K || dtype == YUUKA_DTYPE_Q5_K ||
                                dtype == YUUKA_DTYPE_Q6_K;
@@ -1008,17 +1024,23 @@ hipError_t launch_hc_write_norm_quant_q8(
     if (row_bytes == 0) {
         return hipErrorNotSupported;
     }
-    const auto launch = [&](auto tag, auto stage_tag) {
+    const auto launch = [&](auto tag, auto stage_tag, auto tiled_tag) {
         constexpr uint32_t kDType = decltype(tag)::value;
-        hc_write_norm_quant_q8<kDType, decltype(stage_tag)::value>
+        constexpr bool kTiled = decltype(tiled_tag)::value;
+        hc_write_norm_quant_q8<kDType, decltype(stage_tag)::value, kTiled>
             <<<static_cast<unsigned>(rows), kThreads, stage_bytes, stream>>>(
                 residual, sub_out, inject, norm_w, weights, inject_out, scales,
                 static_cast<int8_t *>(qs), static_cast<float2 *>(ds), hidden, streams,
                 eps, row_bytes);
     };
     const auto run = [&](auto tag) {
-        if (stage_row) launch(tag, std::true_type{});
-        else launch(tag, std::false_type{});
+        if (tiled_out) {
+            if (stage_row) launch(tag, std::true_type{}, std::true_type{});
+            else launch(tag, std::false_type{}, std::true_type{});
+        } else {
+            if (stage_row) launch(tag, std::true_type{}, std::false_type{});
+            else launch(tag, std::false_type{}, std::false_type{});
+        }
     };
     switch (dtype) {
         case YUUKA_DTYPE_Q8_0:

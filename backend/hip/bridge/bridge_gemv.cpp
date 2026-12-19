@@ -29,19 +29,72 @@ yuuka_status validate_q8_1_quantize(uint64_t n, uint64_t batch,
 // operation: buf0 is the FP32 source, buf1 the int8 destination, buf2 the
 // float2 block scales, and n is {width, rows}.
 yuuka_status validate_quantize_plan_op(const yuuka_op & op) {
+    const bool tiled = (op.flags & YUUKA_OP_FLAG_Q8_TILED_OUT) != 0;
+    if ((op.flags & ~(YUUKA_OP_FLAG_TAIL | YUUKA_OP_FLAG_Q8_TILED_OUT)) != 0) {
+        return fail(YUUKA_ERR_UNSUPPORTED, "quantize q8_1 plan flags are not supported");
+    }
     for (int i = 0; i < 3; ++i) {
         if (op.buf[i] == nullptr) {
             return fail(YUUKA_ERR_INVALID_ARGUMENT,
                         "quantize q8_1 buffer %d is null", i);
         }
     }
-    return validate_q8_1_quantize(op.n[0], op.n[1], op.buf[0], op.off[0], op.buf[1],
-                                  op.off[1], op.buf[2], op.off[2]);
+    if (!tiled) {
+        return validate_q8_1_quantize(op.n[0], op.n[1], op.buf[0], op.off[0],
+                                      op.buf[1], op.off[1], op.buf[2], op.off[2]);
+    }
+    const uint64_t n = op.n[0], batch = op.n[1];
+    if (n == 0 || batch == 0) {
+        return fail(YUUKA_ERR_INVALID_ARGUMENT, "q8_1 dimensions must be positive");
+    }
+    if (n % 128 != 0) {
+        return fail(YUUKA_ERR_UNSUPPORTED, "q8_1 width %llu is not a multiple of 128",
+                    static_cast<unsigned long long>(n));
+    }
+    uint64_t elements = 0, input_bytes = 0, tiled_bytes = 0, scale_bytes = 0;
+    if (__builtin_mul_overflow(n, batch, &elements) ||
+        __builtin_mul_overflow(elements, uint64_t(sizeof(float)), &input_bytes) ||
+        !yuuka_q8_tiled_bytes(batch, n, &tiled_bytes) ||
+        __builtin_mul_overflow((n / 32) * uint64_t(2 * sizeof(float)), batch,
+                               &scale_bytes)) {
+        return fail(YUUKA_ERR_INVALID_ARGUMENT, "tiled q8_1 dimensions overflow");
+    }
+    return validate_plan_spans(op, {{input_bytes, 4}, {tiled_bytes, 16, true},
+                                    {scale_bytes, 8}});
 }
 
 yuuka_status validate_silu_mul_quantize_plan_op(const yuuka_op & op) {
     const uint64_t n = op.n[0];
     const uint64_t rows = op.n[1];
+    const bool tiled = (op.flags & YUUKA_OP_FLAG_Q8_TILED_OUT) != 0;
+    if ((op.flags & ~(YUUKA_OP_FLAG_TAIL | YUUKA_OP_FLAG_Q8_TILED_OUT)) != 0) {
+        return fail(YUUKA_ERR_UNSUPPORTED, "silu_mul_quant_q8_1 flags are not supported");
+    }
+    if (tiled) {
+        for (int i = 0; i < 4; ++i) {
+            if (op.buf[i] == nullptr) {
+                return fail(YUUKA_ERR_INVALID_ARGUMENT,
+                            "silu q8_1 buffer %d is null", i);
+            }
+        }
+        if (n == 0 || rows == 0) {
+            return fail(YUUKA_ERR_INVALID_ARGUMENT, "silu q8_1 dimensions must be positive");
+        }
+        if (n % 128 != 0) {
+            return fail(YUUKA_ERR_UNSUPPORTED, "silu q8_1 width %llu is not a multiple of 128",
+                        static_cast<unsigned long long>(n));
+        }
+        uint64_t elements = 0, input_bytes = 0, tiled_bytes = 0, scale_bytes = 0;
+        if (__builtin_mul_overflow(n, rows, &elements) ||
+            __builtin_mul_overflow(elements, uint64_t(sizeof(float)), &input_bytes) ||
+            !yuuka_q8_tiled_bytes(rows, n, &tiled_bytes) ||
+            __builtin_mul_overflow((n / 32) * uint64_t(2 * sizeof(float)), rows,
+                                   &scale_bytes)) {
+            return fail(YUUKA_ERR_INVALID_ARGUMENT, "silu tiled q8_1 dimensions overflow");
+        }
+        return validate_plan_spans(op, {{input_bytes, 16}, {input_bytes, 16},
+                                        {tiled_bytes, 16, true}, {scale_bytes, 8}});
+    }
     const yuuka_status status = validate_q8_1_quantize(
         n, rows, op.buf[0], op.off[0], op.buf[2], op.off[2], op.buf[3], op.off[3]);
     if (status != YUUKA_OK) {
@@ -707,9 +760,15 @@ yuuka_status dispatch_quant_q8_1(const yuuka_op & op, const OpContext & ctx) {
     (void)position;
     (void)dynamic;
     (void)op;
-    yuuka::launch_quantize_q8_1(op_ptr<void>(op, 1), op_ptr<void>(op, 2),
-                                op_ptr<const float>(op, 0), op.n[0], op.n[1],
-                                stream);
+    if ((op.flags & YUUKA_OP_FLAG_Q8_TILED_OUT) != 0) {
+        yuuka::launch_quantize_q8_1_tiled(op_ptr<void>(op, 1),
+                                          op_ptr<const float>(op, 0), op.n[0],
+                                          op.n[1], stream);
+    } else {
+        yuuka::launch_quantize_q8_1(op_ptr<void>(op, 1), op_ptr<void>(op, 2),
+                                    op_ptr<const float>(op, 0), op.n[0], op.n[1],
+                                    stream);
+    }
     return YUUKA_OK;
 }
 
@@ -725,9 +784,15 @@ yuuka_status dispatch_silu_mul_quant_q8_1(const yuuka_op & op, const OpContext &
     (void)position;
     (void)dynamic;
     (void)op;
-    yuuka::launch_silu_mul_quantize_q8_1(
-        op_ptr<void>(op, 2), op_ptr<void>(op, 3), op_ptr<const float>(op, 0),
-        op_ptr<const float>(op, 1), op.n[0], op.n[1], stream);
+    if ((op.flags & YUUKA_OP_FLAG_Q8_TILED_OUT) != 0) {
+        yuuka::launch_silu_mul_quantize_q8_1_tiled(
+            op_ptr<void>(op, 2), op_ptr<const float>(op, 0),
+            op_ptr<const float>(op, 1), op.n[0], op.n[1], stream);
+    } else {
+        yuuka::launch_silu_mul_quantize_q8_1(
+            op_ptr<void>(op, 2), op_ptr<void>(op, 3), op_ptr<const float>(op, 0),
+            op_ptr<const float>(op, 1), op.n[0], op.n[1], stream);
+    }
     return YUUKA_OK;
 }
 

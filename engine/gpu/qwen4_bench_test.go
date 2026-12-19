@@ -638,6 +638,9 @@ func BenchmarkRealQwen4GPUAttribution(b *testing.B) {
 	q4.DisablePrefillSharedExpertFusion = os.Getenv("YUUKA_QWEN4_NO_SHARED_EXPERT_FUSION") == "1"
 	// YUUKA_QWEN4_NO_SHARED_EXPERT_FUSION=1 is the P2.4 A/B arm: it keeps the
 	// split shared-expert gate/up pair, SwiGLU, and downstream format pass.
+	q4.DisablePrefillW8A8 = os.Getenv("YUUKA_QWEN4_NO_W8A8") == "1"
+	// YUUKA_QWEN4_NO_W8A8=1 is the P3 A/B arm: it keeps the P2.4 row-major
+	// Q8_1 producers and legacy direct Q8_0 tiles.
 	q4.PrefillMoEOutF16 = os.Getenv("YUUKA_QWEN4_MOE_OUT_F16") == "1"
 	q4.DisableMoETiles = os.Getenv("YUUKA_QWEN4_NO_MOE_TILES") == "1"
 	// YUUKA_QWEN4_NO_MOE_TILES=1 is the P1.1 A/B arm: it restores the legacy
