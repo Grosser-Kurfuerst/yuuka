@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstring>
 #include <initializer_list>
+#include <limits>
 
 namespace {
 
@@ -614,6 +615,80 @@ bool test_attn_projection_validation(yuuka_device * device, yuuka_plan * plan) {
     yuuka_buffer_free(output);
     yuuka_buffer_free(input);
     yuuka_buffer_free(weights);
+    return ok;
+}
+
+// test_hc_mix_retile_validation pins the ABI 45 HC_UP_READ_MIX_Q8 route and
+// input-mode contract: the production route, the legacy route, the fused
+// scaled-SiLU input mode, and the invalid route/mode/flag/scale rejections.
+bool test_hc_mix_retile_validation(yuuka_device * device, yuuka_plan * plan) {
+    constexpr uint64_t rows = 128, hidden = 128, streams = 4, rank = 64;
+    constexpr uint64_t row_bytes = (rank / 32) * 34;
+    constexpr uint64_t weight_bytes = streams * hidden * row_bytes;
+    constexpr uint64_t out_bytes = rows * hidden * 4;
+    constexpr uint64_t input_bytes = rows * rank * 4;
+    constexpr uint64_t residual_bytes = rows * streams * hidden * 4;
+    constexpr uint64_t scale_bytes = rows * streams * 4;
+    constexpr uint64_t norm_bytes = streams * hidden * 4;
+    yuuka_buffer * out = nullptr;
+    yuuka_buffer * x = nullptr;
+    yuuka_buffer * w = nullptr;
+    yuuka_buffer * residual = nullptr;
+    yuuka_buffer * scales = nullptr;
+    yuuka_buffer * norm = nullptr;
+    bool ok = yuuka_buffer_alloc(device, out_bytes + 16, &out) == YUUKA_OK &&
+              yuuka_buffer_alloc(device, input_bytes + 16, &x) == YUUKA_OK &&
+              yuuka_buffer_alloc(device, weight_bytes + 16, &w) == YUUKA_OK &&
+              yuuka_buffer_alloc(device, residual_bytes + 16, &residual) == YUUKA_OK &&
+              yuuka_buffer_alloc(device, scale_bytes + 16, &scales) == YUUKA_OK &&
+              yuuka_buffer_alloc(device, norm_bytes + 16, &norm) == YUUKA_OK;
+    if (!ok) {
+        std::fprintf(stderr, "HC up/mix validation setup: %s\n", yuuka_last_error());
+    } else {
+        const auto add = [&](const yuuka_op & desc, yuuka_status status, const char * name) {
+            ok = expect(yuuka_plan_add(plan, &desc), status, name) && ok;
+        };
+        yuuka_op op{};
+        op.code = YUUKA_OP_HC_UP_READ_MIX_Q8;
+        op.buf[0] = out;
+        op.buf[1] = x;
+        op.buf[2] = w;
+        op.buf[3] = residual;
+        op.buf[4] = scales;
+        op.buf[5] = norm;
+        op.n[0] = rank;
+        op.n[1] = hidden;
+        op.n[2] = streams;
+        op.n[3] = rows;
+        op.u[0] = YUUKA_DTYPE_Q8_0;
+        op.u[1] = 0;
+        add(op, YUUKA_OK, "HC up/mix production route");
+        yuuka_op legacy = op;
+        legacy.route = YUUKA_ROUTE_HC_MIX_LEGACY;
+        add(legacy, YUUKA_OK, "HC up/mix legacy route");
+        yuuka_op scaled = op;
+        scaled.u[1] = YUUKA_HC_MIX_INPUT_SCALED_SILU;
+        scaled.f[0] = 0.25f;
+        add(scaled, YUUKA_OK, "HC up/mix scaled-SiLU input");
+        yuuka_op bad = op;
+        bad.route = 7;
+        add(bad, YUUKA_ERR_UNSUPPORTED, "HC up/mix unknown route");
+        bad = op;
+        bad.u[1] = 7;
+        add(bad, YUUKA_ERR_INVALID_ARGUMENT, "HC up/mix unknown input mode");
+        bad = scaled;
+        bad.flags = YUUKA_OP_FLAG_HC_INPUT_F16;
+        add(bad, YUUKA_ERR_INVALID_ARGUMENT, "HC up/mix F16 scaled-SiLU");
+        bad = scaled;
+        bad.f[0] = std::numeric_limits<float>::quiet_NaN();
+        add(bad, YUUKA_ERR_INVALID_ARGUMENT, "HC up/mix NaN scale");
+        bad = scaled;
+        bad.f[0] = std::numeric_limits<float>::infinity();
+        add(bad, YUUKA_ERR_INVALID_ARGUMENT, "HC up/mix infinite scale");
+    }
+    for (auto * buf : {out, x, w, residual, scales, norm}) {
+        if (buf != nullptr) yuuka_buffer_free(buf);
+    }
     return ok;
 }
 
@@ -1833,6 +1908,7 @@ int main() {
     ok = test_ssm_conv_validation(device, plan) && ok;
     ok = test_attn_projection_validation(device, plan) && ok;
     ok = test_moe_f16_wide_validation(device, plan) && ok;
+    ok = test_hc_mix_retile_validation(device, plan) && ok;
     yuuka_plan_destroy(plan);
     yuuka_buffer_free(roomy);
     yuuka_buffer_free(tiny);

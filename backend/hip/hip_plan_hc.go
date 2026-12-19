@@ -13,6 +13,7 @@ import "C"
 import (
 	"errors"
 	"fmt"
+	"math"
 
 	"github.com/yuuka-ai/yuuka/tensor"
 )
@@ -315,6 +316,18 @@ func (p *Plan) AddHCUpReadMixAt(weight, x, norm, dst, scratch *Buffer, offsets [
 	return p.addWithBuffers(op, offsets[:], weight, x, norm, dst, scratch)
 }
 
+// HCMixInputMode selects how HC_UP_READ_MIX_Q8 consumes its low-rank input.
+type HCMixInputMode uint32
+
+const (
+	// HCMixInputReady reads the low-rank rows ready for F16 conversion.
+	HCMixInputReady HCMixInputMode = 0
+	// HCMixInputScaledSilu reads raw FP32 rows and applies the HC_SCALE_SILU
+	// expression with the supplied scale in the input stage before the F16
+	// conversion, replacing the standalone HC_SCALE_SILU pass.
+	HCMixInputScaledSilu HCMixInputMode = HCMixInputMode(C.YUUKA_HC_MIX_INPUT_SCALED_SILU)
+)
+
 // AddHCUpReadMixQ8At appends the prefill-only fused up projection and read-mix.
 // It reconstructs each stream lane from the residual, the per-(row,stream) norm
 // scales, and the stream norm weights, so no FP32 normalized matrix is
@@ -326,26 +339,40 @@ func (p *Plan) AddHCUpReadMixAt(weight, x, norm, dst, scratch *Buffer, offsets [
 // Q4_K, and Q5_K.
 func (p *Plan) AddHCUpReadMixQ8At(out, x, weight, residual, scales, normWeight *Buffer,
 	offsets [6]uint64, rank, hidden, streams, rows int64, dtype tensor.DType) error {
-	return p.addHCUpReadMixQ8At(out, x, weight, residual, scales, normWeight, offsets,
-		rank, hidden, streams, rows, dtype, false)
+	return p.AddHCUpReadMixQ8ModeAt(out, x, weight, residual, scales, normWeight, offsets,
+		rank, hidden, streams, rows, dtype, HCMixDefault, false, HCMixInputReady, 0)
 }
 
 // AddHCUpReadMixQ8F16At is AddHCUpReadMixQ8At with the low-rank input in F16
-// instead of FP32. x must hold rows*rank halves and offsets[1] must be
-// 16-byte aligned; the output matches the FP32-input route bit for bit.
+// instead of FP32 and the default staged epilogue. x must hold rows*rank
+// halves and offsets[1] must be 16-byte aligned; the output matches the
+// FP32-input route bit for bit.
 func (p *Plan) AddHCUpReadMixQ8F16At(out, x, weight, residual, scales, normWeight *Buffer,
 	offsets [6]uint64, rank, hidden, streams, rows int64, dtype tensor.DType) error {
-	if offsets[1]%16 != 0 || offsets[1] > x.bytes ||
-		uint64(rows)*uint64(rank)*2 > x.bytes-offsets[1] {
-		return errors.New("hip: hyper-connection F16 Q8 up/mix input buffer is too small or misaligned")
-	}
-	return p.addHCUpReadMixQ8At(out, x, weight, residual, scales, normWeight, offsets,
-		rank, hidden, streams, rows, dtype, true)
+	return p.AddHCUpReadMixQ8ModeAt(out, x, weight, residual, scales, normWeight, offsets,
+		rank, hidden, streams, rows, dtype, HCMixDefault, true, HCMixInputReady, 0)
 }
 
-func (p *Plan) addHCUpReadMixQ8At(out, x, weight, residual, scales, normWeight *Buffer,
+// AddHCUpReadMixQ8ScaledSiluAt appends the fused up/read-mix reading raw FP32
+// low-rank rows and applying hc_scaled_silu(row, scale) in the input stage. It
+// is bit-identical to HC_SCALE_SILU followed by AddHCUpReadMixQ8At with the
+// same variant. variant selects the production staged epilogue or the legacy
+// A/B epilogue.
+func (p *Plan) AddHCUpReadMixQ8ScaledSiluAt(out, x, weight, residual, scales, normWeight *Buffer,
 	offsets [6]uint64, rank, hidden, streams, rows int64, dtype tensor.DType,
-	inputF16 bool) error {
+	variant HCMixVariant, scale float32) error {
+	return p.AddHCUpReadMixQ8ModeAt(out, x, weight, residual, scales, normWeight, offsets,
+		rank, hidden, streams, rows, dtype, variant, false, HCMixInputScaledSilu, scale)
+}
+
+// AddHCUpReadMixQ8ModeAt is the general HC up/read-mix plan builder. variant
+// selects the production staged epilogue or the legacy lane-shuffle epilogue;
+// inputF16 marks F16 low-rank rows; inputMode selects ready rows or the fused
+// scaled-SiLU input stage with the supplied scale. The F16 flag and the fused
+// scaled-SiLU mode are mutually exclusive.
+func (p *Plan) AddHCUpReadMixQ8ModeAt(out, x, weight, residual, scales, normWeight *Buffer,
+	offsets [6]uint64, rank, hidden, streams, rows int64, dtype tensor.DType,
+	variant HCMixVariant, inputF16 bool, inputMode HCMixInputMode, scale float32) error {
 	if rank <= 0 || hidden <= 0 || streams != 4 || rows <= 0 {
 		return errors.New("hip: invalid hyper-connection Q8 up/mix dimensions")
 	}
@@ -357,13 +384,38 @@ func (p *Plan) addHCUpReadMixQ8At(out, x, weight, residual, scales, normWeight *
 	if align := DTypeTraits(dtype).DenseKAlign; rank%align != 0 {
 		return fmt.Errorf("hip: hyper-connection Q8 up/mix rank %d is not a multiple of %d", rank, align)
 	}
+	switch variant {
+	case HCMixDefault, HCMixLegacy:
+	default:
+		return fmt.Errorf("hip: unknown hyper-connection Q8 up/mix variant %d", variant)
+	}
+	switch inputMode {
+	case HCMixInputReady, HCMixInputScaledSilu:
+	default:
+		return fmt.Errorf("hip: unknown hyper-connection Q8 up/mix input mode %d", inputMode)
+	}
+	if inputF16 && inputMode == HCMixInputScaledSilu {
+		return errors.New("hip: hyper-connection Q8 up/mix cannot combine F16 input with scaled-SiLU input")
+	}
+	if inputMode == HCMixInputScaledSilu && (math.IsNaN(float64(scale)) || math.IsInf(float64(scale), 0)) {
+		return errors.New("hip: hyper-connection Q8 up/mix scaled-SiLU needs a finite scale")
+	}
+	if inputF16 && (offsets[1]%16 != 0 || offsets[1] > x.bytes ||
+		uint64(rows)*uint64(rank)*2 > x.bytes-offsets[1]) {
+		return errors.New("hip: hyper-connection F16 Q8 up/mix input buffer is too small or misaligned")
+	}
 	op := C.yuuka_op{code: C.YUUKA_OP_HC_UP_READ_MIX_Q8}
 	if inputF16 {
 		op.flags = C.uint32_t(HCFlagInputF16)
 	}
+	op.route = C.uint32_t(variant)
 	op.n[0], op.n[1] = C.uint64_t(rank), C.uint64_t(hidden)
 	op.n[2], op.n[3] = C.uint64_t(streams), C.uint64_t(rows)
 	op.u[0] = C.uint32_t(dtype)
+	op.u[1] = C.uint32_t(inputMode)
+	if inputMode == HCMixInputScaledSilu {
+		op.f[0] = C.float(scale)
+	}
 	return p.addWithBuffers(op, offsets[:], out, x, weight, residual, scales, normWeight)
 }
 

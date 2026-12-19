@@ -736,6 +736,127 @@ int run_wide_f16_sweep(yuuka_device * device, yuuka_stream * stream,
     return ok ? 0 : 1;
 }
 
+// run_hc_mix_sweep measures the P5.2 hyper-connection up/read-mix kernel on
+// the GSQ shape across the production staged vectorized epilogue, the pre-P5.2
+// lane-shuffle legacy epilogue, and ready/scaled-SiLU FP32/F16 inputs.
+int run_hc_mix_sweep(yuuka_device * device, yuuka_stream * stream,
+                     yuuka_event * event) {
+    constexpr int64_t hidden = 2048;
+    constexpr int64_t rank = 256;
+    constexpr int64_t streams = 4;
+    constexpr int64_t width = hidden * streams;
+    const struct {
+        yuuka_dtype dtype;
+        int64_t rows;
+        const char * name;
+    } cells[] = {
+        {YUUKA_DTYPE_Q8_0, 512, "hc-mix"},
+        {YUUKA_DTYPE_Q4_K, 512, "hc-mix outlier"},
+        {YUUKA_DTYPE_Q5_K, 512, "hc-mix outlier"},
+        {YUUKA_DTYPE_Q6_K, 512, "hc-mix outlier"},
+        {YUUKA_DTYPE_Q8_0, 128, "hc-mix short"},
+        {YUUKA_DTYPE_Q8_0, 2048, "hc-mix chunk"},
+    };
+    const struct {
+        const char * name;
+        uint32_t route;
+        uint32_t input_mode;
+        bool input_f16;
+    } arms[] = {
+        {"default-f16", YUUKA_ROUTE_DEFAULT, 0, true},
+        {"legacy-f16", YUUKA_ROUTE_HC_MIX_LEGACY, 0, true},
+        {"default-f32", YUUKA_ROUTE_DEFAULT, 0, false},
+        {"legacy-f32", YUUKA_ROUTE_HC_MIX_LEGACY, 0, false},
+        {"default-silu", YUUKA_ROUTE_DEFAULT, YUUKA_HC_MIX_INPUT_SCALED_SILU, false},
+        {"legacy-silu", YUUKA_ROUTE_HC_MIX_LEGACY, YUUKA_HC_MIX_INPUT_SCALED_SILU, false},
+    };
+    std::mt19937 rng(97531);
+    std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
+    bool ok = true;
+    for (const auto & cell : cells) {
+        if (!ok) break;
+        const int64_t rows = cell.rows;
+        std::vector<uint8_t> weights =
+            pack_dense_weights(cell.dtype, rank, width, rng);
+        std::vector<float> x(size_t(rows * rank));
+        std::vector<uint16_t> x16(size_t(rows * rank));
+        for (size_t i = 0; i < x.size(); ++i) {
+            x[i] = dist(rng);
+            x16[i] = yuuka_ref::float_to_half(x[i]);
+        }
+        std::vector<float> residual(size_t(rows * width));
+        for (float & value : residual) value = dist(rng);
+        std::vector<float> scales(size_t(rows * streams), 1.0f);
+        std::vector<float> norm(static_cast<size_t>(width));
+        for (float & value : norm) value = 1.0f + dist(rng) * 0.25f;
+        Buffer wb, xb, xb16, rb, sb, nb, ob;
+        ok = alloc(device, wb, weights.size()) &&
+             alloc(device, xb, x.size() * 4) &&
+             alloc(device, xb16, x16.size() * 2) &&
+             alloc(device, rb, residual.size() * 4) &&
+             alloc(device, sb, scales.size() * 4) &&
+             alloc(device, nb, norm.size() * 4) &&
+             alloc(device, ob, size_t(rows * hidden) * 4) &&
+             check_status(yuuka_memcpy_h2d(wb.buf, weights.data(), weights.size()),
+                          "hc-mix h2d w") &&
+             check_status(yuuka_memcpy_h2d(xb.buf, x.data(), x.size() * 4),
+                          "hc-mix h2d x") &&
+             check_status(yuuka_memcpy_h2d(xb16.buf, x16.data(), x16.size() * 2),
+                          "hc-mix h2d x16") &&
+             check_status(yuuka_memcpy_h2d(rb.buf, residual.data(), residual.size() * 4),
+                          "hc-mix h2d residual") &&
+             check_status(yuuka_memcpy_h2d(sb.buf, scales.data(), scales.size() * 4),
+                          "hc-mix h2d scales") &&
+             check_status(yuuka_memcpy_h2d(nb.buf, norm.data(), norm.size() * 4),
+                          "hc-mix h2d norm");
+        for (const auto & arm : arms) {
+            if (!ok) break;
+            yuuka_plan * plan = nullptr;
+            ok = check_status(yuuka_plan_create(device, &plan), "hc-mix plan");
+            yuuka_op op{};
+            op.code = YUUKA_OP_HC_UP_READ_MIX_Q8;
+            op.route = arm.route;
+            op.buf[0] = ob.buf; op.buf[1] = arm.input_f16 ? xb16.buf : xb.buf;
+            op.buf[2] = wb.buf;
+            op.buf[3] = rb.buf; op.buf[4] = sb.buf; op.buf[5] = nb.buf;
+            op.n[0] = uint64_t(rank); op.n[1] = uint64_t(hidden);
+            op.n[2] = uint64_t(streams); op.n[3] = uint64_t(rows);
+            op.u[0] = uint32_t(cell.dtype);
+            op.u[1] = arm.input_mode;
+            op.f[0] = 0.25f;
+            if (arm.input_f16) op.flags = YUUKA_OP_FLAG_HC_INPUT_F16;
+            ok = ok && check_status(yuuka_plan_add(plan, &op), "hc-mix plan add");
+            std::vector<double> samples;
+            for (int i = 0; ok && i < 9; ++i) {
+                const auto start = Clock::now();
+                ok = check_status(yuuka_plan_execute(plan, stream, 0, 0, 1, event),
+                                  "hc-mix execute") &&
+                     check_status(yuuka_event_wait(event), "hc-mix wait");
+                const double ms = elapsed_ms(start, Clock::now());
+                if (ok && i >= 4) samples.push_back(ms);
+            }
+            if (ok && samples.size() == 5) {
+                std::sort(samples.begin(), samples.end());
+                const double median = samples[2];
+                const double flops = 2.0 * double(rank) * double(width) * double(rows);
+                std::printf("HCMIX %-6s K=%lld N=%lld M=%lld %-15s %-12s "
+                            "median=%.4fms %.2fTF/s samples=",
+                            dtype_name(cell.dtype), static_cast<long long>(rank),
+                            static_cast<long long>(width), static_cast<long long>(rows),
+                            cell.name, arm.name, median,
+                            flops / (median / 1000.0) / 1e12);
+                for (size_t i = 0; i < samples.size(); ++i) {
+                    std::printf("%s%.4f", i == 0 ? "" : ",", samples[i]);
+                }
+                std::printf("\n");
+            }
+            if (plan != nullptr) yuuka_plan_destroy(plan);
+        }
+        release(ob); release(nb); release(sb); release(rb); release(xb16); release(xb); release(wb);
+    }
+    return ok ? 0 : 1;
+}
+
 int run_moe_dense_cells(yuuka_device * device, yuuka_stream * stream,
                         yuuka_event * event) {
     constexpr int64_t rows = 512;
@@ -832,12 +953,14 @@ int run_moe_dense_cells(yuuka_device * device, yuuka_stream * stream,
 
 int main(int argc, char ** argv) {
     bool dense = false, direct = false, qwen4_direct = false, sub128 = false;
-    bool wide_f16 = false;
+    bool wide_f16 = false, hc_mix = false;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--moe-dense") == 0) {
             dense = true;
         } else if (std::strcmp(argv[i], "--wide-f16") == 0) {
             wide_f16 = true;
+        } else if (std::strcmp(argv[i], "--hc-mix") == 0) {
+            hc_mix = true;
         } else if (std::strcmp(argv[i], "--direct-mmq") == 0) {
             direct = true;
         } else if (std::strcmp(argv[i], "--qwen4-direct-mmq") == 0) {
@@ -845,7 +968,7 @@ int main(int argc, char ** argv) {
         } else if (std::strcmp(argv[i], "--sub128") == 0) {
             sub128 = true;
         } else {
-            std::fprintf(stderr, "usage: %s [--moe-dense] [--wide-f16] "
+            std::fprintf(stderr, "usage: %s [--moe-dense] [--wide-f16] [--hc-mix] "
                                  "[--direct-mmq] [--qwen4-direct-mmq] [--sub128]\n",
                          argc == 0 ? "prefill_sweep" : argv[0]);
             return 2;
@@ -871,6 +994,13 @@ int main(int argc, char ** argv) {
     }
     if (wide_f16) {
         const int status = run_wide_f16_sweep(device, stream, event);
+        yuuka_event_destroy(event);
+        yuuka_stream_destroy(stream);
+        yuuka_device_close(device);
+        return status;
+    }
+    if (hc_mix) {
+        const int status = run_hc_mix_sweep(device, stream, event);
         yuuka_event_destroy(event);
         yuuka_stream_destroy(stream);
         yuuka_device_close(device);

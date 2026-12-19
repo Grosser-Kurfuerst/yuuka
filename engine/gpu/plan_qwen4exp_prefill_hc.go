@@ -60,6 +60,17 @@ func (m *Qwen4Model) usePrefillHCFusionQ8(prefix string, rows int64) bool {
 	return width%256 == 0 && c.HCLowRank%256 == 0
 }
 
+// qwen4HCMixVariant selects the hyper-connection up/read-mix epilogue. The
+// production route stages the four-stream gates and residual rows for the
+// vectorized P5.2 epilogue; DisablePrefillHCMixRetile keeps the pre-P5.2
+// lane-shuffle form for A/B measurement.
+func (m *Qwen4Model) qwen4HCMixVariant() hip.HCMixVariant {
+	if m.opts.DisablePrefillHCMixRetile {
+		return hip.HCMixLegacy
+	}
+	return hip.HCMixDefault
+}
+
 // usePrefillHCWriteNormQuant reports whether the residual update and the next
 // mixer's norm/quant/inject may run as one fused op. It needs the fused Q8
 // hyper-connection route on the consuming mixer (so the injection layout and
@@ -235,16 +246,19 @@ func (m *Qwen4Model) addQwen4HCMixQ8RowsUpdate(p *hip.Plan, a *qwen4Activations,
 			}
 		}
 	}
+	variant := m.qwen4HCMixVariant()
+	scaleSilu := 1 / float32(c.HCCount)
 	if tiledHC {
 		if err := p.AddGemmMmqHcSiluF16At(down.buf, 0, pf.xQ8, q8Bytes,
 			a.hcLowRank, lowF16Bytes, width, c.HCLowRank, rows,
-			1/float32(c.HCCount)); err != nil {
+			scaleSilu); err != nil {
 			return fmt.Errorf("gpu: %sQ8 down: %w", prefix, err)
 		}
-		if err := p.AddHCUpReadMixQ8F16At(a.subIn, a.hcLowRank, up.buf, a.residual,
+		if err := p.AddHCUpReadMixQ8ModeAt(a.subIn, a.hcLowRank, up.buf, a.residual,
 			pf.hcNormScales, normW,
 			[6]uint64{subBytes, lowF16Bytes, 0, residualBytes, streamBytes, 0},
-			c.HCLowRank, c.HiddenSize, c.HCCount, rows, up.dtype); err != nil {
+			c.HCLowRank, c.HiddenSize, c.HCCount, rows, up.dtype,
+			variant, true, hip.HCMixInputReady, 0); err != nil {
 			return fmt.Errorf("gpu: %sQ8 up/mix: %w", prefix, err)
 		}
 		return nil
@@ -253,12 +267,23 @@ func (m *Qwen4Model) addQwen4HCMixQ8RowsUpdate(p *hip.Plan, a *qwen4Activations,
 		a.hcLowRank, lowBytes, width, c.HCLowRank, rows, down.dtype); err != nil {
 		return fmt.Errorf("gpu: %sQ8 down: %w", prefix, err)
 	}
-	if err := p.AddHCScaleSiLUAt(a.hcLowRank, lowBytes, rows*c.HCLowRank, 1/float32(c.HCCount)); err != nil {
-		return err
+	if variant == hip.HCMixLegacy {
+		if err := p.AddHCScaleSiLUAt(a.hcLowRank, lowBytes, rows*c.HCLowRank, scaleSilu); err != nil {
+			return err
+		}
+		if err := p.AddHCUpReadMixQ8ModeAt(a.subIn, a.hcLowRank, up.buf, a.residual,
+			pf.hcNormScales, normW,
+			[6]uint64{subBytes, lowBytes, 0, residualBytes, streamBytes, 0},
+			c.HCLowRank, c.HiddenSize, c.HCCount, rows, up.dtype,
+			variant, false, hip.HCMixInputReady, 0); err != nil {
+			return fmt.Errorf("gpu: %sQ8 up/mix: %w", prefix, err)
+		}
+		return nil
 	}
-	if err := p.AddHCUpReadMixQ8At(a.subIn, a.hcLowRank, up.buf, a.residual, pf.hcNormScales,
-		normW, [6]uint64{subBytes, lowBytes, 0, residualBytes, streamBytes, 0},
-		c.HCLowRank, c.HiddenSize, c.HCCount, rows, up.dtype); err != nil {
+	if err := p.AddHCUpReadMixQ8ScaledSiluAt(a.subIn, a.hcLowRank, up.buf, a.residual,
+		pf.hcNormScales, normW,
+		[6]uint64{subBytes, lowBytes, 0, residualBytes, streamBytes, 0},
+		c.HCLowRank, c.HiddenSize, c.HCCount, rows, up.dtype, variant, scaleSilu); err != nil {
 		return fmt.Errorf("gpu: %sQ8 up/mix: %w", prefix, err)
 	}
 	return nil

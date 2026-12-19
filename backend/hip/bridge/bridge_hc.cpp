@@ -163,6 +163,15 @@ yuuka_status validate_hc_plan_op(const yuuka_op & op) {
         if ((op.flags & ~(YUUKA_OP_FLAG_TAIL | YUUKA_OP_FLAG_HC_INPUT_F16)) != 0) {
             return fail(YUUKA_ERR_UNSUPPORTED, "HC up/mix Q8 plan flags are not supported");
         }
+        if (op.route != YUUKA_ROUTE_DEFAULT && op.route != YUUKA_ROUTE_HC_MIX_LEGACY) {
+            return fail(YUUKA_ERR_UNSUPPORTED, "unknown HC up/mix Q8 route %u", op.route);
+        }
+        if (op.u[1] > YUUKA_HC_MIX_INPUT_SCALED_SILU ||
+            (op.u[1] == YUUKA_HC_MIX_INPUT_SCALED_SILU &&
+             (input_f16 || !std::isfinite(op.f[0])))) {
+            return fail(YUUKA_ERR_INVALID_ARGUMENT,
+                        "invalid HC up/mix Q8 input mode or scale");
+        }
         uint64_t row_bytes = 0, weights = 0, input_bytes = 0, residual = 0;
         uint64_t out_bytes = 0, scale_bytes = 0, norm_bytes = 0;
         const yuuka::QuantTrait * trait = yuuka::quant_trait(op.u[0]);
@@ -834,7 +843,9 @@ yuuka_status dispatch_hc_up_read_mix_q8(const yuuka_op & op, const OpContext & c
         op_ptr<float>(op, 0), op_ptr<const float>(op, 1), op_ptr<const void>(op, 2),
         op_ptr<const float>(op, 3), op_ptr<const float>(op, 4),
         op_ptr<const float>(op, 5), op.n[0], op.n[1], op.n[2], op.n[3],
-        op.u[0], stream, (op.flags & YUUKA_OP_FLAG_HC_INPUT_F16) != 0);
+        op.u[0], stream, (op.flags & YUUKA_OP_FLAG_HC_INPUT_F16) != 0,
+        op.route == YUUKA_ROUTE_HC_MIX_LEGACY,
+        op.u[1] == YUUKA_HC_MIX_INPUT_SCALED_SILU, op.f[0]);
     if (error != hipSuccess) return fail(YUUKA_ERR_DEVICE, "HC up/mix Q8: %s", hip_error(error));
     return YUUKA_OK;
 }

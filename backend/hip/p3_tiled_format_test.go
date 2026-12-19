@@ -3,6 +3,7 @@
 package hip
 
 import (
+	"math"
 	"testing"
 
 	"github.com/yuuka-ai/yuuka/tensor"
@@ -144,4 +145,78 @@ func TestP3TiledFormatPlan(t *testing.T) {
 		[6]uint64{}, rank, hidden, streams, rows, tensor.Q8_0); err == nil {
 		t.Fatal("AddHCUpReadMixQ8F16At accepted a short F16 input")
 	}
+}
+
+// TestHCMixRetilePlan pins the ABI 45 HC_UP_READ_MIX_Q8 route/input-mode
+// contract: the production staged epilogue, the legacy lane-shuffle route, the
+// fused scaled-SiLU input mode, and the client-side rejections for an unknown
+// variant or mode, F16 plus scaled SiLU, and a non-finite scale.
+func TestHCMixRetilePlan(t *testing.T) {
+	dev := openTestDevice(t)
+	const rows, hidden, streams, rank = int64(128), int64(128), int64(4), int64(64)
+	upRowBytes, err := tensor.Q8_0.RowBytes(rank)
+	mustHIP(t, err)
+	plan, err := dev.NewPlan()
+	mustHIP(t, err)
+	defer plan.Close()
+	x := testBuffer(t, dev, int(rows*rank*4))
+	shortXF16 := testBuffer(t, dev, int(rows*rank*2-1))
+	up := testBuffer(t, dev, int(uint64(upRowBytes)*uint64(streams*hidden)))
+	residual := testBuffer(t, dev, int(rows*streams*hidden*4))
+	scales := testBuffer(t, dev, int(rows*streams*4))
+	normW := testBuffer(t, dev, int(streams*hidden*4))
+	out := testBuffer(t, dev, int(rows*hidden*4))
+	if err := plan.AddHCUpReadMixQ8ModeAt(out, x, up, residual, scales, normW,
+		[6]uint64{}, rank, hidden, streams, rows, tensor.Q8_0,
+		HCMixDefault, false, HCMixInputReady, 0); err != nil {
+		t.Fatal(err)
+	}
+	if op := plan.Ops()[0]; op.Code != OpHCUpReadMixQ8 || op.Route != 0 ||
+		op.U[0] != uint32(tensor.Q8_0) || op.U[1] != 0 || op.Flags&HCFlagInputF16 != 0 {
+		t.Fatalf("unexpected default HC up/mix op: %+v", op)
+	}
+	if err := plan.AddHCUpReadMixQ8ScaledSiluAt(out, x, up, residual, scales, normW,
+		[6]uint64{}, rank, hidden, streams, rows, tensor.Q8_0, HCMixLegacy, 0.25); err != nil {
+		t.Fatal(err)
+	}
+	if op := plan.Ops()[1]; op.Code != OpHCUpReadMixQ8 || op.Route != RouteHCMixLegacy ||
+		op.U[1] != uint32(HCMixInputScaledSilu) || op.Flags&HCFlagInputF16 != 0 {
+		t.Fatalf("unexpected legacy scaled-SiLU HC up/mix op: %+v", op)
+	}
+	reject := func(name string, fn func() error) {
+		t.Helper()
+		if err := fn(); err == nil {
+			t.Fatalf("HC up/mix accepted %s", name)
+		}
+	}
+	reject("unknown variant", func() error {
+		return plan.AddHCUpReadMixQ8ModeAt(out, x, up, residual, scales, normW,
+			[6]uint64{}, rank, hidden, streams, rows, tensor.Q8_0,
+			HCMixVariant(7), false, HCMixInputReady, 0)
+	})
+	reject("unknown input mode", func() error {
+		return plan.AddHCUpReadMixQ8ModeAt(out, x, up, residual, scales, normW,
+			[6]uint64{}, rank, hidden, streams, rows, tensor.Q8_0,
+			HCMixDefault, false, HCMixInputMode(7), 0)
+	})
+	reject("F16 scaled-SiLU", func() error {
+		return plan.AddHCUpReadMixQ8ModeAt(out, x, up, residual, scales, normW,
+			[6]uint64{}, rank, hidden, streams, rows, tensor.Q8_0,
+			HCMixDefault, true, HCMixInputScaledSilu, 0.25)
+	})
+	reject("NaN scale", func() error {
+		return plan.AddHCUpReadMixQ8ScaledSiluAt(out, x, up, residual, scales, normW,
+			[6]uint64{}, rank, hidden, streams, rows, tensor.Q8_0, HCMixDefault,
+			float32(math.NaN()))
+	})
+	reject("infinite scale", func() error {
+		return plan.AddHCUpReadMixQ8ScaledSiluAt(out, x, up, residual, scales, normW,
+			[6]uint64{}, rank, hidden, streams, rows, tensor.Q8_0, HCMixDefault,
+			float32(math.Inf(1)))
+	})
+	reject("short F16 input", func() error {
+		return plan.AddHCUpReadMixQ8ModeAt(out, shortXF16, up, residual, scales, normW,
+			[6]uint64{}, rank, hidden, streams, rows, tensor.Q8_0,
+			HCMixDefault, true, HCMixInputReady, 0)
+	})
 }

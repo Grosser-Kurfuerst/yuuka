@@ -12,7 +12,7 @@
 extern "C" {
 #endif
 
-#define YUUKA_HIP_ABI_VERSION 44
+#define YUUKA_HIP_ABI_VERSION 45
 
 #if defined(_WIN32)
 #define YUUKA_API __declspec(dllexport)
@@ -270,8 +270,18 @@ typedef enum yuuka_route {
     /* GEMM F16_128 keeps the pre-P5.1 one-stage staging loop and direct
      * launch order instead of the register-prefetched kernel. A/B measurement
      * only; both forms are bit-identical. */
-    YUUKA_ROUTE_GEMM_F16_LEGACY = 1
+    YUUKA_ROUTE_GEMM_F16_LEGACY = 1,
+    /* HC_UP_READ_MIX_Q8 keeps the pre-P5.2 32-hidden-channel, 256-thread
+     * shuffle kernel instead of the staged vectorized epilogue that preserves
+     * the same four-stream reduction order. A/B measurement only; both forms
+     * are bit-identical. */
+    YUUKA_ROUTE_HC_MIX_LEGACY = 1
 } yuuka_route;
+
+/* HC_UP_READ_MIX_Q8 u[1] input selector: apply the HC_SCALE_SILU expression
+ * (value * f[0] into SiLU) to raw FP32 low-rank rows in the input stage before
+ * their F16 conversion. u[1]=0 reads the rows ready for conversion. */
+#define YUUKA_HC_MIX_INPUT_SCALED_SILU 1u
 
 /* Op flags, gate modes and dtypes are defined in yuuka_types.h, which the
  * device translation units include directly. */
@@ -489,16 +499,22 @@ static inline int yuuka_moe_padded_rows(uint64_t rows, uint64_t experts,
  *
  * HC_UP_READ_MIX_Q8: prefill-only fused up projection and read-mix for
  *   Q8_0/Q4_K/Q5_K/Q6_K weights. n={rank,hidden,streams,rows}, u[0]=weight
- *   dtype. buf0 FP32 out [rows,hidden], buf1 FP32 low-rank input [rows,rank],
- *   buf2 packed weights [streams*hidden,rank], buf3 FP32 residual
- *   [rows,streams,hidden], buf4 FP32 per-(row,stream) norms scales
- *   [rows,streams], buf5 FP32 stream norm weights [streams,hidden]. The kernel
- *   reconstructs each lane's normalized value from the residual, the scale, and
- *   the norm weight, so no FP32 normalized matrix is required. It requires
- *   streams==4, rank divisible by 64, hidden divisible by 32, and rows>=128;
- *   the weight dtype also needs its block alignment on rank (256 for the
- *   K-quants). Otherwise the kernel fails and the caller keeps the split up
- *   projection and HC_READ_MIX.
+ *   dtype, route 0 selects the production staged epilogue and route
+ *   YUUKA_ROUTE_HC_MIX_LEGACY the pre-P5.2 lane-shuffle epilogue. Both keep the
+ *   same 32-hidden-channel, 256-thread, 128-token tile and are bit-identical.
+ *   u[1]=0 reads the low-rank rows ready for F16 conversion;
+ *   u[1]=YUUKA_HC_MIX_INPUT_SCALED_SILU applies hc_scaled_silu(value, f[0]) to
+ *   raw FP32 rows in the input stage (rejecting the F16-input form). buf0 FP32
+ *   out [rows,hidden], buf1 FP32 low-rank input [rows,rank] (or F16 with
+ *   YUUKA_OP_FLAG_HC_INPUT_F16), buf2 packed weights [streams*hidden,rank],
+ *   buf3 FP32 residual [rows,streams,hidden], buf4 FP32 per-(row,stream) norms
+ *   scales [rows,streams], buf5 FP32 stream norm weights [streams,hidden]. The
+ *   kernel reconstructs each lane's normalized value from the residual, the
+ *   scale, and the norm weight, so no FP32 normalized matrix is required. It
+ *   requires streams==4, rank divisible by 64, hidden divisible by 32, and
+ *   rows>=128; the weight dtype also needs its block alignment on rank (256
+ *   for the K-quants). Otherwise the kernel fails and the caller keeps the
+ *   split up projection and HC_READ_MIX.
  *
  * HC_NORM_QUANT_Q8: prefill-only fused norm + inject + Q8_1 quantize for the
  *   int8 down projection. n={hidden,streams,rows}, f[0]=eps. buf0 FP32 residual

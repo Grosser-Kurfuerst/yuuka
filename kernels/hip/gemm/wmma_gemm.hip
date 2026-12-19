@@ -1838,13 +1838,66 @@ constexpr int kHcMixTileM = 128;   // tokens per CTA
 constexpr int kHcMixStepK = 64;
 constexpr int kHcMixStreams = 4;
 
+#if defined(__gfx1151__)
+// stage_hc_mix_inputs_mode is the compile-time-specialized input stage used by
+// the production coalesced kernel: 0 reads F16 rows, 1 reads ready FP32 rows,
+// and 2 applies hc_scaled_silu to raw FP32 rows before rounding to F16.
+template <int TileM, int StepK, int Threads, int InputMode, bool FullTile = false>
+__device__ __forceinline__ void stage_hc_mix_inputs_mode(
+    uint4 * tile, const void * x, int64_t m0, int64_t k0, int64_t rows, int64_t n_in,
+    float input_scale) {
+    constexpr int kSpans = StepK / 8;
+    constexpr int kTotal = TileM * kSpans;
+    constexpr int kPer = (kTotal + Threads - 1) / Threads;
+    #pragma unroll
+    for (int p = 0; p < kPer; ++p) {
+        const int idx = p * Threads + threadIdx.x;
+        if (kTotal % Threads == 0 || idx < kTotal) {
+            const int r = idx / kSpans;
+            const int k8 = idx % kSpans;
+            uint4 packed{};
+            if (FullTile || m0 + r < rows) {
+                if constexpr (InputMode == 0) {
+                    packed = *reinterpret_cast<const uint4 *>(
+                        static_cast<const __half *>(x) + (m0 + r) * n_in + k0 + 8 * k8);
+                } else {
+                    const auto * src = reinterpret_cast<const float4 *>(
+                        static_cast<const float *>(x) + (m0 + r) * n_in + k0 + 8 * k8);
+                    const float4 first = src[0];
+                    const float4 second = src[1];
+                    float v0 = first.x, v1 = first.y, v2 = first.z, v3 = first.w;
+                    float v4 = second.x, v5 = second.y, v6 = second.z, v7 = second.w;
+                    if constexpr (InputMode == 2) {
+                        v0 = hc_scaled_silu(v0, input_scale);
+                        v1 = hc_scaled_silu(v1, input_scale);
+                        v2 = hc_scaled_silu(v2, input_scale);
+                        v3 = hc_scaled_silu(v3, input_scale);
+                        v4 = hc_scaled_silu(v4, input_scale);
+                        v5 = hc_scaled_silu(v5, input_scale);
+                        v6 = hc_scaled_silu(v6, input_scale);
+                        v7 = hc_scaled_silu(v7, input_scale);
+                    }
+                    const __half2 pair0 = __floats2half2_rn(v0, v1);
+                    const __half2 pair1 = __floats2half2_rn(v2, v3);
+                    const __half2 pair2 = __floats2half2_rn(v4, v5);
+                    const __half2 pair3 = __floats2half2_rn(v6, v7);
+                    packed = make_uint4(__builtin_bit_cast(uint32_t, pair0),
+                                        __builtin_bit_cast(uint32_t, pair1),
+                                        __builtin_bit_cast(uint32_t, pair2),
+                                        __builtin_bit_cast(uint32_t, pair3));
+                }
+            }
+            tile[direct_half8_offset<TileM>(r, k8)] = packed;
+        }
+    }
+}
+
 // stage_hc_mix_weights stages the up-projection tile so that the four stream
 // values of one hidden channel occupy four adjacent tile columns. Column
 // c = channel * 4 + stream maps to the packed weight row
 // stream * hidden + channel; the column order inside a 16-wide WMMA fragment
 // then places the four stream lanes of a channel next to each other, which the
 // read-mix epilogue folds with two half-wave shuffles.
-#if defined(__gfx1151__)
 constexpr int kHcMixTileN = 128;   // 32 hidden channels x 4 streams
 template <uint32_t DType>
 __device__ __forceinline__ void stage_hc_mix_weights(
@@ -1886,13 +1939,15 @@ __device__ __forceinline__ void stage_hc_mix_weights(
 // per-(row,stream) scale, and the stream norm weight. The four stream lanes of
 // a channel are adjacent inside a WMMA fragment, so two half-wave shuffles
 // reduce them and only the first stream lane writes the averaged row.
-template <uint32_t DType>
+template <uint32_t DType, int InputMode>
 __global__ void hc_up_read_mix_q8_kernel(float * out, const float * x, const uint8_t * w,
                                          const float * residual, const float * scales,
                                          const float * norm_w, int64_t rank,
                                          int64_t hidden, int64_t rows,
-                                         uint64_t row_bytes, bool input_f16) {
+                                         uint64_t row_bytes, bool input_f16,
+                                         float input_scale) {
 #if defined(__gfx1151__)
+    (void)input_f16;
     constexpr int kChannelWaves = kHcMixTileN / 16;          // 8
     constexpr int kTokenFrags = kHcMixTileM / 16;            // 8
     const int wave = threadIdx.x / 32;
@@ -1905,12 +1960,14 @@ __global__ void hc_up_read_mix_q8_kernel(float * out, const float * x, const uin
     __shared__ uint4 inputs[kHcMixTileM * kHcMixStepK / 8];
     DirectAccum accum[kTokenFrags]{};
     for (int64_t k = 0; k < rank; k += kHcMixStepK) {
-        if (input_f16) {
+        if constexpr (InputMode == 0) {
             stage_direct_f16_inputs<kHcMixTileM, kHcMixStepK>(
                 inputs, reinterpret_cast<const __half *>(x), m0, k, rows, rank);
+        } else if constexpr (InputMode == 1) {
+            stage_direct_fp16_inputs<kHcMixTileM, kHcMixStepK>(inputs, x, m0, k, rows, rank);
         } else {
-            stage_direct_fp16_inputs<kHcMixTileM, kHcMixStepK>(
-                inputs, x, m0, k, rows, rank);
+            stage_hc_mix_inputs_mode<kHcMixTileM, kHcMixStepK, kThreads, 2>(
+                inputs, x, m0, k, rows, rank, input_scale);
         }
         stage_hc_mix_weights<DType>(weights, w, channel0, k, hidden, row_bytes);
         __syncthreads();
@@ -1964,8 +2021,153 @@ __global__ void hc_up_read_mix_q8_kernel(float * out, const float * x, const uin
     (void)rows;
     (void)row_bytes;
     (void)input_f16;
+    (void)input_scale;
 #endif
 }
+
+// hc_up_read_mix_q8_staged_kernel is the production P5.2 32-hidden-channel
+// tile. It keeps the legacy WMMA accumulation chain and stages 16-token chunks
+// through the reused 32 KiB stage LDS: the WMMA lanes publish the four
+// stream sigmoid gates, the residual rows are transposed into the same
+// [row][channel][stream] layout with coalesced float4 loads, and each warp
+// computes one full 32-channel row with 4-stream vector loads and coalesced
+// output stores. The per-row arithmetic and stream reduction order
+// ((v0+v1)+(v2+v3)) are identical to the legacy shuffle kernel, so every output
+// is bit-identical; the legacy route retains the literal lane-shuffle form.
+template <uint32_t DType, bool FullTile, int InputMode>
+__global__ void hc_up_read_mix_q8_staged_kernel(
+    float * out, const float * x, const uint8_t * w, const float * residual,
+    const float * scales, const float * norm_w, int64_t rank, int64_t hidden,
+    int64_t rows, uint64_t row_bytes, float input_scale) {
+#if defined(__gfx1151__)
+    constexpr int kChannelWaves = kHcMixTileN / 16;          // 8
+    constexpr int kTokenFrags = kHcMixTileM / 16;            // 8
+    constexpr int kEpiRows = 16;
+    constexpr int kEpiChunks = kHcMixTileM / kEpiRows;       // 8
+    constexpr int kStageStride = 144;                        // 32 ch * 4 streams + pad
+    const int wave = threadIdx.x / 32;
+    const int lane = threadIdx.x % 32;
+    const int n_wave = (wave % kChannelWaves) * 16;
+    const int64_t m0 = static_cast<int64_t>(blockIdx.y) * kHcMixTileM;
+    const int64_t channel0 = static_cast<int64_t>(blockIdx.x) * 32;
+
+    __shared__ __align__(16) uint4 storage[2048];  // weights + inputs, then stages
+    uint4 * weights = storage;
+    uint4 * inputs = storage + 1024;
+    DirectAccum accum[kTokenFrags]{};
+    for (int64_t k = 0; k < rank; k += kHcMixStepK) {
+        stage_hc_mix_inputs_mode<kHcMixTileM, kHcMixStepK, kThreads, InputMode, FullTile>(
+            inputs, x, m0, k, rows, rank, input_scale);
+        stage_hc_mix_weights<DType>(weights, w, channel0, k, hidden, row_bytes);
+        __syncthreads();
+        #pragma unroll
+        for (int k16 = 0; k16 < kHcMixStepK / 16; ++k16) {
+            const auto b = direct_operand<kHcMixTileN>(
+                weights, n_wave + (lane & 15), k16, lane >> 4);
+            #pragma unroll
+            for (int t = 0; t < kTokenFrags; ++t) {
+                const auto a = direct_operand<kHcMixTileM>(
+                    inputs, t * 16 + (lane & 15), k16, lane >> 4);
+                accum[t] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, accum[t]);
+            }
+        }
+        __syncthreads();
+    }
+
+    float * gate_stage = reinterpret_cast<float *>(storage);
+    float * res_stage = gate_stage + kEpiRows * kStageStride;
+    const int tid = threadIdx.x;
+    const int stream = lane & 3;
+    const int gate_channel = n_wave / 4 + ((lane & 15) >> 2);
+    const int load_group_index = tid & 127;
+    const int load_row16 = load_group_index >> 3;
+    const int load_cg = load_group_index & 7;
+    const int stream_pair = tid >> 7;
+    const int row_slot = tid >> 5;
+    const int ch = tid & 31;
+    const int64_t gn = channel0 + ch;
+    const float nw0 = norm_w[0 * hidden + gn];
+    const float nw1 = norm_w[1 * hidden + gn];
+    const float nw2 = norm_w[2 * hidden + gn];
+    const float nw3 = norm_w[3 * hidden + gn];
+    #pragma unroll
+    for (int chunk = 0; chunk < kEpiChunks; ++chunk) {
+        const int64_t chunk_row0 = m0 + static_cast<int64_t>(chunk) * kEpiRows;
+        const int64_t load_token = chunk_row0 + load_row16;
+        if (FullTile || load_token < rows) {
+            const int64_t base = channel0 + load_cg * 4;
+            float * dst = res_stage + load_row16 * kStageStride + load_cg * 16;
+            if (stream_pair == 0) {
+                const float4 s0 = *reinterpret_cast<const float4 *>(
+                    residual + (load_token * kHcMixStreams + 0) * hidden + base);
+                const float4 s1 = *reinterpret_cast<const float4 *>(
+                    residual + (load_token * kHcMixStreams + 1) * hidden + base);
+                *reinterpret_cast<float2 *>(dst + 0) = make_float2(s0.x, s1.x);
+                *reinterpret_cast<float2 *>(dst + 4) = make_float2(s0.y, s1.y);
+                *reinterpret_cast<float2 *>(dst + 8) = make_float2(s0.z, s1.z);
+                *reinterpret_cast<float2 *>(dst + 12) = make_float2(s0.w, s1.w);
+            } else {
+                const float4 s2 = *reinterpret_cast<const float4 *>(
+                    residual + (load_token * kHcMixStreams + 2) * hidden + base);
+                const float4 s3 = *reinterpret_cast<const float4 *>(
+                    residual + (load_token * kHcMixStreams + 3) * hidden + base);
+                *reinterpret_cast<float2 *>(dst + 2) = make_float2(s2.x, s3.x);
+                *reinterpret_cast<float2 *>(dst + 6) = make_float2(s2.y, s3.y);
+                *reinterpret_cast<float2 *>(dst + 10) = make_float2(s2.z, s3.z);
+                *reinterpret_cast<float2 *>(dst + 14) = make_float2(s2.w, s3.w);
+            }
+        }
+        #pragma unroll
+        for (int e = 0; e < 8; ++e) {
+            const int local_row = 2 * e + (lane >> 4);
+            const float gate = gate_activation(accum[chunk][e], YUUKA_GATE_SIGMOID);
+            gate_stage[local_row * kStageStride + gate_channel * 4 + stream] = gate;
+        }
+        __syncthreads();
+        #pragma unroll
+        for (int rr = 0; rr < 2; ++rr) {
+            const int local_row = row_slot + rr * 8;
+            const int64_t row = chunk_row0 + local_row;
+            if (FullTile || row < rows) {
+                const float4 g = *reinterpret_cast<const float4 *>(
+                    gate_stage + local_row * kStageStride + ch * 4);
+                const float4 r = *reinterpret_cast<const float4 *>(
+                    res_stage + local_row * kStageStride + ch * 4);
+                const float4 sc = *reinterpret_cast<const float4 *>(scales + row * 4);
+                const float na0 = r.x * sc.x * nw0;
+                const float na1 = r.y * sc.y * nw1;
+                const float na2 = r.z * sc.z * nw2;
+                const float na3 = r.w * sc.w * nw3;
+                float v0 = na0 * g.x;
+                float v1 = na1 * g.y;
+                float v2 = na2 * g.z;
+                float v3 = na3 * g.w;
+                // Keep each stream product rounded before the reduction tree;
+                // otherwise the compiler contracts one product into the add.
+                asm volatile("" : "+v"(v0), "+v"(v1), "+v"(v2), "+v"(v3));
+                const float v01 = __fadd_rn(v0, v1);
+                const float v23 = __fadd_rn(v2, v3);
+                const float total = __fadd_rn(v01, v23);
+                out[row * hidden + gn] = __fmul_rn(0.25f, total);
+            }
+        }
+        __syncthreads();
+    }
+#else
+    (void)out;
+    (void)x;
+    (void)w;
+    (void)residual;
+    (void)scales;
+    (void)norm_w;
+    (void)rank;
+    (void)hidden;
+    (void)rows;
+    (void)row_bytes;
+    (void)input_scale;
+#endif
+}
+
 #endif
 
 } // namespace
@@ -2751,12 +2953,14 @@ void launch_gemm_wmma_swiglu_f16out(void * out, const float * x,
 hipError_t launch_hc_up_read_mix_q8(float * out, const float * x, const void * w,
     const float * residual, const float * scales, const float * norm_w,
     uint64_t rank, uint64_t hidden, uint64_t streams, uint64_t rows,
-    uint32_t dtype, hipStream_t stream, bool input_f16) {
+    uint32_t dtype, hipStream_t stream, bool input_f16, bool legacy,
+    bool scale_silu, float input_scale) {
 #if defined(YUUKA_DIRECT_FP16_WMMA)
     if (streams != kHcMixStreams || rank == 0 || rank % kHcMixStepK != 0 ||
         hidden == 0 || hidden % 32 != 0 || rows < kHcMixTileM ||
         rows > 65535ull * kHcMixTileM || out == nullptr || x == nullptr || w == nullptr ||
-        residual == nullptr || scales == nullptr || norm_w == nullptr) {
+        residual == nullptr || scales == nullptr || norm_w == nullptr ||
+        (scale_silu && input_f16)) {
         return hipErrorInvalidValue;
     }
     const uint64_t row_bytes = yuuka_packed_row_bytes(dtype, rank);
@@ -2769,36 +2973,49 @@ hipError_t launch_hc_up_read_mix_q8(float * out, const float * x, const void * w
         return hipErrorInvalidValue;
     }
     const auto * weights = static_cast<const uint8_t *>(w);
+    const bool legacy_route =
+        legacy || (reinterpret_cast<uintptr_t>(scales) % alignof(float4) != 0);
     const dim3 grid(static_cast<unsigned>(hidden / 32),
                     static_cast<unsigned>((rows + kHcMixTileM - 1) / kHcMixTileM));
+    auto launch = [&](auto tag) {
+        constexpr uint32_t D = decltype(tag)::value;
+        auto launch_mode = [&](auto mode_tag) {
+            constexpr int Mode = decltype(mode_tag)::value;
+            if (legacy_route) {
+                hc_up_read_mix_q8_kernel<D, Mode><<<grid, kThreads, 0, stream>>>(
+                    out, x, weights, residual, scales, norm_w,
+                    static_cast<int64_t>(rank), static_cast<int64_t>(hidden),
+                    static_cast<int64_t>(rows), row_bytes, input_f16, input_scale);
+            } else if (rows % kHcMixTileM == 0) {
+                hc_up_read_mix_q8_staged_kernel<D, true, Mode>
+                    <<<grid, kThreads, 0, stream>>>(
+                        out, x, weights, residual, scales, norm_w,
+                        static_cast<int64_t>(rank), static_cast<int64_t>(hidden),
+                        static_cast<int64_t>(rows), row_bytes, input_scale);
+            } else {
+                hc_up_read_mix_q8_staged_kernel<D, false, Mode>
+                    <<<grid, kThreads, 0, stream>>>(
+                        out, x, weights, residual, scales, norm_w,
+                        static_cast<int64_t>(rank), static_cast<int64_t>(hidden),
+                        static_cast<int64_t>(rows), row_bytes, input_scale);
+            }
+        };
+        if (input_f16) {
+            launch_mode(std::integral_constant<int, 0>{});
+        } else if (scale_silu) {
+            launch_mode(std::integral_constant<int, 2>{});
+        } else {
+            launch_mode(std::integral_constant<int, 1>{});
+        }
+    };
     switch (dtype) {
-        case YUUKA_DTYPE_Q8_0:
-            hc_up_read_mix_q8_kernel<YUUKA_DTYPE_Q8_0><<<grid, kThreads, 0, stream>>>(
-                out, x, weights, residual, scales, norm_w,
-                static_cast<int64_t>(rank), static_cast<int64_t>(hidden),
-                static_cast<int64_t>(rows), row_bytes, input_f16);
-            return hipGetLastError();
-        case YUUKA_DTYPE_Q6_K:
-            hc_up_read_mix_q8_kernel<YUUKA_DTYPE_Q6_K><<<grid, kThreads, 0, stream>>>(
-                out, x, weights, residual, scales, norm_w,
-                static_cast<int64_t>(rank), static_cast<int64_t>(hidden),
-                static_cast<int64_t>(rows), row_bytes, input_f16);
-            return hipGetLastError();
-        case YUUKA_DTYPE_Q4_K:
-            hc_up_read_mix_q8_kernel<YUUKA_DTYPE_Q4_K><<<grid, kThreads, 0, stream>>>(
-                out, x, weights, residual, scales, norm_w,
-                static_cast<int64_t>(rank), static_cast<int64_t>(hidden),
-                static_cast<int64_t>(rows), row_bytes, input_f16);
-            return hipGetLastError();
-        case YUUKA_DTYPE_Q5_K:
-            hc_up_read_mix_q8_kernel<YUUKA_DTYPE_Q5_K><<<grid, kThreads, 0, stream>>>(
-                out, x, weights, residual, scales, norm_w,
-                static_cast<int64_t>(rank), static_cast<int64_t>(hidden),
-                static_cast<int64_t>(rows), row_bytes, input_f16);
-            return hipGetLastError();
-        default:
-            return hipErrorNotSupported;
+        case YUUKA_DTYPE_Q8_0: launch(std::integral_constant<uint32_t, YUUKA_DTYPE_Q8_0>{}); break;
+        case YUUKA_DTYPE_Q6_K: launch(std::integral_constant<uint32_t, YUUKA_DTYPE_Q6_K>{}); break;
+        case YUUKA_DTYPE_Q4_K: launch(std::integral_constant<uint32_t, YUUKA_DTYPE_Q4_K>{}); break;
+        case YUUKA_DTYPE_Q5_K: launch(std::integral_constant<uint32_t, YUUKA_DTYPE_Q5_K>{}); break;
+        default: return hipErrorNotSupported;
     }
+    return hipGetLastError();
 #else
     (void)out;
     (void)x;
@@ -2813,6 +3030,9 @@ hipError_t launch_hc_up_read_mix_q8(float * out, const float * x, const void * w
     (void)dtype;
     (void)stream;
     (void)input_f16;
+    (void)legacy;
+    (void)scale_silu;
+    (void)input_scale;
     return hipErrorNotSupported;
 #endif
 }

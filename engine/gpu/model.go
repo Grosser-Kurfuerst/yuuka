@@ -272,6 +272,11 @@ type Qwen4ExpOptions struct {
 	// order) for A/B measurement. Both forms are bit-identical.
 	DisablePrefillDensePrefetch bool
 
+	// DisablePrefillHCMixRetile restores the pre-P5.2 lane-shuffle
+	// hyper-connection up/read-mix epilogue and the standalone HC_SCALE_SILU
+	// input pass for A/B measurement. Both forms are bit-identical.
+	DisablePrefillHCMixRetile bool
+
 	// DisablePrefillSSMConv keeps the standalone four-tap convolution before
 	// the gated delta-net recurrence instead of fusing it into the wide F16
 	// input projection's epilogue. It exists so the two routes can be compared

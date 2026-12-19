@@ -510,6 +510,35 @@ saved; first milestone 15–25%).
   streams with two token waves, and folding `hc_scale_silu` into the input
   stage. Preserve the four-stream shuffles and per-row arithmetic.
 - Target: 66.0 -> 45–50 ms.
+- Landed 2026-12-19: ABI 45 adds `YUUKA_ROUTE_HC_MIX_LEGACY` (route 1) on
+  `HC_UP_READ_MIX_Q8` and `YUUKA_HC_MIX_INPUT_SCALED_SILU` as the `u[1]`
+  fused scaled-SiLU input mode. The production route keeps the 32-hidden
+  channel, 256-thread, 128-token tile and K/WMMA accumulation chain, but stages
+  16-token chunks of residual rows and sigmoid gates in the reused 32 KiB
+  stage LDS and computes each 32-channel row with coalesced float4 gate and
+  residual loads and coalesced FP32 output stores. It preserves the legacy
+  four-stream reduction order `(v0 + v1) + (v2 + v3)` and per-row arithmetic
+  bit for bit (an explicit rounding barrier prevents product/add contraction);
+  the production epilogue replaces the lane-shuffle exchange with the
+  equivalent per-thread reduction, while the legacy route retains the literal
+  lane-shuffle epilogue. The FP32 input stage
+  applies `hc_scaled_silu(value, f[0])` before F16 conversion for the
+  non-tiled path and removes the standalone `HC_SCALE_SILU` pass, while
+  `Options.DisablePrefillHCMixRetile` / `YUUKA_QWEN4_NO_HC_MIX_RETILE=1`
+  restores both the lane-shuffle epilogue and the split pass for A/B. Three
+  alternating 2048-row attribution pairs moved `hc_up_read_mix_q8`
+  69.32 -> 44.80 ms (-24.53 ms, -35.4%), whole-plan event median
+  799.23 -> 781.02 ms (median pairwise delta -15.93 ms), and wall median
+  805.43 -> 787.03 ms (-16.50 ms median pairwise delta); real prompt-2048 wall
+  p50 measured 0.776-0.777 s (2635-2651 tok/s), prompt 512 0.229 s, prompt 128
+  0.105 s, and decode 0.146 s. The 512-thread 64-hidden-channel x two-token-wave
+  tile (219-222 VGPR, 49,152 B LDS, 6 waves/SIMD; slower), a 512-thread
+  256-token tile (54.0 vs 50.2 ms), weight-major launch order (57.9 vs
+  50.2 ms), and register weight prefetch (neutral/slower) were measured slower
+  and rejected; the magic Q8_0 decode was also not bit-identical on the real
+  checkpoint's HC weights, so the production stage keeps scalar decode. Details
+  are recorded in the
+  [GSQ-RCO benchmark](../benchmarks/qwen4_35b_a3b_gsq_rco_iq3_xxs.md#prefill-p52-hc-upread-mix-retile-2026-12-19).
 
 **P5.3 Packed attention**
 
@@ -557,7 +586,9 @@ overlap 0–15; alternatives are not additive unless each passes its gate).
   measured down 82.6 -> 73.6 ms but reduce 63.2 -> 65.4 ms (net ~7 ms) because
   of unpack overhead; only retain it if a vectorized half-read reduce raises the
   net gain to >= 10 ms and the fast-route gates pass.
-- Fold `hc_scale_silu` into the HC up stage if P5.2 does not already remove it.
+- ~~Fold `hc_scale_silu` into the HC up stage if P5.2 does not already remove
+  it.~~ Landed in P5.2 as `YUUKA_HC_MIX_INPUT_SCALED_SILU` for the non-tiled
+  FP32 input path; the W8A8 route stays fused in the MMQ F16 down epilogue.
 
 Estimated P6 total: **5–10 ms**.
 
@@ -675,6 +706,11 @@ Rejected or do not repeat:
   channel blocks are rejected: each measured slower than the prefetched
   direct-store 256x128 tile with adaptive four-block wide-output raster order
   (see the P5.1 note above).
+- The P5.2 512-thread 64-hidden-channel x four-stream tile, 512-thread
+  256-token tile, weight-major launch order, register weight prefetch, and
+  magic Q8_0 decode for HC weights are rejected: the tiles and launch order
+  measured slower, the prefetch was neutral/slower, and the magic decoder was
+  not bit-identical on the real checkpoint (see the P5.2 note above).
 
 ## 7. Reproduction references
 

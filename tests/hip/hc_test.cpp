@@ -1,5 +1,6 @@
 #include "operator_fixture.h"
 
+#include <algorithm>
 #include <cstring>
 #include <limits>
 
@@ -515,6 +516,143 @@ void check_up_mix_q8(yuuka_test::Fixture & f, int rows, int hidden, int rank,
     float peak = 1.0f;
     for (float value : want) peak = std::fmax(peak, std::fabs(value));
     compare("HC up/mix Q8", got, want, 5e-3f * peak);
+}
+
+// check_up_mix_q8_routes compares the P5.2 staged vectorized epilogue with the
+// legacy lane-shuffle epilogue, F16 and FP32 inputs, partial row tiles, and the
+// scaled-SiLU input mode against the split HC_SCALE_SILU plus up/read-mix
+// reference. Every pair must match byte for byte.
+void check_up_mix_q8_routes(yuuka_test::Fixture & f, int rows, int hidden, int rank,
+                            uint32_t weight_dtype, bool misaligned_scales = false) {
+    using yuuka_test::check;
+    constexpr int streams = 4;
+    const int cols = streams * hidden;
+    const size_t size = size_t(rows) * cols;
+    std::vector<float> input(size_t(rows) * rank);
+    for (size_t i = 0; i < input.size(); ++i) {
+        input[i] = float(int(i % 71) - 35) * 0.013f;
+    }
+    const auto packed_weights = weight_dtype == YUUKA_DTYPE_Q8_0
+        ? q8_weights(size_t(cols), size_t(rank))
+        : kquant_weights(weight_dtype, size_t(cols), size_t(rank), 19);
+    std::vector<float> residual(size), scales(size_t(rows) * streams);
+    std::vector<float> norm_weights(size_t(streams) * hidden);
+    for (size_t i = 0; i < residual.size(); ++i) {
+        residual[i] = float(int(i % 53) - 26) * 0.017f;
+    }
+    for (size_t i = 0; i < scales.size(); ++i) {
+        scales[i] = 0.25f + (i % 7) * 0.031f;
+    }
+    std::vector<float> scales_storage;
+    uint64_t scale_off = 0;
+    if (misaligned_scales) {
+        scales_storage.assign(scales.size() + 1, 99.0f);
+        std::copy(scales.begin(), scales.end(), scales_storage.begin() + 1);
+        scale_off = sizeof(float);
+    }
+    for (size_t i = 0; i < norm_weights.size(); ++i) {
+        norm_weights[i] = 0.7f + (i % 29) * 0.11f;
+    }
+    auto * x = f.upload(input);
+    auto * x16 = f.alloc(input.size() * sizeof(uint16_t));
+    auto * x_silu = f.upload(input);
+    auto * w = f.upload(packed_weights);
+    auto * residual_buf = f.upload(residual);
+    auto * scales_buf = f.upload(misaligned_scales ? scales_storage : scales);
+    auto * norm_buf = f.upload(norm_weights);
+    auto * cast_plan = f.plan();
+    yuuka_op cast{};
+    cast.code = YUUKA_OP_CAST_F16;
+    cast.buf[0] = x;
+    cast.buf[1] = x16;
+    cast.n[0] = uint64_t(rows) * uint64_t(rank);
+    check(yuuka_plan_add(cast_plan, &cast), "add HC up/mix F16 input cast");
+    f.execute(cast_plan);
+    auto add_up = [&](yuuka_plan * plan, yuuka_buffer * out, yuuka_buffer * in,
+                      uint32_t flags, uint32_t route, uint32_t input_mode,
+                      float scale) {
+        yuuka_op op{};
+        op.code = YUUKA_OP_HC_UP_READ_MIX_Q8;
+        op.flags = flags;
+        op.route = route;
+        op.buf[0] = out; op.buf[1] = in; op.buf[2] = w;
+        op.buf[3] = residual_buf; op.buf[4] = scales_buf; op.buf[5] = norm_buf;
+        op.off[4] = scale_off;
+        op.n[0] = uint64_t(rank); op.n[1] = uint64_t(hidden);
+        op.n[2] = uint64_t(streams); op.n[3] = uint64_t(rows);
+        op.u[0] = weight_dtype;
+        op.u[1] = input_mode;
+        op.f[0] = scale;
+        check(yuuka_plan_add(plan, &op), "add HC up/mix route op");
+    };
+    const size_t out_bytes = size_t(rows) * hidden * 4;
+    auto * default_f32 = f.alloc(out_bytes);
+    auto * legacy_f32 = f.alloc(out_bytes);
+    auto * default_f16 = f.alloc(out_bytes);
+    auto * legacy_f16 = f.alloc(out_bytes);
+    auto * split_silu = f.alloc(out_bytes);
+    auto * default_silu = f.alloc(out_bytes);
+    auto * legacy_silu = f.alloc(out_bytes);
+    auto * legacy_plan = f.plan();
+    add_up(legacy_plan, legacy_f32, x, 0, YUUKA_ROUTE_HC_MIX_LEGACY, 0, 0.0f);
+    add_up(legacy_plan, legacy_f16, x16, YUUKA_OP_FLAG_HC_INPUT_F16,
+           YUUKA_ROUTE_HC_MIX_LEGACY, 0, 0.0f);
+    add_up(legacy_plan, legacy_silu, x_silu, 0, YUUKA_ROUTE_HC_MIX_LEGACY,
+           YUUKA_HC_MIX_INPUT_SCALED_SILU, 0.25f);
+    f.execute(legacy_plan);
+
+    auto * default_plan = f.plan();
+    add_up(default_plan, default_f32, x, 0, YUUKA_ROUTE_DEFAULT, 0, 0.0f);
+    add_up(default_plan, default_f16, x16, YUUKA_OP_FLAG_HC_INPUT_F16,
+           YUUKA_ROUTE_DEFAULT, 0, 0.0f);
+    add_up(default_plan, default_silu, x_silu, 0, YUUKA_ROUTE_DEFAULT,
+           YUUKA_HC_MIX_INPUT_SCALED_SILU, 0.25f);
+    f.execute(default_plan);
+
+    // The split reference scales/SiLu's a separate FP32 copy and then runs the
+    // legacy tile over the ready rows.
+    auto * split = f.plan();
+    yuuka_op scale{};
+    scale.code = YUUKA_OP_HC_SCALE_SILU;
+    scale.buf[0] = x_silu;
+    scale.n[0] = uint64_t(rows) * uint64_t(rank);
+    scale.f[0] = 0.25f;
+    check(yuuka_plan_add(split, &scale), "add split HC scale/SiLU");
+    add_up(split, split_silu, x_silu, 0, YUUKA_ROUTE_HC_MIX_LEGACY, 0, 0.0f);
+    f.execute(split);
+
+    const auto bytes_of = [&](yuuka_buffer * buf) {
+        return f.download<uint8_t>(buf, out_bytes);
+    };
+    bool matched = true;
+    const auto same = [&](const char * label, yuuka_buffer * a, yuuka_buffer * b) {
+        const auto ba = bytes_of(a), bb = bytes_of(b);
+        if (ba == bb) return;
+        matched = false;
+        const auto fa = f.download<float>(a, out_bytes / 4);
+        const auto fb = f.download<float>(b, out_bytes / 4);
+        size_t bad = 0, first = 0;
+        float max_diff = 0.0f;
+        for (size_t i = 0; i < fa.size(); ++i) {
+            if (fa[i] != fb[i]) {
+                if (bad == 0) first = i;
+                max_diff = std::fmax(max_diff, std::fabs(fa[i] - fb[i]));
+                bad++;
+            }
+        }
+        std::fprintf(stderr, "HC up/mix route mismatch: %s rows=%d hidden=%d rank=%d dtype=%u bad=%zu first=%zu a=%.9g b=%.9g max=%.9g\n",
+                     label, rows, hidden, rank, weight_dtype, bad, first,
+                     fa[first], fb[first], max_diff);
+    };
+    same("default vs legacy FP32", default_f32, legacy_f32);
+    same("default vs legacy F16", default_f16, legacy_f16);
+    same("FP32 vs F16 input", default_f32, default_f16);
+    same("default vs legacy scaled-SiLU", default_silu, legacy_silu);
+    same("scaled-SiLU default vs split", default_silu, split_silu);
+    same("scaled-SiLU legacy vs split", legacy_silu, split_silu);
+    if (!matched) {
+        throw std::runtime_error("HC up/mix Q8 route differs bitwise");
+    }
 }
 
 void check_norm_quant_q8(yuuka_test::Fixture & f, int rows, int hidden,
@@ -1304,6 +1442,14 @@ int main() {
         check_up_mix_q8(fixture, rows, 2048, 256, YUUKA_DTYPE_Q6_K);
     }
     check_up_mix_q8(fixture, 128, 2560, 320);
+    for (int rows : {128, 130, 512}) {
+        check_up_mix_q8_routes(fixture, rows, 2048, 256, YUUKA_DTYPE_Q8_0);
+        check_up_mix_q8_routes(fixture, rows, 2048, 256, YUUKA_DTYPE_Q4_K);
+        check_up_mix_q8_routes(fixture, rows, 2048, 256, YUUKA_DTYPE_Q5_K);
+        check_up_mix_q8_routes(fixture, rows, 2048, 256, YUUKA_DTYPE_Q6_K);
+    }
+    check_up_mix_q8_routes(fixture, 128, 2560, 320, YUUKA_DTYPE_Q8_0);
+    check_up_mix_q8_routes(fixture, 128, 2048, 256, YUUKA_DTYPE_Q8_0, true);
     for (int rows : {64, 128, 512}) {
         check_norm_quant_q8(fixture, rows, 2048);
     }

@@ -122,6 +122,9 @@ const (
 	RouteAttentionPrefillPaged uint32 = 1
 	RouteMoERouteSelected      uint32 = 1
 	RouteGemmF16Legacy         uint32 = 1
+	// RouteHCMixLegacy keeps the pre-P5.2 lane-shuffle HC up/read-mix
+	// epilogue; route 0 runs the staged vectorized epilogue.
+	RouteHCMixLegacy uint32 = 1
 )
 
 // OpRole names what a plan operation holds in one of its buffer slots. The role

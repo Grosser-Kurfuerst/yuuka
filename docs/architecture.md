@@ -458,6 +458,17 @@ Event -> Go completion -> sampling/streaming
   input and output may share a buffer range; every other writable overlap is
   rejected. `Options.DisablePrefillHCCombineNorm` selects the split pair for
   A/B measurement.
+- ABI 45 adds `YUUKA_ROUTE_HC_MIX_LEGACY` on `HC_UP_READ_MIX_Q8` and
+  `YUUKA_HC_MIX_INPUT_SCALED_SILU` as its `u[1]` input selector. Route 0 stages
+  16-token chunks of sigmoid gates and residual rows in the reused 32 KiB LDS
+  and computes each 32-channel row with coalesced float4 loads/stores in the
+  legacy four-stream reduction order; route 1 keeps the pre-P5.2 lane-shuffle
+  epilogue, and `u[1]=1` folds `hc_scaled_silu(value, f[0])` into the FP32 input
+  stage. Both routes and both input modes are bit-identical; the production
+  route falls back to the legacy epilogue for a non-16-byte-aligned scales
+  pointer. `Options.DisablePrefillHCMixRetile` /
+  `YUUKA_QWEN4_NO_HC_MIX_RETILE=1` restore the legacy epilogue and standalone
+  `HC_SCALE_SILU` pass for A/B.
 - ABI 44 adds `YUUKA_ROUTE_GEMM_F16_LEGACY` on the wide F16 dense GEMM
   path. The default route runs the register-prefetched wide kernel: the next
   K64 activation tile and decoded weight spans are loaded/decoded into

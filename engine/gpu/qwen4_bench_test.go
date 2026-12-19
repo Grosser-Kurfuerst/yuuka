@@ -622,6 +622,9 @@ func BenchmarkRealQwen4GPUAttribution(b *testing.B) {
 	// YUUKA_QWEN4_NO_DENSE_PREFETCH=1 is the P5.1 A/B arm: it keeps the
 	// pre-P5.1 wide F16 dense loop and launch order without register prefetch.
 	q4.DisablePrefillDensePrefetch = os.Getenv("YUUKA_QWEN4_NO_DENSE_PREFETCH") == "1"
+	// YUUKA_QWEN4_NO_HC_MIX_RETILE=1 is the P5.2 A/B arm: it keeps the pre-P5.2
+	// lane-shuffle up/read-mix epilogue and standalone scaled-SiLU pass.
+	q4.DisablePrefillHCMixRetile = os.Getenv("YUUKA_QWEN4_NO_HC_MIX_RETILE") == "1"
 	if text := os.Getenv("YUUKA_QWEN4_DENSE_TILE"); text != "" {
 		n, err := strconv.Atoi(text)
 		require(err)

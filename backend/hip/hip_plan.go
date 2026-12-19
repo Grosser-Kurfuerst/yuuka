@@ -117,6 +117,19 @@ const (
 	GemmF16Legacy GemmF16Variant = GemmF16Variant(RouteGemmF16Legacy)
 )
 
+// HCMixVariant selects the HC_UP_READ_MIX_Q8 epilogue. The default stages the
+// four-stream gates and residual rows for the P5.2 vectorized epilogue while
+// preserving the legacy reduction order; HCMixLegacy keeps the pre-P5.2
+// lane-shuffle epilogue for A/B measurement. Both forms are bit-identical.
+type HCMixVariant uint32
+
+const (
+	// HCMixDefault selects the production staged hyper-connection epilogue.
+	HCMixDefault HCMixVariant = 0
+	// HCMixLegacy selects the pre-P5.2 lane-shuffle epilogue for A/B.
+	HCMixLegacy HCMixVariant = HCMixVariant(RouteHCMixLegacy)
+)
+
 const (
 	// GemmAuto uses the compiled default for the dtype.
 	GemmAuto GemmPath = 0

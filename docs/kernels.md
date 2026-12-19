@@ -936,8 +936,23 @@ kernel and reconstructs each stream lane as `(residual * scale) * norm_weight`.
 Each CTA owns 32 hidden channels for all four streams of 128 tokens, so the
 streams of a channel occupy four adjacent columns of one 16-wide WMMA fragment
 and the decoded weight tile serves the whole row block exactly like the wide
-dense tile. Two half-wave shuffles reduce the four stream lanes and only the
-first lane writes the averaged row. This supersedes the earlier rejected
+dense tile. The ABI 45 production route stages 16-token chunks of sigmoid gates
+and residual rows through the reused 32 KiB stage LDS (coalesced float4 loads
+from the residual stream rows, transposed into `[row][channel][stream]`) and
+computes one full 32-channel row per warp with float4 gate/residual loads and
+coalesced FP32 row stores. It keeps the legacy four-stream reduction order
+`(v0 + v1) + (v2 + v3)` and per-row arithmetic exactly; an explicit rounding
+barrier prevents the compiler from contracting a stream product into the
+reduction add. The ABI 45 `YUUKA_ROUTE_HC_MIX_LEGACY` route keeps the pre-P5.2
+lane-shuffle epilogue, where two half-wave shuffles reduce the four stream lanes
+and only the first lane writes the averaged row. The two routes are
+bit-identical; `Options.DisablePrefillHCMixRetile` /
+`YUUKA_QWEN4_NO_HC_MIX_RETILE=1` select the legacy route for A/B. The FP32 input
+stage accepts `u[1]=YUUKA_HC_MIX_INPUT_SCALED_SILU` with `f[0]` as the scale
+and applies `hc_scaled_silu` to each raw row before the F16 conversion, removing
+the standalone `HC_SCALE_SILU` pass on the non-tiled path; the planner uses it
+for the K-quant/outlier path and `DisablePrefillW8A8`, while the W8A8 route
+stays fused in the MMQ F16 down epilogue. This supersedes the earlier rejected
 `HC_UP_MIX_Q8` prototype, which kept four separate accumulator sets and extra
 stage buffers; the current kernel keeps one accumulator set and one decoded
 weight tile. The plan selects the pair on gfx1151 for the Qwen4 fast prefill at
@@ -1015,7 +1030,27 @@ faster on F16 rows and the flag moves the fast-route cosine. The op requires
 four streams, `hidden % 4 == 0`, `(hidden * streams) % 128 == 0`, and a row that
 fits the 56 KiB LDS stage.
 
-ABI 44 is the current version. It adds `YUUKA_ROUTE_GEMM_F16_LEGACY` (route 1)
+ABI 45 is the current version. It adds `YUUKA_ROUTE_HC_MIX_LEGACY` (route 1)
+on `HC_UP_READ_MIX_Q8` and the `u[1]=YUUKA_HC_MIX_INPUT_SCALED_SILU` input
+selector. Route 0 is the staged vectorized epilogue preserving the legacy
+four-stream reduction order, route 1 keeps the pre-P5.2 lane-shuffle epilogue,
+and `u[1]=1` applies `hc_scaled_silu(value, f[0])` to raw FP32 low-rank rows in
+the input stage before F16 conversion (`u[1]=1` and `HC_INPUT_F16` are mutually
+exclusive). Unknown routes, unknown input modes, and non-finite scales are
+rejected at plan-add time; the two routes and input modes are bit-identical.
+The staged route needs 16-byte-aligned scales rows and falls back to the legacy
+epilogue for a misaligned pointer. `Options.DisablePrefillHCMixRetile` /
+`YUUKA_QWEN4_NO_HC_MIX_RETILE=1` select the legacy route and the standalone
+`HC_SCALE_SILU` pass for A/B. `hip_hc_correctness` compares both routes, F16
+and FP32 inputs, partial row tiles, and the scaled-SiLU input mode against the
+split reference bit for bit across Q8_0/Q4_K/Q5_K/Q6_K; `hip_plan_validation`
+pins route/mode/scale/flag rejections; `gpu.TestQwen4PrefillHCW8A8` and
+`hip.TestHCMixRetilePlan` pin planner eligibility and plan fields; and
+`TestRealQwen4ExpPrefillHCMixRetileBitwise` requires zero differing logits at
+128/512/2048 rows and repeated-prefill determinism (the W8A8 gate also covers
+the folded scaled-SiLU path against the split arm).
+
+ABI 44 adds `YUUKA_ROUTE_GEMM_F16_LEGACY` (route 1)
 to the F16_128 GEMM path; route 0 is the register-prefetched kernel with the
 adaptive wide-output raster order, and the legacy route keeps the pre-P5.1
 one-stage loop and weight-fastest launch order for A/B measurement. Unknown
@@ -1455,13 +1490,16 @@ declaration. The per-shape cells and the achieved rate of each route are in
 | Fused SSM convolution epilogue | Q8_0/BF16/F16/Q4_K/Q5_K/Q6_K/IQ4_XS, N%256 == 0 | `GEMM` path `F16_128` + `SSM_CONV` | 186-190 prefetched (F16 241) / 158-179 legacy | 49,152 static | Bit-identical to the split projection plus standalone convolution; prefetched K-quant/Q8/BF16/IQ4 forms stay at 8 waves/SIMD and the F16 form drops to 5 |
 | Fused attention projection epilogues | Q8_0/BF16/F16/Q4_K/Q5_K/Q6_K/IQ4_XS, N%256 == 0 | `GEMM` path `F16_128` + `F16_ACT` + `ATTN_NORM_ROPE` / `ATTN_KV_STORE` | 243-248 query/key, 187-192 value | 49,152 static | Bit-identical to the split norm/RoPE/KV sequence; the query/key epilogue runs at 5 waves/SIMD and the value epilogue at 8 |
 | SSM convolution boundary pass | FP32, four taps | `RECURRENT_CHUNK` + `SSM_CONV_APPLIED` | 66 | 0 | Same `ssm_conv4_value` order as every convolution route |
+| HC up/read-mix Q8 | Q8_0/Q4_K/Q5_K/Q6_K, rank 256, hidden 2048 | `HC_UP_READ_MIX_Q8` (+ `YUUKA_ROUTE_HC_MIX_LEGACY`, `YUUKA_HC_MIX_INPUT_SCALED_SILU`) | 179-191 staged (Q8_0 181-184) / 178-192 legacy with 1-8 spills on some modes | 32,768 static | Bit-identical across routes, F16/FP32 and scaled-SiLU inputs, and partial row tiles; both routes run at 8 waves/SIMD; staged uses zero spills |
 | Packed four-query QSA tile, 8:1 | F16 KV, 256-wide heads | `QSA_ATTENTION` (+ `QSA_SINGLE_ROW`) | 198 | 30,152 static | 0 at one row, 7.45e-9 at 64/65; 2.93e-6 sparse vs host |
 | Fused MoE reduce + HC combine | FP32 or F16 expert rows, four streams | `MOE_REDUCE_HC_COMBINE_Q8` | 42 (LDS stage) / 46 (re-read) | 5,264 static + 32,768 dynamic | Bit-identical to reduce + write-combine + norm/quant |
 | Cached F16 activation cast | FP32 -> F16, 16-byte spans | `CAST_F16` | 14 (vector) / 7 (scalar) | 0 | Bit-identical to the GEMM's in-tile conversion |
 
 All selected routes have zero scratch except the two register-expert kernels,
 whose Q5_K forms use 44 B (gate/up) and 60 B (down) and whose Q4_K forms use
-none.
+none; the legacy HC up/read-mix forms report up to 28 B scratch with 1-8 VGPR
+spills on Q8_0/Q6_K/Q4_K scalar/FP32 modes, while the staged production forms
+have zero spills.
 
 The SSM convolution's 186-190 prefetched VGPRs are the production wide tile's
 own count: the 32-token staging window and the convolution reuse the stage LDS

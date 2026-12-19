@@ -433,12 +433,19 @@ hipError_t launch_hc_up_read_mix(float * out, const uint16_t * x, const uint16_t
  * norm_w[stream*hidden+column], so no FP32 normalized matrix is materialized.
  * The weight layout is [streams*hidden, rank] with stream-major rows. It needs
  * streams == 4, rank divisible by 64, hidden divisible by 32, and at least 128
- * rows. Unsupported shapes return hipErrorNotSupported or hipErrorInvalidValue
- * so the caller keeps the split projection and read-mix. */
+ * rows. legacy selects the pre-P5.2 lane-shuffle epilogue instead of the
+ * production staged vectorized epilogue for A/B measurement; both keep the
+ * same tile and are bit-identical. scale_silu applies
+ * hc_scaled_silu(value, input_scale) to raw FP32 rows in the input stage
+ * before the F16 conversion. The staged route needs 16-byte-aligned scales
+ * rows and falls back to the legacy epilogue for a misaligned pointer.
+ * Unsupported shapes return hipErrorNotSupported or hipErrorInvalidValue so
+ * the caller keeps the split projection and read-mix. */
 hipError_t launch_hc_up_read_mix_q8(float * out, const float * x, const void * w,
     const float * residual, const float * scales, const float * norm_w,
     uint64_t rank, uint64_t hidden, uint64_t streams, uint64_t rows,
-    uint32_t dtype, hipStream_t stream, bool input_f16 = false);
+    uint32_t dtype, hipStream_t stream, bool input_f16 = false,
+    bool legacy = false, bool scale_silu = false, float input_scale = 0.0f);
 void launch_hc_scale_silu(float * x, uint64_t elements, float scale, hipStream_t stream);
 void launch_hc_read_mix(float * out, const float * normed, const float * gate,
                          uint64_t hidden, uint64_t streams, uint64_t rows, hipStream_t stream);

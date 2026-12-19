@@ -108,11 +108,10 @@ func TestQwen4PrefillHCW8A8(t *testing.T) {
 		return plan.Ops()
 	}
 	ops := build(fast, 512, rows)
-	var quantTiled, downF16, upF16, legacy bool
+	var quantTiled, downF16, upF16 bool
+	var upRoute uint32
 	for _, op := range ops {
 		switch op.Code {
-		case hip.OpHCWriteCombine:
-			legacy = false
 		case hip.OpHCWriteNormQuantQ8, hip.OpHCNormQuantQ8:
 			quantTiled = op.Flags&hip.QuantFlagQ8TiledOut != 0
 		case hip.OpGemm:
@@ -123,20 +122,37 @@ func TestQwen4PrefillHCW8A8(t *testing.T) {
 				downF16 = true
 			}
 		case hip.OpHCUpReadMixQ8:
-			if op.Flags&hip.HCFlagInputF16 != 0 && op.Offsets[1] == uint64(512)*uint64(rank)*2 {
+			if op.Flags&hip.HCFlagInputF16 != 0 && op.Offsets[1] == uint64(512)*uint64(rank)*2 &&
+				op.U[1] == 0 {
 				upF16 = true
+				upRoute = op.Route
 			}
-		case hip.OpHCScaleSiLU:
-			legacy = true
 		}
 	}
-	if len(ops) != 3 || !quantTiled || !downF16 || !upF16 || legacy {
-		t.Fatalf("unexpected P3 HC plan: ops=%v tiled=%t downF16=%t upF16=%t legacy=%t",
-			qwen4SharedOpNames(ops), quantTiled, downF16, upF16, legacy)
+	if len(ops) != 3 || !quantTiled || !downF16 || !upF16 || upRoute != 0 {
+		t.Fatalf("unexpected P3/P5.2 HC plan: ops=%v tiled=%t downF16=%t upF16=%t route=%d",
+			qwen4SharedOpNames(ops), quantTiled, downF16, upF16, upRoute)
+	}
+	fastLegacy := makeModel(Qwen4ExpOptions{
+		PrefillFastNumerics: true, DisablePrefillHCMixRetile: true,
+	}, false)
+	legacyOps := build(fastLegacy, 512, rows)
+	var legacyUpRoute uint32
+	for _, op := range legacyOps {
+		if op.Code == hip.OpHCUpReadMixQ8 {
+			if op.Flags&hip.HCFlagInputF16 != 0 && op.U[1] == 0 {
+				legacyUpRoute = op.Route
+			}
+		}
+	}
+	if len(legacyOps) != 3 || legacyUpRoute != hip.RouteHCMixLegacy {
+		t.Fatalf("unexpected P5.2 legacy HC plan: ops=%v route=%d",
+			qwen4SharedOpNames(legacyOps), legacyUpRoute)
 	}
 	old := makeModel(Qwen4ExpOptions{PrefillFastNumerics: true, DisablePrefillW8A8: true}, false)
 	oldOps := build(old, 0, rows)
-	var oldQuant, oldMatmul, oldScale, oldUp bool
+	var oldQuant, oldMatmul, oldSilu, oldScale, oldUp bool
+	var oldRoute uint32
 	for _, op := range oldOps {
 		switch op.Code {
 		case hip.OpHCWriteNormQuantQ8, hip.OpHCNormQuantQ8:
@@ -147,10 +163,32 @@ func TestQwen4PrefillHCW8A8(t *testing.T) {
 			oldScale = true
 		case hip.OpHCUpReadMixQ8:
 			oldUp = op.Flags&hip.HCFlagInputF16 == 0
+			oldRoute = op.Route
+			oldSilu = op.U[1] == uint32(hip.HCMixInputScaledSilu)
 		}
 	}
-	if !oldQuant || !oldMatmul || !oldScale || !oldUp {
-		t.Fatalf("P2.4 A/B HC plan changed: ops=%v", qwen4SharedOpNames(oldOps))
+	if len(oldOps) != 3 || !oldQuant || !oldMatmul || oldScale || !oldUp ||
+		oldRoute != 0 || !oldSilu {
+		t.Fatalf("P2.4/P5.2 A/B HC plan changed: ops=%v route=%d silu=%t scale=%t",
+			qwen4SharedOpNames(oldOps), oldRoute, oldSilu, oldScale)
+	}
+	oldLegacy := makeModel(Qwen4ExpOptions{
+		PrefillFastNumerics: true, DisablePrefillW8A8: true, DisablePrefillHCMixRetile: true,
+	}, false)
+	oldLegacyOps := build(oldLegacy, 0, rows)
+	var oldLegacyScale, oldLegacyReady, oldLegacyRoute bool
+	for _, op := range oldLegacyOps {
+		switch op.Code {
+		case hip.OpHCScaleSiLU:
+			oldLegacyScale = true
+		case hip.OpHCUpReadMixQ8:
+			oldLegacyReady = op.Flags&hip.HCFlagInputF16 == 0 && op.U[1] == 0
+			oldLegacyRoute = op.Route == hip.RouteHCMixLegacy
+		}
+	}
+	if len(oldLegacyOps) != 4 || !oldLegacyScale || !oldLegacyReady || !oldLegacyRoute {
+		t.Fatalf("P5.2 legacy split HC plan changed: ops=%v scale=%t ready=%t route=%t",
+			qwen4SharedOpNames(oldLegacyOps), oldLegacyScale, oldLegacyReady, oldLegacyRoute)
 	}
 }
 

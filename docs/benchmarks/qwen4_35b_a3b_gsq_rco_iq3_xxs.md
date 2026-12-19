@@ -1837,8 +1837,173 @@ Isolation and rejected routes:
 - **Rejected:** raster groups of 2, 8, or all channel blocks; each measured
   slower than the adaptive group-4 rule (see the single-run probes above).
 
+## Prefill P5.2: HC up/read-mix retile (2026-12-19)
+
+Next package of the P5 dense/HC/attention/GDN workstream in the
+[Qwen4exp prefill performance plan](../plans/qwen4exp-prefill-performance.md),
+on the same checkpoint, PLE shard, host, and protocol (F16 KV, greedy, single
+GPU process, one warmup and three timed repetitions, p50). Power and clocks
+were not pinned; `rocm-smi` after the final wall runs reported 54.0 °C and
+2418 MHz sclk.
+
+Changes on this tree:
+
+- ABI 45 adds `YUUKA_ROUTE_HC_MIX_LEGACY` (route 1) on
+  `HC_UP_READ_MIX_Q8` and `YUUKA_HC_MIX_INPUT_SCALED_SILU` as the `u[1]` input
+  selector. Route 0 is the P5.2 staged vectorized epilogue; route 1 keeps the
+  pre-P5.2 lane-shuffle epilogue. `u[1]=1` applies
+  `hc_scaled_silu(value, f[0])` to raw FP32 low-rank rows in the input stage
+  before F16 conversion and rejects `YUUKA_OP_FLAG_HC_INPUT_F16`. Unknown
+  routes, unknown input modes, and non-finite scales are rejected at plan-add
+  time. `Options.DisablePrefillHCMixRetile` /
+  `YUUKA_QWEN4_NO_HC_MIX_RETILE=1` restore route 1 and the standalone
+  `HC_SCALE_SILU` pass for A/B.
+- The production route keeps the 32-hidden-channel, 256-thread, 128-token tile
+  and K/WMMA accumulation chain, then stages 16-token chunks through the reused
+  32 KiB stage LDS. The WMMA lanes publish the four sigmoid gates into a
+  `[row][channel][stream]` slab with conflict-free stores; all threads load
+  the residual rows with coalesced float4 reads (two stream pairs per thread)
+  into the same padded slab layout; each warp then computes one full
+  32-channel row with float4 gate and residual loads and writes coalesced
+  128-byte output rows. The reduction keeps the legacy order
+  `((v0 + v1) + (v2 + v3)) * 0.25` and an explicit rounding barrier prevents
+  the compiler from contracting a stream product into the first reduction add,
+  so every output matches the legacy shuffle kernel bit for bit. The staged
+  route needs 16-byte-aligned scales rows and falls back to the legacy epilogue
+  for a misaligned pointer.
+- The production FP32 input stage folds `hc_scaled_silu` into the K64 stage
+  for the non-tiled path (the K-quant/outlier and `DisablePrefillW8A8` arms)
+  and removes the standalone `HC_SCALE_SILU` launch; the W8A8 route stays fused
+  in the MMQ F16 down epilogue. The planner keeps the channel-fastest grid and
+  token-tile-major launch order, so all channel blocks of a token tile run
+  together.
+- The production staged kernel uses 179-191 VGPR (Q8_0 181-184 across the
+  input modes), 32,768 B static LDS, no spills, and 8 waves/SIMD across the
+  Q8_0/Q4_K/Q5_K/Q6_K staged instantiations; the legacy route uses 178-192
+  VGPR at 8 waves/SIMD with 1-8 VGPR spills on some Q8_0/Q6_K/Q4_K modes.
+
+Correctness evidence on this tree:
+
+- `ctest --test-dir build --output-on-failure`: 30/30 pass.
+  `hip_hc_correctness` now compares staged and legacy routes for FP32, F16,
+  and scaled-SiLU inputs, full and partial row tiles (128/130/512 rows,
+  hidden 2048/rank 256 and hidden 2560/rank 320), all four weight dtypes, and
+  a misaligned scales fallback bit for bit; the staged route matches the
+  legacy route byte for byte, and the fused scaled-SiLU mode matches the split
+  `HC_SCALE_SILU` + up/read-mix reference byte for byte.
+  `hip_plan_validation` pins the ABI 45 route, input-mode, F16+scaled-SiLU,
+  and non-finite-scale rejections.
+- `go build ./...`, `go build -tags hip ./...`, `go vet ./...`,
+  `go vet -tags hip ./...`, `go test ./...`, `go test -race ./...`, and
+  `go test -tags hip -short ./engine/gpu ./backend/hip` pass.
+  `hip.TestHCMixRetilePlan` pins Go plan route/mode fields and client-side
+  rejections; `gpu.TestQwen4PrefillHCW8A8` pins the production route, legacy
+  route, fused scaled-SiLU non-tiled plan, and legacy split plan.
+- `TestRealQwen4ExpGSQCPUPrefill`: unchanged maxima (max logit abs
+  1.32561e-4, logit relative RMS 1.06967e-5, layer relative RMS 2.323e-5) and
+  identical greedy continuations.
+- `TestRealQwen4ExpGPUPrefillFastNumerics` with
+  `YUUKA_TEST_QWEN4_FAST_NUMERICS=1`: top-10 overlap 10/10, identical 64-token
+  greedy continuations on every cell, teacher-forced PPL 1.852894 vs 1.852894
+  (0.0000% drift), and the same recorded unmet 0.999 logit-cosine range
+  0.988940-0.997433.
+- New `TestRealQwen4ExpPrefillHCMixRetileBitwise`: zero differing logits
+  between the default staged route and `DisablePrefillHCMixRetile` at 128,
+  512, and 2048 prompt rows, and zero differing logits on a repeated default
+  prefill. `TestRealQwen4ExpPrefillW8A8Bitwise` still records zero differing
+  logits at 128/512/2048 rows, now also covering the folded scaled-SiLU input
+  stage against the split P2.4 arm.
+- `TestRealQwen4MTPMatchesGreedy`: repetitive depths 2/3/adaptive and diverse
+  depths 2/3/4/adaptive match plain greedy 32/32 tokens; MTP prefill measured
+  110.2-122.2 ms.
+
+2048-row attribution (`BenchmarkRealQwen4GPUAttribution`, `YUUKA_QWEN4_HC_DETAIL=1`,
+three alternating legacy/default pairs; event ms, medians):
+
+| Bucket | Legacy A/B arm (ms) | Default (ms) | Change (ms) |
+| --- | ---: | ---: | ---: |
+| `hc_up_read_mix_q8` | 69.3239 | 44.7971 | -24.5268 (-35.4%) |
+| Whole prefill event sum | 799.2293 | 781.0192 | -18.2101 |
+| Whole prefill wall | 805.4292 | 787.0344 | -18.3948 |
+
+Legacy runs measured 799.2293 / 800.3907 / 796.9462 ms event time and
+805.4292 / 806.8907 / 803.5297 ms wall; default runs measured 783.8279 /
+780.7685 / 781.0192 ms event time and 790.4060 / 786.7038 / 787.0344 ms wall.
+Pairwise `hc_up_read_mix_q8` deltas are -23.8719 / -24.6341 / -24.5268 ms
+(median -24.5268 ms), whole-plan event deltas -15.4014 / -19.6222 / -15.9270 ms
+(median -15.9270 ms), and wall deltas -15.0232 / -20.1869 / -16.4953 ms (median
+-16.4953 ms). Plan op counts stay at 1617. The `hc_scale_silu` trunk bucket
+stays at about 0.01 ms because the GSQ trunk's W8A8 layers already fused it in
+the P3 down epilogue; the folded input stage is exercised by the non-W8A8 arm
+and the native bit-exactness test.
+
+Isolated `yuuka_prefill_sweep --hc-mix` cells at 512 rows (median of five samples
+after four warmups; diagnostic cell timings, not release results):
+
+| Weight / arm | Default (ms) | Legacy (ms) |
+| --- | ---: | ---: |
+| Q8_0 F16 input | 0.1046 | 0.1830 |
+| Q8_0 FP32 input | 0.1134 | 0.1891 |
+| Q8_0 FP32 scaled-SiLU | 0.1721 | 0.2764 |
+| Q4_K F16 input | 0.1090 | 0.1994 |
+| Q5_K F16 input | 0.1179 | 0.2074 |
+| Q6_K F16 input | 0.1347 | 0.2150 |
+| Q8_0 128 rows F16 | 0.0461 | 0.0603 |
+| Q8_0 2048 rows F16 | 0.7200 | 0.8155 |
+
+Real wall cells (prompt 2048, chunk 2048, context 2176 unless noted):
+
+| Cell | P5.1 tree | P5.2 tree |
+| --- | ---: | ---: |
+| Prompt 2048 prefill p50 | 0.797-0.799 s (2562.92-2569.45 tok/s) | 0.776-0.777 s (2635.12-2650.99 tok/s; three runs, p95 0.776-0.785 s) |
+| Prompt 512 prefill p50 | 0.234 s (2187.25 tok/s) | 0.229 s (2239.59 tok/s) |
+| Prompt 128 prefill p50 | 0.107 s (1196.04 tok/s) | 0.105 s (1215.07 tok/s) |
+| Prompt 2048 decode p50 | 0.146 s (47.94-48.00 tok/s) | 0.146 s (47.99-48.10 tok/s) |
+
+Isolation and rejected routes:
+
+- The plan's 32-row-tile launch-order goal is served by keeping the grid
+  channel-fastest (token-tile-major): all channel blocks of one token tile run
+  together, while the wider 64-hidden-channel tile that would have 32 row tiles
+  was measured slower (below). Swapping to weight-major order (four token tiles
+  per channel block first) regressed `hc_up_read_mix_q8` from about 50.2 ms to
+  57.9 ms, so the token-tile-major order stays.
+- **Rejected:** the 512-thread, 64-hidden-channel x four-stream, two-token-wave
+  CTA. It used 219-222 VGPR, 49,152 B static LDS, 6 waves/SIMD, and no spills
+  against 182-192 VGPR / 32,768 B / 8 waves/SIMD for the 256-thread tile; an
+  isolated 512-row Q8_0 F16 cell measured 0.2327 ms against 0.1866 ms for the
+  legacy 256-thread tile (and 0.2327 ms against 0.1370-0.1390 ms for the
+  staged 256-thread epilogue), slower on every measured dtype.
+- **Rejected:** a 512-thread 256-token tile (eight channel waves x two token
+  waves sharing one weight stage, eight token fragments per wave). It passed
+  native bit-exactness but measured 54.0 ms `hc_up_read_mix_q8` in the
+  real-model attribution against 50.2 ms for the 128-token staged tile, and
+  0.139 ms vs 0.145 ms in noisy isolated runs; the 128-token tile stays.
+- **Rejected:** register prefetch of the next K64 weight stage into the
+  production 256-thread tile. It was neutral/slower in the isolated Q8_0 cell
+  (0.1336 vs 0.1326 ms) because the extra live decoded spans raise register
+  pressure; the single-buffered stage stays.
+- **Rejected:** the magic-number Q8_0 weight decoder in the HC up stage. It is
+  byte-exact on the synthetic native route cases, but on the real checkpoint's
+  HC weights the staged route with magic decode produced nonzero logit
+  differences against the legacy scalar-decoder route; the stage keeps
+  `decode_span` scalar decode and the real bitwise gate passes.
+
 ## Decisions and rejected routes
 
+- **Selected (target met):** the ABI 45 staged vectorized HC up/read-mix
+  epilogue with folded scaled-SiLU input mode (P5.2 of the prefill plan) moved
+  the three-pair 2048-row attribution median `hc_up_read_mix_q8`
+  69.32 -> 44.80 ms (-24.53 ms, -35.4%), whole-plan event 799.23 -> 781.02 ms
+  (median pairwise delta -15.93 ms), and wall 805.43 -> 787.03 ms (-16.50 ms
+  median pairwise delta), with real prompt-2048 wall p50 0.776-0.777 s
+  (2635.12-2650.99 tok/s), prompt 512 0.229 s, prompt 128 0.105 s, and decode
+  0.146 s. The default and legacy routes are bit-identical at 128/512/2048 rows
+  and repeated prefill; `Options.DisablePrefillHCMixRetile` /
+  `YUUKA_QWEN4_NO_HC_MIX_RETILE=1` restore the legacy lane-shuffle epilogue and
+  standalone scaled-SiLU pass for A/B. The rejected wider 512-thread tiles,
+  weight-major launch order, weight prefetch, and magic Q8_0 decode are
+  recorded in the P5.2 section above.
 - **Selected:** the ABI 44 register-prefetched wide F16 dense kernel with
   adaptive four-channel-block raster order for outputs of at least 16 channel
   blocks (P5.1 of the prefill plan) moved the three-pair 2048-row attribution
@@ -2005,6 +2170,8 @@ sha256sum "$MODEL" "$PLE"  # must match the hashes above
   --prompt-tokens 128 --decode-tokens 128 --warmup 1 --reps 3 --chunk-size 512 --ctx 512
 # P5.1 wide F16 dense default/legacy/transpose sweep:
 ./build/yuuka_prefill_sweep --wide-f16
+# P5.2 HC up/read-mix staged/legacy and input-mode sweep:
+./build/yuuka_prefill_sweep --hc-mix
 ```
 
 Attribution reproduction:
@@ -2018,6 +2185,12 @@ go test -tags hip,profile -run '^$' -bench BenchmarkRealQwen4GPUAttribution \
 # P5.1 A/B arm: add YUUKA_QWEN4_NO_DENSE_PREFETCH=1 to attribute the legacy route.
 YUUKA_TEST_QWEN4_MODEL="$MODEL" YUUKA_TEST_QWEN4_SHARD="$PLE" \
 YUUKA_QWEN4_FAST_NUMERICS=1 YUUKA_QWEN4_PROFILE_ROWS=2048 \
+go test -tags hip,profile -run '^$' -bench BenchmarkRealQwen4GPUAttribution \
+  -benchtime=1x -v ./engine/gpu
+# P5.2 A/B arm: add YUUKA_QWEN4_NO_HC_MIX_RETILE=1 to attribute the legacy route.
+YUUKA_TEST_QWEN4_MODEL="$MODEL" YUUKA_TEST_QWEN4_SHARD="$PLE" \
+YUUKA_QWEN4_FAST_NUMERICS=1 YUUKA_QWEN4_PROFILE_ROWS=2048 \
+YUUKA_QWEN4_NO_HC_MIX_RETILE=1 \
 go test -tags hip,profile -run '^$' -bench BenchmarkRealQwen4GPUAttribution \
   -benchtime=1x -v ./engine/gpu
 
@@ -2058,6 +2231,8 @@ go test -tags 'hip profile' -run '^$' -bench BenchmarkRealQwen4GPUMTP \
   traffic, as recorded in the P4 section.
 - The P5.1 wide F16 dense route is bit-identical to its legacy arm at
   128/512/2048 rows and repeated prefill; dense GEMM moved -16.4% at 2048 rows
-  and prompt-2048 wall p50 is 0.797-0.799 s, while the P5.2-P5.6 items (HC
-  up/read-mix retile, packed attention, GDN comparison, chunk cap, and
-  shared-expert overlap) remain open.
+  and prompt-2048 wall p50 is 0.797-0.799 s. The P5.2 HC up/read-mix route is
+  bit-identical to its legacy arm at the same rows and repeated prefill,
+  moving `hc_up_read_mix_q8` 69.32 -> 44.80 ms (-35.4%) and prompt-2048 wall
+  p50 to 0.776-0.777 s; the P5.3-P5.6 items (packed attention, GDN comparison,
+  chunk cap, and shared-expert overlap) remain open.

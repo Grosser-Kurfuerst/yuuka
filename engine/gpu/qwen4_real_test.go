@@ -770,6 +770,9 @@ func TestRealQwen4ExpGPUPrefillFastNumerics(t *testing.T) {
 		// YUUKA_QWEN4_NO_DENSE_PREFETCH=1 is the P5.1 A/B arm: it keeps the
 		// pre-P5.1 wide F16 dense loop and launch order without register prefetch.
 		q4.DisablePrefillDensePrefetch = os.Getenv("YUUKA_QWEN4_NO_DENSE_PREFETCH") == "1"
+		// YUUKA_QWEN4_NO_HC_MIX_RETILE=1 is the P5.2 A/B arm: it keeps the
+		// pre-P5.2 lane-shuffle up/read-mix epilogue and standalone scaled-SiLU pass.
+		q4.DisablePrefillHCMixRetile = os.Getenv("YUUKA_QWEN4_NO_HC_MIX_RETILE") == "1"
 		if text := os.Getenv("YUUKA_QWEN4_DENSE_TILE"); text != "" {
 			n, err := strconv.Atoi(text)
 			qwen4OK(t, err)
@@ -1231,6 +1234,81 @@ func TestRealQwen4ExpPrefillDensePrefetchBitwise(t *testing.T) {
 			n, bad, repeated, maxDiff)
 		if bad != 0 || repeated != 0 {
 			t.Fatalf("P5.1 dense prefetch logits differ from the legacy arm at prompt %d (%d values, max %g; repeated %d)",
+				n, bad, maxDiff, repeated)
+		}
+	}
+}
+
+// TestRealQwen4ExpPrefillHCMixRetileBitwise gates the P5.2 hyper-connection
+// up/read-mix route against its pre-P5.2 lane-shuffle A/B arm at the
+// production 128, 512, and 2048 prompt cells. The production arm stages the
+// four-stream gates and residual rows for the vectorized epilogue and folds
+// the scaled-SiLU input stage where the split path applies it; the legacy arm
+// keeps the lane-shuffle epilogue and standalone HC_SCALE_SILU. Every logit
+// must match bit for bit, and a repeated default prefill must reproduce the
+// same logits.
+func TestRealQwen4ExpPrefillHCMixRetileBitwise(t *testing.T) {
+	path := os.Getenv("YUUKA_TEST_QWEN4_MODEL")
+	if path == "" {
+		t.Skip("set YUUKA_TEST_QWEN4_MODEL to the first model shard")
+	}
+	if testing.Short() {
+		t.Skip("skipping real-model GPU P5.2 gate in -short mode")
+	}
+	const capacity = 2048 + 64
+	reader := openQwen4TestReader(t, path)
+	defer func() { qwen4OK(t, reader.Close()) }()
+	spec, err := qwen4exp.Load(reader)
+	qwen4OK(t, err)
+	tok, err := tokenizer.NewFromGGUF(reader)
+	qwen4OK(t, err)
+	stream, err := tok.Encode(strings.Repeat(
+		"The quick brown fox jumps over the lazy dog. ", capacity))
+	qwen4OK(t, err)
+	collect := func(legacy bool) map[int][]float32 {
+		opts := Options{PrefillChunk: qwen4FastPrefillRowCap}
+		q4 := Qwen4ExpOptions{
+			PrefillRowLimit: qwen4FastPrefillRowCap, PrefillFastNumerics: true,
+			DisablePrefillHCMixRetile: legacy,
+		}
+		r, err := NewQwen4RuntimeWithOptions(reader, spec, capacity, opts, q4)
+		qwen4OK(t, err)
+		defer func() { qwen4OK(t, r.Close()) }()
+		out := make(map[int][]float32, 3)
+		for _, n := range []int{128, 512, 2048} {
+			qwen4OK(t, r.session.Reset())
+			logits, err := r.Forward(stream[:n])
+			qwen4OK(t, err)
+			out[n] = slices.Clone(logits)
+		}
+		return out
+	}
+	current := collect(false)
+	legacy := collect(true)
+	currentAgain := collect(false)
+	for _, n := range []int{128, 512, 2048} {
+		bad := 0
+		repeated := 0
+		var maxDiff float32
+		for i := range current[n] {
+			if current[n][i] != legacy[n][i] {
+				bad++
+				d := current[n][i] - legacy[n][i]
+				if d < 0 {
+					d = -d
+				}
+				if d > maxDiff {
+					maxDiff = d
+				}
+			}
+			if currentAgain[n][i] != current[n][i] {
+				repeated++
+			}
+		}
+		t.Logf("P5.2 A/B prompt=%d differing logits=%d repeated_different=%d max_abs=%g",
+			n, bad, repeated, maxDiff)
+		if bad != 0 || repeated != 0 {
+			t.Fatalf("P5.2 HC mix retile logits differ from the legacy arm at prompt %d (%d values, max %g; repeated %d)",
 				n, bad, maxDiff, repeated)
 		}
 	}

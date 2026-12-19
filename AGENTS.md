@@ -95,8 +95,16 @@ for A/B. The route also takes the paired
 Q8_0 beta/alpha projection, and the Q8_0 hyper-connection fusions
 (`HC_NORM_QUANT_Q8` for norm/inject/Q8_1 and `HC_UP_READ_MIX_Q8` for the
 Q8_0/Q6_K up projection plus read-mix); these are gfx1151-only selections with
-explicit opt-outs. Fast prefill submissions cover up to 2048 rows; above 512
-rows the Q8_0 hyper-connection residual update and the mix that consumes it run
+explicit opt-outs. The production `HC_UP_READ_MIX_Q8` epilogue stages
+16-token chunks of residual rows and sigmoid gates through the reused 32 KiB
+stage LDS, reduces the four streams per 32-channel row with coalesced float4
+loads and stores in the legacy sum order, and folds `hc_scale_silu` into its
+FP32 input stage where the split path applies it; both routes are
+bit-identical, and `Options.DisablePrefillHCMixRetile` /
+`YUUKA_QWEN4_NO_HC_MIX_RETILE=1` restore the pre-P5.2 lane-shuffle epilogue and
+standalone scaled-SiLU pass for A/B. Fast prefill submissions cover up to 2048
+rows; above 512 rows the Q8_0 hyper-connection residual update and the mix that
+consumes it run
 as adjacent 512-row blocks, and the FP32 router tile serves partial 64-row
 blocks. The router's block raster order keeps the 2 MiB weight matrix resident
 for submissions up to 512 rows and the activation resident above that; the
