@@ -180,8 +180,8 @@ with a half-word bit copy. The planner schedules the pair before the other GDN
 projections and selects route 1 when the rank is 32-aligned except for Q8_0
 arms below 1024 rows, where route 0 is measured faster; both routes are
 bit-identical natively and on the real model. On the GSQ checkpoint at 2048
-rows the 30 paired ops move from 15.68-15.89 ms to 8.21-8.46 ms (target <= 8-9
-ms met), with a -8.97 ms median pairwise wall delta; `Options.DisablePrefillPairWide`
+rows the 30 paired ops move from 14.61-15.67 ms to 8.38-8.58 ms (target <= 8-9
+ms met), with a -8.90 ms median pairwise wall delta; `Options.DisablePrefillPairWide`
 / `YUUKA_QWEN4_NO_PREFILL_PAIR_WIDE=1` keep route 0 for A/B. The
 `MOE_REDUCE_HC_COMBINE_Q8` F16 expert-row path now reads eight columns per lane
 with a 16-byte nontemporal load unpacked into two float4 accumulators, keeping
@@ -189,9 +189,9 @@ the per-column arithmetic bit-identical to the four-column fallback. Routed
 down rows default to `YUUKA_OP_FLAG_MOE_OUT_F16` on the gfx1151 fast route when
 the fused reduce is active (`Options.DisablePrefillMoEOutF16` /
 `YUUKA_QWEN4_NO_MOE_OUT_F16=1` keep FP32 rows): at 2048 rows the three-pair
-median moves down 71.34 -> 64.37 ms, reduce 63.73 -> 51.81 ms, and wall
--18.19 ms, with the fast-route top-10, greedy, and PPL gates passing and the
-recorded cosine range 0.988-0.997. The F16 rows are the round-to-nearest image
+median moves down 72.16 -> 65.01 ms, reduce 64.22 -> 52.36 ms, and wall
+-18.04 ms (median pairwise), with the fast-route top-10, greedy, and PPL gates
+passing and the recorded cosine range 0.988-0.997. The F16 rows are the round-to-nearest image
 of the FP32 rows, so they are not bit-identical; repeated prefill is exact and
 `TestRealQwen4ExpPrefillMoEOutF16Numerics` gates the fast-route numerics.
 The `qwen4exp` fast prefill route also fuses the routed-expert reduce, the gated

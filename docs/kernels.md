@@ -540,8 +540,8 @@ route 0 (bitwise native and real-model gates at 128/512/2048 rows and repeated
 prefill). The planner schedules the pair before the other GDN projections and
 selects route 1 for every 32-aligned rank except Q8_0 arms below 1024 rows,
 where route 0 is measured faster; route 0 stays the rank-16 and opt-out arm.
-On the GSQ checkpoint at 2048 rows the 30 paired ops move from 15.68-15.89 ms
-to 8.21-8.46 ms (P6 target <= 8-9 ms met). The decode counterpart uses the same
+On the GSQ checkpoint at 2048 rows the 30 paired ops move from 14.61-15.67 ms
+to 8.38-8.58 ms (P6 target <= 8-9 ms met). The decode counterpart uses the same
 streaming pair kernel over the 512-value K step for equal-dtype narrow
 beta/alpha matrices and is gated behind `Options.PrefillFastNumerics` (and
 `NoPairFusion`/`ForceDecodeGemv` for A/B) so the tier-1 exact-output contract
@@ -1103,8 +1103,8 @@ the split sequence, so the native F16 cases remain byte-identical; an
 gfx1151 fast route the planner now defaults to F16 expert rows when the fused
 reduce is active (`Options.DisablePrefillMoEOutF16` /
 `YUUKA_QWEN4_NO_MOE_OUT_F16=1` keep FP32 rows for A/B) because the vectorized
-half-read reduce moved the 2048-row three-pair median down 71.34 -> 64.37 ms,
-reduce 63.73 -> 51.81 ms, and whole-plan wall -18.19 ms; the fast-route
+half-read reduce moved the 2048-row median down 72.16 -> 65.01 ms, reduce
+64.22 -> 52.36 ms, and whole-plan wall -18.04 ms (median pairwise); the fast-route
 top-10, greedy, and teacher-forced PPL gates pass and the cosine range stays
 recorded as 0.988-0.997. The op requires four streams, `hidden % 4 == 0`,
 `(hidden * streams) % 128 == 0`, and a row that fits the 56 KiB LDS stage.
@@ -1525,8 +1525,8 @@ calls produce the same logits. Three flags expose the alternatives:
   round-to-nearest image of the FP32 rows. It feeds the fused reduce; on the
   gfx1151 fast route the vectorized half-read reduce is the measured default
   (`Options.DisablePrefillMoEOutF16` / `YUUKA_QWEN4_NO_MOE_OUT_F16=1` keep FP32
-  rows for A/B), moving the 2048-row median down 71.34 -> 64.37 ms, reduce
-  63.73 -> 51.81 ms, and wall -18.19 ms while the fast-route top-10, greedy,
+  rows for A/B), moving the 2048-row median down 72.16 -> 65.01 ms, reduce
+  64.22 -> 52.36 ms, and wall -18.04 ms (median pairwise) while the fast-route top-10, greedy,
   and PPL gates pass and the cosine range stays recorded as 0.988-0.997.
 - `YUUKA_OP_FLAG_MOE_F16_TILES` selects the 16-row-padded bucket and occupied
   work-tile schedule described in section 5.8. It is the production gfx1151

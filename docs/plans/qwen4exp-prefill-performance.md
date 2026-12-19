@@ -173,7 +173,7 @@ attribution delta before the next package builds on it.
   gate/up 161.20 -> 123.24 ms, F16 down 84.24 -> 77.35 ms, summed events
   997.0 -> 912.2 ms; real wall p50 0.910 s (2250.51 tok/s); repeated and legacy
   logits bit-identical. Details are recorded in the
-  [GSQ-RCO benchmark](../benchmarks/qwen4_35b_a3b_gsq_rco_iq3_xxs.md#prefill-p11-ordered-scatter-and-f16-padded-work-tiles-2026-12-17).
+  [GSQ-RCO benchmark](../benchmarks/qwen4_35b_a3b_gsq_rco_iq3_xxs.md).
 
 **P1.2 Router FP32 GEMM tile**
 
@@ -199,7 +199,7 @@ attribution delta before the next package builds on it.
   unchanged CPU-parity, fast-route, and MTP greedy gates. The 10–15 ms target
   is not met; the measured gap and the deferred BF16 split-precision fallback
   evaluation are recorded in the
-  [GSQ-RCO benchmark](../benchmarks/qwen4_35b_a3b_gsq_rco_iq3_xxs.md#prefill-p12-wide-fp32-router-tile-2026-12-17).
+  [GSQ-RCO benchmark](../benchmarks/qwen4_35b_a3b_gsq_rco_iq3_xxs.md).
 
 **P1.3 Optional top-k cleanup**
 
@@ -211,7 +211,7 @@ attribution delta before the next package builds on it.
   (256 experts, top-8), so the top-k pass is about 0.82 ms over 39 layers and
   the block form is 2.5× slower. The planner keeps the warp-per-row form; the
   rejection is recorded in the
-  [GSQ-RCO benchmark](../benchmarks/qwen4_35b_a3b_gsq_rco_iq3_xxs.md#prefill-p13-and-p21-evaluations-2026-12-18).
+  [GSQ-RCO benchmark](../benchmarks/qwen4_35b_a3b_gsq_rco_iq3_xxs.md).
 
 Estimated P1 total: **50–60 ms**.
 
@@ -241,7 +241,7 @@ round trips, following gufo's producer formats.
   2048-row attribution regressed from 916 ms legacy to 944 ms default
   (`dense_gemm` 333 to 366 ms) and real wall moved 919 to 952 ms. The
   experimental epilogue was reverted; the measurement is recorded in the
-  [GSQ-RCO benchmark](../benchmarks/qwen4_35b_a3b_gsq_rco_iq3_xxs.md#prefill-p13-and-p21-evaluations-2026-12-18).
+  [GSQ-RCO benchmark](../benchmarks/qwen4_35b_a3b_gsq_rco_iq3_xxs.md).
 
 **P2.2 Attention residual update + next HC norm/quant fusion**
 
@@ -270,7 +270,7 @@ round trips, following gufo's producer formats.
   loop already keeps the 16 MiB updated residual block inside the 32 MiB MALL,
   so the split norm/quant pass's residual re-read is an L2 hit rather than a
   67 MiB DRAM read per layer. Details are recorded in the
-  [GSQ-RCO benchmark](../benchmarks/qwen4_35b_a3b_gsq_rco_iq3_xxs.md#prefill-p22-fused-hc-write--normquant-2026-12-18).
+  [GSQ-RCO benchmark](../benchmarks/qwen4_35b_a3b_gsq_rco_iq3_xxs.md).
 
 **P2.3 Attention projection epilogue fusion**
 
@@ -307,7 +307,7 @@ round trips, following gufo's producer formats.
   split because the BF16 projection takes rocBLAS and the pool mean crosses
   arbitrary chunk starts and projection-tile boundaries. Details are recorded
   in the
-  [GSQ-RCO benchmark](../benchmarks/qwen4_35b_a3b_gsq_rco_iq3_xxs.md#prefill-p23-attention-projection-epilogues-2026-12-18).
+  [GSQ-RCO benchmark](../benchmarks/qwen4_35b_a3b_gsq_rco_iq3_xxs.md).
 
 **P2.4 Shared-expert SwiGLU format output**
 
@@ -341,7 +341,7 @@ round trips, following gufo's producer formats.
   prompt 2048, 0.258 s at 512, and 0.113 s at 128, so the 2048 wall cell is
   not distinguishable from the P2.3 0.888 s cell within the clock/thermal
   spread. Details and the unmet-target accounting are recorded in the
-  [GSQ-RCO benchmark](../benchmarks/qwen4_35b_a3b_gsq_rco_iq3_xxs.md#prefill-p24-shared-expert-swiglu-format-output-2026-12-18).
+  [GSQ-RCO benchmark](../benchmarks/qwen4_35b_a3b_gsq_rco_iq3_xxs.md).
 
 Estimated P2 total: **30–45 ms**.
 
@@ -397,7 +397,7 @@ already use int8 MMQ (HC down, shared expert, narrow attention projections):
   shared Q8 pair keeps the legacy direct tiled down consumer. The Q8 prefill
   re-encode option stays off; no dense/expert subset re-encode was admitted.
   Details are recorded in the
-  [GSQ-RCO benchmark](../benchmarks/qwen4_35b_a3b_gsq_rco_iq3_xxs.md#prefill-p3-w8a8-tiled-q8-wmma-2026-12-19).
+  [GSQ-RCO benchmark](../benchmarks/qwen4_35b_a3b_gsq_rco_iq3_xxs.md).
 
 Estimated P3 total: **15–25 ms** (HC down plus shared expert; re-encode is a
 separate go/no-go experiment).
@@ -459,7 +459,7 @@ saved; first milestone 15–25%).
   `__launch_bounds__(512)` (199 VGPR, 7 waves/SIMD; 130.5/87.5 vs 103/70 ms),
   and half-wave metadata sharing via shuffles (slower than independent loads).
   Details are recorded in the
-  [GSQ-RCO benchmark](../benchmarks/qwen4_35b_a3b_gsq_rco_iq3_xxs.md#prefill-p4-wide-f16-moe-tile-iq-lds-codebooks-and-prefetch-2026-12-19).
+  [GSQ-RCO benchmark](../benchmarks/qwen4_35b_a3b_gsq_rco_iq3_xxs.md).
 
 ### P5. Dense wide F16, HC up, attention, and GDN structure
 
@@ -502,7 +502,7 @@ saved; first milestone 15–25%).
   groups of 8 or all channel blocks (270.5 and 301.5 ms dense vs 259.9 ms for
   group 4). The LDS weight form stays the A/B arm and exactness oracle.
   Details are recorded in the
-  [GSQ-RCO benchmark](../benchmarks/qwen4_35b_a3b_gsq_rco_iq3_xxs.md#prefill-p51-wide-f16-dense-prefetch-and-grouped-raster-2026-12-19).
+  [GSQ-RCO benchmark](../benchmarks/qwen4_35b_a3b_gsq_rco_iq3_xxs.md).
 **P5.2 HC up/read-mix retile**
 
 - Evaluate 32 row tiles per token-tile launch order (the current grid is
@@ -538,7 +538,7 @@ saved; first milestone 15–25%).
   and rejected; the magic Q8_0 decode was also not bit-identical on the real
   checkpoint's HC weights, so the production stage keeps scalar decode. Details
   are recorded in the
-  [GSQ-RCO benchmark](../benchmarks/qwen4_35b_a3b_gsq_rco_iq3_xxs.md#prefill-p52-hc-upread-mix-retile-2026-12-19).
+  [GSQ-RCO benchmark](../benchmarks/qwen4_35b_a3b_gsq_rco_iq3_xxs.md).
 
 **P5.3 Packed attention**
 
@@ -580,7 +580,7 @@ saved; first milestone 15–25%).
   2.5048 -> 2.2527 ms (-10.1%) and 3.5553 -> 3.1625 ms (-11.0%). Real
   prompt-2048 wall p50 measured 0.773-0.776 s (2640.57-2648.03 tok/s), prompt
   512 0.229 s, prompt 128 0.105 s, and decode 0.146 s. Details are recorded in
-  the [GSQ-RCO benchmark](../benchmarks/qwen4_35b_a3b_gsq_rco_iq3_xxs.md#prefill-p53-software-pipelined-packed-qsa-attention-2026-12-19).
+  the [GSQ-RCO benchmark](../benchmarks/qwen4_35b_a3b_gsq_rco_iq3_xxs.md).
 
 **P5.4 Gated delta-net prefill comparison**
 
@@ -618,7 +618,7 @@ saved; first milestone 15–25%).
   model at 128/512/2048 and the depth-2048 512-row chunk and repeated prefill;
   tier-1 gates, top-10/greedy/PPL, and the recorded cosine range are unchanged.
   Details are recorded in the
-  [GSQ-RCO benchmark](../benchmarks/qwen4_35b_a3b_gsq_rco_iq3_xxs.md#prefill-p54-fused-per-value-head-row-split-gated-delta-net-2026-12-19).
+  [GSQ-RCO benchmark](../benchmarks/qwen4_35b_a3b_gsq_rco_iq3_xxs.md).
 
 **P5.5 Prefill chunk cap and long context**
 
@@ -658,7 +658,7 @@ saved; first milestone 15–25%).
   (2512 tok/s) and prompt 32768 14.008 s (2339 tok/s), so the 3000-class
   long-context target is not reached. Tier-1/top-10/greedy/PPL gates and the
   recorded cosine range are unchanged. Details are recorded in the
-  [GSQ-RCO benchmark](../benchmarks/qwen4_35b_a3b_gsq_rco_iq3_xxs.md#prefill-p55-long-context-chunk-cap-qsa-dense-split-and-large-activation-dense-raster-2026-12-19).
+  [GSQ-RCO benchmark](../benchmarks/qwen4_35b_a3b_gsq_rco_iq3_xxs.md).
 
 **P5.6 Optional shared-expert side-stream overlap**
 
@@ -692,7 +692,7 @@ saved; first milestone 15–25%).
   and -2.44 ms at 8192, with the profiled event sums rising because side ops
   overlap in wall time. The overlap remains the gfx1151 fast-route default
   with the opt-out. Details are recorded in the
-  [GSQ-RCO benchmark](../benchmarks/qwen4_35b_a3b_gsq_rco_iq3_xxs.md#prefill-p56-shared-expert-side-stream-overlap-2026-12-19).
+  [GSQ-RCO benchmark](../benchmarks/qwen4_35b_a3b_gsq_rco_iq3_xxs.md).
 
 Estimated P5 total: **35–75 ms** (dense/HC 25–50, attention 5–15, GDN 5–15,
 overlap 0–15; alternatives are not additive unless each passes its gate).
@@ -711,19 +711,19 @@ overlap 0–15; alternatives are not additive unless each passes its gate).
   `Options.DisablePrefillPairWide` / `YUUKA_QWEN4_NO_PREFILL_PAIR_WIDE=1` keep
   route 0 for A/B. Both routes are bit-identical natively and on the real model
   at 128/512/2048 rows and repeated prefill. On the GSQ checkpoint at 2048 rows
-  the 30 paired ops moved from 15.68-15.89 ms to 8.21-8.46 ms (target <= 8-9 ms
-  met) with a -8.97 ms median pairwise wall delta. The detailed measurements
+  the 30 paired ops moved from 14.61-15.67 ms to 8.38-8.58 ms (target <= 8-9 ms
+  met) with a -8.90 ms median pairwise wall delta. The detailed measurements
   are recorded in the
-  [GSQ-RCO benchmark](../benchmarks/qwen4_35b_a3b_gsq_rco_iq3_xxs.md#prefill-p6-wide-betaalpha-pair-and-f16-expert-reduce-2026-12-19).
+  [GSQ-RCO benchmark](../benchmarks/qwen4_35b_a3b_gsq_rco_iq3_xxs.md#p6-ab-wide-betaalpha-pair-and-f16-expert-rows).
 - Landed 2026-12-19: the `MOE_REDUCE_HC_COMBINE_Q8` F16 expert-row path reads
   eight columns per lane per iteration with a 16-byte nontemporal load unpacked
   into two float4 accumulators; the per-column arithmetic is bit-identical to
   the four-column fallback, and the fused down/reduce route now defaults to F16
   expert rows (`YUUKA_OP_FLAG_MOE_OUT_F16`) on the gfx1151 fast route with
   `Options.DisablePrefillMoEOutF16` / `YUUKA_QWEN4_NO_MOE_OUT_F16=1` as the A/B
-  opt-out. At 2048 rows the three-pair median moved down 71.34 -> 64.37 ms,
-  reduce 63.73 -> 51.81 ms, and whole-plan wall -18.19 ms, exceeding the >= 10
-  ms threshold; the fast-route top-10, greedy, and teacher-forced PPL gates
+  opt-out. At 2048 rows the three-pair median moved down 72.16 -> 65.01 ms,
+  reduce 64.22 -> 52.36 ms, and whole-plan wall -18.04 ms (median pairwise),
+  exceeding the >= 10 ms threshold; the fast-route top-10, greedy, and teacher-forced PPL gates
   pass and the cosine range stays recorded as 0.988-0.997. The F16 rows are the
   round-to-nearest image of FP32 rows, so the route is not bit-identical;
   repeated prefill is exact and `TestRealQwen4ExpPrefillMoEOutF16Numerics` gates
@@ -732,8 +732,8 @@ overlap 0–15; alternatives are not additive unless each passes its gate).
   it.~~ Landed in P5.2 as `YUUKA_HC_MIX_INPUT_SCALED_SILU` for the non-tiled
   FP32 input path; the W8A8 route stays fused in the MMQ F16 down epilogue.
 
-Estimated P6 total: **5–10 ms**; measured at 2048 rows: pair wall median -8.97 ms
-and F16 expert-row wall median -18.19 ms against the respective opt-outs.
+Estimated P6 total: **5–10 ms**; measured at 2048 rows: pair wall median -8.90 ms
+and F16 expert-row wall median -18.04 ms against the respective opt-outs.
 
 ## 4. Priority and expected milestones
 
