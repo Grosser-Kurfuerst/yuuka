@@ -628,6 +628,37 @@ saved; first milestone 15–25%).
   reuse are needed to hold 3000-class throughput at long depth.
 - Acceptance: no regression at 2048, correct UMA admission/resize checks, and
   full attribution at 8192 and 32768 before changing the default cap.
+- Evaluated 2026-12-19: the production `qwen4FastPrefillRowCap` stays 2048
+  because 4096/8192/14208-row submissions measured slower per token at depth
+  8192 and 32768 (prompt 8192 chunk 2048/4096/8192/14208 p50
+  3.261/3.318/3.331/3.334 s; prompt 32768 14.008/14.207/14.288/14.175 s), so
+  the default cap was not raised. `qwen4MaxPrefillChunk` (16384) is the
+  measurement ceiling admitted through `Options.PrefillRowLimit` /
+  `YUUKA_QWEN4_PREFILL_ROW_LIMIT`; resize checks the incremental UMA budget
+  after a capped reserve and invalidates cached slot/tail plans, and the
+  mixed-quant wide dense table plus router, GDN row-pair convolution, and
+  packed HC GEMM row ceilings were raised to 16384. ABI 48 adds
+  `YUUKA_ROUTE_QSA_PIPE_UNSPLIT` (route 2) and
+  `Options.DisablePrefillQSADenseSplit` / `YUUKA_QWEN4_NO_QSA_DENSE_SPLIT=1`
+  for A/B; route 0 splits a budget-crossing QSA window into the dense pipeline
+  for the pre-budget rows and the sparse packed tile for the remainder,
+  bit-identical to separate launches. The wide F16 dense kernel groups every
+  channel block when the cached F16 activation exceeds 24 MiB
+  (`YUUKA_QWEN4_NO_DENSE_LARGE_RASTER=1` restores the four-block rule), also
+  bit-identical. Three alternating 8192-row pairs moved dense_gemm
+  1469.02 -> 1189.57 ms (median pairwise delta -278.68 ms) and wall
+  3636.95 -> 3363.74 ms (-275.98 ms); split moved qsa_attention
+  414.03 -> 404.80 ms (-10.44 ms) and wall 3373.00 -> 3360.41 ms (-11.59 ms).
+  Full attribution is recorded at 8192 rows (wall 3366.71 ms; dense 1192.27,
+  qsa 404.64, recurrent 243.71, moe_gate_up 393.66, moe_down 251.35,
+  reduce/combine 253.90, hc read-mix 174.92), 14208 rows (wall 5972.56 ms),
+  and depth-8192/32768 prefixes with 2048- and 4096-row chunks. Real
+  prompt-2048 wall p50 stays 0.745-0.750 s (2730-2747 tok/s, no regression
+  against P5.4's 0.748-0.752 s); prompt 8192 chunk 2048 measures 3.261 s
+  (2512 tok/s) and prompt 32768 14.008 s (2339 tok/s), so the 3000-class
+  long-context target is not reached. Tier-1/top-10/greedy/PPL gates and the
+  recorded cosine range are unchanged. Details are recorded in the
+  [GSQ-RCO benchmark](../benchmarks/qwen4_35b_a3b_gsq_rco_iq3_xxs.md#prefill-p55-long-context-chunk-cap-qsa-dense-split-and-large-activation-dense-raster-2026-12-19).
 
 **P5.6 Optional shared-expert side-stream overlap**
 
@@ -722,7 +753,9 @@ Open decisions to resolve before or during implementation:
 - Target prompt length: the 3000 target is defined for the 2048-token chunk.
   Confirm whether long-context 8192/32768 needs its own milestone after M4;
   short 128/512 prompts are weight-bound and are not expected to reach 3000
-  under this plan.
+  under this plan. P5.5 measured prompt 8192 chunk 2048 at 2512 tok/s and
+  prompt 32768 at 2339 tok/s; larger chunks were slower, so the long-context
+  3000 target remains open.
 - Fast-route numerical budget: P2/P3 format fusions and P4/P5 kernel changes
   should be bit-identical where possible; any move to F16 expert rows, BF16
   router, or re-encoded Q8 prefill requires a documented diverse-gate result
@@ -767,9 +800,17 @@ Rejected or do not repeat:
   512-thread 192-VGPR tiled wide route (see the P4 note above).
 - The P5.1 256x256 StepK32 512-thread dense tile, LDS-transpose dense epilogue,
   register-resident half-weight SSM kernel, and raster groups of 2, 8, or all
-  channel blocks are rejected: each measured slower than the prefetched
-  direct-store 256x128 tile with adaptive four-block wide-output raster order
-  (see the P5.1 note above).
+  channel blocks are rejected at 2048 rows: each measured slower than the
+  prefetched direct-store 256x128 tile with adaptive four-block wide-output
+  raster order (see the P5.1 note above). The P5.5 all-channel group applies
+  only when the F16 activation exceeds 24 MiB (above 6144 rows at 2048 input);
+  it measured 278.68 ms faster on dense GEMM at 8192 rows and remains
+  bit-identical.
+- The P5.5 dense F16 row-block split (projecting in 2048-row blocks) was
+  measured slower at 8192 rows (dense_gemm 1181 -> 1345 ms, wall
+  3335 -> 3518 ms) and reverted. Raising `qwen4FastPrefillRowCap` above 2048
+  was also rejected because larger chunks measured slower per token at depth
+  8192 and 32768.
 - The P5.2 512-thread 64-hidden-channel x four-stream tile, 512-thread
   256-token tile, weight-major launch order, register weight prefetch, and
   magic Q8_0 decode for HC weights are rejected: the tiles and launch order

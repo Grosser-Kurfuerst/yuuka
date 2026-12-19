@@ -779,6 +779,9 @@ func TestRealQwen4ExpGPUPrefillFastNumerics(t *testing.T) {
 		// YUUKA_QWEN4_NO_GDN_ROWSPLIT=1 is the P5.4 A/B arm: it keeps the
 		// prepared split-register recurrence and standalone gated RMSNorm pass.
 		q4.DisablePrefillGDNRowSplit = os.Getenv("YUUKA_QWEN4_NO_GDN_ROWSPLIT") == "1"
+		// YUUKA_QWEN4_NO_QSA_DENSE_SPLIT=1 is the P5.5 A/B arm: it keeps the
+		// P5.3 whole-window QSA pipeline without the pre-budget dense split.
+		q4.DisablePrefillQSADenseSplit = os.Getenv("YUUKA_QWEN4_NO_QSA_DENSE_SPLIT") == "1"
 		if text := os.Getenv("YUUKA_QWEN4_DENSE_TILE"); text != "" {
 			n, err := strconv.Atoi(text)
 			qwen4OK(t, err)
@@ -1582,6 +1585,158 @@ func TestRealQwen4ExpPrefillQSAVariantNumerics(t *testing.T) {
 	}
 	for _, failure := range failures {
 		t.Error(failure)
+	}
+}
+
+// TestRealQwen4ExpPrefillLargeChunk gates the P5.5 long-chunk path at a
+// 4096-token prompt: a single 4096-row submission takes the pre-budget dense
+// split for the first 2048 rows and the sparse packed tile for the rest. The
+// pre-existing F16 expert route's row placement is chunk-size sensitive, so the
+// 4096-row arm is held to the 2048-row fast arm by cosine, argmax, and a
+// 16-token greedy continuation; repeated large prefills, the unsplit QSA arm,
+// and the pre-P5.5 raster arm must all match bit for bit.
+func TestRealQwen4ExpPrefillLargeChunk(t *testing.T) {
+	path := os.Getenv("YUUKA_TEST_QWEN4_MODEL")
+	if path == "" {
+		t.Skip("set YUUKA_TEST_QWEN4_MODEL to the first model shard")
+	}
+	if testing.Short() {
+		t.Skip("skipping real-model GPU P5.5 gate in -short mode")
+	}
+	const prompt = 4096
+	const capacity = prompt + 64
+	reader := openQwen4TestReader(t, path)
+	defer func() { qwen4OK(t, reader.Close()) }()
+	spec, err := qwen4exp.Load(reader)
+	qwen4OK(t, err)
+	tok, err := tokenizer.NewFromGGUF(reader)
+	qwen4OK(t, err)
+	stream, err := tok.Encode(strings.Repeat(
+		"The quick brown fox jumps over the lazy dog. ", capacity))
+	qwen4OK(t, err)
+	if len(stream) < prompt {
+		t.Fatalf("tokenized prompt too short: %d < %d", len(stream), prompt)
+	}
+	open := func(disableSplit bool) *Qwen4Runtime {
+		r, err := NewQwen4RuntimeWithOptions(reader, spec, capacity,
+			Options{PrefillChunk: qwen4FastPrefillRowCap},
+			Qwen4ExpOptions{
+				PrefillRowLimit:             qwen4MaxPrefillChunk,
+				PrefillFastNumerics:         true,
+				DisablePrefillQSADenseSplit: disableSplit,
+			})
+		qwen4OK(t, err)
+		return r
+	}
+	collect := func(r *Qwen4Runtime, chunk int, oldRaster bool) ([]float32, []int, []uint32, []int32) {
+		t.Helper()
+		if oldRaster {
+			qwen4OK(t, os.Setenv("YUUKA_QWEN4_NO_DENSE_LARGE_RASTER", "1"))
+		} else {
+			qwen4OK(t, os.Unsetenv("YUUKA_QWEN4_NO_DENSE_LARGE_RASTER"))
+		}
+		qwen4OK(t, r.SetPrefillChunk(chunk))
+		qwen4OK(t, r.session.Reset())
+		logits, err := r.Forward(stream[:prompt])
+		qwen4OK(t, err)
+		var rows []int
+		var routes []uint32
+		for _, plans := range []map[int]*hip.Plan{
+			r.session.prefillPlans, r.session.prefillPlansAlt,
+		} {
+			for planRows, plan := range plans {
+				if planRows == 1 {
+					continue
+				}
+				rows = append(rows, planRows)
+				for _, op := range plan.Ops() {
+					if op.Code == hip.OpQSAAttention {
+						routes = append(routes, op.Route)
+					}
+				}
+			}
+		}
+		slices.Sort(rows)
+		if len(routes) == 0 {
+			t.Fatal("large-chunk plan has no QSA attention operations")
+		}
+		next := logits
+		greedy := make([]int32, 16)
+		for i := range greedy {
+			greedy[i] = qwen4Argmax(next)
+			if i+1 == len(greedy) {
+				break
+			}
+			next, err = r.Step(greedy[i])
+			qwen4OK(t, err)
+		}
+		return slices.Clone(logits), rows, routes, greedy
+	}
+	r := open(false)
+	defer func() { qwen4OK(t, r.Close()) }()
+	base, baseRows, baseRoutes, baseGreedy := collect(r, 2048, false)
+	large, largeRows, largeRoutes, largeGreedy := collect(r, 4096, false)
+	again, _, _, _ := collect(r, 4096, false)
+	oldRaster, _, _, _ := collect(r, 4096, true)
+	qwen4OK(t, os.Unsetenv("YUUKA_QWEN4_NO_DENSE_LARGE_RASTER"))
+	if r.PrefillChunk() != 4096 {
+		t.Fatalf("chunk after large resize = %d, want 4096", r.PrefillChunk())
+	}
+	if !slices.Equal(baseRows, []int{2048, 2048}) || !slices.Equal(largeRows, []int{4096}) {
+		t.Fatalf("plan rows: 2048 arm=%v, 4096 arm=%v", baseRows, largeRows)
+	}
+	repeated, rasterDiffering, maxAbs := 0, 0, float32(0)
+	var dot, normA, normB float64
+	for i := range base {
+		d := base[i] - large[i]
+		dot += float64(base[i]) * float64(large[i])
+		normA += float64(base[i]) * float64(base[i])
+		normB += float64(large[i]) * float64(large[i])
+		if d < 0 {
+			d = -d
+		}
+		if d > maxAbs {
+			maxAbs = d
+		}
+		if again[i] != large[i] {
+			repeated++
+		}
+		if oldRaster[i] != large[i] {
+			rasterDiffering++
+		}
+	}
+	cosine := dot / math.Sqrt(normA*normB)
+	baseArg, largeArg := qwen4Argmax(base), qwen4Argmax(large)
+	t.Logf("P5.5 large chunk prompt=%d cosine=%.8f max_abs=%g argmax=%d/%d greedy_equal=%t repeated_different=%d raster_different=%d routes=%v/%v",
+		prompt, cosine, maxAbs, baseArg, largeArg, slices.Equal(baseGreedy, largeGreedy),
+		repeated, rasterDiffering, baseRoutes, largeRoutes)
+	if repeated != 0 || rasterDiffering != 0 {
+		t.Fatalf("large-chunk A/B arms differ: repeated=%d raster=%d", repeated, rasterDiffering)
+	}
+	if cosine < 0.99 || baseArg != largeArg || !slices.Equal(baseGreedy, largeGreedy) {
+		t.Fatalf("large-chunk fast drift exceeds the gate: cosine %.8f argmax %d/%d greedy_equal=%t",
+			cosine, baseArg, largeArg, slices.Equal(baseGreedy, largeGreedy))
+	}
+	for _, route := range append(baseRoutes, largeRoutes...) {
+		if route != 0 {
+			t.Fatalf("QSA route = %d, want default route 0", route)
+		}
+	}
+
+	// The unsplit QSA A/B arm keeps the P5.3 whole-window choice and must stay
+	// bit-identical to the dense split on the real checkpoint.
+	unsplitRuntime := open(true)
+	defer func() { qwen4OK(t, unsplitRuntime.Close()) }()
+	unsplit, _, unsplitRoutes, _ := collect(unsplitRuntime, 4096, false)
+	for i := range large {
+		if unsplit[i] != large[i] {
+			t.Fatalf("QSA dense split changed logit %d: split=%g unsplit=%g", i, large[i], unsplit[i])
+		}
+	}
+	for _, route := range unsplitRoutes {
+		if route != hip.RouteQSAPipeUnsplit {
+			t.Fatalf("unsplit QSA route = %d, want %d", route, hip.RouteQSAPipeUnsplit)
+		}
 	}
 }
 

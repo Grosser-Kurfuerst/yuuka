@@ -136,6 +136,23 @@ scale order; `Options.DisablePrefillGDNRowSplit` /
 `YUUKA_QWEN4_NO_GDN_ROWSPLIT=1` keep the prepared route for A/B, and the
 chunkwise WY route remains the scratch-buffer fallback. The kernel uses 172
 VGPR, 54 SGPR, 24,128 B static LDS, and zero spills.
+The P5.5 long-context evaluation kept the production `qwen4FastPrefillRowCap`
+at 2048 because 4096/8192/14208-row submissions measured slower per token at
+8192 and 32768 depth, and added `qwen4MaxPrefillChunk` (16384) as the
+measurement ceiling admitted through `Options.PrefillRowLimit` or
+`YUUKA_QWEN4_PREFILL_ROW_LIMIT`. Chunk growth is checked against the
+incremental UMA budget with a capped reserve, and a resize invalidates the
+cached slot and tail plans. On a window that crosses the QSA selection budget,
+route 0 splits the pre-budget rows into a dense pipeline launch and the
+remaining rows into a sparse packed launch, bit-identical to separate launches;
+ABI 48 adds `YUUKA_ROUTE_QSA_PIPE_UNSPLIT` (route 2) and
+`Options.DisablePrefillQSADenseSplit` / `YUUKA_QWEN4_NO_QSA_DENSE_SPLIT=1` for
+A/B. The wide F16 dense GEMM uses an all-channel raster group when the F16
+activation exceeds 24 MiB (`YUUKA_QWEN4_NO_DENSE_LARGE_RASTER=1` keeps the
+four-block rule), the mixed-quant wide dense table covers up to 16384 rows, and
+the router tile, GDN row-pair convolution, and packed BF16 HC GEMM admit up to
+16384 rows. Both P5.5 routes are bit-identical natively and on the real model
+and reduce long-context wall time at depth 8192.
 The `qwen4exp` fast prefill route also fuses the routed-expert reduce, the gated
 shared expert, the hyper-connection residual update, and the next mixer's
 norm/Q8_1/injection into one pass (`MOE_REDUCE_HC_COMBINE_Q8`, ABI 28), which is

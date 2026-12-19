@@ -2310,7 +2310,233 @@ Isolation notes:
 - `gdnPrepared` scratch is still allocated for route-0 A/B and fallback plans;
   the route-1 kernel does not consume buf12 or buf13.
 
+## Prefill P5.5: long-context chunk cap, QSA dense split, and large-activation dense raster (2026-12-19)
+
+Next package of the P5 dense/HC/attention/GDN workstream in the
+[Qwen4exp prefill performance plan](../plans/qwen4exp-prefill-performance.md),
+on the same checkpoint, PLE shard, host, and protocol (F16 KV, greedy, single
+GPU process, one warmup and three timed repetitions, p50). Power and clocks
+were not pinned; `rocm-smi --showtemp` reported 60.0-61.0 °C during the final
+wall, attribution, and gate runs.
+
+Changes on this tree:
+
+- The P5.5 row-cap evaluation kept `qwen4FastPrefillRowCap` at 2048. A single
+  submission of 4096, 8192, or 14208 rows measured slower per token at both
+  8192 and 32768 prompt depth (table below), so the default was not raised.
+  `qwen4MaxPrefillChunk` (16384) is the wider measurement ceiling admitted
+  through `Options.PrefillRowLimit`; the `yuuka` and `yuuka-server` HIP backends
+  read the same override from `YUUKA_QWEN4_PREFILL_ROW_LIMIT` and reject
+  non-positive or non-numeric values. `SetPrefillChunk` clamps to the ceiling
+  and blocks growth that exceeds available UMA after a reserve capped at
+  2 GiB or the device total; resizes advance the prefill generation so cached
+  slot and tail plans are rebuilt and reused, and a denied resize leaves the
+  workspace, logits buffer, and plans untouched.
+- ABI 48 adds `YUUKA_ROUTE_QSA_PIPE_UNSPLIT` (route 2) on `QSA_ATTENTION`.
+  Route 0 now splits a window that crosses the selection budget at the token
+  budget boundary (`budget * ratio`): pre-budget rows run through the dense
+  P5.3 pipeline tile and the remaining rows through the sparse packed tile when
+  both sides have at least 64 rows. Both sub-launches reuse the P5.3 tiles and
+  only offset the query/output/selection pointers and displacement, so the
+  split output matches separate dense and sparse launches bit for bit.
+  `Options.DisablePrefillQSADenseSplit` /
+  `YUUKA_QWEN4_NO_QSA_DENSE_SPLIT=1` select route 2 for A/B.
+- The wide F16 dense kernel chooses its block raster order in the host launch:
+  submissions whose cached F16 activation is at most 24 MiB keep the P5.1
+  four-channel-block group for wide outputs (and weight-fastest for narrow
+  outputs), while larger activations group every channel block so each row
+  tile is shared across the full output width. The change is launch order only;
+  `YUUKA_QWEN4_NO_DENSE_LARGE_RASTER=1` restores the pre-P5.5 rule for A/B and
+  the bitwise comparison.
+- Row ceilings in the row-dependent wide dense table, the FP32 router tile,
+  the GDN row-pair convolution, and the packed BF16 HC GEMM were raised from
+  4096/2048 to 16384 rows so the measurement ceiling reaches those routes; the
+  legacy router A/B flag keeps its 1..4096 validation bound.
+
+Correctness evidence on this tree:
+
+- `ctest --test-dir build --output-on-failure`: 30/30 pass.
+  `hip_qsa_sparse_f16_exact` reports the dense split at 64/64 and 128/64 rows
+  with budgets 16/32 matching separate dense and sparse launches and repeated
+  launches bit for bit, in addition to the existing P5.3 dense/sparse and
+  legacy cases. `hip_gemm_f16_tile_invariance` adds a 6200-row Q5_K 2048->512
+  case whose 24 MiB+ activation takes the all-channel raster and matches the
+  `YUUKA_QWEN4_NO_DENSE_LARGE_RASTER=1` arm bit for bit. `hip_plan_validation`
+  pins ABI 48 route 2 acceptance and unknown-route rejection.
+- `go build ./...`, `go build -tags hip ./...`, `go vet ./...`,
+  `go vet -tags hip ./...`, `go test ./...`, `go test -race ./...`, and
+  `go test -tags hip -short ./engine/gpu ./backend/hip` pass.
+  `gpu.TestQwen4PrefillResizeAdmission` pins the incremental UMA resize budget,
+  capped reserve, shrink behavior, and device-total bound;
+  `gpu.TestQwen4PrefillLargeChunkAdmissionAndPlanCache` admits the 16384-row
+  ceiling with its full workspace charge, verifies the oversized clamp, slot
+  and tail plan reuse/invalidation, denied-resize retention, and one-row
+  release; `gpu.TestQwen4PrefillQSADenseSplitPlan` pins route 0/2 wiring;
+  `hip.TestQSAVariantPlan` pins QSA route 0/1/2 marshalling; and the CLI and
+  server `TestQwen4PrefillRowLimitEnv` tests pin the env override parser.
+- `TestRealQwen4ExpGSQCPUPrefill`: unchanged maxima (max logit abs 1.32561e-4,
+  logit relative RMS 1.06967e-5, layer relative RMS 2.323e-5) and identical
+  greedy continuations.
+- `TestRealQwen4ExpGPUPrefillFastNumerics` with
+  `YUUKA_TEST_QWEN4_FAST_NUMERICS=1`: top-10 overlap 10/10 on every cell,
+  identical 64-token greedy continuations, teacher-forced PPL 1.852894 vs
+  1.852894 (0.0000% drift), and the recorded unmet 0.999 logit-cosine range
+  0.989629-0.996879 (unchanged from P5.4). The non-zero exit is solely the
+  existing recorded cosine criterion.
+- `TestRealQwen4MTPMatchesGreedy`: repetitive depths 2/3/adaptive and diverse
+  depths 2/3/4/adaptive match plain greedy 32/32 tokens; MTP prefill measured
+  110.1-122.6 ms.
+- `TestRealQwen4ExpPrefillQSAVariantNumerics`: unchanged legacy-vs-default
+  cells (top-10 9-10/10, cosine 0.996398-0.998291, equal argmax and 16-token
+  greedy continuation, zero repeated differences).
+- `TestRealQwen4ExpPrefillLargeChunk`: at a 4096-token prompt the 2048-row and
+  4096-row chunk arms have equal argmax (3841) and equal 16-token greedy
+  continuations, with cosine 0.996806 and max absolute difference 1.9239186;
+  the two 4096-row repeats, the pre-P5.5 raster arm, and the route-2 unsplit
+  arm all differ in zero logits. The recorded routes are route 0 on both
+  chunk-2048 plans and route 0 on the chunk-4096 plan, with route 2 on the
+  unsplit comparison. The cross-chunk drift is the existing F16 expert
+  row-placement sensitivity (the original diagnostic measured top-10 7/10
+  between chunk 2048 and chunk 4096); same-chunk repeats are bitwise equal, so
+  the gate does not require cross-chunk bitwise equality.
+
+Long-context chunk sweep (`yuuka bench`, prompt 8192 with 8 decode tokens and
+context 8256, prompt 32768 with 4 decode tokens and context 32832; each arm ran
+with `YUUKA_QWEN4_PREFILL_ROW_LIMIT=<chunk>`, one warmup and three timed
+repetitions for prompt 8192 and one timed repetition for prompt 32768):
+
+| Prompt tokens | Chunk | Prefill p50 (s) | Prefill p95 (s) | Prefill tok/s | Decode p50 (s) | Decode tok/s |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 8192 | 2048 | 3.261 | 3.269 | 2512.10 | 0.152 | 46.19 |
+| 8192 | 4096 | 3.318 | 3.320 | 2468.71 | 0.151 | 46.21 |
+| 8192 | 8192 | 3.331 | 3.332 | 2459.29 | 0.152 | 46.19 |
+| 8192 | 14208 | 3.334 | 3.338 | 2457.17 | 0.152 | 46.17 |
+| 32768 | 2048 | 14.008 | 14.008 | 2339.20 | 0.067 | 45.11 |
+| 32768 | 4096 | 14.207 | 14.207 | 2306.52 | 0.066 | 45.23 |
+| 32768 | 8192 | 14.288 | 14.288 | 2293.37 | 0.066 | 45.21 |
+| 32768 | 14208 | 14.175 | 14.175 | 2311.65 | 0.066 | 45.27 |
+
+Chunk 2048 is the fastest arm at both prompts; 14208 at prompt 8192 is a
+single clamped 8192-row submission. The 8192-token chunk-2048 cell improves on
+the initial 4.611 s (1776.63 tok/s) tree record through the P1-P5 changes, but
+the 3000-class long-context target is not reached: chunk 2048 measures 2512.10
+tok/s at 8192 and 2339.20 tok/s at 32768.
+
+Whole-submission attribution (`BenchmarkRealQwen4GPUAttribution`,
+`YUUKA_QWEN4_FAST_NUMERICS=1`, `PROFILE_ROWS=8192` and `14208`,
+`-benchtime=1x`; event ms and shares of the event sum):
+
+| Bucket | 8192 rows (ms) | Share | 14208 rows (ms) | Share |
+| --- | ---: | ---: | ---: | ---: |
+| `dense_gemm` | 1192.2744 | 35.60% | 2017.6996 | 33.96% |
+| `qsa_attention` | 404.6400 | 12.08% | 860.8308 | 14.49% |
+| `recurrent_chunk` | 243.7072 | 7.28% | 433.0241 | 7.29% |
+| `moe_gate_up_f16` | 393.6557 | 11.76% | 690.7921 | 11.63% |
+| `moe_down_f16` | 251.3485 | 7.51% | 421.9571 | 7.10% |
+| `moe_reduce_hc_combine_q8` | 253.9018 | 7.58% | 440.0491 | 7.41% |
+| `hc_up_read_mix_q8` | 174.9177 | 5.22% | 318.8162 | 5.37% |
+| `hc` bucket (all other HC ops) | 165.3054 | 4.94% | 287.0150 | 4.83% |
+| Whole prefill event sum | 3348.7736 | 100% | 5942.0506 | 100% |
+| Whole prefill wall | 3366.7124 | | 5972.5618 | |
+
+The 8192-row plan has 4389 operations and the 14208-row plan 7161;
+`qsa_select` measured 27.4420 ms and 64.5353 ms, `cast_f16` 79.0248 ms and
+133.2051 ms, and `prefill_q8_0_pair` 48.2784 ms and 78.4418 ms respectively.
+
+Long-context prefix attribution (`YUUKA_QWEN4_PROFILE_PREFIX=8192,32768`,
+`PROFILE_ROWS=2048` and `4096`, `-benchtime=1x`; each cell prefills its prefix
+and then attributes one chunk; event ms):
+
+| Cell | Wall | Event sum | `dense_gemm` | `qsa_attention` | `qsa_select` | `recurrent_chunk` | `moe_gate_up_f16` | `moe_down_f16` | `moe_reduce_hc_combine_q8` | `hc_up_read_mix_q8` | `hc` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| depth 8192, 2048 rows | 878.8912 | 872.6502 | 265.7690 | 153.8050 | 11.4233 | 65.7980 | 92.5509 | 64.5513 | 64.6376 | 47.2642 | 42.0853 |
+| depth 32768, 2048 rows | 928.7475 | 922.6058 | 264.2058 | 185.2334 | 34.4099 | 65.1903 | 91.3207 | 63.9237 | 64.5229 | 47.0730 | 42.0855 |
+| depth 8192, 4096 rows | 1771.2582 | 1761.2224 | 570.9884 | 309.8227 | 27.0860 | 123.2680 | 179.1783 | 125.0275 | 128.8539 | 88.9123 | 82.6714 |
+| depth 32768, 4096 rows | 1871.3702 | 1861.1221 | 570.7771 | 362.5617 | 73.0063 | 123.8526 | 180.3320 | 124.9600 | 128.8515 | 89.0431 | 82.4305 |
+
+QSA dense-split A/B (`PROFILE_ROWS=8192`, three alternating default/route-2
+pairs; event ms and wall, medians):
+
+| Bucket | Unsplit route 2 (ms) | Default split (ms) | Change (ms) |
+| --- | ---: | ---: | ---: |
+| `qsa_attention` | 414.0321 | 404.8022 | -10.4381 (-2.4%) |
+| `dense_gemm` | 1186.9750 | 1185.5264 | -1.4486 (noise) |
+| Whole prefill wall | 3372.9961 | 3360.4057 | -11.5869 |
+
+Unsplit runs measured 3371.9926 / 3372.9961 / 3382.8575 ms wall and
+414.0321 / 413.8609 / 417.7539 ms `qsa_attention`; split runs measured
+3360.4057 / 3363.9391 / 3358.0794 ms wall and 403.5940 / 404.8022 / 404.9818 ms
+`qsa_attention`. Pairwise split-minus-unsplit deltas are -11.5869 / -9.0570 /
+-24.7781 ms wall (median -11.5869 ms, so split is lower) and -10.4381 /
+-9.0587 / -12.7721 ms `qsa_attention` (median -10.4381 ms).
+
+Large-activation dense-raster A/B (`PROFILE_ROWS=8192`, three alternating
+default/`YUUKA_QWEN4_NO_DENSE_LARGE_RASTER=1` pairs; event ms and wall,
+medians):
+
+| Bucket | Pre-P5.5 raster (ms) | All-channel default (ms) | Change (ms) |
+| --- | ---: | ---: | ---: |
+| `dense_gemm` | 1469.0167 | 1189.5660 | -279.4507 (-19.0%) |
+| Whole prefill wall | 3636.9529 | 3363.7371 | -273.2158 |
+
+Pre-P5.5 runs measured 3639.7165 / 3636.9529 / 3636.3080 ms wall and
+1465.5921 / 1469.4661 / 1469.0167 ms `dense_gemm`; default runs measured
+3363.7371 / 3366.8747 / 3359.2727 ms wall and 1189.5660 / 1190.7892 /
+1187.2621 ms `dense_gemm`. Pairwise default-minus-pre-P5.5 deltas are
+-275.9794 / -270.0782 / -277.0353 ms wall (median -275.9794 ms) and -276.0261 /
+-278.6769 / -281.7546 ms `dense_gemm` (median -278.6769 ms). `qsa_attention`
+moved within noise (401.7338-406.0734 ms across the pairs).
+
+Real wall cells (prompt 2048, chunk 2048, context 2176, default row cap):
+
+| Cell | Default wall p50 | Default wall p95 | Throughput |
+| --- | ---: | ---: | ---: |
+| Prompt 2048 prefill | 0.745-0.750 s | 0.747-0.752 s | 2730.40-2747.53 tok/s |
+| Prompt 2048 decode | 0.146 s | 0.146 s | 47.88-48.03 tok/s |
+
+The prompt-2048 cell is three independent runs (p50 0.745 / 0.750 / 0.750 s),
+compared with P5.4's 0.748-0.752 s; no regression is measured. `rocm-smi
+--showtemp` reported 60.0 °C after the prompt-2048 runs and 61.0 °C after the
+long-context sweeps.
+
+Isolation and rejected routes:
+
+- **Rejected:** splitting the dense F16 projection by 2048 rows (a temporary
+  `YUUKA_QWEN4_DENSE_ROW_BLOCK=2048` arm) measured 8192-row `dense_gemm`
+  1181 -> 1345 ms and wall 3335 -> 3518 ms; it was reverted and is not in the
+  tree.
+- **Rejected:** raising the default prefill row cap above 2048; every larger
+  chunk measured slower per token in the sweep table above, so the production
+  cap and its 2048-row gates stay unchanged.
+- The QSA dense split requires both sub-windows to have at least 64 rows; a
+  prompt-2048 chunk (dense only), a depth-2048 512-row chunk (sparse only,
+  `dense_rows == 0`), and shorter plans keep the P5.3 paths. That is why the
+  P5.3/P5.4 gates and the tier-1/top-10/greedy/PPL cells are unchanged.
+- `qwen4DenseVariant` still has only the default and legacy routes; the
+  large-activation raster is a host-side launch-order decision in the wide
+  dense kernel guarded by `YUUKA_QWEN4_NO_DENSE_LARGE_RASTER=1`, not a Go plan
+  route.
+
 ## Decisions and rejected routes
+- **Selected (target evaluated):** the P5.5 long-context package (long-context
+  chunk evaluation, ABI 48 QSA pre-budget dense split, and large-activation
+  all-channel dense raster) kept the default prefill cap at 2048 after the
+  8192/32768 attribution and chunk sweeps showed larger chunks slower per
+  token, added the 16384-row measurement ceiling with incremental UMA resize
+  admission and plan-cache invalidation, and moved the three-pair 8192-row
+  `dense_gemm` median 1469.0167 -> 1189.5660 ms (-19.0%) and wall median
+  3636.9529 -> 3363.7371 ms (-273.2158 ms) while the QSA split moved
+  `qsa_attention` 414.0321 -> 404.8022 ms (-10.4381 ms) and wall
+  -11.5869 ms (median pairwise deltas). Both routes are bit-identical natively
+  (QSA split at 64/64 and 128/64 rows; raster at 6200 rows) and on the real
+  4096-token gate (zero differing split/unsplit and raster logits; cross-chunk
+  fast cosine 0.996806 with equal argmax and greedy, recording the pre-existing
+  chunk-size row-placement sensitivity). Real prompt-2048 wall p50 is
+  0.745-0.750 s (2730-2747 tok/s), no regression; prompt 8192 chunk 2048 is
+  3.261 s (2512 tok/s) and prompt 32768 is 14.008 s (2339 tok/s), so the
+  long-context 3000-class target stays open. `Options.DisablePrefillQSADenseSplit`
+  / `YUUKA_QWEN4_NO_QSA_DENSE_SPLIT=1`, ABI 48 route 2, and
+  `YUUKA_QWEN4_NO_DENSE_LARGE_RASTER=1` are the A/B switches.
 - **Selected (target met):** the ABI 47 fused per-value-head row-split gated
   delta-net route (P5.4 of the prefill plan) moved the three-pair 2048-row
   attribution median `recurrent_chunk` 87.9408 -> 65.8949 ms (-22.0459 ms,
@@ -2532,6 +2758,16 @@ sha256sum "$MODEL" "$PLE"  # must match the hashes above
 ./build/yuuka_prefill_sweep --qsa-attn
 # P5.4 recurrent prepared/row-split/chunk sweep:
 ./build/yuuka_prefill_sweep --gdn
+# P5.5 long-context chunk sweep (the env override admits chunks above the
+# production 2048-row cap up to the 16384-row measurement ceiling):
+for chunk in 2048 4096 8192 14208; do
+  YUUKA_QWEN4_PREFILL_ROW_LIMIT=$chunk /tmp/yuuka-hip bench --model "$MODEL" --shard "$PLE" \
+    --backend hip --prompt-tokens 8192 --decode-tokens 8 --warmup 1 --reps 3 \
+    --chunk-size $chunk --ctx 8256
+  YUUKA_QWEN4_PREFILL_ROW_LIMIT=$chunk /tmp/yuuka-hip bench --model "$MODEL" --shard "$PLE" \
+    --backend hip --prompt-tokens 32768 --decode-tokens 4 --warmup 1 --reps 1 \
+    --chunk-size $chunk --ctx 32832
+done
 ```
 
 Attribution reproduction:
@@ -2578,6 +2814,34 @@ YUUKA_QWEN4_FAST_NUMERICS=1 YUUKA_QWEN4_PROFILE_ROWS=512 \
 YUUKA_QWEN4_PROFILE_PREFIX=2048,8192 \
 go test -tags hip,profile -run '^$' -bench BenchmarkRealQwen4GPUAttribution \
   -benchtime=1x -v ./engine/gpu
+
+# P5.5 whole-submission attribution at 8192 and 14208 rows:
+YUUKA_TEST_QWEN4_MODEL="$MODEL" YUUKA_TEST_QWEN4_SHARD="$PLE" \
+YUUKA_QWEN4_FAST_NUMERICS=1 YUUKA_QWEN4_PROFILE_ROWS=8192 \
+go test -tags hip,profile -run '^$' -bench BenchmarkRealQwen4GPUAttribution \
+  -benchtime=1x -v ./engine/gpu
+YUUKA_TEST_QWEN4_MODEL="$MODEL" YUUKA_TEST_QWEN4_SHARD="$PLE" \
+YUUKA_QWEN4_FAST_NUMERICS=1 YUUKA_QWEN4_PROFILE_ROWS=14208 \
+go test -tags hip,profile -run '^$' -bench BenchmarkRealQwen4GPUAttribution \
+  -benchtime=1x -v ./engine/gpu
+# P5.5 long-context prefix attribution at depth 8192/32768 with 2048- and
+# 4096-row chunks:
+YUUKA_TEST_QWEN4_MODEL="$MODEL" YUUKA_TEST_QWEN4_SHARD="$PLE" \
+YUUKA_QWEN4_FAST_NUMERICS=1 YUUKA_QWEN4_PROFILE_ROWS=2048 \
+YUUKA_QWEN4_PROFILE_PREFIX=8192,32768 \
+go test -tags hip,profile -run '^$' -bench BenchmarkRealQwen4GPUAttribution \
+  -benchtime=1x -v ./engine/gpu
+YUUKA_TEST_QWEN4_MODEL="$MODEL" YUUKA_TEST_QWEN4_SHARD="$PLE" \
+YUUKA_QWEN4_FAST_NUMERICS=1 YUUKA_QWEN4_PROFILE_ROWS=4096 \
+YUUKA_QWEN4_PROFILE_PREFIX=8192,32768 \
+go test -tags hip,profile -run '^$' -bench BenchmarkRealQwen4GPUAttribution \
+  -benchtime=1x -v ./engine/gpu
+# P5.5 A/B arms at 8192 rows: add YUUKA_QWEN4_NO_QSA_DENSE_SPLIT=1 for the
+# unsplit QSA route or YUUKA_QWEN4_NO_DENSE_LARGE_RASTER=1 for the four-block
+# raster to the 8192-row attribution command above.
+
+YUUKA_TEST_QWEN4_MODEL="$MODEL" YUUKA_TEST_QWEN4_SHARD="$PLE" \
+go test -tags hip -run 'TestRealQwen4ExpPrefillLargeChunk' -v -count=1 ./engine/gpu
 
 YUUKA_TEST_QWEN4_MODEL="$MODEL" YUUKA_TEST_QWEN4_SHARD="$PLE" \
 go test -tags hip -run 'TestRealQwen4ExpPrefillQSAVariantNumerics' -v -count=1 ./engine/gpu
@@ -2635,5 +2899,19 @@ go test -tags 'hip profile' -run '^$' -bench BenchmarkRealQwen4GPUMTP \
   arm at 128/512/2048 rows and repeated prefill; it moved `recurrent_chunk`
   87.94 -> 65.89 ms (-25.1%) at 2048 rows (target met), long-context
   `recurrent_chunk` medians -14.1% / -18.9% at depth 2048/8192, and prompt-2048
-  wall p50 to 0.748-0.752 s (2723.95-2738.54 tok/s). The P5.5-P5.6 items
-  (chunk cap and shared-expert overlap) remain open.
+  wall p50 to 0.748-0.752 s (2723.95-2738.54 tok/s). The P5.5 long-context
+  package kept the default prefill cap at 2048 after the chunk sweeps showed
+  larger chunks slower per token, added the 16384-row measurement ceiling with
+  incremental UMA resize admission and plan-cache invalidation, split
+  budget-crossing QSA windows into bit-identical dense and sparse pipeline
+  launches (route 2 unsplit is the A/B arm), and added the bit-identical
+  all-channel large-activation dense raster (-19.0% `dense_gemm` and -273.22 ms
+  wall at 8192 rows). Prompt-2048 wall stays 0.745-0.750 s (no regression), and
+  prompt 8192/32768 chunk 2048 measure 3.261/14.008 s (2512.10/2339.20 tok/s),
+  so the long-context 3000-class target remains open. The P5.6 item
+  (shared-expert overlap) remains open.
+- The P5.5 chunk-size comparison shows the existing fast F16 expert route is
+  chunk-size sensitive (4096-token prompt: chunk 2048 vs chunk 4096 cosine
+  0.996806, equal argmax and 16-token greedy continuation; same-chunk repeats
+  bitwise equal), so chunk splits are not required to match bitwise across
+  chunk sizes.

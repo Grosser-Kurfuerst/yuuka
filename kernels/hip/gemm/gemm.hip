@@ -41,8 +41,9 @@ constexpr int kRouterStep = 32;
 constexpr int kRouterStride = kRouterStep + 1;
 // The router tile serves one prefill submission, including a final partial
 // 64-row block; the largest submission is the planner's maxPrefillChunk of
-// 4096 rows.
-constexpr int kRouterMaxRows = 4096;
+// 16384 rows. The legacy A/B tile keeps its own 4096-row validation bound in
+// the plan bridge.
+constexpr int kRouterMaxRows = 16384;
 
 template <bool RowFirst>
 __global__ void gemm_f32_router_tile_kernel(float * out, const float * x,

@@ -299,7 +299,34 @@ default prefill to reproduce every logit. The P5.2 bit-exactness gate
 up/read-mix epilogue with `DisablePrefillHCMixRetile` at the same three prompt
 rows, requires zero differing logits, and requires a repeated default prefill
 to reproduce every logit; `TestRealQwen4ExpPrefillW8A8Bitwise` also covers the
-folded scaled-SiLU input stage against the split P2.4 arm.
+folded scaled-SiLU input stage against the split P2.4 arm. The P5.5
+large-chunk gate `TestRealQwen4ExpPrefillLargeChunk` compares a single
+4096-row submission against two 2048-row chunks at a 4096-token prompt:
+repeated large prefills and the pre-P5.5 dense raster arm must match bit for
+bit, the unsplit QSA route must match the dense split bit for bit, and the
+chunk-size comparison holds cosine, argmax, and the 16-token greedy
+continuation while recording that the existing F16 expert row-placement
+sensitivity makes the two chunk sizes differ (cosine 0.996806, equal argmax
+and greedy, repeated and raster zero differences).
+
+The P5.5 long-chunk admission and long-context routes are covered by
+`gpu.TestQwen4PrefillResizeAdmission`, which pins the incremental UMA growth
+budget after the capped reserve, shrink behavior, and the device-total bound;
+`gpu.TestQwen4PrefillLargeChunkAdmissionAndPlanCache`, which admits the
+16384-row measurement ceiling with its full workspace charge, clamps oversized
+requests, reuses cached slot/tail plans, rebuilds them after resize, keeps the
+workspace and plans when a resize is denied, and releases the multi-row
+workspace at one row; `gpu.TestQwen4PrefillQSADenseSplitPlan`, which pins the
+route-0 default and route-2 opt-out; and `cmd/yuuka` /
+`cmd/yuuka-server` `TestQwen4PrefillRowLimitEnv` /
+`TestQwen4ServerPrefillRowLimitEnv`, which pin the measurement-only
+`YUUKA_QWEN4_PREFILL_ROW_LIMIT` parser. Natively,
+`hip_qsa_sparse_f16_exact` checks the pre-budget dense split against separate
+dense and sparse launches and repeated launches bit for bit at 64/64 and
+128/64 rows with budgets 16/32, `hip_gemm_f16_tile_invariance` compares the
+6200-row Q5_K large-activation all-channel raster against
+`YUUKA_QWEN4_NO_DENSE_LARGE_RASTER=1` bit for bit, and `hip_plan_validation`
+pins ABI 48 route 2 acceptance and unknown-route rejection.
 
 The P5.2 HC up/read-mix route is covered natively by `hip_hc_correctness`, whose
 `check_up_mix_q8_routes` compares staged and legacy routes for FP32, F16, and
@@ -437,6 +464,7 @@ The Phase 7 plan's bit-exactness gates and the tests that enforce them:
 | HC up/read-mix retile | `hip_hc_correctness`, `hip_plan_validation`, `hip.TestHCMixRetilePlan`, `gpu.TestQwen4PrefillHCW8A8`, `TestRealQwen4ExpPrefillHCMixRetileBitwise` | staged vectorized epilogue vs legacy lane-shuffle epilogue, F16/FP32 and scaled-SiLU inputs, aligned and misaligned scales, full and partial row tiles, Q8_0/Q4_K/Q5_K/Q6_K bit-identical routes and scaled-SiLU byte-identical to the split reference; ABI 45 route/input-mode/flag/scale rejections and Go plan fields; planner route selection and legacy A/B plan; real 128/512/2048 logits bit-identical to the legacy arm and repeated prefill |
 | QSA tile invariance | `hip_qsa_sparse_f16_exact`, `hip_plan_validation`, `hip.TestQSAVariantPlan`, `gpu.TestQwen4PrefillQSAVariant`, `TestRealQwen4ExpPrefillQSAVariantNumerics` | P5.3 dense pipeline vs legacy and host at 64/79/128 rows and positions 0/1920/1985, sparse pipeline vs legacy and host at 2/3/4/5/64 rows and budgets 16/32, repeated-prefill equality, legacy packed vs single-row at 1/64/65 rows; ABI 46 route selector/rejections and Go plan fields; real 128/512/2048 and depth-2048 chunk-512 top-10/cosine/argmax/greedy/determinism gates |
 | GDN row-split recurrence | `hip_prefill_attention_recurrent`, `hip_plan_validation`, `hip.TestGDNRowSplitPlan`, `gpu.TestQwen4PrefillGDNRowSplit`, `TestRealQwen4ExpPrefillGDNRowSplitBitwise` | fused per-value-head row-split route bit-identical to prepared on output, convolution scratch, convolution state, and recurrence state at rows 1/2/3/4/5/7/13/37/128, 32/48 heads, sigmoid/SiLU gates, and repeated prefill; ABI 47 route accept/rejections and Go plan fields; planner fast-route admission/opt-out; real 128/512/2048 and depth-2048 chunk-512 bit-identical logits, routes, and repeated prefill |
+| Long-chunk admission, QSA dense split, and large-activation dense raster | `hip_qsa_sparse_f16_exact`, `hip_gemm_f16_tile_invariance`, `hip_plan_validation`, `gpu.TestQwen4PrefillResizeAdmission`, `gpu.TestQwen4PrefillLargeChunkAdmissionAndPlanCache`, `gpu.TestQwen4PrefillQSADenseSplitPlan`, `cmd/yuuka.TestQwen4PrefillRowLimitEnv`, `cmd/yuuka-server.TestQwen4ServerPrefillRowLimitEnv`, `TestRealQwen4ExpPrefillLargeChunk` | incremental UMA resize admission with a capped reserve, shrink and device-total checks, 16384-row workspace charge and clamp, slot/tail plan reuse and resize invalidation, denied-resize retention, and one-row release; QSA pre-budget dense split bit-identical to separate dense and sparse launches and repeated launches at 64/64 and 128/64 rows, budgets 16/32; ABI 48 route 2 acceptance/rejection and planner wiring; large-activation 6200-row Q5_K raster bit-identical to the four-block arm; row-limit env parser accept/reject; real 4096-token chunk-2048 vs chunk-4096 cosine/argmax/greedy gate with repeated, raster, and split/unsplit bitwise arms |
 | Fused SSM convolution | `hip_ssm_conv_f16_exact` | fused projection + recurrent chunk vs split projection + convolution over two chunks at 128/129/161/512 rows |
 | Fused reduce/combine | `hip_hc_correctness` | fused op vs the three-op sequence at 1/7/64/129/512 rows and row offsets 0/7/512/1024 |
 | Fused HC write/norm/quant | `hip_hc_correctness` | `HC_WRITE_NORM_QUANT_Q8` vs the split `HC_WRITE_COMBINE` + `HC_NORM_QUANT_Q8` pair at 1/64/129/512 rows, row offsets 7/512, stage and restage modes, aliased injection input/output, and Q8_0/Q4_K/Q5_K/Q6_K injection weights; every output bit-identical |
@@ -460,7 +488,14 @@ selects ABI 47 route 0, keeping the prepared split-register recurrence and its
 separate preparation and gated RMSNorm passes for the attribution A/B and the
 bitwise real-model gate; `yuuka_prefill_sweep --gdn` compares the prepared
 legacy, fused row-split default, and chunkwise WY fallback arms at 128, 512,
-and 2048 rows.
+and 2048 rows. For P5.5, `YUUKA_QWEN4_NO_QSA_DENSE_SPLIT=1` (or
+`Options.DisablePrefillQSADenseSplit`) selects ABI 48 route 2, keeping the
+whole-window QSA choice for the attribution A/B and the real-model large-chunk
+gate, `YUUKA_QWEN4_NO_DENSE_LARGE_RASTER=1` restores the four-block wide dense
+raster order in the attribution benchmark and native tile-invariance test, and
+`YUUKA_QWEN4_PREFILL_ROW_LIMIT=<rows>` admits the 16384-row measurement
+ceiling in `yuuka` and `yuuka-server` for the long-context chunk sweeps and
+attribution cells.
 
 The Phase 5 chunk policy adds these gates.
 `hip_gemm_correctness` runs both the wide 104x256 and legacy 64x64 FP32 router
@@ -473,7 +508,9 @@ through `YUUKA_OP_FLAG_F32_ROUTER_LEGACY`, and `hip_plan_validation` plus
 `TestRealQwen4ExpGPUPrefill` runs the tier-1 real-model chunks through 2048 rows
 on the 2060-token prompt and keeps the greedy tokens identical to the 256-row
 reference. `TestRealQwen4ExpGPUPrefillFastNumerics` keeps the fast-route
-cosine/top-10/greedy/PPL gate at the raised row cap.
+cosine/top-10/greedy/PPL gate at the raised row cap; the production default
+cap stays 2048, while `Options.PrefillRowLimit` and
+`YUUKA_QWEN4_PREFILL_ROW_LIMIT` admit the 16384-row measurement ceiling.
 `BenchmarkRealQwen4QSAUnion` reports both the two-row and four-row selection
 union ratios at the configured prefix; the four-row ratio is what the packed
 sparse QSA tile consumes. The two-row sparse attention tile it screened was
@@ -487,6 +524,10 @@ legacy dense route and host at 64/79/128 rows and positions 0/1920/1985, and
 the sparse pipeline to the legacy packed route and host at 2/3/4/5/64 rows and
 budgets 16/32, with repeated-prefill equality; ABI 46 route rejections and Go
 plan fields are pinned by `hip_plan_validation` and `hip.TestQSAVariantPlan`.
+Its P5.5 dense-split cases compare the route-0 split against separate dense
+and sparse launches bit for bit at 64/64 and 128/64 rows with budgets 16/32,
+and ABI 48 route 2 is pinned by `hip_plan_validation`,
+`hip.TestQSAVariantPlan`, and `gpu.TestQwen4PrefillQSADenseSplitPlan`.
 The native `hip_prefill_attention_recurrent` suite also holds the P5.4 fused
 row-split recurrence to the prepared route bit for bit on output, convolution
 scratch, and both carried states over rows 1/2/3/4/5/7/13/37/128, 32/48 heads,
@@ -660,6 +701,9 @@ depth-2048/8192 cells.
 selects the prepared split-register recurrent route for the P5.4 attribution
 A/B, and `yuuka_prefill_sweep --gdn` compares the prepared, fused row-split,
 and chunkwise WY recurrent arms at 128/512/2048 rows.
+`YUUKA_QWEN4_NO_QSA_DENSE_SPLIT=1` (or `Options.DisablePrefillQSADenseSplit`)
+selects ABI 48 route 2 for the P5.5 QSA dense-split attribution A/B (or
+`YUUKA_QWEN4_NO_QSA_PIPELINE=1` for the P5.3 legacy route).
 
 #### Persistent `-serve` mode and AB/BA round interleaving
 

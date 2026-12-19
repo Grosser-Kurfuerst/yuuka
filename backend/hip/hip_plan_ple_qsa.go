@@ -141,6 +141,9 @@ const (
 	// QSALegacy keeps the pre-P5.3 dense WMMA route and four-query sparse tile
 	// for A/B measurement.
 	QSALegacy QSAVariant = QSAVariant(C.YUUKA_ROUTE_QSA_LEGACY)
+	// QSAPipeUnsplit keeps the P5.3 software-pipelined dense and sparse packed
+	// tiles but disables the pre-budget dense split for A/B measurement.
+	QSAPipeUnsplit QSAVariant = QSAVariant(C.YUUKA_ROUTE_QSA_PIPE_UNSPLIT)
 )
 
 // QSAAttentionArgs describes interleaved queries and output gates plus main
@@ -170,7 +173,7 @@ func (p *Plan) AddQSAAttention(a QSAAttentionArgs) error {
 		return errors.New("hip: invalid QSA attention dimensions")
 	}
 	switch a.Variant {
-	case QSADefault, QSALegacy:
+	case QSADefault, QSALegacy, QSAPipeUnsplit:
 	default:
 		return fmt.Errorf("hip: unknown QSA attention variant %d", a.Variant)
 	}

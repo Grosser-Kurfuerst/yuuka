@@ -54,9 +54,13 @@ func TestRouteCandidateCoverage(t *testing.T) {
 		candidates[0].Numerical != NumericalFast || candidates[1].Portable != true {
 		t.Fatalf("Q4_K measured cell candidates = %+v", candidates)
 	}
-	// The row cap keeps a 4096-row Q4_K cell outside the table.
-	if DenseF16ShapeEligible("gfx1151", tensor.Q4_K, 4096, 2048, 8192) {
-		t.Fatal("Q4_K 4096-row cell accepted by the measured table")
+	// The measured table covers the qwen4exp 16384-row measurement ceiling.
+	if !DenseF16ShapeEligible("gfx1151", tensor.Q4_K, 4096, 2048, 8192) ||
+		!DenseF16ShapeEligible("gfx1151", tensor.Q4_K, 16384, 2048, 8192) {
+		t.Fatal("Q4_K large-row cells rejected by the measured table")
+	}
+	if DenseF16ShapeEligible("gfx1151", tensor.Q4_K, 16385, 2048, 8192) {
+		t.Fatal("Q4_K cell above the measurement ceiling accepted")
 	}
 	// An unmeasured device takes only the portable route.
 	other := RouteCandidates(OpClassDensePrefill, "other", tensor.Q4_K, RouteShape{Rows: 512, K: 2048, N: 8192}, 0, 0)
@@ -129,7 +133,9 @@ func TestDenseF16ShapeTable(t *testing.T) {
 		{tensor.BF16, 128, 2048, 128, false},
 		{tensor.Q4_K, 128, 2048, 512, true},
 		{tensor.Q4_K, 2048, 4096, 2048, true},
-		{tensor.Q4_K, 4096, 2048, 8192, false},
+		{tensor.Q4_K, 4096, 2048, 8192, true},
+		{tensor.Q4_K, 16384, 2048, 8192, true},
+		{tensor.Q4_K, 16385, 2048, 8192, false},
 		{tensor.Q5_K, 128, 512, 2048, true},
 		{tensor.Q6_K, 512, 2048, 4096, true},
 		{tensor.IQ4XS, 512, 2048, 8192, true},

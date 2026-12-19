@@ -5,6 +5,7 @@
 
 #include <rocwmma/rocwmma.hpp>
 
+#include <cstdlib>
 #include <type_traits>
 
 
@@ -1075,7 +1076,9 @@ __global__ __launch_bounds__(Threads) void gemm_wmma_wide_kernel(
     int64_t rows, uint64_t row_bytes, const float * conv_w, float * raw_out,
     const float * attn_norm, const int32_t * attn_table, int attn_head_dim,
     int attn_head_stride, int attn_rot_dim, float attn_eps, float attn_rope_base,
-    int attn_block_size, uint32_t attn_pool_dtype, int attn_position) {
+    int attn_block_size, uint32_t attn_pool_dtype, int attn_position,
+    int raster_group) {
+    (void)raster_group;
 #if defined(__gfx1151__)
     constexpr int kTileM = TileM;
     constexpr int kWaves = Threads / 32;
@@ -1102,9 +1105,10 @@ __global__ __launch_bounds__(Threads) void gemm_wmma_wide_kernel(
     if constexpr (Prefetch) {
         const unsigned grid_rows = gridDim.x;
         const unsigned grid_channels = gridDim.y;
-        const unsigned group = (grid_channels >= 16 && grid_channels % 4 == 0)
-                                   ? 4u : 1u;
-        if (group > 1) {
+        const unsigned group = raster_group > 1
+                                   ? min(unsigned(raster_group), grid_channels)
+                                   : 1u;
+        if (group > 1 && grid_channels % group == 0) {
             const unsigned linear = blockIdx.y * grid_rows + blockIdx.x;
             const unsigned per_group = grid_rows * group;
             const unsigned group_index = linear / per_group;
@@ -1575,6 +1579,33 @@ __global__ __launch_bounds__(Threads) void gemm_wmma_wide_kernel(
 #endif
 }
 
+// dense_raster_group returns the wide-tile block raster group. Submissions up
+// to the L2-resident activation budget keep the pre-P5.5 group of four channel
+// blocks on wide outputs (weight reuse across the row sweep); once the F16
+// activation exceeds 24 MiB the group covers every channel block so each
+// activation row tile is shared across the whole output width. The result is
+// zero for the ungrouped weight-fastest order when no group applies.
+// YUUKA_QWEN4_NO_DENSE_LARGE_RASTER=1 keeps the pre-P5.5 rule for A/B and the
+// bitwise oracle; the mapping changes only the launch order, not any value.
+inline int dense_raster_group(int64_t rows, int64_t n_in, int64_t n_out,
+                              int tile_n, bool act_f16) {
+    const unsigned channels = static_cast<unsigned>(n_out / tile_n);
+    if (channels <= 1) {
+        return 0;
+    }
+    const int64_t activation_bytes =
+        rows * n_in * static_cast<int64_t>(act_f16 ? 2 : 4);
+    bool large = activation_bytes > (24 << 20);
+    const char * disabled = std::getenv("YUUKA_QWEN4_NO_DENSE_LARGE_RASTER");
+    if (disabled != nullptr && std::atoi(disabled) != 0) {
+        large = false;
+    }
+    unsigned group = large
+                         ? channels
+                         : ((channels >= 16 && channels % 4 == 0) ? 4u : 1u);
+    return group > 1 ? static_cast<int>(group) : 0;
+}
+
 template <uint32_t DType, int TileN, int ChanFrags, int Threads, int StepK,
           bool ActF16, bool Transpose, bool Conv = false, int TileM = 128,
           bool Prefetch = true>
@@ -1584,11 +1615,12 @@ void launch_wmma_wide_tile(float * out, const void * x, const uint8_t * w,
                            const float * conv_w = nullptr, float * raw_out = nullptr) {
     const dim3 grid(static_cast<unsigned>((rows + TileM - 1) / TileM),
                     static_cast<unsigned>(n_out / TileN));
+    const int raster = dense_raster_group(rows, n_in, n_out, TileN, ActF16);
     gemm_wmma_wide_kernel<DType, TileN, ChanFrags, Threads, StepK, ActF16, Transpose, Conv,
                           TileM, false, false, Prefetch>
         <<<grid, Threads, 0, stream>>>(out, x, w, n_in, n_out, rows, row_bytes, conv_w,
                                        raw_out, nullptr, nullptr, 0, 0, 0, 0.0f, 0.0f, 0, 0,
-                                       0);
+                                       0, raster);
 }
 
 template <uint32_t DType, bool HeadNormRope, bool KVStore, bool Prefetch = true>
@@ -1607,7 +1639,8 @@ void launch_wmma_wide_attn_tile(float * out, const void * x, const uint8_t * w,
         <<<grid, 512, 0, stream>>>(out, x, w, n_in, n_out, rows, row_bytes, nullptr, nullptr,
                                    attn_norm, attn_table, attn_head_dim, attn_head_stride,
                                    attn_rot_dim, attn_eps, attn_rope_base, attn_block_size,
-                                   attn_pool_dtype, attn_position);
+                                   attn_pool_dtype, attn_position,
+                                   dense_raster_group(rows, n_in, n_out, 256, true));
 }
 
 // launch_wmma_wide selects the measured wide dense form. The 256-channel tile

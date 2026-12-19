@@ -93,9 +93,9 @@ func TestQSAPlan(t *testing.T) {
 	checkHIPFloats(t, dev, out, []float32{1, 2, 2, 3}, 1e-6)
 }
 
-// TestQSAVariantPlan pins the ABI 46 QSA_ATTENTION route selector: the
-// production and legacy variants marshal to route 0 and 1, and an unknown
-// variant is rejected before plan insertion.
+// TestQSAVariantPlan pins the ABI 46/48 QSA_ATTENTION route selector: the
+// production, legacy, and unsplit variants marshal to routes 0, 1, and 2, and
+// an unknown variant is rejected before plan insertion.
 func TestQSAVariantPlan(t *testing.T) {
 	dev := openTestDevice(t)
 	const dim, rows, ratio, block = 2, 2, 2, 4
@@ -117,9 +117,12 @@ func TestQSAVariantPlan(t *testing.T) {
 	mustHIP(t, plan.AddQSAAttention(args))
 	args.Variant = QSALegacy
 	mustHIP(t, plan.AddQSAAttention(args))
+	args.Variant = QSAPipeUnsplit
+	mustHIP(t, plan.AddQSAAttention(args))
 	ops := plan.Ops()
-	if len(ops) != 2 || ops[0].Code != OpQSAAttention || ops[0].Route != 0 ||
-		ops[1].Route != RouteQSALegacy {
+	if len(ops) != 3 || ops[0].Code != OpQSAAttention || ops[0].Route != 0 ||
+		ops[1].Code != OpQSAAttention || ops[1].Route != RouteQSALegacy ||
+		ops[2].Code != OpQSAAttention || ops[2].Route != RouteQSAPipeUnsplit {
 		t.Fatalf("unexpected QSA variant ops: %+v", ops)
 	}
 	args.Variant = QSAVariant(7)

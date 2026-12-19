@@ -12,7 +12,7 @@
 extern "C" {
 #endif
 
-#define YUUKA_HIP_ABI_VERSION 47
+#define YUUKA_HIP_ABI_VERSION 48
 
 #if defined(_WIN32)
 #define YUUKA_API __declspec(dllexport)
@@ -280,6 +280,11 @@ typedef enum yuuka_route {
      * tile instead of the software-pipelined dense and sparse packed tiles.
      * A/B measurement only; the fast-tier routes have different rounding. */
     YUUKA_ROUTE_QSA_LEGACY = 1,
+    /* QSA_ATTENTION keeps the P5.3 software-pipelined dense and sparse packed
+     * tiles but runs the whole row window through one dense or sparse choice
+     * instead of splitting pre-budget rows into a dense launch and the
+     * remaining rows into a sparse launch. A/B measurement only. */
+    YUUKA_ROUTE_QSA_PIPE_UNSPLIT = 2,
     /* RECURRENT_CHUNK route 1 runs the fused per-value-head row-split
      * recurrence with its windowed LDS prefetch and fused gate epilogue. It
      * requires a 128-wide state and rejects the chunk/prepared scratch slots;
@@ -445,7 +450,7 @@ static inline int yuuka_moe_padded_rows(uint64_t rows, uint64_t experts,
  * float2 block scales in buf[3], and FP32 output. BF16_HC_PACKED uses the BLAS
  * buffer slots, BF16_SCRATCH, and native WMMA only on gfx1151. Its BF16
  * weight layout is [n_out/64][n_in/16][2][64][8]; n_in=10240, n_out=320,
- * and 32..4096 rows. The input and weights have 16-byte alignment. */
+ * and 32..16384 rows. The input and weights have 16-byte alignment. */
 #define YUUKA_GEMM_PATH_AUTO 0u
 #define YUUKA_GEMM_PATH_BLAS 1u
 #define YUUKA_GEMM_PATH_WMMA 2u
@@ -1136,11 +1141,15 @@ YUUKA_API yuuka_status yuuka_gemv_batch(yuuka_stream * stream, yuuka_buffer * ou
  *                  [8,heads,head_dim+2] for split decode. The flags may
  *                  include YUUKA_OP_FLAG_QSA_SINGLE_ROW to keep the single-row
  *                  sparse tile for the 8:1 group (A/B only). route may be
- *                  YUUKA_ROUTE_DEFAULT or YUUKA_ROUTE_QSA_LEGACY: route 0 uses
- *                  the P5.3 software-pipelined dense and sparse packed tiles
- *                  on the fast 8:1 F16 256-wide prefill shapes, while route 1
- *                  keeps the pre-P5.3 dense WMMA route and four-query sparse
- *                  tile for A/B measurement.
+ *                  YUUKA_ROUTE_DEFAULT, YUUKA_ROUTE_QSA_LEGACY, or
+ *                  YUUKA_ROUTE_QSA_PIPE_UNSPLIT: route 0 runs the P5.3
+ *                  software-pipelined dense and sparse packed tiles on the fast
+ *                  8:1 F16 256-wide prefill shapes and takes pre-budget queries
+ *                  through the dense tile even when the window crosses the
+ *                  selection budget; route 1 keeps the pre-P5.3 dense WMMA route
+ *                  and four-query sparse tile for A/B measurement; route 2
+ *                  keeps the P5.3 pipeline without the pre-budget dense split
+ *                  for A/B measurement.
  *                  n={kv_heads,heads,head_dim,ratio,budget,rows};
  *                  u={block_size,capacity,pool_dtype,displacement}; f[0]=scale.
  * Indexer pools support F32 and F16; main KV also supports Q8_0.

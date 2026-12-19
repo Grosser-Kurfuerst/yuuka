@@ -888,7 +888,7 @@ void launch_recurrent_chunk_f32(float * conv_state, float * rec_state,
         // bound is the planner's largest prefill submission.
         const bool use_row_pair = row_pair_enabled && (prepared != nullptr || row_split) &&
             scratch == nullptr && mode == YUUKA_GATE_SIGMOID && state_size == 128 &&
-            conv_kernel == 4 && conv_dim % kThreads == 0 && rows >= 2 && rows <= 4096;
+            conv_kernel == 4 && conv_dim % kThreads == 0 && rows >= 2 && rows <= 16384;
         if (use_row_pair) {
             const dim3 grid(conv_dim / kThreads, (rows + kGdnK4Rows - 1) / kGdnK4Rows);
             conv1d_chunk_k4_row_pair_f32<<<grid, kThreads, 0, stream>>>(

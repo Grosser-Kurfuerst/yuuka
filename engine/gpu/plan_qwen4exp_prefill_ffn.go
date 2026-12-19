@@ -371,7 +371,7 @@ func (m *Qwen4Model) addQwen4PrefillMoE(p *hip.Plan, a *qwen4Activations, layer 
 	// order. DisableRouterTile requests the legacy tile through the op flag.
 	if m.verifyStreamingRows(rows) && hip.SelectVerifyStreamingPath(router.dtype, rows, h, e) {
 		err = p.AddLMHeadAt(router.buf, 0, pf.subIn, 0, pf.moeLogits, 0, h, e, rows, router.dtype)
-	} else if m.fastPrefill(rows) && rows >= 64 && rows <= int64(maxPrefillChunk) {
+	} else if m.fastPrefill(rows) && rows >= 64 && rows <= int64(qwen4MaxPrefillChunk) {
 		var routerFlags uint32
 		if m.opts.DisableRouterTile && router.dtype == tensor.F32 {
 			routerFlags |= hip.GemmFlagRouterLegacy

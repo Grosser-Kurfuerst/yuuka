@@ -90,7 +90,8 @@ yuuka_status validate_qsa_plan_op(const yuuka_op & op) {
         return fail(YUUKA_ERR_UNSUPPORTED, "unsupported QSA pool dtype %u", dtype);
     }
     if (main_kv) {
-        if (op.route != YUUKA_ROUTE_DEFAULT && op.route != YUUKA_ROUTE_QSA_LEGACY) {
+        if (op.route != YUUKA_ROUTE_DEFAULT && op.route != YUUKA_ROUTE_QSA_LEGACY &&
+            op.route != YUUKA_ROUTE_QSA_PIPE_UNSPLIT) {
             return fail(YUUKA_ERR_UNSUPPORTED, "unknown QSA attention route %u", op.route);
         }
     } else if (op.route != YUUKA_ROUTE_DEFAULT) {
@@ -650,7 +651,8 @@ yuuka_status launch_qsa_op(const yuuka_op & op, uint32_t position,
                 op_ptr<float>(op, 6), int(op.n[1]), int(op.n[0]), int(op.n[2]), int(op.n[4]),
                 op.f[0], window, stream, op.f[1] != 0.0f,
                 (op.flags & YUUKA_OP_FLAG_QSA_SINGLE_ROW) == 0,
-                op.route == YUUKA_ROUTE_QSA_LEGACY);
+                op.route == YUUKA_ROUTE_QSA_LEGACY,
+                op.route != YUUKA_ROUTE_QSA_PIPE_UNSPLIT);
             break;
     }
     return error == hipSuccess ? YUUKA_OK :

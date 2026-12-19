@@ -1315,7 +1315,9 @@ func TestQwen4DenseF16ShapeEligible(t *testing.T) {
 		{"iq4_xs attn q", tensor.IQ4XS, 512, 2048, 8192, true},
 		{"iq4_xs ssm out", tensor.IQ4XS, 128, 4096, 2048, true},
 		{"iq4_xs unmeasured output", tensor.IQ4XS, 512, 2048, 6144, false},
-		{"q4_k 4096 rows", tensor.Q4_K, 4096, 2048, 8192, false},
+		{"q4_k 4096 rows", tensor.Q4_K, 4096, 2048, 8192, true},
+		{"q4_k 16384 rows", tensor.Q4_K, 16384, 2048, 8192, true},
+		{"q4_k 16385 rows", tensor.Q4_K, 16385, 2048, 8192, false},
 	}
 	for _, test := range cases {
 		t.Run(test.name, func(t *testing.T) {

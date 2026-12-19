@@ -309,6 +309,110 @@ bool check_dense_pipe(int rows, int position, hipStream_t stream, std::mt19937 &
     return worst <= kTolerance && legacy_delta <= 1e-3f && repeated == 0;
 }
 
+// check_dense_split exercises the P5.5 pre-budget dense split: a window whose
+// first rows see at most budget blocks launches a dense sub-tile for those rows
+// and a sparse sub-tile for the rest. The split output must match separate
+// dense and sparse launches bit for bit, and a repeated split launch must match
+// itself.
+bool check_dense_split(int dense_rows, int sparse_rows, int budget,
+                       hipStream_t stream, std::mt19937 & rng) {
+    constexpr int kGroupHeads = 16;
+    constexpr int kGroupKVHeads = 2;
+    constexpr int kGroupDim = 256;
+    constexpr float kGroupScale = 0.0625f;
+    const int rows = dense_rows + sparse_rows;
+    const int capacity = (rows + kPage - 1) / kPage * kPage;
+    const yuuka::QSAWindow window{rows, kRatio, kPage, capacity, YUUKA_DTYPE_F16,
+                                 0u, 0u, nullptr};
+    std::vector<int32_t> selection(size_t(rows) * budget, 0);
+    for (int row = 0; row < rows; ++row) {
+        const int full = (row + 1) / kRatio;
+        for (int j = 0; j < std::min(full, budget); ++j) {
+            selection[size_t(row) * budget + j] = j;
+        }
+    }
+    std::vector<float> queries(size_t(rows) * kGroupHeads * 2 * kGroupDim);
+    for (float & x : queries) x = (int(rng() % 65) - 32) / 128.0f;
+    std::vector<uint16_t> keys(size_t(capacity) * kGroupKVHeads * kGroupDim);
+    std::vector<uint16_t> values(keys.size());
+    const auto half_bits = [&]() {
+        const uint32_t bits = rng();
+        return uint16_t(0x2800u + (bits & 0x7ffu) + ((bits >> 16) & 0x8000u));
+    };
+    for (uint16_t & x : keys) x = half_bits();
+    for (uint16_t & x : values) x = half_bits();
+    std::vector<int32_t> pages(size_t(capacity) / kPage);
+    std::iota(pages.begin(), pages.end(), 0);
+    std::shuffle(pages.begin(), pages.end(), rng);
+
+    DeviceBuffer<int32_t> table(pages.size());
+    DeviceBuffer<float> q(queries.size());
+    DeviceBuffer<uint16_t> k(keys.size()), v(values.size());
+    DeviceBuffer<int32_t> selected(selection.size());
+    const size_t output_count = size_t(rows) * kGroupHeads * kGroupDim;
+    DeviceBuffer<float> split(output_count), split_again(output_count);
+    DeviceBuffer<float> dense(output_count), sparse(output_count);
+    table.upload(pages);
+    q.upload(queries);
+    k.upload(keys);
+    v.upload(values);
+    selected.upload(selection);
+    const auto launch = [&](float * out, const float * qp, const int32_t * sel,
+                            yuuka::QSAWindow w, bool dense_split) {
+        HIP_CHECK(yuuka::launch_qsa_attention(
+            qp, k.data, v.data, out, table.data, sel, nullptr, kGroupHeads,
+            kGroupKVHeads, kGroupDim, budget, kGroupScale, w, stream,
+            /*allow_sparse=*/true, /*prefer_packed=*/true, /*legacy=*/false,
+            dense_split));
+    };
+    for (int which = 0; which < 2; ++which) {
+        DeviceBuffer<float> & dst = which == 0 ? split : split_again;
+        HIP_CHECK(hipMemsetAsync(dst.data, 0xff, output_count * sizeof(float), stream));
+        launch(dst.data, q.data, selected.data, window, /*dense_split=*/true);
+    }
+    yuuka::QSAWindow dense_window = window;
+    dense_window.rows = dense_rows;
+    HIP_CHECK(hipMemsetAsync(dense.data, 0xff, output_count * sizeof(float), stream));
+    launch(dense.data, q.data, selected.data, dense_window, /*dense_split=*/false);
+    yuuka::QSAWindow sparse_window = window;
+    sparse_window.rows = sparse_rows;
+    sparse_window.displacement = uint32_t(dense_rows);
+    const size_t q_stride = size_t(kGroupHeads) * 2 * kGroupDim;
+    const size_t out_stride = size_t(kGroupHeads) * kGroupDim;
+    HIP_CHECK(hipMemsetAsync(sparse.data, 0xff, output_count * sizeof(float), stream));
+    launch(sparse.data + dense_rows * out_stride,
+           q.data + dense_rows * q_stride,
+           selected.data + size_t(dense_rows) * budget, sparse_window,
+           /*dense_split=*/false);
+    HIP_CHECK(hipStreamSynchronize(stream));
+    std::vector<float> got(output_count), again(output_count);
+    std::vector<float> got_dense(output_count), got_sparse(output_count);
+    HIP_CHECK(hipMemcpy(got.data(), split.data, output_count * sizeof(float),
+                        hipMemcpyDeviceToHost));
+    HIP_CHECK(hipMemcpy(again.data(), split_again.data, output_count * sizeof(float),
+                        hipMemcpyDeviceToHost));
+    HIP_CHECK(hipMemcpy(got_dense.data(), dense.data, output_count * sizeof(float),
+                        hipMemcpyDeviceToHost));
+    HIP_CHECK(hipMemcpy(got_sparse.data(), sparse.data, output_count * sizeof(float),
+                        hipMemcpyDeviceToHost));
+    size_t dense_bad = 0, sparse_bad = 0, repeated_bad = 0;
+    const size_t dense_count = size_t(dense_rows) * out_stride;
+    for (size_t i = 0; i < output_count; ++i) {
+        if (std::memcmp(&got[i], &again[i], sizeof(float)) != 0) ++repeated_bad;
+        const float * reference = i < dense_count ? got_dense.data() : got_sparse.data();
+        if (!std::isfinite(got[i]) || std::memcmp(&got[i], &reference[i], sizeof(float)) != 0) {
+            if (i < dense_count) {
+                ++dense_bad;
+            } else {
+                ++sparse_bad;
+            }
+        }
+    }
+    std::printf("F16 QSA dense split dense=%d sparse=%d budget=%d dense_diff=%zu sparse_diff=%zu repeated=%zu\n",
+                dense_rows, sparse_rows, budget, dense_bad, sparse_bad, repeated_bad);
+    return dense_bad == 0 && sparse_bad == 0 && repeated_bad == 0;
+}
+
 // check_group8 runs the production QSA dispatch on the 8:1 Qwen4 shape at a
 // position past one selection budget, where the selection is truncated and the
 // packed sparse tile serves the chunk, and compares it against a host reference
@@ -535,11 +639,14 @@ int main() {
     const bool dense79 = check_dense_pipe(79, 0, stream, rng);
     const bool dense128 = check_dense_pipe(128, 1920, stream, rng);
     const bool dense65 = check_dense_pipe(65, 1985, stream, rng);
+    const bool split16 = check_dense_split(64, 64, 16, stream, rng);
+    const bool split32 = check_dense_split(128, 64, 32, stream, rng);
     bool group8 = check_group8(64, 32, stream, rng);
     for (int rows : {2, 3, 4, 5}) group8 = check_group8(rows, 16, stream, rng) && group8;
-    std::printf("F16 QSA packed dense rows=1/4/64/65: %s\n",
-                packed1 && packed4 && packed64 && packed65 ? "pass" : "fail");
+    std::printf("F16 QSA packed dense rows=1/4/64/65: %s; dense split: %s\n",
+                packed1 && packed4 && packed64 && packed65 ? "pass" : "fail",
+                split16 && split32 ? "pass" : "fail");
     HIP_CHECK(hipStreamDestroy(stream));
     return exact && packed1 && packed4 && packed64 && packed65 && dense64 && dense79 &&
-           dense128 && dense65 && group8 ? 0 : 1;
+           dense128 && dense65 && split16 && split32 && group8 ? 0 : 1;
 }

@@ -64,8 +64,15 @@ const qwen4PrefillRowCap = 128
 // the chunk sizes and their class attribution are recorded in
 // docs/benchmarks/qwen4_35b_a3b.md.
 const (
+	// qwen4FastPrefillRowCap is the production qwen4exp prefill row cap. The
+	// cap admits one 2048-row fast submission; the measured 4096, 8192, and
+	// 14208-row submissions were slower per token on the GSQ-RCO checkpoint
+	// (see docs/benchmarks/qwen4_35b_a3b_gsq_rco_iq3_xxs.md), so the default
+	// stays at 2048. qwen4MaxPrefillChunk is the wider ceiling admitted through
+	// Options.PrefillRowLimit for long-context measurement.
 	qwen4FastPrefillRowCap  = 2048
 	qwen4FastPrefillMinRows = 128
+	qwen4MaxPrefillChunk    = 16384
 )
 
 // prefillRowLimit returns the largest prefill submission this model admits.
@@ -296,7 +303,7 @@ func OpenQwen4(reader *gguf.Reader, model *qwen4exp.Model, opts Options, q4 Qwen
 	if chunk <= 0 {
 		chunk = defaultPrefillChunk
 	}
-	chunk = min(chunk, m.prefillRowLimit(), maxPrefillChunk, m.blocks*m.blockSize)
+	chunk = min(chunk, m.prefillRowLimit(), qwen4MaxPrefillChunk, m.blocks*m.blockSize)
 	if chunk <= 0 {
 		return nil, fmt.Errorf("gpu: qwen4exp prefill chunk %d is not a row block", chunk)
 	}

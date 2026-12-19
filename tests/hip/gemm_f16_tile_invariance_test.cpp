@@ -21,6 +21,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <random>
 #include <vector>
@@ -131,14 +132,15 @@ int run_case(context & ctx, uint32_t dtype, int64_t n_in, int64_t n_out, int64_t
     yuuka_buffer * out_256 = upload(ctx, nullptr, size_t(n_out * rows) * 4);
     yuuka_buffer * out_512 = upload(ctx, nullptr, size_t(n_out * rows) * 4);
     yuuka_buffer * out_legacy = upload(ctx, nullptr, size_t(n_out * rows) * 4);
+    yuuka_buffer * out_raster = upload(ctx, nullptr, size_t(n_out * rows) * 4);
     CHECK(w != nullptr && xb != nullptr && x16 != nullptr && out_ref != nullptr &&
           out_128 != nullptr && out_256 != nullptr && out_512 != nullptr &&
-          out_legacy != nullptr);
+          out_legacy != nullptr && out_raster != nullptr);
     if (cast_activation(ctx, xb, x16, n_in * rows) != 0) {
         return 1;
     }
 
-    std::vector<float> reference, arm128, arm256, arm512, legacy;
+    std::vector<float> reference, arm128, arm256, arm512, legacy, raster;
     int status = 0;
     if (status == 0) {
         status = run_arm(ctx, w, xb, x16, out_ref, n_in, n_out, rows, dtype, false,
@@ -160,6 +162,14 @@ int run_case(context & ctx, uint32_t dtype, int64_t n_in, int64_t n_out, int64_t
         status = run_arm(ctx, w, xb, x16, out_legacy, n_in, n_out, rows, dtype, true,
                          256, 512, YUUKA_ROUTE_GEMM_F16_LEGACY, legacy);
     }
+    const bool large_activation = size_t(rows) * size_t(n_in) * 2 > (24u << 20);
+    if (status == 0 && large_activation) {
+        // The P5.5 large-activation raster must be a pure launch-order change.
+        setenv("YUUKA_QWEN4_NO_DENSE_LARGE_RASTER", "1", 1);
+        status = run_arm(ctx, w, xb, x16, out_raster, n_in, n_out, rows, dtype, true,
+                         256, 512, YUUKA_ROUTE_DEFAULT, raster);
+        unsetenv("YUUKA_QWEN4_NO_DENSE_LARGE_RASTER");
+    }
     if (status != 0) {
         return status;
     }
@@ -169,15 +179,20 @@ int run_case(context & ctx, uint32_t dtype, int64_t n_in, int64_t n_out, int64_t
     const bool same_256 = std::memcmp(reference.data(), arm256.data(), bytes) == 0;
     const bool same_512 = std::memcmp(reference.data(), arm512.data(), bytes) == 0;
     const bool same_legacy = std::memcmp(reference.data(), legacy.data(), bytes) == 0;
-    std::printf("dense tile %s K=%lld N=%lld rows=%lld f16act=%d tile256=%d/%d legacy=%d\n",
+    const bool same_raster =
+        !large_activation ||
+        std::memcmp(arm512.data(), raster.data(), bytes) == 0;
+    std::printf("dense tile %s K=%lld N=%lld rows=%lld f16act=%d tile256=%d/%d legacy=%d large_rast=%d\n",
                 name, static_cast<long long>(n_in), static_cast<long long>(n_out),
                 static_cast<long long>(rows), int(same_128), int(same_256),
-                int(same_512), int(same_legacy));
+                int(same_512), int(same_legacy), int(same_raster));
     CHECK(same_128);
     CHECK(same_256);
     CHECK(same_512);
     CHECK(same_legacy);
+    CHECK(same_raster);
 
+    yuuka_buffer_free(out_raster);
     yuuka_buffer_free(out_legacy);
     yuuka_buffer_free(out_512);
     yuuka_buffer_free(out_256);
@@ -218,6 +233,10 @@ int main() {
     // A 4096-wide output exercises the grouped four-channel raster order and a
     // partial row tile at the same time.
     if (status == 0) status = run_case(ctx, YUUKA_DTYPE_Q5_K, 2048, 4096, 257, 13);
+    // A submission whose cached F16 activation exceeds 24 MiB exercises the
+    // P5.5 all-channel raster and its bitwise comparison with the pre-P5.5
+    // group order.
+    if (status == 0) status = run_case(ctx, YUUKA_DTYPE_Q5_K, 2048, 512, 6200, 14);
 
     teardown(ctx);
     if (status == 0) {

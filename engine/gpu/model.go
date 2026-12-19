@@ -282,6 +282,13 @@ type Qwen4ExpOptions struct {
 	// tiles on the fast 8:1 F16 prefill route. It is the A/B measurement arm.
 	DisablePrefillQSAPipeline bool
 
+	// DisablePrefillQSADenseSplit keeps the P5.3 software-pipelined tiles but
+	// runs a chunk that crosses the QSA selection budget through one dense or
+	// sparse choice instead of splitting the pre-budget rows into the dense
+	// tile and the remaining rows into the sparse tile. It is the A/B
+	// measurement arm for the P5.5 long-context dense split.
+	DisablePrefillQSADenseSplit bool
+
 	// DisablePrefillGDNRowSplit keeps the prepared split-register recurrent
 	// prefill route (and its standalone preparation and gated RMSNorm passes)
 	// instead of the fused per-value-head row-split kernel on the fast gfx1151
@@ -426,6 +433,9 @@ type qwen4ModelOptions struct {
 }
 
 const (
+	// maxPrefillChunk is the largest prefill submission the generic model
+	// admits. The qwen4exp fast route keeps its own cap and measurement ceiling
+	// in qwen4MaxPrefillChunk.
 	maxPrefillChunk = 4096
 	// maxAttentionBlasScratch bounds the reusable per-model scratch allocated
 	// for matrixized prefill attention. Pools whose requirement exceeds the

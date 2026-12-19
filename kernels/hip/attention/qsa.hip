@@ -1992,10 +1992,12 @@ hipError_t launch_qsa_attention(const float * q, const void * keys, const void *
                                  float * out, const int32_t * table, const int32_t * selected,
                                  float * scratch, int heads, int kv_heads, int dim, int budget,
                                  float scale, QSAWindow window, hipStream_t stream,
-                                 bool allow_sparse, bool prefer_packed, bool legacy) {
+                                 bool allow_sparse, bool prefer_packed, bool legacy,
+                                 bool dense_split) {
 #if !defined(YUUKA_QSA_PACKED)
     (void)prefer_packed;
     (void)legacy;
+    (void)dense_split;
 #endif
     if (scratch == nullptr && window.dynamic == nullptr && window.rows > 1) {
         const int64_t start = int64_t(window.position) + window.displacement;
@@ -2027,13 +2029,65 @@ hipError_t launch_qsa_attention(const float * q, const void * keys, const void *
                 dim, kv_heads * dim, window.rows, int(start), scale, window.dtype,
                 /*dense=*/0, stream, /*allow_ratio12=*/true);
         }
+        // A window that crosses the selection budget splits into the
+        // pre-budget rows, which attend every visible key through the dense
+        // tile, and the remaining rows, which take the sparse packed tile.
+        // The dense boundary is the token budget (budget blocks times ratio),
+        // so each row's key sweep and rounding do not depend on where the
+        // prefill chunk boundaries fall. Both sub-launches reuse the P5.3
+        // pipeline tiles; the unsplit route keeps the whole-window choice.
+        const int group = heads / kv_heads;
+#if defined(YUUKA_QSA_PACKED)
+        if (dense_split && !legacy && allow_sparse && group == kSparseHeads8 &&
+            window.dtype == YUUKA_DTYPE_F16 && dim == kHeadTile && window.ratio == 4 &&
+            window.rows >= 128 && window.rows <= 65535 &&
+            budget <= kPackedBudget && end_visible <= window.capacity &&
+            pools % alignof(uint4) == 0 &&
+            reinterpret_cast<uintptr_t>(q) % alignof(float4) == 0) {
+            const int64_t token_budget = int64_t(budget) * window.ratio;
+            const int64_t dense_rows = start < token_budget
+                ? std::min<int64_t>(window.rows, token_budget - start) : 0;
+            const int64_t sparse_rows = window.rows - dense_rows;
+            const int64_t blocks = (int64_t(window.capacity) + window.ratio - 1) /
+                                   window.ratio;
+            if (dense_rows >= 64 && sparse_rows >= 64 &&
+                blocks < (int64_t(1) << 28)) {
+                const int64_t q_stride = int64_t(heads) * 2 * dim;
+                const int64_t out_stride = int64_t(heads) * dim;
+                QSAWindow sparse_window = window;
+                sparse_window.rows = int(sparse_rows);
+                sparse_window.displacement += uint32_t(dense_rows);
+                const float * sparse_q = q + dense_rows * q_stride;
+                float * sparse_out = out + dense_rows * out_stride;
+                const int32_t * sparse_selected = selected + dense_rows * budget;
+                const unsigned groups =
+                    static_cast<unsigned>((sparse_rows + kPackedQueries - 1) / kPackedQueries);
+                attention_wmma_pipe_f16<true><<<dim3(kv_heads, groups), kPackedThreads, 0,
+                                                stream>>>(
+                    sparse_q, keys, values, sparse_out, table, sparse_selected, heads,
+                    kv_heads, budget, scale, sparse_window);
+                hipError_t error = hipGetLastError();
+                if (error != hipSuccess) return error;
+                QSAWindow dense_window = window;
+                dense_window.rows = int(dense_rows);
+                const unsigned query_groups =
+                    static_cast<unsigned>((dense_rows + kPipeQueryRowsDense - 1) /
+                                          kPipeQueryRowsDense);
+                attention_wmma_pipe_f16<false>
+                    <<<dim3(query_groups, kv_heads * (group / kPipeHeadsDense)),
+                       kPackedThreads, 0, stream>>>(
+                        q, keys, values, out, table, selected, heads, kv_heads,
+                        budget, scale, dense_window);
+                return hipGetLastError();
+            }
+        }
+#endif
         // One row per block over every query head of a KV head. The 12:1 group
         // has had the measured sparse WMMA tile; the 8:1 group takes it only
         // when the caller selects the numerically drifting fast tier, because
         // the bitwise reference keeps the scalar arithmetic. Any other group
         // and the first-eviction boundary stay on the scalar route, and a chunk
         // whose last row is the first to evict keeps it too.
-        const int group = heads / kv_heads;
         const bool sparse_group =
             group == kHeadsPerBlock || (group == kSparseHeads8 && allow_sparse);
         // The packed four-query tile is the measured 8:1 schedule for prefill

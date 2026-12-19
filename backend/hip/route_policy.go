@@ -100,29 +100,31 @@ type denseF16Rule struct {
 
 // denseF16Rules is the measured wide F16 dense shape table. An empty inExact
 // is a wildcard K; outMax zero is unbounded. Rows outside the cell fall back to
-// the portable prefill selector.
+// the portable prefill selector. The mixed-quant cells cover the qwen4exp planner's
+// largest measurement submission (16384 rows); the prefill row cap is enforced by
+// the planner, so the table admits every row count the planner can submit.
 var denseF16Rules = [...]denseF16Rule{
 	// BF16 indexer query and PLE key/value projections.
 	{device: "gfx1151", dtype: tensor.BF16, outMin: 512, minRows: 128},
 	// Mixed-quantization qwen4exp attention and recurrent projections.
-	{device: "gfx1151", dtype: tensor.Q4_K, inExact: 2048, outMin: 512, outMax: 512, minRows: 128, maxRows: 2048},
-	{device: "gfx1151", dtype: tensor.Q5_K, inExact: 2048, outMin: 512, outMax: 512, minRows: 128, maxRows: 2048},
-	{device: "gfx1151", dtype: tensor.Q6_K, inExact: 2048, outMin: 512, outMax: 512, minRows: 128, maxRows: 2048},
-	{device: "gfx1151", dtype: tensor.Q4_K, inExact: 2048, outMin: 4096, outMax: 4096, minRows: 128, maxRows: 2048},
-	{device: "gfx1151", dtype: tensor.Q5_K, inExact: 2048, outMin: 4096, outMax: 4096, minRows: 128, maxRows: 2048},
-	{device: "gfx1151", dtype: tensor.Q6_K, inExact: 2048, outMin: 4096, outMax: 4096, minRows: 128, maxRows: 2048},
-	{device: "gfx1151", dtype: tensor.Q4_K, inExact: 2048, outMin: 8192, outMax: 8192, minRows: 128, maxRows: 2048},
-	{device: "gfx1151", dtype: tensor.Q5_K, inExact: 2048, outMin: 8192, outMax: 8192, minRows: 128, maxRows: 2048},
-	{device: "gfx1151", dtype: tensor.Q6_K, inExact: 2048, outMin: 8192, outMax: 8192, minRows: 128, maxRows: 2048},
-	{device: "gfx1151", dtype: tensor.Q4_K, inExact: 4096, outMin: 2048, outMax: 2048, minRows: 128, maxRows: 2048},
-	{device: "gfx1151", dtype: tensor.Q5_K, inExact: 4096, outMin: 2048, outMax: 2048, minRows: 128, maxRows: 2048},
-	{device: "gfx1151", dtype: tensor.Q6_K, inExact: 4096, outMin: 2048, outMax: 2048, minRows: 128, maxRows: 2048},
-	{device: "gfx1151", dtype: tensor.Q4_K, inExact: 512, outMin: 2048, outMax: 2048, minRows: 128, maxRows: 2048},
-	{device: "gfx1151", dtype: tensor.Q5_K, inExact: 512, outMin: 2048, outMax: 2048, minRows: 128, maxRows: 2048},
-	{device: "gfx1151", dtype: tensor.Q6_K, inExact: 512, outMin: 2048, outMax: 2048, minRows: 128, maxRows: 2048},
-	{device: "gfx1151", dtype: tensor.IQ4XS, inExact: 2048, outMin: 4096, outMax: 4096, minRows: 128, maxRows: 2048},
-	{device: "gfx1151", dtype: tensor.IQ4XS, inExact: 2048, outMin: 8192, outMax: 8192, minRows: 128, maxRows: 2048},
-	{device: "gfx1151", dtype: tensor.IQ4XS, inExact: 4096, outMin: 2048, outMax: 2048, minRows: 128, maxRows: 2048},
+	{device: "gfx1151", dtype: tensor.Q4_K, inExact: 2048, outMin: 512, outMax: 512, minRows: 128, maxRows: 16384},
+	{device: "gfx1151", dtype: tensor.Q5_K, inExact: 2048, outMin: 512, outMax: 512, minRows: 128, maxRows: 16384},
+	{device: "gfx1151", dtype: tensor.Q6_K, inExact: 2048, outMin: 512, outMax: 512, minRows: 128, maxRows: 16384},
+	{device: "gfx1151", dtype: tensor.Q4_K, inExact: 2048, outMin: 4096, outMax: 4096, minRows: 128, maxRows: 16384},
+	{device: "gfx1151", dtype: tensor.Q5_K, inExact: 2048, outMin: 4096, outMax: 4096, minRows: 128, maxRows: 16384},
+	{device: "gfx1151", dtype: tensor.Q6_K, inExact: 2048, outMin: 4096, outMax: 4096, minRows: 128, maxRows: 16384},
+	{device: "gfx1151", dtype: tensor.Q4_K, inExact: 2048, outMin: 8192, outMax: 8192, minRows: 128, maxRows: 16384},
+	{device: "gfx1151", dtype: tensor.Q5_K, inExact: 2048, outMin: 8192, outMax: 8192, minRows: 128, maxRows: 16384},
+	{device: "gfx1151", dtype: tensor.Q6_K, inExact: 2048, outMin: 8192, outMax: 8192, minRows: 128, maxRows: 16384},
+	{device: "gfx1151", dtype: tensor.Q4_K, inExact: 4096, outMin: 2048, outMax: 2048, minRows: 128, maxRows: 16384},
+	{device: "gfx1151", dtype: tensor.Q5_K, inExact: 4096, outMin: 2048, outMax: 2048, minRows: 128, maxRows: 16384},
+	{device: "gfx1151", dtype: tensor.Q6_K, inExact: 4096, outMin: 2048, outMax: 2048, minRows: 128, maxRows: 16384},
+	{device: "gfx1151", dtype: tensor.Q4_K, inExact: 512, outMin: 2048, outMax: 2048, minRows: 128, maxRows: 16384},
+	{device: "gfx1151", dtype: tensor.Q5_K, inExact: 512, outMin: 2048, outMax: 2048, minRows: 128, maxRows: 16384},
+	{device: "gfx1151", dtype: tensor.Q6_K, inExact: 512, outMin: 2048, outMax: 2048, minRows: 128, maxRows: 16384},
+	{device: "gfx1151", dtype: tensor.IQ4XS, inExact: 2048, outMin: 4096, outMax: 4096, minRows: 128, maxRows: 16384},
+	{device: "gfx1151", dtype: tensor.IQ4XS, inExact: 2048, outMin: 8192, outMax: 8192, minRows: 128, maxRows: 16384},
+	{device: "gfx1151", dtype: tensor.IQ4XS, inExact: 4096, outMin: 2048, outMax: 2048, minRows: 128, maxRows: 16384},
 	// Q8_0 hyper-connection up, output, and query projections.
 	{device: "gfx1151", dtype: tensor.Q8_0, inExact: 256, outMin: 4096, minRows: 128},
 	{device: "gfx1151", dtype: tensor.Q8_0, inExact: 4096, outMin: 2048, minRows: 256},

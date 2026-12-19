@@ -32,6 +32,23 @@ func withCLIOutput(t *testing.T, run func() error) string {
 	return string(data)
 }
 
+func TestQwen4PrefillRowLimitEnv(t *testing.T) {
+	t.Setenv("YUUKA_QWEN4_PREFILL_ROW_LIMIT", "")
+	if rows, err := qwen4PrefillRowLimitEnv(); err != nil || rows != 0 {
+		t.Fatalf("empty override: rows=%d err=%v", rows, err)
+	}
+	t.Setenv("YUUKA_QWEN4_PREFILL_ROW_LIMIT", "8192")
+	if rows, err := qwen4PrefillRowLimitEnv(); err != nil || rows != 8192 {
+		t.Fatalf("valid override: rows=%d err=%v", rows, err)
+	}
+	for _, text := range []string{"0", "-5", "nope"} {
+		t.Setenv("YUUKA_QWEN4_PREFILL_ROW_LIMIT", text)
+		if _, err := qwen4PrefillRowLimitEnv(); err == nil {
+			t.Fatalf("override %q accepted", text)
+		}
+	}
+}
+
 func TestQwen4HIPCommands(t *testing.T) {
 	dev, err := hip.Open(0)
 	if err != nil {

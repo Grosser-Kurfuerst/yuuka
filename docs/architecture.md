@@ -332,8 +332,16 @@ hyper-connection down projection and an F16-input up/read-mix; the shared Q8_0
 pair keeps the legacy direct tiled down consumer because W8A8 measured slower
 on that shape. `Options.DisablePrefillW8A8` (and `YUUKA_QWEN4_NO_W8A8=1` in the
 real-model and attribution tests) keeps the P2.4 row-major/direct route for A/B
-measurement. `Options.PrefillRowLimit` overrides the cap for measurement only.
-The final layer of the last chunk still crops its
+measurement. `Options.PrefillRowLimit` overrides the cap for measurement, with
+`qwen4MaxPrefillChunk` (16384) as the qwen4exp ceiling; the `yuuka` and
+`yuuka-server` HIP backends read the same override from
+`YUUKA_QWEN4_PREFILL_ROW_LIMIT`. The production default stays at 2048 because
+4096, 8192, and 14208-row submissions measured slower per token at depth 8192
+and 32768. Growing a chunk clamps to the ceiling and checks the incremental
+UMA budget at resize (available memory minus a reserve capped at 2 GiB, and
+device total); shrinking is allowed down to the single-row release, and every
+resize advances the prefill generation so the session rebuilds and reuses its
+cached slot and tail plans. The final layer of the last chunk still crops its
 feed-forward network to the single row that can reach the returned logits,
 while its sequence mixer runs over the whole chunk. Chunk `i` runs on staging
 slot `i%2`: the next chunk's per-layer embedding rows and tokens are gathered
@@ -458,6 +466,14 @@ Event -> Go completion -> sampling/streaming
   input and output may share a buffer range; every other writable overlap is
   rejected. `Options.DisablePrefillHCCombineNorm` selects the split pair for
   A/B measurement.
+- ABI 48 adds `YUUKA_ROUTE_QSA_PIPE_UNSPLIT` (route 2) on `QSA_ATTENTION`.
+  It keeps the P5.3 software-pipelined dense and sparse packed tiles but runs
+  a window that crosses the selection budget through one whole-window dense or
+  sparse launch. Route 0 now splits the pre-budget rows of such a window (when
+  both sides have at least 64 rows) into a dense pipeline launch and the
+  remaining rows into a sparse packed launch, which is bit-identical to the
+  separate launches. `Options.DisablePrefillQSADenseSplit` /
+  `YUUKA_QWEN4_NO_QSA_DENSE_SPLIT=1` select route 2 for A/B measurement.
 - ABI 47 adds `YUUKA_ROUTE_GDN_ROWSPLIT` on `RECURRENT_CHUNK`. Route 1 runs
   the fused per-value-head row-split recurrence with one 256-thread block per
   value head, two value columns per lane over four 32-row key slices, four-token

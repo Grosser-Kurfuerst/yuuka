@@ -631,6 +631,9 @@ func BenchmarkRealQwen4GPUAttribution(b *testing.B) {
 	// YUUKA_QWEN4_NO_GDN_ROWSPLIT=1 is the P5.4 A/B arm: it keeps the
 	// prepared split-register recurrence and standalone gated RMSNorm pass.
 	q4.DisablePrefillGDNRowSplit = os.Getenv("YUUKA_QWEN4_NO_GDN_ROWSPLIT") == "1"
+	// YUUKA_QWEN4_NO_QSA_DENSE_SPLIT=1 keeps the P5.3 whole-window QSA
+	// pipeline without the P5.5 pre-budget dense split for A/B measurement.
+	q4.DisablePrefillQSADenseSplit = os.Getenv("YUUKA_QWEN4_NO_QSA_DENSE_SPLIT") == "1"
 	if text := os.Getenv("YUUKA_QWEN4_DENSE_TILE"); text != "" {
 		n, err := strconv.Atoi(text)
 		require(err)

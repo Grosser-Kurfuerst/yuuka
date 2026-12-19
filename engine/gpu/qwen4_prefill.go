@@ -274,7 +274,7 @@ func (m *Qwen4Model) SetPrefillChunk(rows int) error {
 	if m.closed || rows <= 0 {
 		return fmt.Errorf("gpu: qwen4exp prefill resize requires a live model and positive rows")
 	}
-	rows = min(rows, m.prefillRowLimit(), maxPrefillChunk, m.blocks*m.blockSize)
+	rows = min(rows, m.prefillRowLimit(), qwen4MaxPrefillChunk, m.blocks*m.blockSize)
 	if rows == m.prefillRows {
 		return nil
 	}

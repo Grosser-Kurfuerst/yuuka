@@ -324,7 +324,14 @@ that floor keep the 16-row arithmetic of tier 1, so a short final chunk is
 exact. The cap was raised from 512 after the 1024-row chunk measured below
 twice the 512-row wall and the 2048-row chunk below four times it, with the
 router's partial 64-row block and the adjacent hyper-connection update/mix
-blocks in place. Two tiers sit above the 16-row streaming matvec family:
+blocks in place. The P5.5 evaluation kept the default at 2048 because 4096,
+8192, and 14208-row submissions measured slower per token at depth 8192 and
+32768; `qwen4MaxPrefillChunk` (16384) is the measurement ceiling admitted
+through `Options.PrefillRowLimit` and `YUUKA_QWEN4_PREFILL_ROW_LIMIT`. A resize
+clamps to that ceiling, charges the incremental prefill workspace against
+available UMA after a reserve capped at 2 GiB, and advances the prefill
+generation so cached slot and tail plans are rebuilt and reused. Two tiers sit
+above the 16-row streaming matvec family:
 
 - **Tier 1** (`Options.PrefillFastNumerics` off, or a plan below the row floor)
   keeps the arithmetic of the 16-row submission. Dense projections take the
@@ -392,7 +399,12 @@ prefetched and legacy forms are bit-identical. For outputs with at least 16
 256-channel blocks (4096 channels) the launch maps four channel blocks per
 token tile in block order so they share the activation stage while the group's
 weight stage stays resident across the row sweep; narrower outputs keep the
-original weight-fastest order. `YUUKA_ROUTE_GEMM_F16_LEGACY` on the F16_128 op
+original weight-fastest order. When the cached F16 activation of a wide
+submission exceeds 24 MiB, the launch groups every channel block so each row
+tile is shared across the full output width instead; this is a launch-order
+change only and `YUUKA_QWEN4_NO_DENSE_LARGE_RASTER=1` restores the four-block
+rule for A/B and the bitwise comparison.
+`YUUKA_ROUTE_GEMM_F16_LEGACY` on the F16_128 op
 and `Options.DisablePrefillDensePrefetch` / `YUUKA_QWEN4_NO_DENSE_PREFETCH=1`
 select the pre-P5.1 one-stage blocking kernel and order for A/B measurement.
 Direct fragment stores write the FP32 output. A 128-channel by 128-token
@@ -484,7 +496,7 @@ from 256 rows up (the int8 route's own Q8_1 pass makes the group total higher
 even where its GEMM is 1.2 ms faster), the 256 -> 8192 hyper-connection up
 projection, the BF16 PLE and indexer projections at 512 outputs or more, and
 the mixed-quantization checkpoint's Q4_K/Q5_K/Q6_K/IQ4_XS attention and
-recurrent projections at up to 2048 rows ([Qwen4 GSQ-RCO report](benchmarks/qwen4_35b_a3b_gsq_rco_iq3_xxs.md)).
+recurrent projections at up to 16384 rows ([Qwen4 GSQ-RCO report](benchmarks/qwen4_35b_a3b_gsq_rco_iq3_xxs.md)).
 The per-shape cells at 512 and 2048 rows are in
 [docs/benchmarks/qwen4_35b_a3b.md](benchmarks/qwen4_35b_a3b.md). The 512-wide
 outputs and the 8192 -> 256 hyper-connection down keep their int8 routes.
@@ -527,7 +539,8 @@ smaller submissions of at least 64 rows; the final partial row block of either
 tile pads the input rows with clamped row loads instead of falling back to the
 row-blocked GEMV. Both tiles keep one ascending-K FP32 accumulator per output,
 so they are bitwise equal to the scalar router on the same rows and to each
-other. The qwen4 planner uses them up to the largest submission (4096 rows).
+other. The qwen4 planner uses them up to the largest submission (16384 rows);
+the legacy router flag keeps its 1..4096-row validation bound.
 The wide tile runs one 32x13-thread block (416 threads) per 104-row block with
 an 8x8 thread output tile and stages one 32-K stage of both operands in LDS
 with a padded stride; each thread prefetches the next stage's 16-byte vectors
@@ -636,7 +649,7 @@ route stays unselected there and serves the other architectures.
 
 The native gfx1151 packed HC-down route uses the existing GEMM descriptor with
 the `BF16_HC_PACKED` path. The path accepts BF16 weights for the 10240-by-320
-projection, 32–4096 input rows, a declared scratch span, and aligned weights,
+projection, 32–16384 input rows, a declared scratch span, and aligned weights,
 activation and scratch buffers. Its channel tile and split-K selection,
 accumulation order and FP32 reduction match the original native BF16 path
 with the same scratch reservation.
@@ -1054,7 +1067,25 @@ faster on F16 rows and the flag moves the fast-route cosine. The op requires
 four streams, `hidden % 4 == 0`, `(hidden * streams) % 128 == 0`, and a row that
 fits the 56 KiB LDS stage.
 
-ABI 47 is the current version. It adds `YUUKA_ROUTE_GDN_ROWSPLIT` (route 1) on
+ABI 48 is the current version. It adds `YUUKA_ROUTE_QSA_PIPE_UNSPLIT` (route 2)
+on `QSA_ATTENTION`; route 2 keeps the P5.3 software-pipelined tiles but runs a
+window that crosses the selection budget through one whole-window dense or
+sparse choice. Route 0 splits the pre-budget rows of such a window, when both
+sides have at least 64 rows, into a dense pipeline launch and a sparse packed
+launch; the split output matches separate dense and sparse launches bit for
+bit. `Options.DisablePrefillQSADenseSplit` /
+`YUUKA_QWEN4_NO_QSA_DENSE_SPLIT=1` select route 2 for A/B.
+`hip_qsa_sparse_f16_exact` covers the split at 64/64 and 128/64 rows with
+budgets 16/32 against separate launches and repeated launches;
+`hip_plan_validation` and `hip.TestQSAVariantPlan` pin route 2;
+`gpu.TestQwen4PrefillQSADenseSplitPlan` pins planner wiring; and
+`TestRealQwen4ExpPrefillLargeChunk` records bit-identical split and unsplit
+logits at a 4096-row prompt. The same ABI raises the wide F16 mixed-quant
+dense table and the router, GDN row-pair, and packed HC GEMM row ceilings to
+16384, and `hip_gemm_f16_tile_invariance` checks the large-activation
+all-channel raster bit for bit at 6200 rows.
+
+ABI 47 adds `YUUKA_ROUTE_GDN_ROWSPLIT` (route 1) on
 `RECURRENT_CHUNK`; route 0 keeps the existing chunkwise, prepared, and
 split-register selection. Route 1 is the fused per-value-head row-split kernel
 and is bit-identical to the prepared route. It requires a 128-wide state, an
@@ -1506,7 +1537,15 @@ tile uses 182 VGPRs, 26,368 B of static LDS, zero spills, and 3 blocks/CU; the
 sparse tile uses 187 VGPRs, 34,612 B of static LDS, zero spills, and 3
 blocks/CU. `__launch_bounds__(256, 2)` annotates both.
 
-The pre-P5.3 route (ABI 46 route `YUUKA_ROUTE_QSA_LEGACY`,
+When a window crosses the selection budget, route 0 splits it at the token
+budget boundary (`budget * ratio`): the pre-budget rows run through the dense
+pipeline tile and the remaining rows run through the sparse packed tile when
+both sides have at least 64 rows. The split is bit-identical to the separate
+dense and sparse launches and keeps each row's rounding independent of the
+chunk boundaries; route 2 (`YUUKA_ROUTE_QSA_PIPE_UNSPLIT`,
+`Options.DisablePrefillQSADenseSplit`, `YUUKA_QWEN4_NO_QSA_DENSE_SPLIT=1`)
+keeps the P5.3 whole-window choice for A/B. The pre-P5.3 route (ABI 46
+route `YUUKA_ROUTE_QSA_LEGACY`,
 `Options.DisablePrefillQSAPipeline`, `YUUKA_QWEN4_NO_QSA_PIPELINE=1`) keeps the
 dense 16-query by four-head rocWMMA tile and the four-query sparse packed tile.
 The sparse legacy tile packs four consecutive query rows into one workgroup with
@@ -1577,7 +1616,7 @@ declaration. The per-shape cells and the achieved rate of each route are in
 | GDN fused row-split recurrence | FP32, 128-wide state, sigmoid/SiLU gate | `RECURRENT_CHUNK` route `YUUKA_ROUTE_GDN_ROWSPLIT` | 172 (54 SGPR) | 24,128 static | Bit-identical to the prepared route on output, convolution scratch, and carried states at rows 1/2/3/4/5/7/13/37/128, 32/48 heads, both gates, and repeated prefill; 0 spills |
 | SSM convolution boundary pass | FP32, four taps | `RECURRENT_CHUNK` + `SSM_CONV_APPLIED` | 66 | 0 | Same `ssm_conv4_value` order as every convolution route |
 | HC up/read-mix Q8 | Q8_0/Q4_K/Q5_K/Q6_K, rank 256, hidden 2048 | `HC_UP_READ_MIX_Q8` (+ `YUUKA_ROUTE_HC_MIX_LEGACY`, `YUUKA_HC_MIX_INPUT_SCALED_SILU`) | 179-191 staged (Q8_0 181-184) / 178-192 legacy with 1-8 spills on some modes | 32,768 static | Bit-identical across routes, F16/FP32 and scaled-SiLU inputs, and partial row tiles; both routes run at 8 waves/SIMD; staged uses zero spills |
-| Packed QSA pipeline, 8:1 | F16 KV, 256-wide heads | `QSA_ATTENTION` route 0 (+ `QSA_SINGLE_ROW`) | 182 dense / 187 sparse | 26,368 dense / 34,612 sparse static | Dense within 6.9e-6 of host and 1.8e-8 of legacy at 64/79/128 rows and positions 0/1920/1985; sparse within 4.0e-6 of host and 1.0e-8 of legacy at 2/3/4/5/64 rows |
+| Packed QSA pipeline, 8:1 | F16 KV, 256-wide heads | `QSA_ATTENTION` route 0 (+ `QSA_SINGLE_ROW`) | 182 dense / 187 sparse | 26,368 dense / 34,612 sparse static | Dense within 6.9e-6 of host and 1.8e-8 of legacy at 64/79/128 rows and positions 0/1920/1985; sparse within 4.0e-6 of host and 1.0e-8 of legacy at 2/3/4/5/64 rows; pre-budget dense split bit-identical to separate launches at 64/64 and 128/64 rows |
 | Legacy packed four-query QSA tile, 8:1 | F16 KV, 256-wide heads | `QSA_ATTENTION` route `YUUKA_ROUTE_QSA_LEGACY` (+ `QSA_SINGLE_ROW`) | 198 sparse / 251 dense | 30,152 sparse static / 51,200 dense dynamic | 0 at one row, 7.45e-9 at 64/65; 2.93e-6 sparse vs host; legacy A/B arm |
 | Fused MoE reduce + HC combine | FP32 or F16 expert rows, four streams | `MOE_REDUCE_HC_COMBINE_Q8` | 42 (LDS stage) / 46 (re-read) | 5,264 static + 32,768 dynamic | Bit-identical to reduce + write-combine + norm/quant |
 | Cached F16 activation cast | FP32 -> F16, 16-byte spans | `CAST_F16` | 14 (vector) / 7 (scalar) | 0 | Bit-identical to the GEMM's in-tile conversion |

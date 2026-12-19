@@ -237,8 +237,8 @@ yuuka_status validate_gemm_plan_op(const yuuka_op & op) {
         }
     }
     if (packed_hc && (dtype != YUUKA_DTYPE_BF16 || n_in != 10240 || n_out != 320 ||
-                      batch < 32 || batch > 4096)) {
-        return fail(YUUKA_ERR_UNSUPPORTED, "packed HC BF16 GEMM requires 10240 x 320 and 32..4096 rows");
+                      batch < 32 || batch > 16384)) {
+        return fail(YUUKA_ERR_UNSUPPORTED, "packed HC BF16 GEMM requires 10240 x 320 and 32..16384 rows");
     }
     if (packed_hc && ((op.flags & YUUKA_OP_FLAG_BF16_SCRATCH) == 0 ||
                       (op.flags & ~(YUUKA_OP_FLAG_BF16_SCRATCH | YUUKA_OP_FLAG_TAIL |
