@@ -55,6 +55,16 @@ func (m *Qwen4Model) fastPrefill(rows int64) bool {
 	return m.opts.PrefillFastNumerics && rows >= qwen4FastPrefillMinRows
 }
 
+// qwen4QSAVariant selects the fast-tier 8:1 F16 QSA route. The production
+// route software-pipelines the dense and sparse packed tiles; the legacy route
+// keeps the pre-P5.3 dense WMMA kernel and four-query sparse tile for A/B.
+func qwen4QSAVariant(disable bool) hip.QSAVariant {
+	if disable {
+		return hip.QSALegacy
+	}
+	return hip.QSADefault
+}
+
 // verifyStreamingRows reports whether the plan currently being built is an
 // all-logits verification block of two or more rows and the packed-span verify
 // route is enabled. The fast prefill row floor does not apply to it: a
@@ -852,6 +862,9 @@ func (m *Qwen4Model) addQwen4PrefillQSAQueries(p *hip.Plan, s *Qwen4Session, lay
 			// The packed four-query tile is the measured sparse schedule; the
 			// single-row tile stays as the fallback and the A/B arm.
 			SingleRow: m.opts.DisableQSAPacked,
+			// The software-pipelined dense and sparse tiles are the P5.3 fast
+			// route; DisablePrefillQSAPipeline keeps the pre-P5.3 arm for A/B.
+			Variant: qwen4QSAVariant(m.opts.DisablePrefillQSAPipeline),
 		}),
 		m.addQwen4Projections(p, pf.attn, 0, w.query, rows, false,
 			qwen4Projection{name: prefix + "attn_output.weight", out: pf.subOut, width: c.HiddenSize}),

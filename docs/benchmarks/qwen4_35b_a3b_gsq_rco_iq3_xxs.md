@@ -1989,7 +1989,195 @@ Isolation and rejected routes:
   differences against the legacy scalar-decoder route; the stage keeps
   `decode_span` scalar decode and the real bitwise gate passes.
 
+## Prefill P5.3: software-pipelined packed QSA attention (2026-12-19)
+
+Next package of the P5 dense/HC/attention/GDN workstream in the
+[Qwen4exp prefill performance plan](../plans/qwen4exp-prefill-performance.md),
+on the same checkpoint, PLE shard, host, and protocol (F16 KV, greedy, single
+GPU process, one warmup and three timed repetitions, p50). Power and clocks
+were not pinned; `rocm-smi` after the final wall runs reported 60.0 °C (clocks were not pinned; `rocm-smi --showtemp` immediately after the final wall runs).
+
+Changes on this tree:
+
+- ABI 46 adds `YUUKA_ROUTE_QSA_LEGACY` (route 1) on `QSA_ATTENTION`. Route 0
+  runs the P5.3 software-pipelined F16 256-wide 8:1 tiles on the fast prefill
+  route; route 1 keeps the pre-P5.3 dense rocWMMA route and four-query sparse
+  packed tile for A/B. Unknown routes and a nonzero route on the selector or
+  indexer ops are rejected at plan-add time. `Options.DisablePrefillQSAPipeline`
+  / `YUUKA_QWEN4_NO_QSA_PIPELINE=1` select the legacy route.
+- The dense pipeline maps each of two 16-row WMMA panels to one query head of a
+  16-query block, so a 256-thread block covers 16 query rows by two heads of
+  one KV head. The sparse pipeline keeps the four-query union mask over the
+  selected 4-token blocks, with one 256-thread block per KV head and query
+  group. Both cover an 8:1 256-wide ratio-four geometry with 16-key tiles.
+- All eight waves compute one 64-value QK quarter each; the four score partial
+  planes are summed in order by a sixteen-lane softmax that runs two rows per
+  thread across the eight waves, writing probabilities, per-row rescale, and
+  running sums to LDS. All eight waves compute two 16-wide PV strips for both
+  panels. K is XOR-swizzled in LDS and V is staged transposed in paired-key
+  words. The sparse union bitmap and prefix scan reuse the K/V stage LDS before
+  the first tile, and the union mask is read directly from LDS by tile
+  predicates instead of copied into per-thread tile descriptors.
+- The next tile's K and V are loaded into registers one tile ahead, with the
+  paged-row division done by lane 0 and broadcast across the wave. Phase A
+  overlaps S(next) with PV(cur); phase B overlaps softmax(next) with staging
+  V(next) and K(next+1), then prefetches K(next+2) and V(next+1). The barriers
+  (`s_waitcnt lgkmcnt(0)` plus `s_barrier`) wait only for LDS traffic so they do
+  not drain the outstanding global prefetch. The dense tile uses 182 VGPR,
+  26,368 B static LDS, zero spills, and 3 blocks/CU; the sparse tile uses 187
+  VGPR, 34,612 B static LDS, zero spills, and 3 blocks/CU; both carry
+  `__launch_bounds__(256, 2)`.
+- The dense pipeline is selected for the fast tier at 64 or more rows with
+  complete windows that fit the selection budget and 16-byte-aligned Q/KV pools;
+  the sparse pipeline is selected for the truncated window and the packed verify
+  rows with at most 512 budget blocks and a union block count below 2^28. Tier 1
+  and the pre-P5.3 A/B routes keep the old arithmetic.
+
+Correctness evidence on this tree:
+
+- `ctest --test-dir build --output-on-failure`: 30/30 pass.
+  `hip_qsa_sparse_f16_exact` reports the P5.3 dense tile at 182 VGPR, 26,368 B
+  static LDS, 3 blocks/CU and the sparse tile at 187 VGPR, 34,612 B static
+  LDS, 3 blocks/CU, with zero spills. It compares the dense pipeline against
+  the legacy dense WMMA route and the host reference at 64/79/128 query rows and
+  positions 0, 1920, and 1985 (maximum host error 6.86e-6, legacy difference
+  1.74e-8, repeated prefill 0), and the sparse pipeline against the legacy
+  four-query tile and host at 2/3/4/5/64 rows and budgets 16/32 (maximum host
+  error 3.97e-6, legacy difference 1.02e-8). The existing legacy packed tile
+  still matches the single-row tile at 1/64/65 rows within 1.12e-8, and the
+  existing dense/sparse QSA correctness cases are unchanged.
+  `hip_plan_validation` pins ABI 46 route acceptance and the unknown-route and
+  non-attention-route rejections; `hip_qsa_correctness` remains green.
+- `go build ./...`, `go build -tags hip ./...`, `go vet ./...`,
+  `go vet -tags hip ./...`, `go test ./...`, `go test -race ./...`, and
+  `go test -tags hip -short ./engine/gpu ./backend/hip` pass.
+  `hip.TestQSAVariantPlan` pins the Go plan route fields and unknown-variant
+  rejection; `gpu.TestQwen4PrefillQSAVariant` pins the option selector.
+- `TestRealQwen4ExpPrefillQSAVariantNumerics` compares the default and legacy
+  fast routes with repeated default prefills bit-identical. At prompt 128 the
+  logits have cosine 0.998291 and top-10 10/10; prompt 512 has 0.996448 and
+  9/10; prompt 2048 has 0.996398 and 9/10; the depth-2048 512-row chunk has
+  0.997842 and 9/10. On every cell both argmax and the 16-token greedy
+  continuation match, and the default prefill repeated bit-identically.
+- `TestRealQwen4ExpGPUPrefillFastNumerics` with
+  `YUUKA_TEST_QWEN4_FAST_NUMERICS=1`: top-10 overlap 10/10 on every cell,
+  identical 64-token greedy continuations, teacher-forced PPL 1.852894 vs
+  1.852894 (0.0000% drift), and the recorded unmet 0.999 logit-cosine range
+  0.989629-0.996879 (within the prior 0.988940-0.997433 band; the minimum is
+  higher). The non-zero exit is solely the existing recorded cosine criterion.
+- `TestRealQwen4ExpGSQCPUPrefill`: unchanged maxima (max logit abs 1.32561e-4,
+  logit relative RMS 1.06967e-5, layer relative RMS 2.323e-5) and identical
+  greedy continuations.
+- `TestRealQwen4MTPMatchesGreedy`: repetitive depths 2/3/adaptive and diverse
+  depths 2/3/4/adaptive match plain greedy 32/32 tokens; MTP prefill measured
+  111.2-124.6 ms.
+
+Isolated `yuuka_prefill_sweep --qsa-attn` cells (median of three independent
+runs, each itself the median of five samples after four warmups; diagnostic
+cell timings, not release results):
+
+| Cell | Legacy (ms) | Default (ms) | Change |
+| --- | ---: | ---: | ---: |
+| dense128 | 0.0934 | 0.0578 | -38.1% |
+| dense512 | 0.4225 | 0.2589 | -38.7% |
+| dense2048 | 4.1194 | 3.3944 | -17.6% |
+| depth2048 | 2.5048 | 2.2527 | -10.1% |
+| depth8192 | 3.5553 | 3.1625 | -11.0% |
+
+Each cell is the median of three independent sweep runs, each itself the
+median of five samples after four warmups; the dense cells have no prefix and
+the sparse cells model a 512-row chunk at depth 2048/8192.
+
+2048-row attribution (`BenchmarkRealQwen4GPUAttribution`, three alternating
+legacy/default pairs; event ms, medians):
+
+| Bucket | Legacy A/B arm (ms) | Default (ms) | Change (ms) |
+| --- | ---: | ---: | ---: |
+| `qsa_attention` | 44.6832 | 34.6010 | -10.0822 (-22.6%) |
+| Whole prefill event sum | 780.7316 | 772.6357 | -8.0959 (-1.04%) |
+| Whole prefill wall | 786.8667 | 779.0267 | -7.8400 (-1.00%) |
+
+Legacy runs measured 44.5428 / 44.8969 / 44.6832 ms `qsa_attention`,
+778.2596 / 784.6530 / 780.7316 ms event time, and 783.9141 / 790.7333 /
+786.8667 ms wall; default runs measured 34.4437 / 34.6010 / 34.6875 ms
+`qsa_attention`, 771.6439 / 772.6357 / 774.9789 ms event time, and 777.9997 /
+779.0267 / 781.5583 ms wall. Pairwise `qsa_attention` deltas are -10.0991 /
+-10.2959 / -9.9957 ms (median -10.0991 ms), whole-plan event deltas -6.6157 /
+-12.0173 / -5.7527 ms (median -6.6157 ms), and wall deltas -5.9144 / -11.7066
+/ -5.3084 ms (median -5.9144 ms). Plan op counts stay at 1617.
+
+Long-context attribution (`YUUKA_QWEN4_PROFILE_ROWS=512`,
+`YUUKA_QWEN4_PROFILE_PREFIX=2048,8192`, three alternating pairs; event ms,
+medians):
+
+| Prefix / chunk | Bucket | Legacy (ms) | Default (ms) | Change |
+| --- | --- | ---: | ---: | ---: |
+| depth 2048, 512 rows | `qsa_attention` | 26.7861 | 23.9929 | -2.7932 (-10.4%) |
+| depth 2048, 512 rows | whole event / wall | 232.5628 / 235.6619 | 230.8034 / 233.8542 | -1.7594 / -1.8077 |
+| depth 8192, 512 rows | `qsa_attention` | 43.5699 | 39.8129 | -3.7570 (-8.6%) |
+| depth 8192, 512 rows | whole event / wall | 253.2538 / 256.5008 | 251.5886 / 254.8231 | -1.6652 / -1.6777 |
+
+Legacy depth-2048 runs measured 26.6182 / 26.7861 / 27.0173 ms `qsa_attention`
+and depth-8192 runs 43.3835 / 43.5699 / 43.6465 ms; default depth-2048 runs
+measured 24.1895 / 23.8416 / 23.9929 ms and depth-8192 runs 39.2877 / 39.8583
+/ 39.8129 ms. Pairwise `qsa_attention` deltas are -2.4287 / -2.9445 / -3.0244
+ms at depth 2048 (median -2.9445 ms) and -4.0958 / -3.7116 / -3.8336 ms at
+depth 8192 (median -3.8336 ms). Each chunk is measured after prefilling its
+2048/8192-token prefix with `Prefill(prefix, false)`.
+
+Real wall cells (prompt 2048, chunk 2048, context 2176 unless noted):
+
+| Cell | Default wall p50 | Default wall p95 | Throughput |
+| --- | ---: | ---: | ---: |
+| Prompt 2048 prefill | 0.773-0.776 s | 0.775-0.781 s | 2640.57-2648.03 tok/s |
+| Prompt 512 prefill | 0.229 s | 0.232 s | 2233.09 tok/s |
+| Prompt 128 prefill | 0.105 s | 0.106 s | 1214.21 tok/s |
+| Prompt 2048 decode | 0.146 s | 0.146 s | 47.89-47.93 tok/s |
+
+The prompt-2048 cell is three independent runs of one warmup and three timed
+repetitions (p50 0.773 / 0.776 / 0.774 s); prompt 512 and 128 are one run each
+(decode p50 0.138 s and 0.137 s respectively). The previous P5.2 tree measured
+0.776-0.777 s at prompt 2048, 0.229 s at 512, 0.105 s at 128, and 0.146 s
+decode.
+
+Isolation and rejected routes:
+
+- **Rejected:** the 4-wave half-K pipeline schedule (only waves 0-3 computing
+  an eight-step QK half each, 236 VGPR, 31,028 B LDS). It passed the native
+  correctness checks but regressed the long-context cells: attribution
+  `prefill512_at_2048`/`prefill512_at_8192` measured 27.09-27.85 / 48.86-49.40 ms
+  against the legacy 26.89 / 42.95 ms, and the isolated sweep measured 2.63 /
+  3.81 ms against 2.51 / 3.57 ms. The 8-quarter QK / all-wave softmax schedule
+  below replaced it.
+- **Resolved during P5.3:** the first 8-quarter implementation copied each
+  sparse tile descriptor into a per-thread `Tile` struct; LLVM placed the copies
+  in 52 B/lane scratch and the isolated depth-2048/8192 cells measured 2.59 /
+  3.63 ms against the legacy 2.52 / 3.54 ms. Reading the union list directly
+  with cursor indices removed all scratch (zero spills, 187 VGPR, 34,612 B LDS)
+  and produced the final cells in the table above.
+- The single-row sparse tile remains the fallback and `QSA_SINGLE_ROW` A/B
+  arm; the two-row packed attention tile and wider than four-query packed tile
+  remain rejected from earlier work.
+
 ## Decisions and rejected routes
+- **Selected (target met):** the ABI 46 software-pipelined packed QSA
+  attention route (P5.3 of the prefill plan) moved the three-pair 2048-row
+  attribution median `qsa_attention` 44.6832 -> 34.6010 ms (-10.0822 ms,
+  -22.6%), whole-plan event 780.7316 -> 772.6357 ms (median pairwise delta
+  -6.6157 ms), and wall 786.8667 -> 779.0267 ms (median pairwise delta
+  -5.9144 ms), while the long-context depth-2048/8192 `qsa_attention` medians
+  moved 26.7861 -> 23.9929 ms (-10.4%) and 43.5699 -> 39.8129 ms (-8.6%).
+  Real prompt-2048 wall p50 is 0.773-0.776 s (2640.57-2648.03 tok/s), prompt
+  512 0.229 s, prompt 128 0.105 s, and decode 0.146 s. The default and legacy
+  fast-route logits keep top-10 9-10/10, equal argmax and 16-token greedy
+  continuation, cosine 0.9964-0.9983, and bit-identical repeated prefill; the
+  tier-1 fast gate keeps top-10 10/10, greedy equality, PPL 1.852894 with
+  0.0000% drift, and the recorded cosine range 0.989629-0.996879.
+  `Options.DisablePrefillQSAPipeline` / `YUUKA_QWEN4_NO_QSA_PIPELINE=1` and ABI
+  46 `YUUKA_ROUTE_QSA_LEGACY` restore the legacy dense WMMA route and
+  four-query sparse tile for A/B. The rejected 4-wave half-K schedule and the
+  resolved per-thread descriptor scratch are recorded in the P5.3 section
+  above.
 
 - **Selected (target met):** the ABI 45 staged vectorized HC up/read-mix
   epilogue with folded scaled-SiLU input mode (P5.2 of the prefill plan) moved
@@ -2172,6 +2360,8 @@ sha256sum "$MODEL" "$PLE"  # must match the hashes above
 ./build/yuuka_prefill_sweep --wide-f16
 # P5.2 HC up/read-mix staged/legacy and input-mode sweep:
 ./build/yuuka_prefill_sweep --hc-mix
+# P5.3 software-pipelined QSA dense/sparse legacy/default sweep:
+./build/yuuka_prefill_sweep --qsa-attn
 ```
 
 Attribution reproduction:
@@ -2193,6 +2383,21 @@ YUUKA_QWEN4_FAST_NUMERICS=1 YUUKA_QWEN4_PROFILE_ROWS=2048 \
 YUUKA_QWEN4_NO_HC_MIX_RETILE=1 \
 go test -tags hip,profile -run '^$' -bench BenchmarkRealQwen4GPUAttribution \
   -benchtime=1x -v ./engine/gpu
+# P5.3 A/B arm: add YUUKA_QWEN4_NO_QSA_PIPELINE=1 to attribute the legacy route.
+YUUKA_TEST_QWEN4_MODEL="$MODEL" YUUKA_TEST_QWEN4_SHARD="$PLE" \
+YUUKA_QWEN4_FAST_NUMERICS=1 YUUKA_QWEN4_PROFILE_ROWS=2048 \
+YUUKA_QWEN4_NO_QSA_PIPELINE=1 \
+go test -tags hip,profile -run '^$' -bench BenchmarkRealQwen4GPUAttribution \
+  -benchtime=1x -v ./engine/gpu
+# P5.3 long-context cells: prefix 2048 and 8192 with 512-row chunks.
+YUUKA_TEST_QWEN4_MODEL="$MODEL" YUUKA_TEST_QWEN4_SHARD="$PLE" \
+YUUKA_QWEN4_FAST_NUMERICS=1 YUUKA_QWEN4_PROFILE_ROWS=512 \
+YUUKA_QWEN4_PROFILE_PREFIX=2048,8192 \
+go test -tags hip,profile -run '^$' -bench BenchmarkRealQwen4GPUAttribution \
+  -benchtime=1x -v ./engine/gpu
+
+YUUKA_TEST_QWEN4_MODEL="$MODEL" YUUKA_TEST_QWEN4_SHARD="$PLE" \
+go test -tags hip -run 'TestRealQwen4ExpPrefillQSAVariantNumerics' -v -count=1 ./engine/gpu
 
 YUUKA_TEST_QWEN4_MODEL="$MODEL" YUUKA_TEST_QWEN4_SHARD="$PLE" \
   YUUKA_QWEN4_SERVING_CONCURRENCY=4 YUUKA_QWEN4_SERVING_REQUESTS=8 \
@@ -2218,7 +2423,7 @@ go test -tags 'hip profile' -run '^$' -bench BenchmarkRealQwen4GPUMTP \
   for this checkpoint.
 - The short-prompt CPU parity gate passes (max logit abs 1.33e-4, layer RMS
   2.32e-5); the fast-route cosine criterion stays recorded as unmet at
-  0.9888-0.9972 on the current re-measurement, while top-10, greedy
+  0.9896-0.9969 on the current re-measurement, while top-10, greedy
   continuation, and teacher-forced PPL pass on every cell.
 - The checkpoint requires the auxiliary Q8_0 PLE shard; the main file alone is
   not a complete model.
@@ -2234,5 +2439,10 @@ go test -tags 'hip profile' -run '^$' -bench BenchmarkRealQwen4GPUMTP \
   and prompt-2048 wall p50 is 0.797-0.799 s. The P5.2 HC up/read-mix route is
   bit-identical to its legacy arm at the same rows and repeated prefill,
   moving `hc_up_read_mix_q8` 69.32 -> 44.80 ms (-35.4%) and prompt-2048 wall
-  p50 to 0.776-0.777 s; the P5.3-P5.6 items (packed attention, GDN comparison,
-  chunk cap, and shared-expert overlap) remain open.
+  p50 to 0.776-0.777 s. The P5.3 software-pipelined packed QSA route moved
+  `qsa_attention` 44.68 -> 34.60 ms (-22.6%) at 2048 rows and improved the
+  long-context depth-2048/8192 cells (-10.4% / -8.6%); its fast-route rounding
+  differs from the legacy arm (top-10 9-10/10, equal argmax/greedy, cosine
+  0.9964-0.9983, repeated prefill exact), while top-10/greedy/PPL and the
+  recorded cosine range remain unchanged against tier 1. The P5.4-P5.6 items
+  (GDN comparison, chunk cap, and shared-expert overlap) remain open.

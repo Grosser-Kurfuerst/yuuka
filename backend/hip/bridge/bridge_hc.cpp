@@ -89,6 +89,13 @@ yuuka_status validate_qsa_plan_op(const yuuka_op & op) {
     if (!kv_dtype_ok(dtype) || (!main_kv && dtype == YUUKA_DTYPE_Q8_0)) {
         return fail(YUUKA_ERR_UNSUPPORTED, "unsupported QSA pool dtype %u", dtype);
     }
+    if (main_kv) {
+        if (op.route != YUUKA_ROUTE_DEFAULT && op.route != YUUKA_ROUTE_QSA_LEGACY) {
+            return fail(YUUKA_ERR_UNSUPPORTED, "unknown QSA attention route %u", op.route);
+        }
+    } else if (op.route != YUUKA_ROUTE_DEFAULT) {
+        return fail(YUUKA_ERR_UNSUPPORTED, "QSA route is only supported on attention");
+    }
     const uint64_t pages = paged_blocks(capacity, block_size);
     const uint64_t table_bytes = pages * sizeof(int32_t);
     const uint64_t pool_alignment = dtype == YUUKA_DTYPE_F32 ? 4 : 2;
@@ -642,7 +649,8 @@ yuuka_status launch_qsa_op(const yuuka_op & op, uint32_t position,
                 op_ptr<float>(op, 3), op_ptr<const int32_t>(op, 4), op_ptr<const int32_t>(op, 5),
                 op_ptr<float>(op, 6), int(op.n[1]), int(op.n[0]), int(op.n[2]), int(op.n[4]),
                 op.f[0], window, stream, op.f[1] != 0.0f,
-                (op.flags & YUUKA_OP_FLAG_QSA_SINGLE_ROW) == 0);
+                (op.flags & YUUKA_OP_FLAG_QSA_SINGLE_ROW) == 0,
+                op.route == YUUKA_ROUTE_QSA_LEGACY);
             break;
     }
     return error == hipSuccess ? YUUKA_OK :

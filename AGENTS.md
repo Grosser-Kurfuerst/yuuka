@@ -108,13 +108,22 @@ consumes it run
 as adjacent 512-row blocks, and the FP32 router tile serves partial 64-row
 blocks. The router's block raster order keeps the 2 MiB weight matrix resident
 for submissions up to 512 rows and the activation resident above that; the
-Q8_0/IQ4 int8 MMQ epilogue skips the absent minimum scale slot. The 8:1 sparse
-QSA group packs four query rows over the union of their selected blocks, with
-one workgroup per KV head; the single-row tile stays the fallback and the A/B
-arm (`Options.DisableQSAPacked`, ABI 30), the packed two-row attention variant
-remains recorded as rejected, and aligned F16 selection shares its staged key
-tile across strips of two or more rows. A wider than four-query packed
-attention tile is rejected by the measured 198 VGPR / 30,152 B LDS budget.
+Q8_0/IQ4 int8 MMQ epilogue skips the absent minimum scale slot. The fast 8:1
+F16 QSA route runs the software-pipelined packed tile (ABI 46,
+`QSA_ATTENTION` route 0): dense windows cover 16 query rows by two query heads
+per 256-thread block and sparse windows pack four query rows over the union of
+their selected blocks, with eight waves computing the QK quarters and PV
+strips, transposed V in LDS, the union mask read from LDS, next K/V tile
+registers prefetched one step ahead, and LDS-only barriers that do not drain
+the prefetch. `Options.DisablePrefillQSAPipeline` /
+`YUUKA_QWEN4_NO_QSA_PIPELINE=1` and ABI 46 `YUUKA_ROUTE_QSA_LEGACY` keep the
+pre-P5.3 dense WMMA route and four-query sparse tile for A/B. The single-row
+tile stays the fallback and the A/B arm (`Options.DisableQSAPacked`, ABI 30),
+the packed two-row attention
+variant remains recorded as rejected, and aligned F16 selection shares its
+staged key tile across strips of two or more rows. The pre-P5.3 four-query
+packed tile uses 198 VGPR / 30,152 B LDS; the P5.3 dense/sparse pipeline tiles
+use 182/187 VGPR and 26,368/34,612 B static LDS.
 The `qwen4exp` fast prefill route also fuses the routed-expert reduce, the gated
 shared expert, the hyper-connection residual update, and the next mixer's
 norm/Q8_1/injection into one pass (`MOE_REDUCE_HC_COMBINE_Q8`, ABI 28), which is

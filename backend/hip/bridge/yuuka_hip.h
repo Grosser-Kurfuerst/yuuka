@@ -12,7 +12,7 @@
 extern "C" {
 #endif
 
-#define YUUKA_HIP_ABI_VERSION 45
+#define YUUKA_HIP_ABI_VERSION 46
 
 #if defined(_WIN32)
 #define YUUKA_API __declspec(dllexport)
@@ -275,7 +275,11 @@ typedef enum yuuka_route {
      * shuffle kernel instead of the staged vectorized epilogue that preserves
      * the same four-stream reduction order. A/B measurement only; both forms
      * are bit-identical. */
-    YUUKA_ROUTE_HC_MIX_LEGACY = 1
+    YUUKA_ROUTE_HC_MIX_LEGACY = 1,
+    /* QSA_ATTENTION keeps the pre-P5.3 dense WMMA route and four-query sparse
+     * tile instead of the software-pipelined dense and sparse packed tiles.
+     * A/B measurement only; the fast-tier routes have different rounding. */
+    YUUKA_ROUTE_QSA_LEGACY = 1
 } yuuka_route;
 
 /* HC_UP_READ_MIX_Q8 u[1] input selector: apply the HC_SCALE_SILU expression
@@ -1117,7 +1121,12 @@ YUUKA_API yuuka_status yuuka_gemv_batch(yuuka_stream * stream, yuuka_buffer * ou
  *                  attention over the entire prefix. Optional buf6 F32
  *                  [8,heads,head_dim+2] for split decode. The flags may
  *                  include YUUKA_OP_FLAG_QSA_SINGLE_ROW to keep the single-row
- *                  sparse tile for the 8:1 group (A/B only).
+ *                  sparse tile for the 8:1 group (A/B only). route may be
+ *                  YUUKA_ROUTE_DEFAULT or YUUKA_ROUTE_QSA_LEGACY: route 0 uses
+ *                  the P5.3 software-pipelined dense and sparse packed tiles
+ *                  on the fast 8:1 F16 256-wide prefill shapes, while route 1
+ *                  keeps the pre-P5.3 dense WMMA route and four-query sparse
+ *                  tile for A/B measurement.
  *                  n={kv_heads,heads,head_dim,ratio,budget,rows};
  *                  u={block_size,capacity,pool_dtype,displacement}; f[0]=scale.
  * Indexer pools support F32 and F16; main KV also supports Q8_0.

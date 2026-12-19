@@ -93,6 +93,41 @@ func TestQSAPlan(t *testing.T) {
 	checkHIPFloats(t, dev, out, []float32{1, 2, 2, 3}, 1e-6)
 }
 
+// TestQSAVariantPlan pins the ABI 46 QSA_ATTENTION route selector: the
+// production and legacy variants marshal to route 0 and 1, and an unknown
+// variant is rejected before plan insertion.
+func TestQSAVariantPlan(t *testing.T) {
+	dev := openTestDevice(t)
+	const dim, rows, ratio, block = 2, 2, 2, 4
+	table := testInts(t, dev, []int32{0})
+	selected := testInts(t, dev, []int32{0, 0})
+	query := testFloats(t, dev, make([]float32, rows*2*dim))
+	kpool := testFloats(t, dev, make([]float32, block*dim))
+	vpool := testFloats(t, dev, make([]float32, block*dim))
+	out := testBuffer(t, dev, rows*dim*4)
+	paging := QSAPaging{BlockSize: block, Capacity: rows, Ratio: ratio, DType: tensor.F32}
+	args := QSAAttentionArgs{
+		Query: query, KeyPool: kpool, ValuePool: vpool, Output: out,
+		Table: table, Selected: selected, KVHeads: 1, Heads: 1, Dim: dim,
+		Budget: 1, Rows: rows, Scale: 1, Paging: paging,
+	}
+	plan, err := dev.NewPlan()
+	mustHIP(t, err)
+	defer plan.Close()
+	mustHIP(t, plan.AddQSAAttention(args))
+	args.Variant = QSALegacy
+	mustHIP(t, plan.AddQSAAttention(args))
+	ops := plan.Ops()
+	if len(ops) != 2 || ops[0].Code != OpQSAAttention || ops[0].Route != 0 ||
+		ops[1].Route != RouteQSALegacy {
+		t.Fatalf("unexpected QSA variant ops: %+v", ops)
+	}
+	args.Variant = QSAVariant(7)
+	if err := plan.AddQSAAttention(args); err == nil {
+		t.Fatal("AddQSAAttention accepted an unknown variant")
+	}
+}
+
 func TestQSAPrefillStripPreservesTies(t *testing.T) {
 	dev := openTestDevice(t)
 	stream, err := dev.NewStream()

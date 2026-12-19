@@ -125,6 +125,9 @@ const (
 	// RouteHCMixLegacy keeps the pre-P5.2 lane-shuffle HC up/read-mix
 	// epilogue; route 0 runs the staged vectorized epilogue.
 	RouteHCMixLegacy uint32 = 1
+	// RouteQSALegacy keeps the pre-P5.3 dense WMMA and four-query sparse QSA
+	// routes; route 0 runs the software-pipelined packed tiles.
+	RouteQSALegacy uint32 = 1
 )
 
 // OpRole names what a plan operation holds in one of its buffer slots. The role

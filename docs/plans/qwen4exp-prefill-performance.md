@@ -547,6 +547,40 @@ saved; first milestone 15–25%).
   LDS, and two blocks per CU occupancy (`__launch_bounds__(256, 2)`).
 - Target: `qsa_attention` 43.3 ms at prefix 0 improved by 10–25%; the long-context
   depth-2048/8192 cells must not regress and are the main reason to do this.
+- Landed 2026-12-19: ABI 46 adds `YUUKA_ROUTE_QSA_LEGACY` (route 1) on
+  `QSA_ATTENTION`. Route 0 runs the P5.3 software-pipelined F16 256-wide 8:1
+  tiles on the fast prefill route: a 256-thread block covers a 32-row panel pair
+  and 16-key tiles, with dense windows mapping each panel to 16 query rows of
+  one head (two heads per block) and sparse windows packing four query rows over
+  their selected-block union. Eight waves compute the four 64-value QK quarters
+  and two 16-wide PV strips per panel, the four score partials are summed by a
+  sixteen-lane softmax, K is XOR-swizzled and V is paired-key transposed in LDS,
+  and the union bitmap/prefix scan reuses the K/V stage LDS before the first
+  tile (the union mask is read directly from LDS without per-thread tile
+  descriptors). Phase A overlaps the next tile's S product with the current
+  tile's PV, phase B overlaps the next tile's softmax with staging V(next) and
+  K(next+1) from registers prefetched one tile ahead, and the barriers wait only
+  for LDS traffic (`s_waitcnt lgkmcnt(0)` + `s_barrier`) so they do not drain the
+  outstanding global prefetch. Lane 0 computes each wave's paged-row division
+  and broadcasts the row across the wave. The dense tile uses 182 VGPR, 26,368 B
+  static LDS, zero spills, and 3 blocks/CU; the sparse tile uses 187 VGPR,
+  34,612 B static LDS, zero spills, and 3 blocks/CU; both use
+  `__launch_bounds__(256, 2)`. `Options.DisablePrefillQSAPipeline` /
+  `YUUKA_QWEN4_NO_QSA_PIPELINE=1` keep the pre-P5.3 dense WMMA route and
+  four-query sparse tile for A/B; the legacy routes have different rounding.
+  The 4-wave half-K pipeline schedule (236 VGPR) was measured and replaced by
+  the 8-quarter schedule because it regressed the depth-8192 cell, and a
+  per-thread Tile descriptor copy spilled 52 B/lane until it was replaced by
+  union-list cursors with zero scratch. Three alternating 2048-row attribution
+  pairs moved `qsa_attention` 44.68 -> 34.60 ms (-10.08 ms, -22.6%), whole-plan
+  event median 780.73 -> 772.64 ms (median pairwise delta -6.62 ms), and wall
+  786.87 -> 779.03 ms (median pairwise delta -5.91 ms); the isolated sweep
+  moved dense 2048 rows 4.1194 -> 3.3944 ms (-17.6%) and the long-context
+  depth-2048/8192 cells
+  2.5048 -> 2.2527 ms (-10.1%) and 3.5553 -> 3.1625 ms (-11.0%). Real
+  prompt-2048 wall p50 measured 0.773-0.776 s (2640.57-2648.03 tok/s), prompt
+  512 0.229 s, prompt 128 0.105 s, and decode 0.146 s. Details are recorded in
+  the [GSQ-RCO benchmark](../benchmarks/qwen4_35b_a3b_gsq_rco_iq3_xxs.md#prefill-p53-software-pipelined-packed-qsa-attention-2026-12-19).
 
 **P5.4 Gated delta-net prefill comparison**
 

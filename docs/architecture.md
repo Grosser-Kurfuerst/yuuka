@@ -458,6 +458,17 @@ Event -> Go completion -> sampling/streaming
   input and output may share a buffer range; every other writable overlap is
   rejected. `Options.DisablePrefillHCCombineNorm` selects the split pair for
   A/B measurement.
+- ABI 46 adds `YUUKA_ROUTE_QSA_LEGACY` on `QSA_ATTENTION`. Route 0 runs the
+  P5.3 software-pipelined packed F16 tiles on the fast 8:1 256-wide prefill
+  route: dense windows use 16 query rows by two heads per block and sparse
+  windows pack four query rows over their selected-block union, with 16-key
+  tiles, transposed V in LDS, next K/V registers prefetched one tile ahead,
+  S(next) overlapped with PV(cur), softmax(next) overlapped with staging
+  V(next)/K(next+1), and LDS-only barriers. Route 1 keeps the pre-P5.3 dense
+  WMMA route and four-query sparse tile for A/B measurement; the two routes have
+  different rounding. Unknown QSA routes and a nonzero route on the selector or
+  indexer ops are rejected at plan-add time. `Options.DisablePrefillQSAPipeline`
+  / `YUUKA_QWEN4_NO_QSA_PIPELINE=1` select the legacy route.
 - ABI 45 adds `YUUKA_ROUTE_HC_MIX_LEGACY` on `HC_UP_READ_MIX_Q8` and
   `YUUKA_HC_MIX_INPUT_SCALED_SILU` as its `u[1]` input selector. Route 0 stages
   16-token chunks of sigmoid gates and residual rows in the reused 32 KiB LDS

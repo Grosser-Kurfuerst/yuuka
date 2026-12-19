@@ -773,6 +773,9 @@ func TestRealQwen4ExpGPUPrefillFastNumerics(t *testing.T) {
 		// YUUKA_QWEN4_NO_HC_MIX_RETILE=1 is the P5.2 A/B arm: it keeps the
 		// pre-P5.2 lane-shuffle up/read-mix epilogue and standalone scaled-SiLU pass.
 		q4.DisablePrefillHCMixRetile = os.Getenv("YUUKA_QWEN4_NO_HC_MIX_RETILE") == "1"
+		// YUUKA_QWEN4_NO_QSA_PIPELINE=1 is the P5.3 A/B arm: it keeps the pre-P5.3
+		// dense WMMA attention route and four-query sparse packed tile.
+		q4.DisablePrefillQSAPipeline = os.Getenv("YUUKA_QWEN4_NO_QSA_PIPELINE") == "1"
 		if text := os.Getenv("YUUKA_QWEN4_DENSE_TILE"); text != "" {
 			n, err := strconv.Atoi(text)
 			qwen4OK(t, err)
@@ -1311,6 +1314,165 @@ func TestRealQwen4ExpPrefillHCMixRetileBitwise(t *testing.T) {
 			t.Fatalf("P5.2 HC mix retile logits differ from the legacy arm at prompt %d (%d values, max %g; repeated %d)",
 				n, bad, maxDiff, repeated)
 		}
+	}
+}
+
+// TestRealQwen4ExpPrefillQSAVariantNumerics gates the P5.3 software-pipelined
+// dense and sparse QSA tiles against the pre-P5.3 dense WMMA and four-query
+// sparse routes at the production 128, 512, and 2048 prompt cells and one
+// 512-row chunk at prefix 2048. The fast routes use different reduction orders,
+// so the gate checks repeated-prefill determinism, top-10 agreement, cosine
+// similarity, greedy continuity, and logged logit deltas rather than bitwise
+// equality.
+func TestRealQwen4ExpPrefillQSAVariantNumerics(t *testing.T) {
+	path := os.Getenv("YUUKA_TEST_QWEN4_MODEL")
+	if path == "" {
+		t.Skip("set YUUKA_TEST_QWEN4_MODEL to the first model shard")
+	}
+	if testing.Short() {
+		t.Skip("skipping real-model GPU P5.3 gate in -short mode")
+	}
+	const capacity = 2560 + 64
+	const prompt = 2560
+	reader := openQwen4TestReader(t, path)
+	defer func() { qwen4OK(t, reader.Close()) }()
+	spec, err := qwen4exp.Load(reader)
+	qwen4OK(t, err)
+	tok, err := tokenizer.NewFromGGUF(reader)
+	qwen4OK(t, err)
+	stream, err := tok.Encode(strings.Repeat(
+		"The quick brown fox jumps over the lazy dog. ", prompt))
+	qwen4OK(t, err)
+	if len(stream) < prompt {
+		t.Fatalf("tokenized prompt too short: %d < %d", len(stream), prompt)
+	}
+	stream = stream[:prompt]
+	type qsaArm struct {
+		logits map[string][]float32
+		greedy map[string][]int32
+	}
+	collect := func(legacy bool) qsaArm {
+		opts := Options{PrefillChunk: qwen4FastPrefillRowCap}
+		q4 := Qwen4ExpOptions{
+			PrefillRowLimit: qwen4FastPrefillRowCap, PrefillFastNumerics: true,
+			DisablePrefillQSAPipeline: legacy,
+		}
+		r, err := NewQwen4RuntimeWithOptions(reader, spec, capacity, opts, q4)
+		qwen4OK(t, err)
+		defer func() { qwen4OK(t, r.Close()) }()
+		out := qsaArm{
+			logits: make(map[string][]float32, 4),
+			greedy: make(map[string][]int32, 4),
+		}
+		record := func(name string, logits []float32) {
+			t.Helper()
+			out.logits[name] = slices.Clone(logits)
+			tokens := make([]int32, 16)
+			next := logits
+			for i := range tokens {
+				tokens[i] = int32(qwen4Argmax(next))
+				if i+1 == len(tokens) {
+					break
+				}
+				next, err = r.Step(tokens[i])
+				qwen4OK(t, err)
+			}
+			out.greedy[name] = tokens
+		}
+		for _, n := range []int{128, 512, 2048} {
+			qwen4OK(t, r.session.Reset())
+			logits, err := r.Forward(stream[:n])
+			qwen4OK(t, err)
+			record(fmt.Sprintf("prompt=%d", n), logits)
+		}
+		qwen4OK(t, r.session.Reset())
+		_, err = r.session.Prefill(stream[:2048], false)
+		qwen4OK(t, err)
+		logits, err := r.Forward(stream[2048:2560])
+		qwen4OK(t, err)
+		record("depth=2048 chunk=512", logits)
+		return out
+	}
+	current := collect(false)
+	legacyArm := collect(true)
+	currentAgain := collect(false)
+	currentLogits, legacyLogits := current.logits, legacyArm.logits
+	legacyGreedy := legacyArm.greedy
+	cosine := func(a, b []float32) float64 {
+		var dot, na, nb float64
+		for i := range a {
+			dot += float64(a[i]) * float64(b[i])
+			na += float64(a[i]) * float64(a[i])
+			nb += float64(b[i]) * float64(b[i])
+		}
+		return dot / math.Sqrt(na*nb)
+	}
+	top10 := func(a, b []float32) int {
+		rank := func(x []float32) []int {
+			idx := make([]int, len(x))
+			for i := range idx {
+				idx[i] = i
+			}
+			slices.SortStableFunc(idx, func(i, j int) int {
+				return cmp.Compare(x[j], x[i])
+			})
+			return idx[:10]
+		}
+		seen := map[int]bool{}
+		for _, i := range rank(a) {
+			seen[i] = true
+		}
+		overlap := 0
+		for _, i := range rank(b) {
+			if seen[i] {
+				overlap++
+			}
+		}
+		return overlap
+	}
+	var failures []string
+	anyDifferent := false
+	for _, name := range []string{"prompt=128", "prompt=512", "prompt=2048", "depth=2048 chunk=512"} {
+		repeated := 0
+		bad := 0
+		var maxDiff float32
+		for i := range currentLogits[name] {
+			if currentAgain.logits[name][i] != currentLogits[name][i] {
+				repeated++
+			}
+			if currentLogits[name][i] != legacyLogits[name][i] {
+				bad++
+				d := currentLogits[name][i] - legacyLogits[name][i]
+				if d < 0 {
+					d = -d
+				}
+				if d > maxDiff {
+					maxDiff = d
+				}
+			}
+		}
+		if bad != 0 {
+			anyDifferent = true
+		}
+		cos := cosine(legacyLogits[name], currentLogits[name])
+		overlap := top10(legacyLogits[name], currentLogits[name])
+		sameArg := qwen4Argmax(legacyLogits[name]) == qwen4Argmax(currentLogits[name])
+		greedyEqual := slices.Equal(legacyGreedy[name], current.greedy[name])
+		t.Logf("P5.3 QSA %s differing=%d max_abs=%g cosine=%.8f top10=%d/10 argmax_equal=%t greedy_equal=%t repeated_different=%d",
+			name, bad, maxDiff, cos, overlap, sameArg, greedyEqual, repeated)
+		if repeated != 0 {
+			failures = append(failures, fmt.Sprintf("%s repeated prefill differs in %d logits", name, repeated))
+		}
+		if cos < 0.99 || overlap < 8 || !sameArg || !greedyEqual {
+			failures = append(failures, fmt.Sprintf("%s drift: cosine %.8f top10 %d/10 argmax_equal %t greedy_equal %t",
+				name, cos, overlap, sameArg, greedyEqual))
+		}
+	}
+	if !anyDifferent {
+		failures = append(failures, "default and legacy QSA arms produced identical logits; the pipeline option may not be wired")
+	}
+	for _, failure := range failures {
+		t.Error(failure)
 	}
 }
 

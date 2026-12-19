@@ -60,6 +60,17 @@ bool test_qsa_split_span(yuuka_device * device, yuuka_plan * plan) {
     op.off[6] = 0;
     ok = expect(yuuka_plan_add(plan, &op), YUUKA_ERR_INVALID_ARGUMENT,
                 "QSA split overlapping scratch") && ok;
+    // ABI 46 adds the legacy fast-route selector on QSA_ATTENTION only.
+    op.buf[6] = nullptr;
+    op.route = YUUKA_ROUTE_QSA_LEGACY;
+    ok = expect(yuuka_plan_add(plan, &op), YUUKA_OK, "QSA legacy attention route") && ok;
+    op.route = 7;
+    ok = expect(yuuka_plan_add(plan, &op), YUUKA_ERR_UNSUPPORTED,
+                "QSA unknown attention route") && ok;
+    op.route = YUUKA_ROUTE_QSA_LEGACY;
+    op.code = YUUKA_OP_QSA_SELECT;
+    ok = expect(yuuka_plan_add(plan, &op), YUUKA_ERR_UNSUPPORTED,
+                "QSA route on select") && ok;
     yuuka_buffer_free(arena);
     return ok;
 }

@@ -12,6 +12,7 @@ import "C"
 
 import (
 	"errors"
+	"fmt"
 
 	"github.com/yuuka-ai/yuuka/tensor"
 )
@@ -130,13 +131,26 @@ func (p *Plan) AddQSASelect(a QSASelectArgs) error {
 // QSADecodeSplits is the number of partial softmax results in split decode.
 const QSADecodeSplits = C.YUUKA_QSA_DECODE_SPLITS
 
+// QSAVariant selects the fast-tier 8:1 F16 256-wide attention implementation.
+type QSAVariant uint32
+
+const (
+	// QSADefault selects the P5.3 software-pipelined dense and sparse packed
+	// tiles on the fast route.
+	QSADefault QSAVariant = 0
+	// QSALegacy keeps the pre-P5.3 dense WMMA route and four-query sparse tile
+	// for A/B measurement.
+	QSALegacy QSAVariant = QSAVariant(C.YUUKA_ROUTE_QSA_LEGACY)
+)
+
 // QSAAttentionArgs describes interleaved queries and output gates plus main
 // KV and the selected logical blocks. Non-nil Scratch enables single-row
 // split decode and stores QSADecodeSplits*Heads*(Dim+2) floats. Fast selects
 // the measured sparse WMMA prefill tile where the head group and position allow
 // it; the default keeps the scalar kernel that the bitwise reference uses.
 // SingleRow keeps the single-row sparse tile for the 8:1 group instead of the
-// four-query packed tile (A/B measurement only).
+// four-query packed tile (A/B measurement only). Variant selects the P5.3
+// software-pipelined fast route or the pre-P5.3 legacy route.
 type QSAAttentionArgs struct {
 	Query, KeyPool, ValuePool, Output, Table, Selected, Scratch *Buffer
 	QueryOff, KeyOff, ValueOff, OutputOff                       uint64
@@ -146,6 +160,7 @@ type QSAAttentionArgs struct {
 	Paging                                                      QSAPaging
 	Fast                                                        bool
 	SingleRow                                                   bool
+	Variant                                                     QSAVariant
 }
 
 // AddQSAAttention appends gated sparse paged attention over the selected
@@ -154,7 +169,13 @@ func (p *Plan) AddQSAAttention(a QSAAttentionArgs) error {
 	if a.KVHeads <= 0 || a.Heads <= 0 || a.Dim <= 0 || a.Budget <= 0 || a.Rows <= 0 || a.Paging.Ratio <= 0 {
 		return errors.New("hip: invalid QSA attention dimensions")
 	}
+	switch a.Variant {
+	case QSADefault, QSALegacy:
+	default:
+		return fmt.Errorf("hip: unknown QSA attention variant %d", a.Variant)
+	}
 	op := C.yuuka_op{code: C.YUUKA_OP_QSA_ATTENTION}
+	op.route = C.uint32_t(a.Variant)
 	op.n[0], op.n[1], op.n[2] = C.uint64_t(a.KVHeads), C.uint64_t(a.Heads), C.uint64_t(a.Dim)
 	op.n[3], op.n[4], op.n[5] = C.uint64_t(a.Paging.Ratio), C.uint64_t(a.Budget), C.uint64_t(a.Rows)
 	setQSAPaging(&op, a.Paging)

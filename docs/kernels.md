@@ -161,7 +161,7 @@ deliberately not split per directory.
 | `embedding/embedding.hip` | embedding | Token-row gather, single-row, dynamic and batched |
 | `embedding/embedding_row.cuh` | embedding | Shared packed-row expansion |
 | `attention/attention.hip` | decode attention | Dense and paged KV row writers, per-head and paged decode attention, flash forms |
-| `attention/qsa.hip` | sparse QSA | Indexer write, block select, sparse/scalar/packed attention, `gfx1151` compile-time guards |
+| `attention/qsa.hip` | sparse QSA | Indexer write, block select, sparse/scalar/packed attention, the P5.3 software-pipelined dense/sparse packed tile, `gfx1151` compile-time guards |
 | `prefill/attention_wmma.hip` | prefill attention | Dense and 8:1 sparse MMA tiles, split-key passes |
 | `prefill/attention_blas.hip` | prefill attention | Long-prefix rocBLAS attention |
 | `prefill/prefill.hip` | prefill support | Batch norm/RoPE, dense attention prefill, and the chunked recurrence entry points |
@@ -1030,7 +1030,21 @@ faster on F16 rows and the flag moves the fast-route cosine. The op requires
 four streams, `hidden % 4 == 0`, `(hidden * streams) % 128 == 0`, and a row that
 fits the 56 KiB LDS stage.
 
-ABI 45 is the current version. It adds `YUUKA_ROUTE_HC_MIX_LEGACY` (route 1)
+ABI 46 is the current version. It adds `YUUKA_ROUTE_QSA_LEGACY` (route 1) on
+`QSA_ATTENTION`; route 0 is the P5.3 software-pipelined dense and sparse packed
+F16 route, and route 1 keeps the pre-P5.3 dense WMMA route and four-query sparse
+tile for A/B measurement. Unknown QSA routes and a nonzero route on the selector
+or indexer ops are rejected at plan-add time; the fast-route variants have
+different rounding. `Options.DisablePrefillQSAPipeline` /
+`YUUKA_QWEN4_NO_QSA_PIPELINE=1` select the legacy route. `hip_qsa_sparse_f16_exact`
+covers the dense pipeline at 64/79 rows and positions 0/1920/1985 and the sparse
+pipeline at 2/3/4/5/64 rows and budget 16/32 against the legacy routes and the
+host reference, including repeated-prefill equality; `hip_plan_validation` and
+`hip.TestQSAVariantPlan` pin the route selector and rejections; and
+`TestRealQwen4ExpPrefillQSAVariantNumerics` records the real-model 128/512/2048
+and depth-2048 chunk-512 drift and determinism gates.
+
+ABI 45 adds `YUUKA_ROUTE_HC_MIX_LEGACY` (route 1)
 on `HC_UP_READ_MIX_Q8` and the `u[1]=YUUKA_HC_MIX_INPUT_SCALED_SILU` input
 selector. Route 0 is the staged vectorized epilogue preserving the legacy
 four-stream reduction order, route 1 keeps the pre-P5.2 lane-shuffle epilogue,
@@ -1422,31 +1436,63 @@ Masked key and query lanes supply zero operands. The F32 and Q8_0 paths
 on gfx1151 stage XOR-swizzled queries and keys in LDS. Other supported
 targets use the staged rocWMMA path.
 
-On gfx1151 the F16 8:1 sparse path packs four consecutive query rows into one
-workgroup: the 32 (query, head) rows fill exactly two 16-row WMMA panels, and
-one 256-thread block serves the whole eight-head group of one KV head. The key
-sweep runs over the union of the four selections, built once per block from the
-ascending block lists with a block-wide bitmap, an integer scan, and compact
-emission; each entry carries the block index and a four-bit membership mask,
-and the partial block of every row is appended after the selected blocks. A
-row's membership bit and its causal bound are applied inside the online
-softmax, so a key the row did not select contributes a zero probability and
-every row's key order stays ascending. Four of the eight waves cover one panel:
-a 64-value quarter of the 256-wide QK product and a 64-wide strip of the PV
-output. The softmax keeps the single-row tile's four-partial score sum,
-sixteen-lane maximum, and sixteen-lane probability sum. The kernel uses 198
-VGPRs and 30,152 B of LDS. The single-row tile remains the fallback for every
-shape outside the packed contract and the A/B arm
-(`Options.DisableQSAPacked`, `-qsa-single-row`). On a dense window the packed
-and single-row outputs agree bit for bit at one query row and within 8e-9 at
-64/65 rows (the native exactness test also covers four rows); on the sparse
-union the packed tile is within 2e-6 of the single-row tile and within 3e-6 of
-the host reference; the native selector test covers two- and three-row tiled
-selection as bit-identical to the scalar scorer. The two-row packed attention
-tile measured earlier was slower and stays recorded as rejected, and a wider
-than four-query packed attention tile is not implemented: the four-query kernel
-already uses 198 VGPRs and 30,152 B of LDS at one block per CU, so doubling the
-query panels would exceed the register budget.
+On gfx1151 the fast 8:1 F16 QSA route (ABI 46, `QSA_ATTENTION` route 0) uses
+software-pipelined packed tiles. A 256-thread block owns a 32-row panel pair
+and a 16-key tile: dense windows map each panel to 16 query rows of one query
+head and cover two heads of the KV group per block, while sparse windows map
+each panel to two query rows by eight query heads for one KV head. The sparse
+key sweep runs over the union of the four selections, built once per block from
+the ascending block lists with a block-wide bitmap, an integer scan, and compact
+emission in LDS; each entry carries the block index and a four-bit membership
+mask, and the partial block of every row is appended after the selected blocks.
+The bitmap and scan reuse the K/V stage LDS before the first tile is staged, and
+the union list is read directly by the tile predicates instead of being copied
+into per-thread descriptors. A row's membership bit and its causal bound are
+applied inside the online softmax, so a key the row did not select contributes
+a zero probability and every row's key order stays ascending.
+
+All eight waves compute one 64-value K quarter of the QK product each; the
+softmax sums the four partial score planes in order, then runs a sixteen-lane
+maximum and sixteen-lane probability sum per query/head row, writing the
+probabilities, per-row rescale, and running sums to LDS. All eight waves then
+compute two 16-wide PV output strips for both panels. K is staged XOR-swizzled
+in LDS and V is staged transposed in paired-key words. The next tile's K and V
+are loaded into registers one tile ahead, with the paged-row division performed
+by lane 0 and broadcast across the wave. Phase A overlaps the next tile's S
+product with the current tile's PV; phase B overlaps the next tile's softmax
+with staging V(next) and K(next+1), then prefetches K(next+2) and V(next+1).
+The barriers wait only for LDS traffic (`s_waitcnt lgkmcnt(0)` plus
+`s_barrier`), so they do not drain the outstanding global prefetch. The dense
+tile uses 182 VGPRs, 26,368 B of static LDS, zero spills, and 3 blocks/CU; the
+sparse tile uses 187 VGPRs, 34,612 B of static LDS, zero spills, and 3
+blocks/CU. `__launch_bounds__(256, 2)` annotates both.
+
+The pre-P5.3 route (ABI 46 route `YUUKA_ROUTE_QSA_LEGACY`,
+`Options.DisablePrefillQSAPipeline`, `YUUKA_QWEN4_NO_QSA_PIPELINE=1`) keeps the
+dense 16-query by four-head rocWMMA tile and the four-query sparse packed tile.
+The sparse legacy tile packs four consecutive query rows into one workgroup with
+four waves covering each panel's 64-value QK quarter and 64-wide PV strip; its
+four-partial softmax keeps the single-row tile's arithmetic, uses 198 VGPRs and
+30,152 B of LDS, and stays the legacy A/B arm. The dense legacy tile keeps the
+16-query by four-head rocWMMA kernel (251 VGPRs, 51,200 B dynamic LDS). The
+single-row tile remains the fallback for every shape outside the packed contract
+and the A/B arm (`Options.DisableQSAPacked`, `-qsa-single-row`). On a dense
+window the legacy packed and single-row outputs agree bit for bit at one query
+row and within 8e-9 at 64/65 rows; the P5.3 dense pipeline matches the legacy
+dense route within 1.8e-8 and the host reference within 6.9e-6 over full and
+partial query tiles at positions 0, 1920, and 1985. On the sparse union the
+pipeline matches the legacy packed tile within 1.1e-8 and the host reference
+within 4.0e-6 for rows 2, 3, 4, 5, and 64; the native selector test covers two-
+and three-row tiled selection as bit-identical to the scalar scorer. The
+two-row packed attention tile measured earlier was slower and stays recorded as
+rejected, and a wider than four-query packed attention tile is not implemented:
+the legacy four-query kernel already uses 198 VGPRs and 30,152 B of LDS, so
+doubling the query panels would exceed the register budget. The P5.3 pipeline
+replaces the legacy packed route on the fast tier and only runs when the caller
+sets the fast flag and the 8:1 F16 256-wide ratio-four shape, 16-byte-aligned Q
+and KV pools, and (for dense) at least 64 rows, or (for sparse) a budget of at
+most 512 blocks and a union block count below 2^28. Tier-1 and the exactness
+routes keep the legacy arithmetic.
 A chunk whose last row is the first to evict keeps the scalar route, and so
 does any shape outside those two groups. The scalar QSA kernel tiles keys but
 not query rows, so every row re-reads its selected window: before the
@@ -1491,7 +1537,8 @@ declaration. The per-shape cells and the achieved rate of each route are in
 | Fused attention projection epilogues | Q8_0/BF16/F16/Q4_K/Q5_K/Q6_K/IQ4_XS, N%256 == 0 | `GEMM` path `F16_128` + `F16_ACT` + `ATTN_NORM_ROPE` / `ATTN_KV_STORE` | 243-248 query/key, 187-192 value | 49,152 static | Bit-identical to the split norm/RoPE/KV sequence; the query/key epilogue runs at 5 waves/SIMD and the value epilogue at 8 |
 | SSM convolution boundary pass | FP32, four taps | `RECURRENT_CHUNK` + `SSM_CONV_APPLIED` | 66 | 0 | Same `ssm_conv4_value` order as every convolution route |
 | HC up/read-mix Q8 | Q8_0/Q4_K/Q5_K/Q6_K, rank 256, hidden 2048 | `HC_UP_READ_MIX_Q8` (+ `YUUKA_ROUTE_HC_MIX_LEGACY`, `YUUKA_HC_MIX_INPUT_SCALED_SILU`) | 179-191 staged (Q8_0 181-184) / 178-192 legacy with 1-8 spills on some modes | 32,768 static | Bit-identical across routes, F16/FP32 and scaled-SiLU inputs, and partial row tiles; both routes run at 8 waves/SIMD; staged uses zero spills |
-| Packed four-query QSA tile, 8:1 | F16 KV, 256-wide heads | `QSA_ATTENTION` (+ `QSA_SINGLE_ROW`) | 198 | 30,152 static | 0 at one row, 7.45e-9 at 64/65; 2.93e-6 sparse vs host |
+| Packed QSA pipeline, 8:1 | F16 KV, 256-wide heads | `QSA_ATTENTION` route 0 (+ `QSA_SINGLE_ROW`) | 182 dense / 187 sparse | 26,368 dense / 34,612 sparse static | Dense within 6.9e-6 of host and 1.8e-8 of legacy at 64/79/128 rows and positions 0/1920/1985; sparse within 4.0e-6 of host and 1.0e-8 of legacy at 2/3/4/5/64 rows |
+| Legacy packed four-query QSA tile, 8:1 | F16 KV, 256-wide heads | `QSA_ATTENTION` route `YUUKA_ROUTE_QSA_LEGACY` (+ `QSA_SINGLE_ROW`) | 198 sparse / 251 dense | 30,152 sparse static / 51,200 dense dynamic | 0 at one row, 7.45e-9 at 64/65; 2.93e-6 sparse vs host; legacy A/B arm |
 | Fused MoE reduce + HC combine | FP32 or F16 expert rows, four streams | `MOE_REDUCE_HC_COMBINE_Q8` | 42 (LDS stage) / 46 (re-read) | 5,264 static + 32,768 dynamic | Bit-identical to reduce + write-combine + norm/quant |
 | Cached F16 activation cast | FP32 -> F16, 16-byte spans | `CAST_F16` | 14 (vector) / 7 (scalar) | 0 | Bit-identical to the GEMM's in-tile conversion |
 

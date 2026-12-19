@@ -857,6 +857,133 @@ int run_hc_mix_sweep(yuuka_device * device, yuuka_stream * stream,
     return ok ? 0 : 1;
 }
 
+// run_qsa_attention_sweep measures the P5.3 software-pipelined dense and
+// sparse QSA tiles against the pre-P5.3 legacy dense WMMA route and
+// four-query sparse tile on the Qwen4 16-head/2-KV-head geometry. The dense
+// cells have no prefix and fit the selection budget; the sparse cells model a
+// 512-row chunk at depth 2048 and 8192 with an ascending truncated selection.
+int run_qsa_attention_sweep(yuuka_device * device, yuuka_stream * stream,
+                            yuuka_event * event) {
+    constexpr int64_t heads = 16, kv_heads = 2, dim = 256;
+    constexpr int64_t ratio = 4, budget = 512, block = 16;
+    constexpr float scale = 1.0f / 16.0f;
+    const struct {
+        int64_t rows;
+        int64_t position;
+        const char * name;
+    } cells[] = {
+        {128, 0, "dense128"},
+        {512, 0, "dense512"},
+        {2048, 0, "dense2048"},
+        {512, 2048, "depth2048"},
+        {512, 8192, "depth8192"},
+    };
+    std::mt19937 rng(86421);
+    std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
+    bool ok = true;
+    for (const auto & cell : cells) {
+        if (!ok) break;
+        const int64_t rows = cell.rows;
+        const int64_t capacity = ((cell.position + rows + block - 1) / block) * block;
+        const int64_t pages = capacity / block;
+        std::vector<float> queries(size_t(rows * heads * 2 * dim));
+        for (float & value : queries) value = dist(rng) * 0.125f;
+        std::vector<uint16_t> keys(size_t(capacity * kv_heads * dim));
+        std::vector<uint16_t> values(keys.size());
+        for (size_t i = 0; i < keys.size(); ++i) {
+            keys[i] = float_to_half(dist(rng) * 0.25f);
+            values[i] = float_to_half(dist(rng) * 0.25f);
+        }
+        std::vector<int32_t> table(static_cast<size_t>(pages), 0);
+        for (int64_t i = 0; i < pages; ++i) table[size_t(i)] = int32_t(i);
+        std::vector<int32_t> selection(size_t(rows * budget), 0);
+        if (cell.position > 0) {
+            for (int64_t row = 0; row < rows; ++row) {
+                const int64_t full = (cell.position + row + 1) / ratio;
+                const int64_t count = std::min(full, budget);
+                for (int64_t j = 0; j < count; ++j) {
+                    const int64_t id = full <= budget ? j : (j * full) / budget;
+                    selection[size_t(row * budget + j)] = int32_t(id);
+                }
+            }
+        }
+        Buffer qb, kb, vb, ob, tb, sb;
+        ok = alloc(device, qb, queries.size() * sizeof(float)) &&
+             alloc(device, kb, keys.size() * sizeof(uint16_t)) &&
+             alloc(device, vb, values.size() * sizeof(uint16_t)) &&
+             alloc(device, ob, size_t(rows * heads * dim) * sizeof(float)) &&
+             alloc(device, tb, table.size() * sizeof(int32_t)) &&
+             alloc(device, sb, selection.size() * sizeof(int32_t)) &&
+             check_status(yuuka_memcpy_h2d(qb.buf, queries.data(),
+                                           queries.size() * sizeof(float)),
+                          "qsa-attn h2d q") &&
+             check_status(yuuka_memcpy_h2d(kb.buf, keys.data(),
+                                           keys.size() * sizeof(uint16_t)),
+                          "qsa-attn h2d k") &&
+             check_status(yuuka_memcpy_h2d(vb.buf, values.data(),
+                                           values.size() * sizeof(uint16_t)),
+                          "qsa-attn h2d v") &&
+             check_status(yuuka_memcpy_h2d(tb.buf, table.data(),
+                                           table.size() * sizeof(int32_t)),
+                          "qsa-attn h2d table") &&
+             check_status(yuuka_memcpy_h2d(sb.buf, selection.data(),
+                                           selection.size() * sizeof(int32_t)),
+                          "qsa-attn h2d selected");
+        for (uint32_t route : {YUUKA_ROUTE_DEFAULT, YUUKA_ROUTE_QSA_LEGACY}) {
+            if (!ok) break;
+            yuuka_plan * plan = nullptr;
+            ok = check_status(yuuka_plan_create(device, &plan), "qsa-attn plan");
+            yuuka_op op{};
+            op.code = YUUKA_OP_QSA_ATTENTION;
+            op.route = route;
+            op.buf[0] = qb.buf;
+            op.buf[1] = kb.buf;
+            op.buf[2] = vb.buf;
+            op.buf[3] = ob.buf;
+            op.buf[4] = tb.buf;
+            op.buf[5] = sb.buf;
+            op.n[0] = uint64_t(kv_heads);
+            op.n[1] = uint64_t(heads);
+            op.n[2] = uint64_t(dim);
+            op.n[3] = uint64_t(ratio);
+            op.n[4] = uint64_t(budget);
+            op.n[5] = uint64_t(rows);
+            op.u[0] = uint32_t(block);
+            op.u[1] = uint32_t(capacity);
+            op.u[2] = YUUKA_DTYPE_F16;
+            op.u[3] = 0;
+            op.f[0] = scale;
+            op.f[1] = 1.0f;
+            ok = ok && check_status(yuuka_plan_add(plan, &op), "qsa-attn plan add");
+            std::vector<double> samples;
+            for (int i = 0; ok && i < 9; ++i) {
+                const auto start = Clock::now();
+                ok = check_status(yuuka_plan_execute(plan, stream, 0,
+                                                     uint32_t(cell.position), 1, event),
+                                  "qsa-attn execute") &&
+                     check_status(yuuka_event_wait(event), "qsa-attn wait");
+                const double ms = elapsed_ms(start, Clock::now());
+                if (ok && i >= 4) samples.push_back(ms);
+            }
+            if (ok && samples.size() == 5) {
+                std::sort(samples.begin(), samples.end());
+                const double median = samples[2];
+                std::printf("QSA %-12s rows=%lld pos=%lld %-7s median=%.4fms samples=",
+                            cell.name, static_cast<long long>(rows),
+                            static_cast<long long>(cell.position),
+                            route == YUUKA_ROUTE_DEFAULT ? "default" : "legacy", median);
+                for (size_t i = 0; i < samples.size(); ++i) {
+                    std::printf("%s%.4f", i == 0 ? "" : ",", samples[i]);
+                }
+                std::printf("\n");
+            }
+            if (plan != nullptr) yuuka_plan_destroy(plan);
+        }
+        release(sb); release(tb); release(ob); release(vb); release(kb); release(qb);
+    }
+    return ok ? 0 : 1;
+}
+
 int run_moe_dense_cells(yuuka_device * device, yuuka_stream * stream,
                         yuuka_event * event) {
     constexpr int64_t rows = 512;
@@ -953,7 +1080,7 @@ int run_moe_dense_cells(yuuka_device * device, yuuka_stream * stream,
 
 int main(int argc, char ** argv) {
     bool dense = false, direct = false, qwen4_direct = false, sub128 = false;
-    bool wide_f16 = false, hc_mix = false;
+    bool wide_f16 = false, hc_mix = false, qsa_attn = false;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--moe-dense") == 0) {
             dense = true;
@@ -961,6 +1088,8 @@ int main(int argc, char ** argv) {
             wide_f16 = true;
         } else if (std::strcmp(argv[i], "--hc-mix") == 0) {
             hc_mix = true;
+        } else if (std::strcmp(argv[i], "--qsa-attn") == 0) {
+            qsa_attn = true;
         } else if (std::strcmp(argv[i], "--direct-mmq") == 0) {
             direct = true;
         } else if (std::strcmp(argv[i], "--qwen4-direct-mmq") == 0) {
@@ -968,7 +1097,7 @@ int main(int argc, char ** argv) {
         } else if (std::strcmp(argv[i], "--sub128") == 0) {
             sub128 = true;
         } else {
-            std::fprintf(stderr, "usage: %s [--moe-dense] [--wide-f16] [--hc-mix] "
+            std::fprintf(stderr, "usage: %s [--moe-dense] [--wide-f16] [--hc-mix] [--qsa-attn] "
                                  "[--direct-mmq] [--qwen4-direct-mmq] [--sub128]\n",
                          argc == 0 ? "prefill_sweep" : argv[0]);
             return 2;
@@ -1001,6 +1130,13 @@ int main(int argc, char ** argv) {
     }
     if (hc_mix) {
         const int status = run_hc_mix_sweep(device, stream, event);
+        yuuka_event_destroy(event);
+        yuuka_stream_destroy(stream);
+        yuuka_device_close(device);
+        return status;
+    }
+    if (qsa_attn) {
+        const int status = run_qsa_attention_sweep(device, stream, event);
         yuuka_event_destroy(event);
         yuuka_stream_destroy(stream);
         yuuka_device_close(device);

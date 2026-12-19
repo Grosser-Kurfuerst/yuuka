@@ -348,7 +348,8 @@ hipError_t launch_qsa_attention(const float * q, const void * keys, const void *
                                 float * out, const int32_t * table, const int32_t * selected,
                                 float * scratch, int heads, int kv_heads, int dim, int budget,
                                 float scale, QSAWindow window, hipStream_t stream,
-                                bool allow_sparse = false, bool prefer_packed = true);
+                                bool allow_sparse = false, bool prefer_packed = true,
+                                bool legacy = false);
 
 void launch_hc_replicate(float * dst, const float * src, uint64_t hidden,
                           uint64_t streams, uint64_t rows, hipStream_t stream);
