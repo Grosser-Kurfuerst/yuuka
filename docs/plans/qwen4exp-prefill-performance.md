@@ -699,19 +699,41 @@ overlap 0–15; alternatives are not additive unless each passes its gate).
 
 ### P6. Minor projections and cleanup
 
-- `prefill_q8_0_pair`: 14.9 ms for two 2048->32 projections. Evaluate
-  combining beta/alpha into a wider-output paired kernel (64 outputs) or a
-  kernel with more row waves while preserving the K16 accumulation order and
-  F16 rounding; target <= 8–9 ms.
-- Fused MoE F16 output is available (`PrefillMoEOutF16`). The current tree
-  measured down 82.6 -> 73.6 ms but reduce 63.2 -> 65.4 ms (net ~7 ms) because
-  of unpack overhead; only retain it if a vectorized half-read reduce raises the
-  net gain to >= 10 ms and the fast-route gates pass.
+- Landed 2026-12-19: ABI 50 adds `YUUKA_ROUTE_PREFILL_PAIR_WIDE` (route 1) on
+  `PREFILL_Q8_0_PAIR`. Route 1 computes 32 channels of both beta and alpha
+  matrices per wave (64 outputs) with four WMMA accumulators sharing one
+  activation operand, panel-local accumulator arrays, and generic weight spans
+  packed directly into the WMMA operand layout by bit-copying decoded half
+  words; it supports every dense dtype of the op and requires a 32-aligned
+  rank. Route 0 keeps the 16-channel paired kernel. The planner schedules the
+  pair before the other GDN projections and selects route 1 for every 32-aligned
+  rank except Q8_0 arms below 1024 rows, where route 0 is measured faster;
+  `Options.DisablePrefillPairWide` / `YUUKA_QWEN4_NO_PREFILL_PAIR_WIDE=1` keep
+  route 0 for A/B. Both routes are bit-identical natively and on the real model
+  at 128/512/2048 rows and repeated prefill. On the GSQ checkpoint at 2048 rows
+  the 30 paired ops moved from 15.68-15.89 ms to 8.21-8.46 ms (target <= 8-9 ms
+  met) with a -8.97 ms median pairwise wall delta. The detailed measurements
+  are recorded in the
+  [GSQ-RCO benchmark](../benchmarks/qwen4_35b_a3b_gsq_rco_iq3_xxs.md#prefill-p6-wide-betaalpha-pair-and-f16-expert-reduce-2026-12-19).
+- Landed 2026-12-19: the `MOE_REDUCE_HC_COMBINE_Q8` F16 expert-row path reads
+  eight columns per lane per iteration with a 16-byte nontemporal load unpacked
+  into two float4 accumulators; the per-column arithmetic is bit-identical to
+  the four-column fallback, and the fused down/reduce route now defaults to F16
+  expert rows (`YUUKA_OP_FLAG_MOE_OUT_F16`) on the gfx1151 fast route with
+  `Options.DisablePrefillMoEOutF16` / `YUUKA_QWEN4_NO_MOE_OUT_F16=1` as the A/B
+  opt-out. At 2048 rows the three-pair median moved down 71.34 -> 64.37 ms,
+  reduce 63.73 -> 51.81 ms, and whole-plan wall -18.19 ms, exceeding the >= 10
+  ms threshold; the fast-route top-10, greedy, and teacher-forced PPL gates
+  pass and the cosine range stays recorded as 0.988-0.997. The F16 rows are the
+  round-to-nearest image of FP32 rows, so the route is not bit-identical;
+  repeated prefill is exact and `TestRealQwen4ExpPrefillMoEOutF16Numerics` gates
+  the fast-route numerics.
 - ~~Fold `hc_scale_silu` into the HC up stage if P5.2 does not already remove
   it.~~ Landed in P5.2 as `YUUKA_HC_MIX_INPUT_SCALED_SILU` for the non-tiled
   FP32 input path; the W8A8 route stays fused in the MMQ F16 down epilogue.
 
-Estimated P6 total: **5–10 ms**.
+Estimated P6 total: **5–10 ms**; measured at 2048 rows: pair wall median -8.97 ms
+and F16 expert-row wall median -18.19 ms against the respective opt-outs.
 
 ## 4. Priority and expected milestones
 

@@ -1708,39 +1708,106 @@ __global__ void moe_reduce_hc_combine_q8(
         gates[s] = 2.0f * gate_activation(inject[row * streams + s] * (1.0f / float(streams)),
                                          YUUKA_GATE_SIGMOID);
     }
-    for (uint64_t col = threadIdx.x; col < w4; col += kThreads) {
-        float4 sum{};
-        for (int slot = 0; slot < used; ++slot) {
-            const int64_t offset = (int64_t(row) * used + slot) * int64_t(w4) + int64_t(col);
-            float4 value;
-            if constexpr (kExpertF16) {
-                value = unpack_f16x4(static_cast<const uint2 *>(expert_out)[offset]);
-            } else {
-                using Vec4f = float __attribute__((ext_vector_type(4)));
-                const Vec4f nv = __builtin_nontemporal_load(
-                    static_cast<const Vec4f *>(expert_out) + offset);
-                value = make_float4(nv[0], nv[1], nv[2], nv[3]);
+    const bool expert_f16_vec8 = kExpertF16 && (hidden % 8 == 0) &&
+                                 (reinterpret_cast<uintptr_t>(expert_out) % 16 == 0);
+    if constexpr (kExpertF16) {
+        if (expert_f16_vec8) {
+            // Eight columns per lane per iteration: one 16-byte vector load per
+            // expert row unpacks two float4 accumulators. The per-column slot
+            // order, shared term, and residual form match the four-column loop
+            // below bit for bit.
+            using Vec4u = uint32_t __attribute__((ext_vector_type(4)));
+            const uint64_t w8 = hidden / 8;
+            for (uint64_t col = threadIdx.x; col < w8; col += kThreads) {
+                float4 sum0{}, sum1{};
+                for (int slot = 0; slot < used; ++slot) {
+                    const int64_t offset =
+                        (int64_t(row) * used + slot) * int64_t(w8) + int64_t(col);
+                    const Vec4u packed = __builtin_nontemporal_load(
+                        static_cast<const Vec4u *>(expert_out) + offset);
+                    const float4 value0 = unpack_f16x4(make_uint2(packed[0], packed[1]));
+                    const float4 value1 = unpack_f16x4(make_uint2(packed[2], packed[3]));
+                    const float weight = weight_row[slot];
+                    sum0.x += weight * value0.x;
+                    sum0.y += weight * value0.y;
+                    sum0.z += weight * value0.z;
+                    sum0.w += weight * value0.w;
+                    sum1.x += weight * value1.x;
+                    sum1.y += weight * value1.y;
+                    sum1.z += weight * value1.z;
+                    sum1.w += weight * value1.w;
+                }
+                const uint64_t c0 = col * 2;
+                const float4 sh0 = shared_out_row[c0];
+                const float4 sh1 = shared_out_row[c0 + 1];
+                sum0.x += shared_weight * sh0.x;
+                sum0.y += shared_weight * sh0.y;
+                sum0.z += shared_weight * sh0.z;
+                sum0.w += shared_weight * sh0.w;
+                sum1.x += shared_weight * sh1.x;
+                sum1.y += shared_weight * sh1.y;
+                sum1.z += shared_weight * sh1.z;
+                sum1.w += shared_weight * sh1.w;
+                #pragma unroll
+                for (unsigned s = 0; s < kStreamsPerRow; ++s) {
+                    float4 * dst0 = reinterpret_cast<float4 *>(residual) +
+                                    (row * streams + s) * w4 + c0;
+                    const float4 r0 = *dst0;
+                    const float4 v0 = make_float4(r0.x + gates[s] * sum0.x,
+                                                  r0.y + gates[s] * sum0.y,
+                                                  r0.z + gates[s] * sum0.z,
+                                                  r0.w + gates[s] * sum0.w);
+                    *dst0 = v0;
+                    float4 * dst1 = dst0 + 1;
+                    const float4 r1 = *dst1;
+                    const float4 v1 = make_float4(r1.x + gates[s] * sum1.x,
+                                                  r1.y + gates[s] * sum1.y,
+                                                  r1.z + gates[s] * sum1.z,
+                                                  r1.w + gates[s] * sum1.w);
+                    *dst1 = v1;
+                    if constexpr (kStageRow) {
+                        stage[s * w4 + c0] = v0;
+                        stage[s * w4 + c0 + 1] = v1;
+                    }
+                }
             }
-            const float weight = weight_row[slot];
-            sum.x += weight * value.x;
-            sum.y += weight * value.y;
-            sum.z += weight * value.z;
-            sum.w += weight * value.w;
         }
-        const float4 sh = shared_out_row[col];
-        sum.x += shared_weight * sh.x;
-        sum.y += shared_weight * sh.y;
-        sum.z += shared_weight * sh.z;
-        sum.w += shared_weight * sh.w;
-        #pragma unroll
-        for (unsigned s = 0; s < kStreamsPerRow; ++s) {
-            float4 * dst = reinterpret_cast<float4 *>(residual) +
-                           (row * streams + s) * w4 + col;
-            const float4 r = *dst;
-            const float4 v = make_float4(r.x + gates[s] * sum.x, r.y + gates[s] * sum.y,
-                                         r.z + gates[s] * sum.z, r.w + gates[s] * sum.w);
-            *dst = v;
-            if constexpr (kStageRow) stage[s * w4 + col] = v;
+    }
+    if (!expert_f16_vec8) {
+        for (uint64_t col = threadIdx.x; col < w4; col += kThreads) {
+            float4 sum{};
+            for (int slot = 0; slot < used; ++slot) {
+                const int64_t offset = (int64_t(row) * used + slot) * int64_t(w4) + int64_t(col);
+                float4 value;
+                if constexpr (kExpertF16) {
+                    value = unpack_f16x4(static_cast<const uint2 *>(expert_out)[offset]);
+                } else {
+                    using Vec4f = float __attribute__((ext_vector_type(4)));
+                    const Vec4f nv = __builtin_nontemporal_load(
+                        static_cast<const Vec4f *>(expert_out) + offset);
+                    value = make_float4(nv[0], nv[1], nv[2], nv[3]);
+                }
+                const float weight = weight_row[slot];
+                sum.x += weight * value.x;
+                sum.y += weight * value.y;
+                sum.z += weight * value.z;
+                sum.w += weight * value.w;
+            }
+            const float4 sh = shared_out_row[col];
+            sum.x += shared_weight * sh.x;
+            sum.y += shared_weight * sh.y;
+            sum.z += shared_weight * sh.z;
+            sum.w += shared_weight * sh.w;
+            #pragma unroll
+            for (unsigned s = 0; s < kStreamsPerRow; ++s) {
+                float4 * dst = reinterpret_cast<float4 *>(residual) +
+                               (row * streams + s) * w4 + col;
+                const float4 r = *dst;
+                const float4 v = make_float4(r.x + gates[s] * sum.x, r.y + gates[s] * sum.y,
+                                             r.z + gates[s] * sum.z, r.w + gates[s] * sum.w);
+                *dst = v;
+                if constexpr (kStageRow) stage[s * w4 + col] = v;
+            }
         }
     }
     __syncthreads();

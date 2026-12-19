@@ -47,7 +47,7 @@ type Device struct {
 }
 
 // RequiredABI is the shared-library ABI this package was compiled against.
-const RequiredABI = 49
+const RequiredABI = 50
 
 // Open opens a HIP device by index after checking the library ABI version.
 func Open(index int) (*Device, error) {
@@ -391,6 +391,21 @@ const (
 	PairSwiglu = 1
 )
 
+// PrefillPairVariant selects the paired narrow projection kernel form. The
+// default runs the 16-channel-per-matrix paired kernel; PrefillPairWide runs
+// the 64-output kernel that computes 32 channels of both matrices per wave,
+// shares one activation operand across all four WMMA accumulators, and packs
+// decoded generic weight spans directly into the operand layout. Both forms
+// preserve the same K16 accumulation order and are bit-identical.
+type PrefillPairVariant uint32
+
+const (
+	// PrefillPairDefault selects the 16-channel-per-matrix paired kernel.
+	PrefillPairDefault PrefillPairVariant = 0
+	// PrefillPairWide selects the wide 64-output paired kernel.
+	PrefillPairWide PrefillPairVariant = PrefillPairVariant(RoutePrefillPairWide)
+)
+
 // AddPrefillQ8Pair appends two equal-shaped Q8_0 projections over a shared
 // FP32 tile on gfx1151. WMMA rounds both operands to FP16 and accumulates
 // in FP32. Both row-major FP32 outputs have rows*nOut values.
@@ -405,6 +420,18 @@ func (p *Plan) AddPrefillQ8Pair(a, b, x, outA, outB *Buffer, nIn, nOut, rows int
 func (p *Plan) AddPrefillNarrowPairAt(a *Buffer, aOff uint64, b *Buffer, bOff uint64,
 	x *Buffer, xOff uint64, outA *Buffer, outAOff uint64, outB *Buffer, outBOff uint64,
 	nIn, nOut, rows int64, dtype tensor.DType) error {
+	return p.AddPrefillNarrowPairVariantAt(a, aOff, b, bOff, x, xOff, outA, outAOff,
+		outB, outBOff, nIn, nOut, rows, dtype, PrefillPairDefault)
+}
+
+// AddPrefillNarrowPairVariantAt is AddPrefillNarrowPairAt with an explicit
+// kernel variant. PrefillPairWide computes 32 channels of both matrices per
+// wave and requires nOut divisible by 32; it decodes weight spans directly
+// into the WMMA operand layout. Both variants preserve the same K16
+// accumulation order and F16 rounding.
+func (p *Plan) AddPrefillNarrowPairVariantAt(a *Buffer, aOff uint64, b *Buffer, bOff uint64,
+	x *Buffer, xOff uint64, outA *Buffer, outAOff uint64, outB *Buffer, outBOff uint64,
+	nIn, nOut, rows int64, dtype tensor.DType, variant PrefillPairVariant) error {
 	if nIn <= 0 || nOut <= 0 || rows <= 0 {
 		return errors.New("hip: prefill narrow pair dimensions must be positive")
 	}
@@ -414,15 +441,25 @@ func (p *Plan) AddPrefillNarrowPairAt(a *Buffer, aOff uint64, b *Buffer, bOff ui
 	default:
 		return fmt.Errorf("hip: prefill narrow pair does not decode dtype %s", dtype)
 	}
+	switch variant {
+	case PrefillPairDefault, PrefillPairWide:
+	default:
+		return fmt.Errorf("hip: unknown prefill narrow pair variant %d", variant)
+	}
 	trait := DTypeTraits(dtype)
 	if nIn%32 != 0 || nIn%trait.DenseKAlign != 0 || nOut%16 != 0 {
 		return fmt.Errorf("hip: prefill narrow pair needs K%%32 and K%%%d and N%%16 == 0, got %d->%d",
 			trait.DenseKAlign, nIn, nOut)
 	}
+	if variant == PrefillPairWide && nOut%32 != 0 {
+		return fmt.Errorf("hip: wide prefill narrow pair needs N%%32 == 0, got %s %d->%d",
+			dtype, nIn, nOut)
+	}
 	if err := p.check(a, b, x, outA, outB); err != nil {
 		return err
 	}
 	op := C.yuuka_op{code: C.YUUKA_OP_PREFILL_Q8_0_PAIR}
+	op.route = C.uint32_t(variant)
 	op.buf[0], op.buf[1], op.buf[2], op.buf[3], op.buf[4] = a.ptr, b.ptr, x.ptr, outA.ptr, outB.ptr
 	op.off[0], op.off[1], op.off[2] = C.uint64_t(aOff), C.uint64_t(bOff), C.uint64_t(xOff)
 	op.off[3], op.off[4] = C.uint64_t(outAOff), C.uint64_t(outBOff)

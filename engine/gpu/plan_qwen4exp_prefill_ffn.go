@@ -347,6 +347,14 @@ func (m *Qwen4Model) selectQwen4MoEPaths(gate, down tensor.DType, rows, used, ex
 	return gatePath, gateTile, downPath, downTile, nil
 }
 
+// qwen4PrefillMoEOutF16 reports whether routed-expert down rows take the F16
+// output form consumed by the vectorized half-read fused reduce. The F16 form
+// is the gfx1151 fast-route default when the caller fuses the reduce;
+// DisablePrefillMoEOutF16 keeps FP32 rows for A/B measurement.
+func (m *Qwen4Model) qwen4PrefillMoEOutF16(fusedCombine bool) bool {
+	return fusedCombine && !m.opts.DisablePrefillMoEOutF16
+}
+
 // addQwen4PrefillMoE submits one layer's routed and shared experts. fusedCombine
 // reports that the caller fuses the weighted reduce into the hyper-connection
 // combine, so this function leaves the expert rows in pf.moeOut and returns
@@ -505,9 +513,9 @@ func (m *Qwen4Model) addQwen4PrefillMoE(p *hip.Plan, a *qwen4Activations, layer 
 		if m.opts.MoEF16ReferenceRoute {
 			expertFlags = hip.MoEF16FlagReference
 		}
-		// Options.PrefillMoEOutF16 rounds the down rows to F16 for the fused
-		// reduce; it is only reachable when the caller fuses that reduce.
-		expertF16 = fusedCombine && m.opts.PrefillMoEOutF16
+		// The F16 down rows halve the fused reduce input traffic; the
+		// opt-out keeps FP32 rows for A/B measurement.
+		expertF16 = m.qwen4PrefillMoEOutF16(fusedCombine)
 		// Only the down kernel accepts the F16 output flag; the gate/up kernel
 		// writes its own F16 SwiGLU tile unconditionally.
 		downFlags := expertFlags

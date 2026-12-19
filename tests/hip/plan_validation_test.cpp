@@ -1942,6 +1942,27 @@ int main() {
                 invalid.u[1] = YUUKA_DTYPE_F16;
                 ok = expect(yuuka_plan_add(plan, &invalid), YUUKA_ERR_UNSUPPORTED,
                             "PREFILL_Q8_0_PAIR incompatible dtype") && ok;
+                // ABI 50 adds the 64-output wide pair route. It requires rank
+                // divisible by 32, supports every dense dtype, and rejects
+                // unknown routes.
+                invalid = narrow_pair;
+                invalid.route = 7;
+                ok = expect(yuuka_plan_add(plan, &invalid), YUUKA_ERR_UNSUPPORTED,
+                            "PREFILL_Q8_0_PAIR unknown route") && ok;
+                invalid = narrow_pair;
+                invalid.route = YUUKA_ROUTE_PREFILL_PAIR_WIDE;
+                ok = expect(yuuka_plan_add(plan, &invalid), YUUKA_ERR_UNSUPPORTED,
+                            "wide PREFILL_Q8_0_PAIR with rank 16") && ok;
+                yuuka_op wide_pair = narrow_pair;
+                wide_pair.n[1] = 32;
+                wide_pair.off[4] = 4096;
+                wide_pair.route = YUUKA_ROUTE_PREFILL_PAIR_WIDE;
+                ok = expect(yuuka_plan_add(plan, &wide_pair), YUUKA_OK,
+                            "wide PREFILL_Q8_0_PAIR rank 32") && ok;
+                invalid = wide_pair;
+                invalid.u[0] = invalid.u[1] = YUUKA_DTYPE_F16;
+                ok = expect(yuuka_plan_add(plan, &invalid), YUUKA_OK,
+                            "wide PREFILL_Q8_0_PAIR F16 rank 32") && ok;
             }
             yuuka_buffer_free(rows);
             yuuka_buffer_free(packed);

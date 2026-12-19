@@ -389,6 +389,12 @@ type Qwen4ExpOptions struct {
 	// default on the gfx1151 fast prefill route.
 	DisablePrefillSharedExpertOverlap bool
 
+	// DisablePrefillPairWide keeps the 16-channel-per-matrix paired narrow
+	// projection kernel instead of the 64-output wide paired kernel that shares
+	// one activation operand across four WMMA accumulators on the gfx1151 fast
+	// prefill route. Both routes are bit-identical.
+	DisablePrefillPairWide bool
+
 	// DisablePrefillW8A8 keeps the P2.4 row-major Q8_1 activation path and the
 	// legacy direct Q8_0 MMQ tiles instead of the P3 W8A8 blocked kernel,
 	// tiled Q8 HC producers, and fused HC F16 output. It exists so the P3
@@ -404,11 +410,12 @@ type Qwen4ExpOptions struct {
 	// Q8_0 hyper-connection route is selected.
 	DisablePrefillReduceCombine bool
 
-	// PrefillMoEOutF16 writes the routed-expert down rows as F16 so the fused
-	// reduce reads half the bytes. The rows are the round-to-nearest image of
-	// the FP32 rows, so the route is not bit-identical to the FP32 form; it is
-	// only reachable together with the fused reduce.
-	PrefillMoEOutF16 bool
+	// DisablePrefillMoEOutF16 keeps the routed-expert down rows in FP32 instead
+	// of writing them as F16 for the fused reduce. The F16 rows are the
+	// round-to-nearest image of the FP32 rows and the vectorized half-read
+	// reduce is the measured gfx1151 fast-route default when the fused reduce
+	// is active; the opt-out restores the FP32 rows for A/B measurement.
+	DisablePrefillMoEOutF16 bool
 
 	// MTPAdaptiveDepth lets the qwen4exp MTP loop choose the draft length from
 	// observed acceptance instead of always using the full maxDraft. It grows

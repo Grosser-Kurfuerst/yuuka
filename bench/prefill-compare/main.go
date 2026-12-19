@@ -25,19 +25,19 @@ import (
 )
 
 type config struct {
-	model, tokens, logits, kvType                 string
-	prompt, chunk, warmups, repetitions           int
-	decode, greedySteps                           int
-	maxPrompt, maxDecode                          int
-	writeTokens, forceTiled, hcNormBF16           bool
-	packedHCDown, noPackedHCDown                  bool
-	prefillExact, disableDenseF16, disableHCQ8    bool
-	denseTile, denseThreads                       int
-	noPairFusion                                  bool
-	disableReduceCombine, moeOutF16, qsaSingleRow bool
-	disableSSMConv                                bool
-	graph, decodeGreedy, decodeOnce               bool
-	serve                                         bool
+	model, tokens, logits, kvType                        string
+	prompt, chunk, warmups, repetitions                  int
+	decode, greedySteps                                  int
+	maxPrompt, maxDecode                                 int
+	writeTokens, forceTiled, hcNormBF16                  bool
+	packedHCDown, noPackedHCDown                         bool
+	prefillExact, disableDenseF16, disableHCQ8           bool
+	denseTile, denseThreads                              int
+	noPairFusion                                         bool
+	disableReduceCombine, disableMoEOutF16, qsaSingleRow bool
+	disableSSMConv                                       bool
+	graph, decodeGreedy, decodeOnce                      bool
+	serve                                                bool
 }
 
 func main() {
@@ -70,7 +70,7 @@ func main() {
 	flag.BoolVar(&cfg.disableHCQ8, "disable-hc-q8", false, "keep the split hyper-connection up projection and read-mix instead of the fused Q8_0 route")
 	flag.BoolVar(&cfg.noPairFusion, "no-pair-fusion", false, "keep the separate qwen4exp beta/alpha projections instead of the paired launch")
 	flag.BoolVar(&cfg.disableReduceCombine, "disable-reduce-combine", false, "keep the qwen4exp routed-expert reduce, residual update, and next-mixer norm/quantize as three passes")
-	flag.BoolVar(&cfg.moeOutF16, "moe-out-f16", false, "write the qwen4exp routed-expert down rows as F16 for the fused reduce")
+	flag.BoolVar(&cfg.disableMoEOutF16, "no-moe-out-f16", false, "keep the qwen4exp routed-expert down rows as FP32 for the fused reduce")
 	flag.BoolVar(&cfg.qsaSingleRow, "qsa-single-row", false, "keep the single-row sparse QSA tile instead of the four-query packed tile")
 	flag.BoolVar(&cfg.disableSSMConv, "disable-ssm-conv", false, "keep the standalone four-tap convolution instead of fusing it into the wide F16 input projection")
 	flag.Parse()
@@ -158,7 +158,7 @@ func run(cfg config) (runErr error) {
 		PrefillDenseThreads:         cfg.denseThreads,
 		DisablePrefillHCQ8:          cfg.disableHCQ8,
 		DisablePrefillReduceCombine: cfg.disableReduceCombine,
-		PrefillMoEOutF16:            cfg.moeOutF16,
+		DisablePrefillMoEOutF16:     cfg.disableMoEOutF16,
 		DisableQSAPacked:            cfg.qsaSingleRow,
 		DisablePrefillSSMConv:       cfg.disableSSMConv,
 	}

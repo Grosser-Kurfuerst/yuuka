@@ -2672,7 +2672,175 @@ Isolation notes:
   and session/model release synchronizes both streams before closing plans and
   streams.
 
+## Prefill P6: wide beta/alpha pair and F16 expert reduce (2026-12-19)
+
+Final package of the P5/P6 prefill workstream in the
+[Qwen4exp prefill performance plan](../plans/qwen4exp-prefill-performance.md),
+on the same checkpoint, PLE shard, host, and protocol (F16 KV, greedy, single
+GPU process, one warmup and three timed repetitions, p50). Power and clocks
+were not pinned; the measurements below were run in sequential single-GPU
+processes with no concurrent GPU work.
+
+Changes on this tree:
+
+- ABI 50 adds `YUUKA_ROUTE_PREFILL_PAIR_WIDE` (route 1) on
+  `PREFILL_Q8_0_PAIR`. The route-1 kernel computes 32 channels of both beta and
+  alpha matrices (64 outputs) per 16-row panel with four WMMA accumulators that
+  share one activation operand, keeps panel-local accumulator arrays so all
+  four decoded weight operands are scheduled ahead of the WMMA group, and
+  supports every dense dtype of the op when the rank is divisible by 32. Q8_0
+  keeps the pinned magic decode; generic dtypes decode each weight span to F16
+  once and `narrow_span_operand` bit-copies the decoded half words directly
+  into the WMMA operand layout instead of route 0's FP32/half2 conversion
+  round-trip. Route 0 keeps the 16-channel-per-matrix paired kernel; both routes
+  preserve the K16 accumulation order and FP16 rounding and are bit-identical.
+  The planner schedules the pair before the other GDN projections and selects
+  route 1 for every 32-aligned rank except Q8_0 arms below 1024 rows, where
+  route 0 is measured faster; `Options.DisablePrefillPairWide` /
+  `YUUKA_QWEN4_NO_PREFILL_PAIR_WIDE=1` keep route 0 for A/B in the planner,
+  attribution benchmark, real gate, and CLI/server HIP backends.
+- `MOE_REDUCE_HC_COMBINE_Q8`'s F16 expert-row path now reads eight columns per
+  lane per iteration with a 16-byte nontemporal vector load unpacked into two
+  float4 accumulators, retaining the four-column fallback for rows without
+  16-byte alignment. Each column keeps the same ascending-slot sum, gated
+  shared term, residual update, and per-column arithmetic as before, so the
+  native F16 expert-row cases remain byte-identical to the split sequence.
+- On the gfx1151 fast route with the fused reduce active, the routed-expert
+  down rows now default to F16 (`YUUKA_OP_FLAG_MOE_OUT_F16`) so the vectorized
+  half-read reduce consumes them; `Options.DisablePrefillMoEOutF16` /
+  `YUUKA_QWEN4_NO_MOE_OUT_F16=1` keep FP32 rows for A/B in the planner,
+  attribution benchmark, real gate, and CLI/server HIP backends. The F16 rows
+  are the round-to-nearest image of the FP32 rows and therefore not
+  bit-identical; repeated prefill is deterministic and the fast-route numerics
+  are gated separately.
+- `bench/prefill-compare` replaces `-moe-out-f16` with `-no-moe-out-f16` for
+  the A/B arm; the CLI and server backends read the two `YUUKA_QWEN4_NO_*`
+  opt-out envs.
+
+Correctness evidence on this tree:
+
+- `ctest --test-dir build --output-on-failure`: 31/31 pass;
+  `hip_prefill_blas_bf16` runs route-1 against route 0 and the single-matrix
+  WMMA reference bit for bit for Q8_0 at 128/131/512/2048 rows and BF16/F16/
+  F32/Q4_K/Q5_K/Q6_K/IQ4_XS at 128/131 rows (including partial tiles and sentinel
+  rows); `hip_plan_validation` pins the ABI 50 route/rank/dtype rejections and
+  acceptances; `hip_hc_correctness` passes the F16 expert-row fused cases
+  against the split sequence; the other 28 suites are unchanged.
+- `go build ./...`, `go build -tags hip ./...`, `go vet ./...`,
+  `go vet -tags hip ./...`, `go test ./...`, `go test -race ./...`, and
+  `go test -tags hip -short ./engine/gpu ./backend/hip` pass.
+  `hip.TestPrefillPairVariantPlan` pins the Go variant wrapper, plan route
+  marshalling, Q8_0 wide bitwise equality, and rank-16/unknown-variant
+  rejections; `gpu.TestQwen4PrefillPairVariant` pins the wide selector;
+  `gpu.TestQwen4PrefillMoEOutF16Option` pins the default/opt-out F16-row
+  selector; `cmd/yuuka.TestQwen4PrefillPairWideEnv`,
+  `TestQwen4PrefillMoEOutF16Env`, and the server counterparts pin the env
+  parsers.
+- `TestRealQwen4ExpPrefillPairWideBitwise`: at prompt 128/512/2048 the wide
+  and route-0 arms produce zero differing logits and repeated wide prefills
+  reproduce every logit; each cell records 30 wide and 30 route-0 pair ops.
+- `TestRealQwen4ExpPrefillMoEOutF16Numerics`: at prompt 128/512/2048 the
+  default F16-row arm differs from the FP32 opt-out in 248319/248320/248320
+  logits, records 1/38/152 F16 reduce flags against 0, has zero repeated
+  differences, equal argmax and 16-token greedy continuations, top-10 overlap
+  10/10, 9/10, and 10/10, and cosine 0.99731315, 0.99666934, and 0.99691864
+  (threshold 0.99) with max absolute differences 1.2456553, 1.6003186, and
+  2.255832.
+- `TestRealQwen4ExpGSQCPUPrefill`: unchanged maxima (max logit abs 1.32561e-4,
+  logit relative RMS 1.06967e-5, layer relative RMS 2.323e-5) and identical
+  greedy continuations.
+- `TestRealQwen4MTPMatchesGreedy`: repetitive depths 2/3/adaptive and diverse
+  depths 2/3/4/adaptive match plain greedy 32/32 tokens.
+- `TestRealQwen4ExpGPUPrefillFastNumerics` with
+  `YUUKA_TEST_QWEN4_FAST_NUMERICS=1`: top-10 overlap 10/10 on every cell,
+  identical 64-token greedy continuations, teacher-forced PPL 1.852894 vs
+  1.852894 (0.0000% drift), and the recorded unmet 0.999 logit-cosine range
+  0.988144-0.997384. The non-zero exit is solely the existing recorded cosine
+  criterion.
+- The P5.1-P5.6 bitwise/numerics gates (`DensePrefetch`, `HCMixRetile`,
+  `GDNRowSplit`, `QSAVariantNumerics`, `LargeChunk`, `SharedOverlap`, `W8A8`,
+  `MoEWide`) all pass with both P6 defaults enabled; the QSA variant gate
+  records cosine 0.994910-0.997381 with top-10 8-10/10, equal argmax and
+  16-token greedy continuation, and zero repeated differences, and the
+  large-chunk gate records cosine 0.998677 with equal argmax (3841) and greedy
+  continuation and zero repeated/raster/split differences.
+
+Attribution A/B (`BenchmarkRealQwen4GPUAttribution`,
+`YUUKA_QWEN4_FAST_NUMERICS=1`, `PROFILE_ROWS=2048`, three alternating
+default/`YUUKA_QWEN4_NO_PREFILL_PAIR_WIDE=1`/`YUUKA_QWEN4_NO_MOE_OUT_F16=1`
+triples; event ms and wall, medians):
+
+| Bucket | Pair opt-out (route 0) | Default (wide pair) | Pair change | FP32-row opt-out | F16-row default | F16-row change |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `prefill_q8_0_pair` | 15.7604 | 8.3411 | -7.4193 | 8.5254 | 8.3411 | -0.1843 (noise) |
+| `moe_gate_up_f16` | 118.8481 | 118.5434 | -0.3047 | 119.3867 | 118.5434 | -0.8433 |
+| `moe_down_f16` | 64.3592 | 64.3662 | +0.0070 | 71.3354 | 64.3662 | -6.9692 |
+| `moe_reduce_hc_combine_q8` | 52.1271 | 51.8088 | -0.3183 | 63.7273 | 51.8088 | -11.9185 |
+| Whole prefill wall | 736.7288 | 729.5110 | -8.9742 | 747.7002 | 729.5110 | -18.1892 |
+
+The pair arm's three wide runs measured 8.3411 / 8.4624 / 8.2069 ms for the
+30 pair ops and route-0 runs 15.7604 / 15.6818 / 15.8936 ms; pairwise
+default-minus-route-0 wall deltas are -6.6549 / -8.9742 / -9.0463 ms (median
+-8.9742 ms), meeting the <= 8-9 ms pair-op target. The F16-row arm's three
+runs measured down 64.3662 / 64.4175 / 64.2009 ms, reduce 51.8088 / 51.7484 /
+51.9486 ms, and wall 729.5110 / 730.0739 / 727.7298 ms; FP32-row runs measured
+down 71.3354 / 71.4005 / 71.1855 ms, reduce 63.7273 / 63.7699 / 63.5350 ms, and
+wall 747.7002 / 747.9051 / 747.0882 ms. Pairwise default-minus-FP32 wall deltas
+are -17.8312 / -19.3584 / -18.1892 ms (median -18.1892 ms), above the >= 10 ms
+retention threshold; the F16-row gate/up cell stays within noise.
+
+Wall A/B (`yuuka bench`, chunk 2048, one warmup and three timed repetitions,
+p50; default wide pair + F16 rows vs the two opt-outs; contexts
+512/640/2176/8256 for prompts 128/512/2048/8192):
+
+| Prompt | Default p50 (tok/s) | Pair opt-out p50 | FP32-row opt-out p50 | Default decode p50 |
+| ---: | ---: | ---: | ---: | ---: |
+| 128 | 0.103 s (1248.56) | 0.103 s | 0.103 s | 0.137 s |
+| 512 | 0.216 s (2371.67) | 0.218 s | 0.220 s | 0.138 s |
+| 2048 | 0.721 s (2839.09) | 0.728 s | 0.739 s | 0.146 s |
+| 8192 | 3.150 s (2600.84) | 3.182 s | 3.225 s | 0.152 s |
+
+The prompt-2048 default p50 (0.721 s, 2839.09 tok/s) is 7 ms faster than the
+pair opt-out (0.728 s, 2811.75 tok/s) and 18 ms faster than the FP32-row opt-out
+(0.739 s, 2770.02 tok/s); prompt 8192 improves by 32 ms and 75 ms respectively,
+and prompt 128 is unchanged at the p50 resolution. Decode is unchanged at
+0.137-0.152 s across all arms.
+
+Isolation notes:
+
+- The pair op is scheduled before the other GDN projections on the wide arm;
+  the pair and the projections read the same `subIn` staging and write
+  disjoint outputs, so the order is arithmetic-neutral and keeps route 0 after
+  the projections.
+- Route 1 requires a 32-aligned rank; Q8_0 arms below 1024 rows keep route 0
+  because the 64-output grid has half the wave count there (measured faster in
+  the standalone shape sweep). Other dense dtypes keep route 1 at 128-8192 rows
+  in the standalone sweep.
+- Only the gfx1151 fast route with the fused reduce selects F16 expert rows;
+  tier-1 plans, split reduce plans, and non-fused calls stay on FP32 rows.
+  F16 rows are the RNE image of the FP32 rows, so the F16-row route is not
+  bit-identical to the FP32 arm; repeated prefill is exact and the numerics
+  gate records the rounding.
+- `hip_hc_correctness` covers the vectorized half-read path on the production
+  16-byte-aligned F16 row shapes and the four-column fallback through an
+  8-byte-aligned base at 64 rows; both match the split sequence bit for bit.
+
 ## Decisions and rejected routes
+- **Selected (targets met):** the P6 wide beta/alpha pair (ABI 50 route 1) and
+  F16 expert rows with the vectorized half-read reduce. The 64-output wide pair
+  is bit-identical to route 0 at 128/512/2048 rows and repeated prefill, moves
+  the 30 paired ops 15.7604 -> 8.3411 ms (range 8.21-8.46 ms, meeting the <=
+  8-9 ms target) and the three-pair wall median -8.9742 ms; it is the gfx1151
+  fast-route default for 32-aligned ranks except Q8_0 below 1024 rows, with
+  `Options.DisablePrefillPairWide` / `YUUKA_QWEN4_NO_PREFILL_PAIR_WIDE=1` as
+  the A/B opt-out. The vectorized half-read reduce moves the F16-row arm down
+  71.3354 -> 64.3662 ms and reduce 63.7273 -> 51.8088 ms, giving a -18.1892 ms
+  three-pair wall median (above the >= 10 ms retention threshold); the
+  fast-route top-10/greedy/PPL gates pass and the recorded cosine range is
+  0.988-0.997, while the F16 rows are the RNE image of FP32 so the route is not
+  bit-identical and is gated by `TestRealQwen4ExpPrefillMoEOutF16Numerics`.
+  `Options.DisablePrefillMoEOutF16` / `YUUKA_QWEN4_NO_MOE_OUT_F16=1` restore
+  FP32 rows for A/B.
 - **Selected (modest, contention-limited gain):** the ABI 49 side-stream plan
   schedule and the P5.6 Q8_0 shared-expert overlap. The serial and overlap
   schedules are bit-identical at prompt 128/512/2048 and repeated prefill with
@@ -2946,6 +3114,19 @@ for prompt_ctx in "128:512" "512:640" "2048:2176" "8192:8256"; do
       --chunk-size 2048 --ctx $ctx
   done
 done
+# P6 wide beta/alpha pair and F16 expert-row wall A/B (default vs the two
+# opt-outs):
+for prompt_ctx in "128:512" "512:640" "2048:2176" "8192:8256"; do
+  prompt=${prompt_ctx%%:*}; ctx=${prompt_ctx##*:}
+  for arm in default pair-route0 fp32-rows; do
+    opts=""
+    [ "$arm" = pair-route0 ] && opts="YUUKA_QWEN4_NO_PREFILL_PAIR_WIDE=1"
+    [ "$arm" = fp32-rows ] && opts="YUUKA_QWEN4_NO_MOE_OUT_F16=1"
+    env $opts /tmp/yuuka-hip bench --model "$MODEL" --shard "$PLE" \
+      --backend hip --prompt-tokens $prompt --decode-tokens 8 --warmup 1 --reps 3 \
+      --chunk-size 2048 --ctx $ctx
+  done
+done
 ```
 
 Attribution reproduction:
@@ -3020,6 +3201,9 @@ go test -tags hip,profile -run '^$' -bench BenchmarkRealQwen4GPUAttribution \
 # P5.6 serial A/B arm: add YUUKA_QWEN4_NO_SHARED_EXPERT_OVERLAP=1 to the
 # 2048- or 8192-row attribution command; the profiled parallel plan records
 # side-range op times on the side stream, so event sums can exceed wall.
+# P6 A/B arms at 2048 rows: add YUUKA_QWEN4_NO_PREFILL_PAIR_WIDE=1 for route 0
+# or YUUKA_QWEN4_NO_MOE_OUT_F16=1 for FP32 expert rows to the 2048-row
+# attribution command (three alternating default/pair/fp32 triples were run).
 
 YUUKA_TEST_QWEN4_MODEL="$MODEL" YUUKA_TEST_QWEN4_SHARD="$PLE" \
 go test -tags hip -run 'TestRealQwen4ExpPrefillLargeChunk' -v -count=1 ./engine/gpu
@@ -3032,6 +3216,12 @@ go test -tags hip -run 'TestRealQwen4ExpPrefillQSAVariantNumerics' -v -count=1 .
 
 YUUKA_TEST_QWEN4_MODEL="$MODEL" YUUKA_TEST_QWEN4_SHARD="$PLE" \
 go test -tags hip -run 'TestRealQwen4ExpPrefillGDNRowSplitBitwise' -v -count=1 ./engine/gpu
+
+YUUKA_TEST_QWEN4_MODEL="$MODEL" YUUKA_TEST_QWEN4_SHARD="$PLE" \
+go test -tags hip -run 'TestRealQwen4ExpPrefillPairWideBitwise' -v -count=1 ./engine/gpu
+
+YUUKA_TEST_QWEN4_MODEL="$MODEL" YUUKA_TEST_QWEN4_SHARD="$PLE" \
+go test -tags hip -run 'TestRealQwen4ExpPrefillMoEOutF16Numerics' -v -count=1 ./engine/gpu
 
 YUUKA_TEST_QWEN4_MODEL="$MODEL" YUUKA_TEST_QWEN4_SHARD="$PLE" \
   YUUKA_QWEN4_SERVING_CONCURRENCY=4 YUUKA_QWEN4_SERVING_REQUESTS=8 \
@@ -3057,7 +3247,7 @@ go test -tags 'hip profile' -run '^$' -bench BenchmarkRealQwen4GPUMTP \
   for this checkpoint.
 - The short-prompt CPU parity gate passes (max logit abs 1.33e-4, layer RMS
   2.32e-5); the fast-route cosine criterion stays recorded as unmet at
-  0.9896-0.9969 on the current re-measurement, while top-10, greedy
+  0.9881-0.9974 on the current re-measurement, while top-10, greedy
   continuation, and teacher-forced PPL pass on every cell.
 - The checkpoint requires the auxiliary Q8_0 PLE shard; the main file alone is
   not a complete model.
@@ -3065,9 +3255,11 @@ go test -tags 'hip profile' -run '^$' -bench BenchmarkRealQwen4GPUMTP \
   but its HC down and shared-expert targets remain unmet as recorded in the P3
   section; the Q8 prefill re-encode option stays off.
 - The P4 wide F16 MoE route is bit-identical to the narrow tiled arm at
-  128/512/2048 rows and repeated prefill; its gate/up target is met while the
-  down target remains unmet at 70.34 ms because of FP32 output and activation
-  traffic, as recorded in the P4 section.
+  128/512/2048 rows and repeated prefill; its gate/up target is met. The P6 F16
+  expert rows with the vectorized half-read reduce move the 2048-row median
+  down to 64.37 ms and reduce to 51.81 ms (down target <= 60 ms remains unmet),
+  with a -18.19 ms wall median at 2048 rows; the F16 rows are the RNE image of
+  FP32 and are gated as a non-bitwise fast-route numerics cell.
 - The P5.1 wide F16 dense route is bit-identical to its legacy arm at
   128/512/2048 rows and repeated prefill; dense GEMM moved -16.4% at 2048 rows
   and prompt-2048 wall p50 is 0.797-0.799 s. The P5.2 HC up/read-mix route is
@@ -3098,8 +3290,12 @@ go test -tags 'hip profile' -run '^$' -bench BenchmarkRealQwen4GPUMTP \
   sequences); UMA contention slows the routed gate/up (+17.7 ms at 2048,
   +64.4 ms at 8192) and shared cells, so the net wall gain is 1-14 ms depending
   on row count (CLI p50 0.103 vs 0.105 s at 128, 0.223 vs 0.225 s at 512,
-  0.739 vs 0.740 s at 2048, 3.239 vs 3.259 s at 8192). The P6 minor
-  projections remain open.
+  0.739 vs 0.740 s at 2048, 3.239 vs 3.259 s at 8192). The P6 wide pair and
+  F16 expert-row reduce land on top of this tree: pair ops 15.68-15.89 ->
+  8.21-8.46 ms at 2048 rows (target <= 8-9 ms met) and F16 expert rows move
+  down 71.34 -> 64.37 ms, reduce 63.73 -> 51.81 ms, and wall -18.19 ms
+  (median), with prompt-2048 default wall p50 0.721 s (2839.09 tok/s),
+  0.216 s at 512, and 3.150 s at 8192.
 - The P5.6 profiled parallel attribution records side-range operations on the
   side stream, so their event times overlap in wall time and the event sum can
   exceed the whole wall; wall and CLI p50 remain the performance metrics. Only

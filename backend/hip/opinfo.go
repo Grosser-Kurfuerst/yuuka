@@ -137,6 +137,12 @@ const (
 	// chunk kernel; route 0 keeps the existing chunk/prepared/split-register
 	// selection.
 	RouteGDNRowSplit uint32 = 1
+	// RoutePrefillPairWide selects the 64-output paired prefill kernel that
+	// computes 32 channels of both matrices per wave, shares one activation
+	// operand, and packs generic decoded spans directly into the WMMA operand
+	// layout; route 0 keeps the 16-channel-per-matrix kernel. Both routes are
+	// bit-identical.
+	RoutePrefillPairWide uint32 = 1
 )
 
 // OpRole names what a plan operation holds in one of its buffer slots. The role

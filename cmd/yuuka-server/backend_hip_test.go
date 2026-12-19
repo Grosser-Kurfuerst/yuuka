@@ -21,6 +21,17 @@ func TestQwen4ServerPrefillRowLimitEnv(t *testing.T) {
 	}
 }
 
+func TestQwen4ServerPrefillPairWideEnv(t *testing.T) {
+	t.Setenv("YUUKA_QWEN4_NO_PREFILL_PAIR_WIDE", "")
+	if qwen4DisablePrefillPairWideEnv() {
+		t.Fatal("pair wide disabled with empty env")
+	}
+	t.Setenv("YUUKA_QWEN4_NO_PREFILL_PAIR_WIDE", "1")
+	if !qwen4DisablePrefillPairWideEnv() {
+		t.Fatal("pair wide not disabled with env 1")
+	}
+}
+
 func TestQwen4ServerSharedExpertOverlapEnv(t *testing.T) {
 	t.Setenv("YUUKA_QWEN4_NO_SHARED_EXPERT_OVERLAP", "")
 	if qwen4DisableSharedExpertOverlapEnv() {
@@ -29,5 +40,16 @@ func TestQwen4ServerSharedExpertOverlapEnv(t *testing.T) {
 	t.Setenv("YUUKA_QWEN4_NO_SHARED_EXPERT_OVERLAP", "1")
 	if !qwen4DisableSharedExpertOverlapEnv() {
 		t.Fatal("overlap not disabled with env 1")
+	}
+}
+
+func TestQwen4ServerPrefillMoEOutF16Env(t *testing.T) {
+	t.Setenv("YUUKA_QWEN4_NO_MOE_OUT_F16", "")
+	if qwen4DisablePrefillMoEOutF16Env() {
+		t.Fatal("F16 MoE output disabled with empty env")
+	}
+	t.Setenv("YUUKA_QWEN4_NO_MOE_OUT_F16", "1")
+	if !qwen4DisablePrefillMoEOutF16Env() {
+		t.Fatal("F16 MoE output not disabled with env 1")
 	}
 }

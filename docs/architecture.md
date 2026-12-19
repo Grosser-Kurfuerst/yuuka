@@ -345,7 +345,22 @@ same layer on a model-owned side stream (ABI 49 plan ranges, joined before the
 reduce), while the subIn quantization stays on the main stream; the schedule
 is bit-identical to the serial plan and
 `Options.DisablePrefillSharedExpertOverlap` /
-`YUUKA_QWEN4_NO_SHARED_EXPERT_OVERLAP=1` restore the serial order. The
+`YUUKA_QWEN4_NO_SHARED_EXPERT_OVERLAP=1` restore the serial order. On the
+gfx1151 fast route the beta/alpha paired projection also defaults to ABI 50's
+`YUUKA_ROUTE_PREFILL_PAIR_WIDE` (route 1): the 64-output wide kernel computes
+32 channels of both matrices per wave, shares one activation operand across
+four WMMA accumulators, keeps panel-local accumulators, and packs generic
+decoded weight spans directly into the WMMA operand layout; route 0 remains
+the short-Q8_0 and A/B arm, and
+`Options.DisablePrefillPairWide` /
+`YUUKA_QWEN4_NO_PREFILL_PAIR_WIDE=1` select it. Both routes are bit-identical.
+When the fused routed-expert reduce is active, the down rows default to F16
+(`YUUKA_OP_FLAG_MOE_OUT_F16`) so the reduce's vectorized half-read path reads
+eight columns per lane through a 16-byte nontemporal load; the F16 rows are
+the round-to-nearest image of the FP32 rows, so this route is not bit-identical
+but repeated prefill is exact and the fast-route numerics gate records the
+rounding; `Options.DisablePrefillMoEOutF16` /
+`YUUKA_QWEN4_NO_MOE_OUT_F16=1` keep FP32 rows for A/B. The
 production prefill row default stays at 2048 because 4096, 8192, and
 14208-row submissions measured slower per token at depth 8192 and 32768.
 Growing a chunk clamps to the ceiling and checks the incremental
@@ -477,6 +492,19 @@ Event -> Go completion -> sampling/streaming
   input and output may share a buffer range; every other writable overlap is
   rejected. `Options.DisablePrefillHCCombineNorm` selects the split pair for
   A/B measurement.
+- ABI 50 adds `YUUKA_ROUTE_PREFILL_PAIR_WIDE` (route 1) on the existing
+  `PREFILL_Q8_0_PAIR` opcode. Route 1 computes 32 channels of both beta and
+  alpha matrices per wave (64 outputs), shares one activation operand across
+  four WMMA accumulators, uses panel-local accumulator arrays, and packs
+  generic decoded weight spans directly into the WMMA operand layout; it
+  requires a rank divisible by 32 and supports every dense dtype the op
+  accepts. Route 0 keeps the 16-channel-per-matrix paired kernel; both routes
+  are bit-identical. `Options.DisablePrefillPairWide` /
+  `YUUKA_QWEN4_NO_PREFILL_PAIR_WIDE=1` keep route 0 for A/B. The same release
+  makes the fast-route fused-reduce F16 expert rows (existing
+  `YUUKA_OP_FLAG_MOE_OUT_F16`) the default with a vectorized half-read reduce;
+  `Options.DisablePrefillMoEOutF16` / `YUUKA_QWEN4_NO_MOE_OUT_F16=1` keep FP32
+  expert rows for A/B. No new opcode is added.
 - ABI 49 adds optional side-stream plan ranges. `yuuka_plan_add_parallel(plan,
   begin, end, join)` registers ordered, non-overlapping operation ranges whose
   ops run on a caller-owned side stream between plan-owned fork/join events;

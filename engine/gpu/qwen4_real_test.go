@@ -785,6 +785,9 @@ func TestRealQwen4ExpGPUPrefillFastNumerics(t *testing.T) {
 		// YUUKA_QWEN4_NO_SHARED_EXPERT_OVERLAP=1 is the P5.6 A/B arm: it keeps
 		// the Q8_0 shared expert on the main stream alongside the routed experts.
 		q4.DisablePrefillSharedExpertOverlap = os.Getenv("YUUKA_QWEN4_NO_SHARED_EXPERT_OVERLAP") == "1"
+		// YUUKA_QWEN4_NO_PREFILL_PAIR_WIDE=1 is the P6 A/B arm: it keeps the
+		// route-0 16-channel paired kernel for the beta/alpha projections.
+		q4.DisablePrefillPairWide = os.Getenv("YUUKA_QWEN4_NO_PREFILL_PAIR_WIDE") == "1"
 		if text := os.Getenv("YUUKA_QWEN4_DENSE_TILE"); text != "" {
 			n, err := strconv.Atoi(text)
 			qwen4OK(t, err)
@@ -802,7 +805,9 @@ func TestRealQwen4ExpGPUPrefillFastNumerics(t *testing.T) {
 		q4.DisablePrefillAttentionFusion = os.Getenv("YUUKA_QWEN4_NO_ATTENTION_FUSION") == "1"
 		q4.DisablePrefillSharedExpertFusion = os.Getenv("YUUKA_QWEN4_NO_SHARED_EXPERT_FUSION") == "1"
 		q4.DisablePrefillW8A8 = os.Getenv("YUUKA_QWEN4_NO_W8A8") == "1"
-		q4.PrefillMoEOutF16 = os.Getenv("YUUKA_QWEN4_MOE_OUT_F16") == "1"
+		// YUUKA_QWEN4_NO_MOE_OUT_F16=1 is the P6 A/B arm: it keeps the routed
+		// expert down rows in FP32 instead of F16 for the fused reduce.
+		q4.DisablePrefillMoEOutF16 = os.Getenv("YUUKA_QWEN4_NO_MOE_OUT_F16") == "1"
 		r, err := NewQwen4RuntimeWithOptions(reader, spec, capacity, opts, q4)
 		qwen4OK(t, err)
 		defer func() { qwen4OK(t, r.Close()) }()
@@ -1855,6 +1860,254 @@ func TestRealQwen4ExpPrefillSharedOverlapBitwise(t *testing.T) {
 		}
 		t.Logf("P5.6 overlap prompt=%d ranges=%d ops=%d bitwise=equal",
 			n, len(current.ranges[n]), len(current.keys[n]))
+	}
+}
+
+// TestRealQwen4ExpPrefillMoEOutF16Numerics gates the P6 F16 routed-expert
+// down rows and vectorized half-read reduce against the FP32 opt-out arm at
+// the production 128, 512, and 2048 prompt cells. The F16 rows change rounding,
+// so the gate checks repeated-prefill determinism, cosine similarity (>= 0.99
+// as in the other fast-route variant gate), top-10 agreement, identical argmax
+// and greedy continuation, and that the arms actually select different reduce
+// flags.
+func TestRealQwen4ExpPrefillMoEOutF16Numerics(t *testing.T) {
+	path := os.Getenv("YUUKA_TEST_QWEN4_MODEL")
+	if path == "" {
+		t.Skip("set YUUKA_TEST_QWEN4_MODEL to the first model shard")
+	}
+	if testing.Short() {
+		t.Skip("skipping real-model GPU P6 F16 MoE output gate in -short mode")
+	}
+	const capacity = 2048 + 64
+	reader := openQwen4TestReader(t, path)
+	defer func() { qwen4OK(t, reader.Close()) }()
+	spec, err := qwen4exp.Load(reader)
+	qwen4OK(t, err)
+	tok, err := tokenizer.NewFromGGUF(reader)
+	qwen4OK(t, err)
+	stream, err := tok.Encode(strings.Repeat(
+		"The quick brown fox jumps over the lazy dog. ", capacity))
+	qwen4OK(t, err)
+	if len(stream) < 2048 {
+		t.Fatalf("tokenized prompt too short: %d < 2048", len(stream))
+	}
+	type outArm struct {
+		logits map[int][]float32
+		greedy map[int][]int32
+		f16    map[int]int
+	}
+	collect := func(disable bool) outArm {
+		r, err := NewQwen4RuntimeWithOptions(reader, spec, capacity,
+			Options{PrefillChunk: qwen4FastPrefillRowCap},
+			Qwen4ExpOptions{
+				PrefillRowLimit: qwen4FastPrefillRowCap, PrefillFastNumerics: true,
+				DisablePrefillMoEOutF16: disable,
+			})
+		qwen4OK(t, err)
+		defer func() { qwen4OK(t, r.Close()) }()
+		out := outArm{
+			logits: make(map[int][]float32, 3),
+			greedy: make(map[int][]int32, 3),
+			f16:    make(map[int]int, 3),
+		}
+		for _, n := range []int{128, 512, 2048} {
+			qwen4OK(t, r.session.Reset())
+			logits, err := r.Forward(stream[:n])
+			qwen4OK(t, err)
+			out.logits[n] = slices.Clone(logits)
+			greedy := make([]int32, 16)
+			next := logits
+			for i := range greedy {
+				greedy[i] = int32(qwen4Argmax(next))
+				if i+1 == len(greedy) {
+					break
+				}
+				next, err = r.Step(greedy[i])
+				qwen4OK(t, err)
+			}
+			out.greedy[n] = greedy
+			plan := r.session.prefillPlans[n]
+			if plan == nil {
+				t.Fatalf("missing prefill plan for %d rows", n)
+			}
+			count := 0
+			for _, op := range plan.Ops() {
+				if op.Code == hip.OpMoEReduceHCCombineQ8 {
+					if op.Flags&hip.MoEF16FlagOutF16 != 0 {
+						count++
+					}
+				}
+			}
+			out.f16[n] = count
+		}
+		return out
+	}
+	current := collect(false)
+	fp32Arm := collect(true)
+	currentAgain := collect(false)
+	cosine := func(a, b []float32) float64 {
+		var dot, na, nb float64
+		for i := range a {
+			dot += float64(a[i]) * float64(b[i])
+			na += float64(a[i]) * float64(a[i])
+			nb += float64(b[i]) * float64(b[i])
+		}
+		return dot / math.Sqrt(na*nb)
+	}
+	top10 := func(a, b []float32) int {
+		rank := func(x []float32) []int {
+			idx := make([]int, len(x))
+			for i := range idx {
+				idx[i] = i
+			}
+			slices.SortStableFunc(idx, func(i, j int) int {
+				return cmp.Compare(x[j], x[i])
+			})
+			return idx[:10]
+		}
+		seen := map[int]bool{}
+		for _, i := range rank(a) {
+			seen[i] = true
+		}
+		overlap := 0
+		for _, i := range rank(b) {
+			if seen[i] {
+				overlap++
+			}
+		}
+		return overlap
+	}
+	var failures []string
+	anyDifferent := false
+	for _, n := range []int{128, 512, 2048} {
+		repeated, bad := 0, 0
+		var maxDiff float32
+		for i := range current.logits[n] {
+			if currentAgain.logits[n][i] != current.logits[n][i] {
+				repeated++
+			}
+			if current.logits[n][i] != fp32Arm.logits[n][i] {
+				bad++
+				d := current.logits[n][i] - fp32Arm.logits[n][i]
+				if d < 0 {
+					d = -d
+				}
+				if d > maxDiff {
+					maxDiff = d
+				}
+			}
+		}
+		if bad != 0 {
+			anyDifferent = true
+		}
+		cos := cosine(fp32Arm.logits[n], current.logits[n])
+		overlap := top10(fp32Arm.logits[n], current.logits[n])
+		sameArg := qwen4Argmax(fp32Arm.logits[n]) == qwen4Argmax(current.logits[n])
+		greedyEqual := slices.Equal(fp32Arm.greedy[n], current.greedy[n])
+		t.Logf("P6 F16 MoE output prompt=%d differing=%d max_abs=%g cosine=%.8f top10=%d/10 argmax_equal=%t greedy_equal=%t repeated_different=%d f16_flags=(%d,%d)",
+			n, bad, maxDiff, cos, overlap, sameArg, greedyEqual, repeated, current.f16[n], fp32Arm.f16[n])
+		if repeated != 0 {
+			failures = append(failures, fmt.Sprintf("prompt %d repeated prefill differs in %d logits", n, repeated))
+		}
+		if cos < 0.99 || overlap < 8 || !sameArg || !greedyEqual {
+			failures = append(failures, fmt.Sprintf("prompt %d drift: cosine %.8f top10 %d/10 argmax_equal %t greedy_equal %t",
+				n, cos, overlap, sameArg, greedyEqual))
+		}
+		if current.f16[n] == 0 || fp32Arm.f16[n] != 0 {
+			failures = append(failures, fmt.Sprintf("prompt %d reduce F16 flags default=%d opt-out=%d",
+				n, current.f16[n], fp32Arm.f16[n]))
+		}
+	}
+	if !anyDifferent {
+		failures = append(failures, "default and FP32 MoE output arms produced identical logits; the option may not be wired")
+	}
+	for _, failure := range failures {
+		t.Error(failure)
+	}
+}
+
+// TestRealQwen4ExpPrefillPairWideBitwise gates the P6 64-output paired
+// beta/alpha kernel at the production 128, 512, and 2048 prompt cells. The
+// default selects the wide route (and schedules the pair before the other GDN
+// projections) while DisablePrefillPairWide keeps route 0 after the other
+// projections; every logit must match route 0 bit for bit, repeated wide
+// prefills must match, and the recorded pair routes must distinguish the arms.
+func TestRealQwen4ExpPrefillPairWideBitwise(t *testing.T) {
+	path := os.Getenv("YUUKA_TEST_QWEN4_MODEL")
+	if path == "" {
+		t.Skip("set YUUKA_TEST_QWEN4_MODEL to the first model shard")
+	}
+	if testing.Short() {
+		t.Skip("skipping real-model GPU P6 gate in -short mode")
+	}
+	const capacity = 2048 + 64
+	reader := openQwen4TestReader(t, path)
+	defer func() { qwen4OK(t, reader.Close()) }()
+	spec, err := qwen4exp.Load(reader)
+	qwen4OK(t, err)
+	tok, err := tokenizer.NewFromGGUF(reader)
+	qwen4OK(t, err)
+	stream, err := tok.Encode(strings.Repeat(
+		"The quick brown fox jumps over the lazy dog. ", capacity))
+	qwen4OK(t, err)
+	if len(stream) < 2048 {
+		t.Fatalf("tokenized prompt too short: %d < 2048", len(stream))
+	}
+	type pairArm struct {
+		logits map[int][]float32
+		routes map[int]map[uint32]int
+	}
+	collect := func(disable bool) pairArm {
+		r, err := NewQwen4RuntimeWithOptions(reader, spec, capacity,
+			Options{PrefillChunk: qwen4FastPrefillRowCap},
+			Qwen4ExpOptions{
+				PrefillRowLimit: qwen4FastPrefillRowCap, PrefillFastNumerics: true,
+				DisablePrefillPairWide: disable,
+			})
+		qwen4OK(t, err)
+		defer func() { qwen4OK(t, r.Close()) }()
+		out := pairArm{
+			logits: make(map[int][]float32, 3),
+			routes: make(map[int]map[uint32]int, 3),
+		}
+		for _, n := range []int{128, 512, 2048} {
+			qwen4OK(t, r.session.Reset())
+			logits, err := r.Forward(stream[:n])
+			qwen4OK(t, err)
+			out.logits[n] = slices.Clone(logits)
+			plan := r.session.prefillPlans[n]
+			if plan == nil {
+				t.Fatalf("missing prefill plan for %d rows", n)
+			}
+			routes := make(map[uint32]int)
+			for _, op := range plan.Ops() {
+				if op.Code == hip.OpPrefillQ8Pair {
+					routes[op.Route]++
+				}
+			}
+			out.routes[n] = routes
+		}
+		return out
+	}
+	current := collect(false)
+	route0 := collect(true)
+	currentAgain := collect(false)
+	for _, n := range []int{128, 512, 2048} {
+		qwen4Bitwise(t, current.logits[n], route0.logits[n])
+		qwen4Bitwise(t, current.logits[n], currentAgain.logits[n])
+		if current.routes[n][hip.RoutePrefillPairWide] == 0 ||
+			current.routes[n][0] != 0 {
+			t.Fatalf("wide pair routes at %d rows = %v", n, current.routes[n])
+		}
+		if route0.routes[n][0] == 0 || route0.routes[n][hip.RoutePrefillPairWide] != 0 {
+			t.Fatalf("route-0 pair routes at %d rows = %v", n, route0.routes[n])
+		}
+		if current.routes[n][hip.RoutePrefillPairWide] != route0.routes[n][0] {
+			t.Fatalf("pair op counts at %d rows: wide=%d route0=%d", n,
+				current.routes[n][hip.RoutePrefillPairWide], route0.routes[n][0])
+		}
+		t.Logf("P6 pair-wide prompt=%d wide_routes=%v route0_routes=%v bitwise=equal",
+			n, current.routes[n], route0.routes[n])
 	}
 }
 

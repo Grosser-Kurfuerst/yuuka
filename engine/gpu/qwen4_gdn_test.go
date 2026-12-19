@@ -7,7 +7,45 @@ import (
 
 	"github.com/yuuka-ai/yuuka/backend/hip"
 	"github.com/yuuka-ai/yuuka/model/qwen4exp"
+	"github.com/yuuka-ai/yuuka/tensor"
 )
+
+// TestQwen4PrefillPairVariant pins the P6 beta/alpha pair selector: generic
+// dtypes with a rank divisible by 32 and Q8_0 from 1024 rows take the
+// 64-output wide kernel by default, while the opt-out, other ranks, and short
+// Q8_0 arms keep the route-0 paired kernel.
+func TestQwen4PrefillPairVariant(t *testing.T) {
+	fast := &Qwen4Model{opts: qwen4ModelOpts(Options{}, Qwen4ExpOptions{PrefillFastNumerics: true})}
+	for _, test := range []struct {
+		name  string
+		dtype tensor.DType
+		rank  int64
+		rows  int64
+		want  hip.PrefillPairVariant
+	}{
+		{"q8_0 2048 rows", tensor.Q8_0, 32, 2048, hip.PrefillPairWide},
+		{"q8_0 1024 rows", tensor.Q8_0, 32, qwen4PairWideMinRows, hip.PrefillPairWide},
+		{"q8_0 short", tensor.Q8_0, 32, qwen4PairWideMinRows - 1, hip.PrefillPairDefault},
+		{"bf16 128 rows", tensor.BF16, 32, 128, hip.PrefillPairWide},
+		{"q4_k 512 rows", tensor.Q4_K, 32, 512, hip.PrefillPairWide},
+		{"rank 16", tensor.BF16, 16, 512, hip.PrefillPairDefault},
+		{"rank 48", tensor.BF16, 48, 512, hip.PrefillPairDefault},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			if got := fast.qwen4PrefillPairVariant(test.dtype, test.rank, test.rows); got != test.want {
+				t.Fatalf("pair variant = %v, want %v", got, test.want)
+			}
+		})
+	}
+	optedOut := &Qwen4Model{opts: qwen4ModelOpts(Options{}, Qwen4ExpOptions{
+		PrefillFastNumerics: true, DisablePrefillPairWide: true,
+	})}
+	for _, dtype := range []tensor.DType{tensor.Q8_0, tensor.BF16, tensor.Q4_K} {
+		if got := optedOut.qwen4PrefillPairVariant(dtype, 32, 2048); got != hip.PrefillPairDefault {
+			t.Fatalf("opted-out %s pair variant = %v, want default", dtype, got)
+		}
+	}
+}
 
 // TestQwen4PrefillGDNRowSplit pins the P5.4 recurrent route selector and its
 // fast-route admission: the default selects the fused row-split kernel, the

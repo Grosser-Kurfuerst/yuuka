@@ -64,6 +64,17 @@ func TestQwen4SharedExpertOverlapEnv(t *testing.T) {
 	}
 }
 
+func TestQwen4PrefillPairWideEnv(t *testing.T) {
+	t.Setenv("YUUKA_QWEN4_NO_PREFILL_PAIR_WIDE", "")
+	if qwen4DisablePrefillPairWideEnv() {
+		t.Fatal("pair wide disabled with empty env")
+	}
+	t.Setenv("YUUKA_QWEN4_NO_PREFILL_PAIR_WIDE", "1")
+	if !qwen4DisablePrefillPairWideEnv() {
+		t.Fatal("pair wide not disabled with env 1")
+	}
+}
+
 func TestQwen4HIPCommands(t *testing.T) {
 	dev, err := hip.Open(0)
 	if err != nil {
@@ -110,5 +121,16 @@ func TestQwen4HIPCommands(t *testing.T) {
 	}
 	if !strings.Contains(gpu, "backend: hip") {
 		t.Fatalf("bench did not identify HIP: %s", gpu)
+	}
+}
+
+func TestQwen4PrefillMoEOutF16Env(t *testing.T) {
+	t.Setenv("YUUKA_QWEN4_NO_MOE_OUT_F16", "")
+	if qwen4DisablePrefillMoEOutF16Env() {
+		t.Fatal("F16 MoE output disabled with empty env")
+	}
+	t.Setenv("YUUKA_QWEN4_NO_MOE_OUT_F16", "1")
+	if !qwen4DisablePrefillMoEOutF16Env() {
+		t.Fatal("F16 MoE output not disabled with env 1")
 	}
 }

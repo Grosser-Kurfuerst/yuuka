@@ -412,6 +412,9 @@ yuuka_status validate_prefill_q8_0_pair(const yuuka_op & op) {
         width > INT32_MAX || rank > INT32_MAX || rows > INT32_MAX) {
         return fail(YUUKA_ERR_INVALID_ARGUMENT, "invalid prefill narrow pair dimensions");
     }
+    if (op.route != YUUKA_ROUTE_DEFAULT && op.route != YUUKA_ROUTE_PREFILL_PAIR_WIDE) {
+        return fail(YUUKA_ERR_UNSUPPORTED, "unknown prefill narrow pair route %u", op.route);
+    }
     const yuuka::QuantTrait * trait = yuuka::quant_trait(op.u[0]);
     if (op.u[0] != op.u[1] || trait == nullptr || !trait->hip_dense ||
         !(trait->decode == yuuka::QuantDecode::Q8 || trait->decode == yuuka::QuantDecode::Dense ||
@@ -420,6 +423,10 @@ yuuka_status validate_prefill_q8_0_pair(const yuuka_op & op) {
         rank % 16 != 0) {
         return fail(YUUKA_ERR_UNSUPPORTED,
                     "prefill narrow pair needs equal dense weights, width aligned to the dtype and rank divisible by 16");
+    }
+    if (op.route == YUUKA_ROUTE_PREFILL_PAIR_WIDE && rank % 32 != 0) {
+        return fail(YUUKA_ERR_UNSUPPORTED,
+                    "wide prefill narrow pair needs rank divisible by 32");
     }
     uint64_t row_bytes = 0;
     uint64_t weight_bytes = 0;
@@ -861,7 +868,7 @@ yuuka_status dispatch_prefill_q8_0_pair(const yuuka_op & op, const OpContext & c
     yuuka::launch_prefill_narrow_pair(
         op_ptr<float>(op, 3), op_ptr<float>(op, 4), op_ptr<const float>(op, 2),
         op_ptr<const void>(op, 0), op_ptr<const void>(op, 1),
-        op.n[0], op.n[1], op.n[2], op.u[0], stream);
+        op.n[0], op.n[1], op.n[2], op.u[0], op.route, stream);
                 return YUUKA_OK;
 }
 

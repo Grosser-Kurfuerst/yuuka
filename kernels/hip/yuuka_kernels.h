@@ -253,10 +253,15 @@ void launch_lm_head_pair_rows_f32out(float * out0, float * out1, const float * x
                                      const void * w0, const void * w1, uint64_t n_in,
                                      uint64_t n_out0, uint64_t n_out1, uint64_t rows,
                                      uint32_t dtype, int swiglu, hipStream_t stream);
+// launch_prefill_narrow_pair runs the paired narrow beta/alpha projection in
+// one launch over a shared activation tile. Route 0 is the 16-channel-per-matrix
+// kernel; route 1 computes 32 channels of both matrices per wave with panel-local
+// accumulators and generic spans packed directly into the WMMA operand layout.
+// Both routes keep the K16 accumulation order and are bit-identical.
 void launch_prefill_narrow_pair(float * out0, float * out1, const float * x,
                                 const void * w0, const void * w1, uint64_t n_in,
                                 uint64_t n_out, uint64_t rows, uint32_t dtype,
-                                hipStream_t stream);
+                                uint32_t route, hipStream_t stream);
 void launch_lm_head_f32out(float * out, const float * x, const void * w,
                            uint64_t n_in, uint64_t n_out, uint64_t rows,
                            uint32_t dtype, hipStream_t stream);

@@ -33,6 +33,18 @@ func qwen4DisableSharedExpertOverlapEnv() bool {
 	return os.Getenv("YUUKA_QWEN4_NO_SHARED_EXPERT_OVERLAP") == "1"
 }
 
+// qwen4DisablePrefillPairWideEnv reports the measurement-only opt-out of the
+// P6 64-output wide prefill pair kernel.
+func qwen4DisablePrefillPairWideEnv() bool {
+	return os.Getenv("YUUKA_QWEN4_NO_PREFILL_PAIR_WIDE") == "1"
+}
+
+// qwen4DisablePrefillMoEOutF16Env reports the measurement-only opt-out of the
+// P6 F16 routed-expert down rows for the fused reduce.
+func qwen4DisablePrefillMoEOutF16Env() bool {
+	return os.Getenv("YUUKA_QWEN4_NO_MOE_OUT_F16") == "1"
+}
+
 func newHIPRuntime(l *loadedModel, capacity int, format qwen35.KVFormat, chunk chunkSizeOption, graph, noPackedHCDown, prefillExact, reencodePrefill bool) (engine.Runtime, error) {
 	if chunk.rows <= 0 {
 		return nil, fmt.Errorf("chunk size must be positive")
@@ -49,7 +61,9 @@ func newHIPRuntime(l *loadedModel, capacity int, format qwen35.KVFormat, chunk c
 		runtime, err := gpu.NewQwen4RuntimeWithOptions(l.reader, l.qwen4, capacity, opts,
 			gpu.Qwen4ExpOptions{DisablePackedHCDown: noPackedHCDown, PrefillFastNumerics: !prefillExact,
 				ReencodePrefillQ8: reencodePrefill, PrefillRowLimit: rowLimit,
-				DisablePrefillSharedExpertOverlap: qwen4DisableSharedExpertOverlapEnv()})
+				DisablePrefillSharedExpertOverlap: qwen4DisableSharedExpertOverlapEnv(),
+				DisablePrefillPairWide:            qwen4DisablePrefillPairWideEnv(),
+				DisablePrefillMoEOutF16:           qwen4DisablePrefillMoEOutF16Env()})
 		if err != nil {
 			return nil, fmt.Errorf("HIP runtime: %w", err)
 		}

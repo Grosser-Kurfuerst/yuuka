@@ -926,7 +926,7 @@ void check_write_norm_quant_q8(yuuka_test::Fixture & f, int rows, int hidden,
 void check_reduce_combine_quant_q8(yuuka_test::Fixture & f, int rows, int hidden, int used,
                                    bool expert_f16 = false, bool gate_bf16 = false,
                                    int row0 = 0, uint32_t inject_dtype = YUUKA_DTYPE_Q8_0,
-                                   bool tiled = false) {
+                                   bool tiled = false, bool misalign_f16 = false) {
     using yuuka_test::check;
     using yuuka_test::compare;
     constexpr int streams = 4;
@@ -980,7 +980,16 @@ void check_reduce_combine_quant_q8(yuuka_test::Fixture & f, int rows, int hidden
     auto * expected_res = f.upload(residual);
     auto * actual_res = f.upload(residual);
     auto * expert_buf = f.upload(expert);
-    auto * expert_half_buf = f.upload(expert_half);
+    std::vector<uint16_t> expert_half_upload;
+    if (expert_f16 && misalign_f16) {
+        // An 8-byte-aligned (not 16-byte-aligned) expert base keeps the
+        // contract valid while exercising the four-column fallback path.
+        expert_half_upload.assign(4, 0);
+        expert_half_upload.insert(expert_half_upload.end(), expert_half.begin(), expert_half.end());
+    } else {
+        expert_half_upload = expert_half;
+    }
+    auto * expert_half_buf = f.upload(expert_half_upload);
     auto * weights_buf = f.upload(weights);
     auto * shared_out_buf = f.upload(shared_out);
     auto * shared_norm_buf = f.upload(shared_norm);
@@ -1040,7 +1049,8 @@ void check_reduce_combine_quant_q8(yuuka_test::Fixture & f, int rows, int hidden
     op.buf[5] = shared_norm_buf; op.buf[6] = inject_buf; op.buf[7] = normw_buf;
     op.buf[8] = inject_w_buf; op.buf[9] = actual_inject; op.buf[10] = actual_scales;
     op.buf[11] = actual_qs; op.buf[12] = actual_ds;
-    op.off[0] = res_off; op.off[1] = expert_f16 ? expert_off / 2 : expert_off;
+    op.off[0] = res_off;
+    op.off[1] = expert_f16 ? expert_off / 2 + (misalign_f16 ? 8 : 0) : expert_off;
     op.off[2] = weight_off; op.off[3] = sub_off; op.off[5] = sub_off;
     op.off[6] = stream_off; op.off[9] = stream_off; op.off[10] = stream_off;
     op.off[11] = qs_off; op.off[12] = ds_off;
@@ -1092,8 +1102,8 @@ void check_reduce_combine_quant_q8(yuuka_test::Fixture & f, int rows, int hidden
             throw std::runtime_error("fused MoE reduce Q8_1 block scales differ from the split route");
         }
     }
-    std::printf("fused MoE reduce + HC combine rows=%d row0=%d hidden=%d used=%d f16=%d bf16gate=%d: pass\n",
-                rows, row0, hidden, used, int(expert_f16), int(gate_bf16));
+    std::printf("fused MoE reduce + HC combine rows=%d row0=%d hidden=%d used=%d f16=%d misalign=%d bf16gate=%d: pass\n",
+                rows, row0, hidden, used, int(expert_f16), int(misalign_f16), int(gate_bf16));
 }
 
 void check_fused_norm_inject(yuuka_test::Fixture & f, int rows, int hidden,
@@ -1485,6 +1495,7 @@ int main() {
         check_reduce_combine_quant_q8(fixture, rows, 2048, 8);
     }
     check_reduce_combine_quant_q8(fixture, 64, 2048, 8, true);
+    check_reduce_combine_quant_q8(fixture, 64, 2048, 8, true, false, 0, YUUKA_DTYPE_Q8_0, false, true);
     check_reduce_combine_quant_q8(fixture, 129, 2048, 8, false, true);
     check_reduce_combine_quant_q8(fixture, 64, 2560, 4);
     check_reduce_combine_quant_q8(fixture, 32, 2048, 1);

@@ -267,8 +267,19 @@ rows (`TestMoEF16AutoPolicy`). The qwen4 route A/B uses
 `YUUKA_QWEN4_DISABLE_MOE_F16=1` to keep int8 on Auto dispatch.
 
 The narrow paired prefill projection is covered by the native
-`hip_prefill_blas_bf16` test for Q8_0, BF16, F16, Q4_K, Q5_K, Q6_K, and IQ4_XS
-against the separate WMMA projections bit for bit. The qwen4 fast route also
+`hip_prefill_blas_bf16` test for Q8_0, BF16, F16, F32, Q4_K, Q5_K, Q6_K, and IQ4_XS
+against the separate WMMA projections bit for bit. Its ABI 50 cases compare
+route 1 (`YUUKA_ROUTE_PREFILL_PAIR_WIDE`) with route 0 bit for bit for Q8_0 at
+128/131/512/2048 rows and for BF16/F16/F32/Q4_K/Q5_K/Q6_K/IQ4_XS at 128/131 rows
+(including partial row tiles and sentinel rows outside the valid output); `hip_plan_validation` pins route 7 rejection, wide rank-16
+rejection, Q8_0 rank-32 acceptance, and generic-dtype wide acceptance.
+`hip.TestPrefillPairVariantPlan` pins the Go variant wrapper, plan route
+marshalling, wide Q8_0 bitwise equality, BF16 plan acceptance, and rank-16 or
+unknown-variant rejection; `gpu.TestQwen4PrefillPairVariant` and
+`TestQwen4PrefillMoEOutF16Option` pin the planner selectors.
+`TestRealQwen4ExpPrefillPairWideBitwise` requires route-1 and route-0 logits to
+match bit for bit at 128/512/2048 rows and repeated wide prefill, and records
+30 wide and 30 route-0 pair ops per cell. The qwen4 fast route also
 covers the paired beta/alpha decode form behind `Options.PrefillFastNumerics`:
 `TestQwen4DecodePairAndStreamingRoutes` pins the fast-route gate and the
 descriptor's streaming rule for every decode matvec. The non-Q8_0
@@ -283,8 +294,9 @@ The opt-in GSQ mixed-quantization gate is
 continuations against the pure-Go CPU reference on three short prompts and
 asserts the CPU parity anchor. `TestRealQwen4ExpGPUPrefillFastNumerics` remains
 the cosine/top-10/greedy/PPL gate for the fast route; on the GSQ checkpoint the
-0.999 cosine criterion is recorded as unmet (0.988-0.997) while top-10,
-greedy-continuation, and teacher-forced PPL criteria pass. The P3 bit-exactness
+0.999 cosine criterion is recorded as unmet (0.988-0.997; 0.988144-0.997384
+with the P6 fast-route defaults) while top-10, greedy-continuation, and
+teacher-forced PPL criteria pass. The P3 bit-exactness
 gate `TestRealQwen4ExpPrefillW8A8Bitwise` compares the default fast route with
 `DisablePrefillW8A8` at 128, 512, and 2048 prompt rows and requires every logit
 to match bit for bit. The P4 bit-exactness gate
@@ -306,8 +318,9 @@ repeated large prefills and the pre-P5.5 dense raster arm must match bit for
 bit, the unsplit QSA route must match the dense split bit for bit, and the
 chunk-size comparison holds cosine, argmax, and the 16-token greedy
 continuation while recording that the existing F16 expert row-placement
-sensitivity makes the two chunk sizes differ (cosine 0.996806, equal argmax
-and greedy, repeated and raster zero differences).
+sensitivity makes the two chunk sizes differ (P5.5 recorded cosine 0.996806;
+the P6 default F16 expert rows record 0.998677 with equal argmax and greedy,
+and repeated/raster/split zero differences).
 
 The P5.5 long-chunk admission and long-context routes are covered by
 `gpu.TestQwen4PrefillResizeAdmission`, which pins the incremental UMA growth
@@ -354,6 +367,37 @@ the profiled side-stream path times each side operation on its own stream, so
 overlapping side op times sum above the plan wall while the wall measurement
 remains authoritative.
 
+The P6 wide beta/alpha pair and F16 expert-row reduce are covered at the native,
+Go, and real-model layers. Natively, `hip_prefill_blas_bf16` holds the ABI 50
+route-1 pair to route 0 and the single-matrix WMMA reference bit for bit over
+Q8_0 at 128/131/512/2048 rows and over BF16, F16, F32, Q4_K, Q5_K, Q6_K, and IQ4_XS
+at 128/131 rows,
+and `hip_plan_validation` rejects unknown pair routes and wide rank-16 shapes
+while accepting Q8_0 and generic wide shapes. `hip_hc_correctness` runs the
+`MOE_REDUCE_HC_COMBINE_Q8` F16 expert-row cases against the split sequence byte
+for byte (the production 16-byte-aligned shapes take the vectorized
+eight-column half-read path and an 8-byte-aligned base at 64 rows exercises the
+four-column fallback), covering rows 64/129/512 with row offsets 0, 7, 512,
+and 1024 and the BF16 shared gate and K-quant injection cases. Go tests
+`hip.TestPrefillPairVariantPlan`, `gpu.TestQwen4PrefillPairVariant`, and
+`gpu.TestQwen4PrefillMoEOutF16Option` pin plan marshalling, the wide-route
+selector (32-aligned rank, Q8_0 rows below 1024 keep route 0, opt-out), and the
+F16-row selector; `cmd/yuuka.TestQwen4PrefillPairWideEnv` /
+`TestQwen4PrefillMoEOutF16Env` and their server counterparts pin the two
+`YUUKA_QWEN4_NO_*` opt-out parsers. On the real model,
+`TestRealQwen4ExpPrefillPairWideBitwise` requires eight bit-identical logits at
+128/512/2048 rows and repeated wide prefill with 30 pair ops per cell, and
+`TestRealQwen4ExpPrefillMoEOutF16Numerics` compares the default F16 rows with
+`DisablePrefillMoEOutF16` at 128/512/2048 rows: repeated default prefill has
+zero differing logits, the default arm records 1/38/152 F16 reduce flags
+against 0 for the opt-out, both arms share argmax and the 16-token greedy
+continuation, top-10 overlap is 10/10, 9/10, and 10/10, and cosine is
+0.997313, 0.996669, and 0.996919 (threshold 0.99) with max absolute logit
+differences 1.2456553, 1.6003186, and 2.255832. The subsequent fast-route
+gate runs with the P6 defaults enabled record the unchanged GSQ CPU parity
+maxima, exact MTP greedy tokens, and the P5.1-P5.6 bitwise/numerics gates
+passing.
+
 The P5.2 HC up/read-mix route is covered natively by `hip_hc_correctness`, whose
 `check_up_mix_q8_routes` compares staged and legacy routes for FP32, F16, and
 scaled-SiLU inputs, partial row tiles, and a misaligned scales fallback bit for
@@ -369,7 +413,7 @@ The P5.1 wide F16 dense kernel is covered by the native
 `hip_gemm_f16_tile_invariance` test, which now runs both the production
 register-prefetched route with the grouped wide-output raster order and the
 ABI 44 `YUUKA_ROUTE_GEMM_F16_LEGACY` route against its 128-channel
-FP32-activation oracle bit for bit across Q8_0/BF16/F16/Q4_K/Q5_K/Q6_K/IQ4_XS,
+FP32-activation oracle bit for bit across Q8_0/BF16/F16/F32/Q4_K/Q5_K/Q6_K/IQ4_XS,
 128/256/2048/4096 output widths, and full and partial row tiles; the 4096-wide
 case covers the four-channel-block raster at a partial row tile.
 `hip_ssm_conv_f16_exact` runs one fused-convolution case through the legacy
@@ -457,8 +501,10 @@ fused op are compared against the split ops at the same offsets. A
 non-four-stream shape and an unsupported injection dtype must be rejected by
 plan validation. `YUUKA_QWEN4_DISABLE_REDUCE_COMBINE=1` keeps the three-pass route in
 the model attribution benchmark and in
-`TestRealQwen4ExpGPUPrefillFastNumerics`, and `YUUKA_QWEN4_MOE_OUT_F16=1`
-selects F16 expert rows for the A/B.
+`TestRealQwen4ExpGPUPrefillFastNumerics`, and
+`YUUKA_QWEN4_NO_MOE_OUT_F16=1` (or `Options.DisablePrefillMoEOutF16`) keeps
+FP32 expert rows for the A/B; F16 expert rows are the fast-route default when
+the fused reduce is active.
 
 The Phase 7 fused SSM convolution is covered by the native
 `hip_ssm_conv_f16_exact` test. The fused arm submits the wide F16 GEMM with
@@ -492,6 +538,8 @@ The Phase 7 plan's bit-exactness gates and the tests that enforce them:
 | GDN row-split recurrence | `hip_prefill_attention_recurrent`, `hip_plan_validation`, `hip.TestGDNRowSplitPlan`, `gpu.TestQwen4PrefillGDNRowSplit`, `TestRealQwen4ExpPrefillGDNRowSplitBitwise` | fused per-value-head row-split route bit-identical to prepared on output, convolution scratch, convolution state, and recurrence state at rows 1/2/3/4/5/7/13/37/128, 32/48 heads, sigmoid/SiLU gates, and repeated prefill; ABI 47 route accept/rejections and Go plan fields; planner fast-route admission/opt-out; real 128/512/2048 and depth-2048 chunk-512 bit-identical logits, routes, and repeated prefill |
 | Long-chunk admission, QSA dense split, and large-activation dense raster | `hip_qsa_sparse_f16_exact`, `hip_gemm_f16_tile_invariance`, `hip_plan_validation`, `gpu.TestQwen4PrefillResizeAdmission`, `gpu.TestQwen4PrefillLargeChunkAdmissionAndPlanCache`, `gpu.TestQwen4PrefillQSADenseSplitPlan`, `cmd/yuuka.TestQwen4PrefillRowLimitEnv`, `cmd/yuuka-server.TestQwen4ServerPrefillRowLimitEnv`, `TestRealQwen4ExpPrefillLargeChunk` | incremental UMA resize admission with a capped reserve, shrink and device-total checks, 16384-row workspace charge and clamp, slot/tail plan reuse and resize invalidation, denied-resize retention, and one-row release; QSA pre-budget dense split bit-identical to separate dense and sparse launches and repeated launches at 64/64 and 128/64 rows, budgets 16/32; ABI 48 route 2 acceptance/rejection and planner wiring; large-activation 6200-row Q5_K raster bit-identical to the four-block arm; row-limit env parser accept/reject; real 4096-token chunk-2048 vs chunk-4096 cosine/argmax/greedy gate with repeated, raster, and split/unsplit bitwise arms |
 | Shared-expert side-stream overlap | `hip_plan_parallel`, `hip.TestPlanParallelSchedule`, `gpu.TestQwen4PrefillSharedOverlapEligibleAndPlan`, `TestRealQwen4ExpPrefillSharedOverlapBitwise`, `cmd/yuuka.TestQwen4SharedExpertOverlapEnv`, `cmd/yuuka-server.TestQwen4ServerSharedExpertOverlapEnv` | ABI 49 ordered side ranges and per-range plan-owned fork/join events; serial vs parallel bitwise output with tail run/skipped, profiled plan-order timings, serial and parallel graph capture/replay, range/tail/stream rejections; Go plan wrapper and planner eligibility/hoisted-quantize side range; env parser tests; real 128/512/2048 logits bit-identical to serial and repeated overlap, identical plan op sequence, 39 side ranges on overlap and 0 serial |
+| Wide beta/alpha pair | `hip_prefill_blas_bf16`, `hip_plan_validation`, `hip.TestPrefillPairVariantPlan`, `gpu.TestQwen4PrefillPairVariant`, `cmd/yuuka.TestQwen4PrefillPairWideEnv`, `cmd/yuuka-server.TestQwen4ServerPrefillPairWideEnv`, `TestRealQwen4ExpPrefillPairWideBitwise` | ABI 50 route 1 (64 outputs, shared activation, panel-local accumulator arrays, direct operand layout) bit-identical to route 0 and single-matrix WMMA for Q8_0 at 128/131/512/2048 rows and BF16/F16/F32/Q4_K/Q5_K/Q6_K/IQ4_XS at 128/131 rows; route/rank/dtype rejections; Go variant and selector tests; env parser tests; real 128/512/2048 bitwise and repeated prefill with 30 wide and 30 route-0 ops per cell |
+| F16 expert rows with vectorized half-read reduce | `hip_hc_correctness`, `hip_plan_validation`, `gpu.TestQwen4PrefillMoEOutF16Option`, `cmd/yuuka.TestQwen4PrefillMoEOutF16Env`, `cmd/yuuka-server.TestQwen4ServerPrefillMoEOutF16Env`, `TestRealQwen4ExpPrefillMoEOutF16Numerics` | F16 `MOE_REDUCE_HC_COMBINE_Q8` reads eight columns per lane via 16-byte nontemporal load, exercises the four-column fallback with an 8-byte-aligned base, and matches the split sequence bit for bit at 64/129/512 rows and offsets 0/7/512/1024; default/opt-out selector and env parser tests; real 128/512/2048 repeated-determinism, top-10/cosine/argmax/greedy gate, and 1/38/152 F16 reduce flags against 0 on the FP32 arm |
 | Fused SSM convolution | `hip_ssm_conv_f16_exact` | fused projection + recurrent chunk vs split projection + convolution over two chunks at 128/129/161/512 rows |
 | Fused reduce/combine | `hip_hc_correctness` | fused op vs the three-op sequence at 1/7/64/129/512 rows and row offsets 0/7/512/1024 |
 | Fused HC write/norm/quant | `hip_hc_correctness` | `HC_WRITE_NORM_QUANT_Q8` vs the split `HC_WRITE_COMBINE` + `HC_NORM_QUANT_Q8` pair at 1/64/129/512 rows, row offsets 7/512, stage and restage modes, aliased injection input/output, and Q8_0/Q4_K/Q5_K/Q6_K injection weights; every output bit-identical |
@@ -740,7 +788,14 @@ selects ABI 48 route 2 for the P5.5 QSA dense-split attribution A/B (or
 `Options.DisablePrefillSharedExpertOverlap`) keeps the P5.6 Q8_0 shared expert
 serial on the main stream for the attribution A/B; the profiled parallel path
 records each side operation's duration on its own stream, so side op times
-overlap in wall time.
+overlap in wall time. For P6,
+`YUUKA_QWEN4_NO_PREFILL_PAIR_WIDE=1` (or
+`Options.DisablePrefillPairWide`) keeps the route-0 16-channel beta/alpha pair
+for the attribution A/B and real-model gate, and
+`YUUKA_QWEN4_NO_MOE_OUT_F16=1` (or `Options.DisablePrefillMoEOutF16`) keeps FP32
+routed-expert down rows for the attribution A/B, real-model gate, and the
+`yuuka`/`yuuka-server` HIP backends; both wide pair and F16 expert rows are the
+gfx1151 fast-route defaults with those opt-outs.
 
 #### Persistent `-serve` mode and AB/BA round interleaving
 

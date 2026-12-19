@@ -2236,7 +2236,136 @@ __device__ __forceinline__ NarrowOperand narrow_q8_operand(const uint8_t * digit
     }
     return operand;
 }
+
+// narrow_span_operand packs sixteen decoded FP16 weight values directly into
+// the WMMA operand layout. The round-trip through FP32 and half2 in the older
+// generic path is exact for finite halves, so copying the bits preserves the
+// same operands without the conversion instructions.
+__device__ __forceinline__ NarrowOperand narrow_span_operand(const __half * values,
+                                                              int half_wave) {
+    using Words = uint32_t __attribute__((ext_vector_type(8)));
+    const uint32_t * pairs = reinterpret_cast<const uint32_t *>(values);
+    const bool flip = half_wave != 0;
+    Words words{};
+    words[0] = flip ? pairs[4] : pairs[0];
+    words[1] = flip ? pairs[5] : pairs[1];
+    words[2] = flip ? pairs[6] : pairs[2];
+    words[3] = flip ? pairs[7] : pairs[3];
+    words[4] = flip ? pairs[0] : pairs[4];
+    words[5] = flip ? pairs[1] : pairs[5];
+    words[6] = flip ? pairs[2] : pairs[6];
+    words[7] = flip ? pairs[3] : pairs[7];
+    return __builtin_bit_cast(NarrowOperand, words);
+}
+
+__device__ __forceinline__ NarrowOperand narrow_load_activation(const float * x,
+                                                                 int64_t input_row,
+                                                                 int64_t width,
+                                                                 int64_t k_part,
+                                                                 int64_t rows,
+                                                                 int half_wave) {
+    NarrowOperand activation{};
+    if (input_row < rows) {
+        const auto * tile = reinterpret_cast<const float4 *>(
+            x + input_row * width + k_part);
+        #pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            const float4 value = tile[g ^ (2 * half_wave)];
+            narrow_half4(activation, g, value.x, value.y, value.z, value.w);
+        }
+    }
+    return activation;
+}
 #endif
+
+// The wider paired Q8_0 kernel computes 32 channels of each matrix (64 outputs)
+// per wave and reuses one activation operand across four WMMA accumulators per
+// row panel. Panels selects how many 16-row panels share each decoded weight
+// block; each panel keeps its own accumulators so the K16 order and FP16
+// operands stay identical to the route-0 kernel.
+template <int Panels>
+__global__ void prefill_q8_0_pair_wide_wmma_kernel(float * out0, float * out1,
+                                                   const float * x, const uint8_t * w0,
+                                                   const uint8_t * w1, int64_t width,
+                                                   int64_t rank, int64_t rows) {
+#if defined(__gfx1151__)
+    const int lane = threadIdx.x % 32;
+    const int half_wave = lane / 16;
+    const int64_t row0 = int64_t(blockIdx.y) * 16 * Panels;
+    const int64_t channel0 = int64_t(blockIdx.x) * 32 + lane % 16;
+    const int64_t channel1 = channel0 + 16;
+    const int64_t weight_stride = width / 32 * 34;
+    const uint8_t * b0 = w0 + channel0 * weight_stride;
+    const uint8_t * b1 = b0 + 16 * weight_stride;
+    const uint8_t * a0 = w1 + channel0 * weight_stride;
+    const uint8_t * a1 = a0 + 16 * weight_stride;
+    NarrowAccumulator result_b0[Panels]{};
+    NarrowAccumulator result_b1[Panels]{};
+    NarrowAccumulator result_a0[Panels]{};
+    NarrowAccumulator result_a1[Panels]{};
+    for (int64_t k = 0; k < width; k += 32) {
+        const float scale_b0 = load_f16_device(b0);
+        const float scale_b1 = load_f16_device(b1);
+        const float scale_a0 = load_f16_device(a0);
+        const float scale_a1 = load_f16_device(a1);
+        #pragma unroll
+        for (int part = 0; part < 2; ++part) {
+            const auto beta0 = narrow_q8_operand(b0 + 2 + part * 16, scale_b0, half_wave);
+            const auto beta1 = narrow_q8_operand(b1 + 2 + part * 16, scale_b1, half_wave);
+            const auto alpha0 = narrow_q8_operand(a0 + 2 + part * 16, scale_a0, half_wave);
+            const auto alpha1 = narrow_q8_operand(a1 + 2 + part * 16, scale_a1, half_wave);
+            #pragma unroll
+            for (int panel = 0; panel < Panels; ++panel) {
+                const int64_t input_row = row0 + int64_t(panel) * 16 + lane % 16;
+                NarrowOperand activation{};
+                if (input_row < rows) {
+                    const auto * tile = reinterpret_cast<const float4 *>(
+                        x + input_row * width + k + part * 16);
+                    #pragma unroll
+                    for (int g = 0; g < 4; ++g) {
+                        const float4 value = tile[g ^ (2 * half_wave)];
+                        narrow_half4(activation, g, value.x, value.y, value.z, value.w);
+                    }
+                }
+                result_b0[panel] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(
+                    activation, beta0, result_b0[panel]);
+                result_b1[panel] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(
+                    activation, beta1, result_b1[panel]);
+                result_a0[panel] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(
+                    activation, alpha0, result_a0[panel]);
+                result_a1[panel] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(
+                    activation, alpha1, result_a1[panel]);
+            }
+        }
+        b0 += 34;
+        b1 += 34;
+        a0 += 34;
+        a1 += 34;
+    }
+    #pragma unroll
+    for (int panel = 0; panel < Panels; ++panel) {
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int64_t token = row0 + int64_t(panel) * 16 + 2 * i + half_wave;
+            if (token < rows) {
+                out0[token * rank + channel0] = result_b0[panel][i];
+                out0[token * rank + channel1] = result_b1[panel][i];
+                out1[token * rank + channel0] = result_a0[panel][i];
+                out1[token * rank + channel1] = result_a1[panel][i];
+            }
+        }
+    }
+#else
+    (void)out0;
+    (void)out1;
+    (void)x;
+    (void)w0;
+    (void)w1;
+    (void)width;
+    (void)rank;
+    (void)rows;
+#endif
+}
 
 template <int Waves>
 __global__ void prefill_q8_0_pair_wmma_kernel(float * out0, float * out1,
@@ -2303,6 +2432,86 @@ __device__ __forceinline__ void narrow_pair_span16(const uint8_t * row, int64_t 
     } else {
         decode_span<DType, 16>(row, k, 16, out);
     }
+}
+
+// Generic 64-output paired projection: 32 channels of both matrices per warp
+// (four WMMA accumulators) over Panels 16-row panels, with each weight span
+// decoded once per panel group and packed into the operand layout directly.
+template <uint32_t DType, int Panels>
+__global__ void prefill_narrow_pair_wide_wmma_kernel(float * out0, float * out1,
+                                                     const float * x, const uint8_t * w0,
+                                                     const uint8_t * w1, int64_t width,
+                                                     int64_t rank, int64_t rows,
+                                                     uint64_t row_bytes) {
+#if defined(__gfx1151__)
+    const int lane = threadIdx.x % 32;
+    const int half_wave = lane / 16;
+    const int64_t row0 = int64_t(blockIdx.y) * 16 * Panels;
+    const int64_t channel0 = int64_t(blockIdx.x) * 32 + lane % 16;
+    const int64_t channel1 = channel0 + 16;
+    const uint8_t * b0 = w0 + channel0 * row_bytes;
+    const uint8_t * b1 = b0 + 16 * row_bytes;
+    const uint8_t * a0 = w1 + channel0 * row_bytes;
+    const uint8_t * a1 = a0 + 16 * row_bytes;
+    NarrowAccumulator result_b0[Panels]{};
+    NarrowAccumulator result_b1[Panels]{};
+    NarrowAccumulator result_a0[Panels]{};
+    NarrowAccumulator result_a1[Panels]{};
+    for (int64_t k = 0; k < width; k += 32) {
+        #pragma unroll
+        for (int part = 0; part < 2; ++part) {
+            alignas(16) __half values_b0[16];
+            alignas(16) __half values_b1[16];
+            alignas(16) __half values_a0[16];
+            alignas(16) __half values_a1[16];
+            narrow_pair_span16<DType>(b0, k + part * 16, values_b0);
+            narrow_pair_span16<DType>(b1, k + part * 16, values_b1);
+            narrow_pair_span16<DType>(a0, k + part * 16, values_a0);
+            narrow_pair_span16<DType>(a1, k + part * 16, values_a1);
+            const auto beta0 = narrow_span_operand(values_b0, half_wave);
+            const auto beta1 = narrow_span_operand(values_b1, half_wave);
+            const auto alpha0 = narrow_span_operand(values_a0, half_wave);
+            const auto alpha1 = narrow_span_operand(values_a1, half_wave);
+            #pragma unroll
+            for (int panel = 0; panel < Panels; ++panel) {
+                const int64_t input_row = row0 + int64_t(panel) * 16 + lane % 16;
+                const auto activation = narrow_load_activation(
+                    x, input_row, width, k + part * 16, rows, half_wave);
+                result_b0[panel] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(
+                    activation, beta0, result_b0[panel]);
+                result_b1[panel] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(
+                    activation, beta1, result_b1[panel]);
+                result_a0[panel] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(
+                    activation, alpha0, result_a0[panel]);
+                result_a1[panel] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(
+                    activation, alpha1, result_a1[panel]);
+            }
+        }
+    }
+    #pragma unroll
+    for (int panel = 0; panel < Panels; ++panel) {
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int64_t token = row0 + int64_t(panel) * 16 + 2 * i + half_wave;
+            if (token < rows) {
+                out0[token * rank + channel0] = result_b0[panel][i];
+                out0[token * rank + channel1] = result_b1[panel][i];
+                out1[token * rank + channel0] = result_a0[panel][i];
+                out1[token * rank + channel1] = result_a1[panel][i];
+            }
+        }
+    }
+#else
+    (void)out0;
+    (void)out1;
+    (void)x;
+    (void)w0;
+    (void)w1;
+    (void)width;
+    (void)rank;
+    (void)rows;
+    (void)row_bytes;
+#endif
 }
 
 // prefill_narrow_pair_wmma_kernel is the generic paired narrow projection for
@@ -2379,15 +2588,65 @@ __global__ void prefill_narrow_pair_wmma_kernel(float * out0, float * out1,
 #endif
 }
 
+template <uint32_t DType, int Panels>
+void launch_generic_narrow_pair_wide(float * out0, float * out1, const float * x,
+                                     const uint8_t * w0, const uint8_t * w1,
+                                     uint64_t n_in, uint64_t n_out, uint64_t rows,
+                                     uint64_t row_bytes, hipStream_t stream) {
+    const dim3 grid(static_cast<unsigned>(n_out / 32),
+                    static_cast<unsigned>((rows + 16 * Panels - 1) / (16 * Panels)));
+    prefill_narrow_pair_wide_wmma_kernel<DType, Panels><<<grid, 32, 0, stream>>>(
+        out0, out1, x, w0, w1, n_in, n_out, rows, row_bytes);
+}
+
 void launch_prefill_narrow_pair(float * out0, float * out1, const float * x,
                                 const void * w0, const void * w1, uint64_t n_in,
                                 uint64_t n_out, uint64_t rows, uint32_t dtype,
-                                hipStream_t stream) {
-    constexpr int waves = 1;
-    const dim3 grid(n_out / 16, (rows + 16 * waves - 1) / (16 * waves));
+                                uint32_t route, hipStream_t stream) {
     const auto * weights0 = static_cast<const uint8_t *>(w0);
     const auto * weights1 = static_cast<const uint8_t *>(w1);
     const uint64_t row_bytes = yuuka_packed_row_bytes(dtype, n_in);
+    if (route == 1u) {
+        if (dtype == YUUKA_DTYPE_Q8_0) {
+            const dim3 grid(static_cast<unsigned>(n_out / 32),
+                            static_cast<unsigned>((rows + 15) / 16));
+            prefill_q8_0_pair_wide_wmma_kernel<1><<<grid, 32, 0, stream>>>(
+                out0, out1, x, weights0, weights1, n_in, n_out, rows);
+            return;
+        }
+        auto dispatch = [&](auto tag) {
+            constexpr uint32_t value = decltype(tag)::value;
+            launch_generic_narrow_pair_wide<value, 1>(
+                out0, out1, x, weights0, weights1, n_in, n_out, rows, row_bytes, stream);
+        };
+        switch (dtype) {
+            case YUUKA_DTYPE_F32:
+                dispatch(std::integral_constant<uint32_t, YUUKA_DTYPE_F32>{});
+                return;
+            case YUUKA_DTYPE_BF16:
+                dispatch(std::integral_constant<uint32_t, YUUKA_DTYPE_BF16>{});
+                return;
+            case YUUKA_DTYPE_F16:
+                dispatch(std::integral_constant<uint32_t, YUUKA_DTYPE_F16>{});
+                return;
+            case YUUKA_DTYPE_Q4_K:
+                dispatch(std::integral_constant<uint32_t, YUUKA_DTYPE_Q4_K>{});
+                return;
+            case YUUKA_DTYPE_Q5_K:
+                dispatch(std::integral_constant<uint32_t, YUUKA_DTYPE_Q5_K>{});
+                return;
+            case YUUKA_DTYPE_Q6_K:
+                dispatch(std::integral_constant<uint32_t, YUUKA_DTYPE_Q6_K>{});
+                return;
+            case YUUKA_DTYPE_IQ4_XS:
+                dispatch(std::integral_constant<uint32_t, YUUKA_DTYPE_IQ4_XS>{});
+                return;
+            default:
+                return;
+        }
+    }
+    constexpr int waves = 1;
+    const dim3 grid(n_out / 16, (rows + 16 * waves - 1) / (16 * waves));
     switch (dtype) {
         case YUUKA_DTYPE_Q8_0:
             prefill_q8_0_pair_wmma_kernel<waves><<<grid, waves * 32, 0, stream>>>(

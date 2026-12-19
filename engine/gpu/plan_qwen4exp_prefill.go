@@ -702,6 +702,21 @@ func (m *Qwen4Model) usePrefillAttnKVFusion(prefix string, rows, capacity int64)
 		m.qwen4PrefillAttnProjectionBase(prefix+"attn_v.weight", rows, c.HiddenSize, w.kv)
 }
 
+// qwen4PrefillPairVariant selects the beta/alpha paired projection kernel. The
+// 64-output wide kernel is the gfx1151 fast-route default when the rank is
+// divisible by 32; DisablePrefillPairWide, other ranks, and short Q8_0 arms
+// (where the route-0 kernel is measured faster) keep the route-0 kernel. Both
+// forms are bit-identical.
+func (m *Qwen4Model) qwen4PrefillPairVariant(dtype tensor.DType, rank, rows int64) hip.PrefillPairVariant {
+	if m.opts.DisablePrefillPairWide || rank%32 != 0 ||
+		(dtype == tensor.Q8_0 && rows < qwen4PairWideMinRows) {
+		return hip.PrefillPairDefault
+	}
+	return hip.PrefillPairWide
+}
+
+const qwen4PairWideMinRows = 1024
+
 func (m *Qwen4Model) addQwen4PrefillGDN(p *hip.Plan, s *Qwen4Session, layer int, prefix string, rows int64) error {
 	pf, c, w := &m.prefill, m.config, m.width
 	weight := func(name string) *hip.Buffer { return m.prefillWeight(prefix + name).buf }
@@ -742,15 +757,26 @@ func (m *Qwen4Model) addQwen4PrefillGDN(p *hip.Plan, s *Qwen4Session, layer int,
 			qwen4Projection{name: prefix + "ssm_beta.weight", out: pf.beta, width: c.SSMTimeStepRank},
 			qwen4Projection{name: prefix + "ssm_alpha.weight", out: pf.alpha, width: c.SSMTimeStepRank})
 	}
+	// The wide paired arm runs before the other GDN projections so its short
+	// launch is scheduled ahead of the projection group; the route-0 A/B
+	// opt-out keeps the original order after the projections.
+	if pair && !m.opts.DisablePrefillPairWide {
+		if err := p.AddPrefillNarrowPairVariantAt(betaW.buf, 0, alphaW.buf, 0, pf.subIn, 0,
+			pf.beta, 0, pf.alpha, 0, c.HiddenSize, c.SSMTimeStepRank, rows, betaW.dtype,
+			m.qwen4PrefillPairVariant(betaW.dtype, c.SSMTimeStepRank, rows)); err != nil {
+			return fmt.Errorf("gpu: %s beta/alpha pair: %w", prefix, err)
+		}
+	}
 	if err := m.addQwen4Projections(p, pf.subIn, 0, c.HiddenSize, rows, false, projections...); err != nil {
 		return err
 	}
-	if pair {
-		if err := p.AddPrefillNarrowPairAt(betaW.buf, 0, alphaW.buf, 0, pf.subIn, 0,
-			pf.beta, 0, pf.alpha, 0, c.HiddenSize, c.SSMTimeStepRank, rows, betaW.dtype); err != nil {
+	if pair && m.opts.DisablePrefillPairWide {
+		if err := p.AddPrefillNarrowPairVariantAt(betaW.buf, 0, alphaW.buf, 0, pf.subIn, 0,
+			pf.beta, 0, pf.alpha, 0, c.HiddenSize, c.SSMTimeStepRank, rows, betaW.dtype,
+			hip.PrefillPairDefault); err != nil {
 			return fmt.Errorf("gpu: %s beta/alpha pair: %w", prefix, err)
 		}
-	} else if verifyPair {
+	} else if !pair && verifyPair {
 		if err := p.AddGemvPairRowsAt(betaW.buf, 0, alphaW.buf, 0, pf.subIn, 0,
 			pf.beta, 0, pf.alpha, 0, c.HiddenSize, c.SSMTimeStepRank, c.SSMTimeStepRank,
 			rows, betaW.dtype, alphaW.dtype, hip.PairWriteBoth); err != nil {

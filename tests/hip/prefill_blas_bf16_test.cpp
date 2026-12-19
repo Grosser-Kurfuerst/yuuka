@@ -124,6 +124,74 @@ bool test_prefill_q8_pair(yuuka_device * device, yuuka_stream * stream,
 }
 
 
+// test_prefill_q8_pair_wide runs the route-0 and route-1 Q8_0 paired kernels on
+// identical inputs and requires byte-identical outputs and intact sentinel rows.
+bool test_prefill_q8_pair_wide(yuuka_device * device, yuuka_stream * stream,
+                               yuuka_event * event, int64_t rows, std::mt19937 & rng) {
+    constexpr int64_t width = 2048, rank = 32;
+    const size_t valid = rows * rank;
+    std::uniform_real_distribution<float> input(-0.5f, 0.5f);
+    std::vector<float> x(width * rows);
+    for (float & value : x) value = input(rng);
+    std::vector<uint8_t> weights[2];
+    Buffer packed[2], base[2], wide[2], activation;
+    const std::vector<float> sentinel(valid + rank, kGemmSentinel);
+    bool ok = alloc(device, activation, x.size() * sizeof(float)) && upload_vec(activation, x);
+    for (int p = 0; p < 2; ++p) {
+        weights[p] = pack_weights(YUUKA_DTYPE_Q8_0, rng, width, rank);
+        ok = ok && alloc(device, packed[p], weights[p].size()) &&
+             alloc(device, base[p], sentinel.size() * sizeof(float)) &&
+             alloc(device, wide[p], sentinel.size() * sizeof(float)) &&
+             upload_vec(packed[p], weights[p]) && upload_vec(base[p], sentinel) &&
+             upload_vec(wide[p], sentinel);
+    }
+    yuuka_plan * plan = nullptr;
+    if (ok) {
+        yuuka_op op{};
+        op.code = YUUKA_OP_PREFILL_Q8_0_PAIR;
+        op.buf[0] = packed[0].buf;
+        op.buf[1] = packed[1].buf;
+        op.buf[2] = activation.buf;
+        op.n[0] = width;
+        op.n[1] = rank;
+        op.n[2] = rows;
+        op.u[0] = op.u[1] = YUUKA_DTYPE_Q8_0;
+        op.buf[3] = base[0].buf;
+        op.buf[4] = base[1].buf;
+        op.route = YUUKA_ROUTE_DEFAULT;
+        yuuka_op wide_op = op;
+        wide_op.route = YUUKA_ROUTE_PREFILL_PAIR_WIDE;
+        wide_op.buf[3] = wide[0].buf;
+        wide_op.buf[4] = wide[1].buf;
+        ok = check_status(yuuka_plan_create(device, &plan), "create wide Q8_0 pair plan") &&
+             check_status(yuuka_plan_add(plan, &op), "add route-0 Q8_0 pair") &&
+             check_status(yuuka_plan_add(plan, &wide_op), "add wide Q8_0 pair") &&
+             execute(plan, stream, event, 0);
+    }
+    for (int p = 0; p < 2 && ok; ++p) {
+        std::vector<float> got_base(sentinel.size()), got_wide(sentinel.size());
+        ok = download_vec(base[p], got_base) && download_vec(wide[p], got_wide) &&
+             std::equal(got_base.begin() + valid, got_base.end(), sentinel.begin() + valid) &&
+             std::equal(got_wide.begin() + valid, got_wide.end(), sentinel.begin() + valid);
+        if (!ok || std::memcmp(got_base.data(), got_wide.data(), valid * sizeof(float)) != 0) {
+            std::fprintf(stderr, "wide Q8_0 pair differs from route 0 at %lld rows, output %d\n",
+                         static_cast<long long>(rows), p);
+            ok = false;
+            break;
+        }
+    }
+    if (plan != nullptr) yuuka_plan_destroy(plan);
+    for (int p = 0; p < 2; ++p) {
+        release(wide[p]);
+        release(base[p]);
+        release(packed[p]);
+    }
+    release(activation);
+    std::printf("Q8_0 wide pair, %lld rows: %s\n", static_cast<long long>(rows),
+                ok ? "ok" : "FAILED");
+    return ok;
+}
+
 bool test_prefill_narrow_pair(yuuka_device * device, yuuka_stream * stream,
                               yuuka_event * event, yuuka_dtype dtype, const char * name,
                               int64_t rows, std::mt19937 & rng) {
@@ -133,14 +201,16 @@ bool test_prefill_narrow_pair(yuuka_device * device, yuuka_stream * stream,
     std::vector<float> x(width * rows);
     for (float & value : x) value = input(rng);
     std::vector<uint8_t> weights[2];
-    Buffer packed[2], output[2], activation;
+    Buffer packed[2], output[2], activation, wide_output[2];
     const std::vector<float> sentinel(valid + rank, kGemmSentinel);
     bool ok = alloc(device, activation, x.size() * sizeof(float)) && upload_vec(activation, x);
     for (int p = 0; p < 2; ++p) {
         weights[p] = pack_weights(dtype, rng, width, rank);
         ok = ok && alloc(device, packed[p], weights[p].size()) &&
              alloc(device, output[p], sentinel.size() * sizeof(float)) &&
-             upload_vec(packed[p], weights[p]) && upload_vec(output[p], sentinel);
+             alloc(device, wide_output[p], sentinel.size() * sizeof(float)) &&
+             upload_vec(packed[p], weights[p]) && upload_vec(output[p], sentinel) &&
+             upload_vec(wide_output[p], sentinel);
     }
     yuuka_plan * plan = nullptr;
     if (ok) {
@@ -155,14 +225,27 @@ bool test_prefill_narrow_pair(yuuka_device * device, yuuka_stream * stream,
         op.n[1] = rank;
         op.n[2] = rows;
         op.u[0] = op.u[1] = dtype;
+        yuuka_op wide_op = op;
+        wide_op.route = YUUKA_ROUTE_PREFILL_PAIR_WIDE;
+        wide_op.buf[3] = wide_output[0].buf;
+        wide_op.buf[4] = wide_output[1].buf;
         ok = check_status(yuuka_plan_create(device, &plan), "create narrow pair plan") &&
              check_status(yuuka_plan_add(plan, &op), "add narrow pair") &&
+             check_status(yuuka_plan_add(plan, &wide_op), "add wide narrow pair") &&
              execute(plan, stream, event, 0);
     }
     for (int p = 0; p < 2 && ok; ++p) {
         std::vector<float> got(sentinel.size());
-        ok = download_vec(output[p], got) &&
-             std::equal(got.begin() + valid, got.end(), sentinel.begin() + valid);
+        std::vector<float> got_wide(sentinel.size());
+        ok = download_vec(output[p], got) && download_vec(wide_output[p], got_wide) &&
+             std::equal(got.begin() + valid, got.end(), sentinel.begin() + valid) &&
+             std::equal(got_wide.begin() + valid, got_wide.end(), sentinel.begin() + valid);
+        if (!ok || std::memcmp(got.data(), got_wide.data(), valid * sizeof(float)) != 0) {
+            std::fprintf(stderr, "%s wide narrow pair differs from route 0 at %lld rows, output %d\n",
+                         name, static_cast<long long>(rows), p);
+            ok = false;
+            break;
+        }
         std::vector<float> baseline(sentinel.size());
         ok = ok && check_status(yuuka_gemm_wmma(stream, output[p].buf, activation.buf,
                                         packed[p].buf, width, rank, rows, dtype, event),
@@ -178,11 +261,12 @@ bool test_prefill_narrow_pair(yuuka_device * device, yuuka_stream * stream,
     }
     yuuka_plan_destroy(plan);
     for (int p = 0; p < 2; ++p) {
+        release(wide_output[p]);
         release(output[p]);
         release(packed[p]);
     }
     release(activation);
-    std::printf("%s narrow pair, %lld rows: %s\n", name,
+    std::printf("%s narrow pair + wide, %lld rows: %s\n", name,
                 static_cast<long long>(rows), ok ? "ok" : "FAILED");
     return ok;
 }
@@ -1087,10 +1171,14 @@ int main() {
             ok = test_prefill_q8_pair(device, stream, event, rows, false, pair_rng) && ok;
             ok = test_prefill_q8_pair(device, stream, event, rows, true, pair_rng) && ok;
         }
+        for (int64_t rows : {128, 131, 512, 2048}) {
+            ok = test_prefill_q8_pair_wide(device, stream, event, rows, pair_rng) && ok;
+        }
         const struct {
             yuuka_dtype dtype;
             const char * name;
         } narrow_cases[] = {
+            {YUUKA_DTYPE_F32, "F32"},
             {YUUKA_DTYPE_BF16, "BF16"},
             {YUUKA_DTYPE_F16, "F16"},
             {YUUKA_DTYPE_Q4_K, "Q4_K"},

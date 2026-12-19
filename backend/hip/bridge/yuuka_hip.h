@@ -12,7 +12,7 @@
 extern "C" {
 #endif
 
-#define YUUKA_HIP_ABI_VERSION 49
+#define YUUKA_HIP_ABI_VERSION 50
 
 #if defined(_WIN32)
 #define YUUKA_API __declspec(dllexport)
@@ -293,7 +293,14 @@ typedef enum yuuka_route {
      * route 0 keeps the existing chunkwise, prepared, and split-register
      * selection. The qwen4exp planner selects it on the gfx1151 fast prefill
      * route. */
-    YUUKA_ROUTE_GDN_ROWSPLIT = 1
+    YUUKA_ROUTE_GDN_ROWSPLIT = 1,
+    /* PREFILL_Q8_0_PAIR route 1 computes 32 channels of both matrices (64
+     * outputs) per wave and shares the activation operand across all four
+     * WMMA accumulators, packing generic decoded weight spans directly into
+     * the operand layout. It requires a rank divisible by 32 and supports
+     * every dense dtype the op accepts; route 0 keeps the 16-channel-per-matrix
+     * paired kernel. Both routes are bit-identical. */
+    YUUKA_ROUTE_PREFILL_PAIR_WIDE = 1
 } yuuka_route;
 
 /* HC_UP_READ_MIX_Q8 u[1] input selector: apply the HC_SCALE_SILU expression
@@ -579,8 +586,11 @@ static inline int yuuka_moe_padded_rows(uint64_t rows, uint64_t experts,
  *   [rows,streams], buf10 FP32 scales [rows,streams], buf11 int8 Q8_1 digits
  *   [rows,streams*hidden], buf12 float2 block scales
  *   [rows,streams*hidden/32]. Every stage keeps the arithmetic of the split op
- *   it replaces; only the memory round trips between them are removed.
- *   u[1] selects the norm operand: 0 stages the updated residual row in LDS,
+ *   it replaces; only the memory round trips between them are removed. When the
+ *   expert rows are F16 and 16-byte aligned, the reduce reads eight columns per
+ *   lane per iteration with a 16-byte vector load unpacked into two float4
+ *   accumulators; the per-column arithmetic is unchanged. u[1] selects the norm
+ *   operand: 0 stages the updated residual row in LDS,
  *   1 re-reads the row the same workgroup just wrote.
  *
  * HC_CONCAT: prefill-only batched input interleave for the MTP draft block.
@@ -844,7 +854,14 @@ YUUKA_API yuuka_status yuuka_gemv_batch(yuuka_stream * stream, yuuka_buffer * ou
  *                        F16, F32, Q4_K, Q5_K, Q6_K, or IQ4_XS; gfx1151 only,
  *                        n_in aligned to the dtype block and 32, n_out
  *                        multiple of 16. WMMA rounds the inputs and dequantized
- *                        weights to FP16. The opcode name is retained for ABI
+ *                        weights to FP16. route 0 is the 16-channel-per-matrix
+ *                        paired kernel; route 1
+ *                        (YUUKA_ROUTE_PREFILL_PAIR_WIDE) computes 32 channels of
+ *                        both matrices per wave when n_out is divisible by 32,
+ *                        sharing the activation operand across four WMMA
+ *                        accumulators and packing generic decoded weight spans
+ *                        directly into the operand layout. Both routes are
+ *                        bit-identical. The opcode name is retained for ABI
  *                        compatibility.
  *   GEMM with path MMQ:  buf0 packed weights, buf1 Q8_1 int8 activations,
  *                        buf2 FP32 out, buf3 float2 block scales;

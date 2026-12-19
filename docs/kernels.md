@@ -151,7 +151,7 @@ deliberately not split per directory.
 | `gemv/gemv_i8.hip` | int8 matvec | `dp4a` decode forms and the fused quantize-inside-block variant |
 | `gemm/gemm.hip` | dense GEMM | F32/F16/BF16 rocBLAS GEMM |
 | `gemm/gemm_blas.hip` | BLAS GEMM | F16/BF16 BLAS GEMM and the F32↔F16/BF16 casts |
-| `gemm/wmma_gemm.hip` | FP16 WMMA prefill | Wide and clustered tiles, SwiGLU epilogue (FP32 or F16), SSM-convolution fusion, Q8_0 pair |
+| `gemm/wmma_gemm.hip` | FP16 WMMA prefill | Wide and clustered tiles, SwiGLU epilogue (FP32 or F16), SSM-convolution fusion, paired narrow beta/alpha (route 0/1) |
 | `gemm/gemm_bf16_wmma.hip` | BF16 WMMA prefill | Direct BF16 WMMA and the packed-input form |
 | `gemm/mmq_gemm.hip` | int8 MMQ | Generic, direct, and W8A8 blocked/tail tiles, tiled Q8 activations, row-major and tiled Q8_1 quantizers, the SwiGLU+Q8_1 and Q8_0 pair+tiled-Q8 fusions |
 | `gemm/mmq_tile.cuh` | int8 MMQ | Fragment layout and the `stage_weights_with` hook |
@@ -526,9 +526,23 @@ a shared activation tile. On gfx1151 at 128 rows or more it accepts equal-shaped
 Q8_0, BF16, F16, F32, Q4_K, Q5_K, Q6_K, or IQ4_XS recurrent weights when the
 hidden width meets the dtype's K alignment and the rank is 16-aligned; every
 generic path decodes the same F16 operands and keeps the single-matrix WMMA
-accumulation order. On the GSQ checkpoint's 30 GDN layers the fused BF16 pair
-is 5.55 ms of the 512-row attribution total. The decode counterpart uses the
-same streaming pair kernel over the 512-value K step for equal-dtype narrow
+accumulation order. ABI 50 adds route 1
+(`YUUKA_ROUTE_PREFILL_PAIR_WIDE`, `Options.DisablePrefillPairWide` /
+`YUUKA_QWEN4_NO_PREFILL_PAIR_WIDE=1` opt-out): one warp computes 32 channels of
+both matrices (64 outputs) per 16-row panel, sharing one activation operand
+across four WMMA accumulators and keeping separate accumulator arrays per
+panel so the compiler schedules all four weight operands ahead of the WMMA
+group. Q8_0 uses the pinned magic decode; generic dtypes decode each weight
+span to F16 once and `narrow_span_operand` bit-copies the half words directly
+into the WMMA operand layout, replacing route 0's FP32/half2 conversion
+round-trip. Route 1 requires a rank divisible by 32 and is bit-identical to
+route 0 (bitwise native and real-model gates at 128/512/2048 rows and repeated
+prefill). The planner schedules the pair before the other GDN projections and
+selects route 1 for every 32-aligned rank except Q8_0 arms below 1024 rows,
+where route 0 is measured faster; route 0 stays the rank-16 and opt-out arm.
+On the GSQ checkpoint at 2048 rows the 30 paired ops move from 15.68-15.89 ms
+to 8.21-8.46 ms (P6 target <= 8-9 ms met). The decode counterpart uses the same
+streaming pair kernel over the 512-value K step for equal-dtype narrow
 beta/alpha matrices and is gated behind `Options.PrefillFastNumerics` (and
 `NoPairFusion`/`ForceDecodeGemv` for A/B) so the tier-1 exact-output contract
 keeps its per-row matvecs.
@@ -1079,13 +1093,37 @@ to the three-op sequence; `hip_hc_correctness` compares them at 1/7/64/129/512
 rows, at row offsets 0/7/512/1024, for F16 expert rows, a BF16 shared gate, and
 Q8_0/Q4_K/Q5_K/Q6_K injection weights. The expert rows may be read as F16 with
 `YUUKA_OP_FLAG_MOE_OUT_F16`, which is the round-to-nearest image of the FP32
-rows and therefore not bit-identical to the FP32 form; the planner keeps FP32
-(`Options.PrefillMoEOutF16` selects F16) because the fused reduce measured no
-faster on F16 rows and the flag moves the fast-route cosine. The op requires
-four streams, `hidden % 4 == 0`, `(hidden * streams) % 128 == 0`, and a row that
-fits the 56 KiB LDS stage.
+rows and therefore not bit-identical to the FP32 form. The F16 path reads eight
+columns per lane per iteration with a 16-byte nontemporal vector load unpacked
+into two float4 accumulators (using the four-column path when the row is not
+16-byte aligned); each column keeps the same ascending-slot sum, shared-expert
+term, residual update, and per-column arithmetic as the four-column path and
+the split sequence, so the native F16 cases remain byte-identical; an
+8-byte-aligned F16 base exercises the four-column fallback in the same test. On the
+gfx1151 fast route the planner now defaults to F16 expert rows when the fused
+reduce is active (`Options.DisablePrefillMoEOutF16` /
+`YUUKA_QWEN4_NO_MOE_OUT_F16=1` keep FP32 rows for A/B) because the vectorized
+half-read reduce moved the 2048-row three-pair median down 71.34 -> 64.37 ms,
+reduce 63.73 -> 51.81 ms, and whole-plan wall -18.19 ms; the fast-route
+top-10, greedy, and teacher-forced PPL gates pass and the cosine range stays
+recorded as 0.988-0.997. The op requires four streams, `hidden % 4 == 0`,
+`(hidden * streams) % 128 == 0`, and a row that fits the 56 KiB LDS stage.
 
-ABI 49 is the current version. It adds optional side-stream plan ranges:
+ABI 50 is the current version. It adds `YUUKA_ROUTE_PREFILL_PAIR_WIDE` (route 1)
+on `PREFILL_Q8_0_PAIR`: the 64-output paired kernel computes 32 channels of both
+beta and alpha matrices per wave, shares one activation operand across four
+WMMA accumulators, uses panel-local accumulator arrays, and supports every dense
+dtype of the op with a 32-aligned rank; route 0 keeps the 16-channel kernel and
+both routes are bit-identical. `hip_prefill_blas_bf16` checks route 1 against
+route 0 and the single-matrix WMMA reference for Q8_0, BF16, F16, Q4_K, Q5_K,
+Q6_K, and IQ4_XS, including partial tiles; `hip_plan_validation` pins the route,
+rank, and dtype rejections, and `hip.TestPrefillPairVariantPlan` pins the Go
+variant wrapper. The same release defaults the fast-route fused-reduce F16
+expert rows to `YUUKA_OP_FLAG_MOE_OUT_F16` with the vectorized half-read reduce
+described above; `Options.DisablePrefillMoEOutF16` /
+`YUUKA_QWEN4_NO_MOE_OUT_F16=1` keep FP32 rows.
+
+ABI 49 adds optional side-stream plan ranges:
 `yuuka_plan_add_parallel(plan, begin, end, join)` registers ordered,
 non-overlapping `[begin, end)` ranges that execute on a caller-owned side
 stream between plan-owned fork/join events, with the main stream waiting for
@@ -1484,9 +1522,12 @@ calls produce the same logits. Three flags expose the alternatives:
   It is the bit-exactness oracle of `hip_moe_f16_tile_invariance` and the A/B arm
   of the Phase 7 measurement; no production session sets it.
 - `YUUKA_OP_FLAG_MOE_OUT_F16` writes the down rows as F16, which is the
-  round-to-nearest image of the FP32 rows. It exists for the fused reduce of the
-  next phase; the model path keeps FP32, because a separate F16 reduce is
-  measured neutral and would move the fast-route cosine.
+  round-to-nearest image of the FP32 rows. It feeds the fused reduce; on the
+  gfx1151 fast route the vectorized half-read reduce is the measured default
+  (`Options.DisablePrefillMoEOutF16` / `YUUKA_QWEN4_NO_MOE_OUT_F16=1` keep FP32
+  rows for A/B), moving the 2048-row median down 71.34 -> 64.37 ms, reduce
+  63.73 -> 51.81 ms, and wall -18.19 ms while the fast-route top-10, greedy,
+  and PPL gates pass and the cosine range stays recorded as 0.988-0.997.
 - `YUUKA_OP_FLAG_MOE_F16_TILES` selects the 16-row-padded bucket and occupied
   work-tile schedule described in section 5.8. It is the production gfx1151
   schedule; the reference route and the tiles flag are exclusive.
@@ -1660,7 +1701,8 @@ declaration. The per-shape cells and the achieved rate of each route are in
 | HC up/read-mix Q8 | Q8_0/Q4_K/Q5_K/Q6_K, rank 256, hidden 2048 | `HC_UP_READ_MIX_Q8` (+ `YUUKA_ROUTE_HC_MIX_LEGACY`, `YUUKA_HC_MIX_INPUT_SCALED_SILU`) | 179-191 staged (Q8_0 181-184) / 178-192 legacy with 1-8 spills on some modes | 32,768 static | Bit-identical across routes, F16/FP32 and scaled-SiLU inputs, and partial row tiles; both routes run at 8 waves/SIMD; staged uses zero spills |
 | Packed QSA pipeline, 8:1 | F16 KV, 256-wide heads | `QSA_ATTENTION` route 0 (+ `QSA_SINGLE_ROW`) | 182 dense / 187 sparse | 26,368 dense / 34,612 sparse static | Dense within 6.9e-6 of host and 1.8e-8 of legacy at 64/79/128 rows and positions 0/1920/1985; sparse within 4.0e-6 of host and 1.0e-8 of legacy at 2/3/4/5/64 rows; pre-budget dense split bit-identical to separate launches at 64/64 and 128/64 rows |
 | Legacy packed four-query QSA tile, 8:1 | F16 KV, 256-wide heads | `QSA_ATTENTION` route `YUUKA_ROUTE_QSA_LEGACY` (+ `QSA_SINGLE_ROW`) | 198 sparse / 251 dense | 30,152 sparse static / 51,200 dense dynamic | 0 at one row, 7.45e-9 at 64/65; 2.93e-6 sparse vs host; legacy A/B arm |
-| Fused MoE reduce + HC combine | FP32 or F16 expert rows, four streams | `MOE_REDUCE_HC_COMBINE_Q8` | 42 (LDS stage) / 46 (re-read) | 5,264 static + 32,768 dynamic | Bit-identical to reduce + write-combine + norm/quant |
+| Fused MoE reduce + HC combine | FP32 or F16 expert rows, four streams | `MOE_REDUCE_HC_COMBINE_Q8` (F16 path vectorized half-read) | 42-59 (F16 46-59) | 5,264 static + 32,768 dynamic | Bit-identical to reduce + write-combine + norm/quant; F16 expert rows are the RNE image of FP32 rows and the fast-route fused default |
+| Paired narrow beta/alpha | Q8_0/BF16/F16/F32/Q4_K/Q5_K/Q6_K/IQ4_XS, N%16==0 | `PREFILL_Q8_0_PAIR` route `YUUKA_ROUTE_PREFILL_PAIR_WIDE` | 102-138 route 1 (Q8_0 127; Q6_K 192 with 40 B scratch) | 0 | Bit-identical to route 0 and the single-matrix WMMA reference; route 1 shares one activation operand across four WMMA accumulators and packs generic spans directly into the operand layout |
 | Cached F16 activation cast | FP32 -> F16, 16-byte spans | `CAST_F16` | 14 (vector) / 7 (scalar) | 0 | Bit-identical to the GEMM's in-tile conversion |
 
 All selected routes have zero scratch except the two register-expert kernels,

@@ -638,6 +638,9 @@ func BenchmarkRealQwen4GPUAttribution(b *testing.B) {
 	// serial on the main stream instead of overlapping it with the routed
 	// experts on the side stream.
 	q4.DisablePrefillSharedExpertOverlap = os.Getenv("YUUKA_QWEN4_NO_SHARED_EXPERT_OVERLAP") == "1"
+	// YUUKA_QWEN4_NO_PREFILL_PAIR_WIDE=1 keeps the route-0 16-channel paired
+	// kernel instead of the 64-output P6 wide pair kernel.
+	q4.DisablePrefillPairWide = os.Getenv("YUUKA_QWEN4_NO_PREFILL_PAIR_WIDE") == "1"
 	if text := os.Getenv("YUUKA_QWEN4_DENSE_TILE"); text != "" {
 		n, err := strconv.Atoi(text)
 		require(err)
@@ -663,7 +666,9 @@ func BenchmarkRealQwen4GPUAttribution(b *testing.B) {
 	q4.DisablePrefillW8A8 = os.Getenv("YUUKA_QWEN4_NO_W8A8") == "1"
 	// YUUKA_QWEN4_NO_W8A8=1 is the P3 A/B arm: it keeps the P2.4 row-major
 	// Q8_1 producers and legacy direct Q8_0 tiles.
-	q4.PrefillMoEOutF16 = os.Getenv("YUUKA_QWEN4_MOE_OUT_F16") == "1"
+	// YUUKA_QWEN4_NO_MOE_OUT_F16=1 is the P6 A/B arm: it keeps the routed
+	// expert down rows in FP32 instead of F16 for the fused reduce.
+	q4.DisablePrefillMoEOutF16 = os.Getenv("YUUKA_QWEN4_NO_MOE_OUT_F16") == "1"
 	q4.DisableMoETiles = os.Getenv("YUUKA_QWEN4_NO_MOE_TILES") == "1"
 	// YUUKA_QWEN4_NO_MOE_TILES=1 is the P1.1 A/B arm: it restores the legacy
 	// scatter and the unpadded F16 loop for the attribution comparison.

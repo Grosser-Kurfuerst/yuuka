@@ -32,6 +32,7 @@ func TestModelOptionPartition(t *testing.T) {
 		"DisablePrefillDensePrefetch", "DisablePrefillHCMixRetile",
 		"DisablePrefillAttentionFusion", "DisablePrefillHCCombineNorm", "DisablePrefillHCQ8", "DisablePrefillReduceCombine", "DisablePrefillSSMConv", "DisablePrefillW8A8",
 		"DisablePrefillSharedExpertFusion", "DisablePrefillSharedExpertOverlap",
+		"DisablePrefillPairWide",
 		"DisablePrefillQSAPipeline", "DisablePrefillQSADenseSplit", "DisablePrefillGDNRowSplit", "DisableQSAPacked", "DisableRouterTile", "DisableVerifyStreaming", "EnableGraph", "ForceDecodeGemv", "ForceMoEF32Grouped",
 		"ForceMoEQ8", "ForceTiledAttention", "GraphMinSteps", "HCNormBF16",
 		"Int8Matvec", "KVType", "KVTypeSet", "LegacyBlasAttention", "LegacyDeltaNet",
@@ -39,7 +40,7 @@ func TestModelOptionPartition(t *testing.T) {
 		"DisableMoEF16Wide",
 		"NoPairFusion", "NoResidualFusion", "PackedHCDown", "PrefillChunk",
 		"PrefillDenseThreads", "PrefillDenseTile", "PrefillExpertRoute",
-		"PrefillFastNumerics", "PrefillMoEOutF16", "PrefillRowLimit",
+		"DisablePrefillMoEOutF16", "PrefillFastNumerics", "PrefillRowLimit",
 		"PrequantizedInt8", "ReencodePrefillQ8", "TraceQSASelection",
 	}
 	sort.Strings(want)
