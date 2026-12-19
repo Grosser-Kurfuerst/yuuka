@@ -76,6 +76,14 @@ yuuka_status validate_gemm_plan_op(const yuuka_op & op) {
     const bool mmq_tiled_legacy = (op.flags & YUUKA_OP_FLAG_MMQ_TILED_LEGACY) != 0;
     const bool mmq_silu_f16 = (op.flags & YUUKA_OP_FLAG_MMQ_SILU_F16) != 0;
     const bool input_16bit = path == YUUKA_GEMM_PATH_BLAS || packed_hc;
+    if (wide_f16) {
+        if (op.route != YUUKA_ROUTE_DEFAULT &&
+            op.route != YUUKA_ROUTE_GEMM_F16_LEGACY) {
+            return fail(YUUKA_ERR_UNSUPPORTED, "unknown F16_128 GEMM route %u", op.route);
+        }
+    } else if (op.route != YUUKA_ROUTE_DEFAULT) {
+        return fail(YUUKA_ERR_UNSUPPORTED, "unknown GEMM route %u", op.route);
+    }
     if ((op.flags & YUUKA_OP_FLAG_F16_ACT) != 0 && !wide_f16) {
         return fail(YUUKA_ERR_INVALID_ARGUMENT, "F16 activation flag requires the wide F16 path");
     }
@@ -524,15 +532,18 @@ yuuka_status launch_gemm_dispatch(yuuka_op const & op, yuuka_stream * owner,
                 head_stride, rot_dim, op.f[0], op.f[1],
                 attn_kv_store ? static_cast<int>(op.n[5]) : 0,
                 attn_kv_store ? op.u[2] : 0, attn_kv_store ? op.u[3] : 0,
-                static_cast<uint32_t>(displacement), position, stream);
+                static_cast<uint32_t>(displacement), position,
+                op.route == YUUKA_ROUTE_GEMM_F16_LEGACY, stream);
         } else if ((op.flags & YUUKA_OP_FLAG_SSM_CONV) != 0) {
             launched = yuuka::launch_gemm_f16_ssm_conv(
                 out, op_ptr<float>(op, 3), op_ptr<const void>(op, 1), w,
-                op_ptr<const float>(op, 4), n_in, n_out, batch, dtype, stream);
+                op_ptr<const float>(op, 4), n_in, n_out, batch, dtype,
+                op.route == YUUKA_ROUTE_GEMM_F16_LEGACY, stream);
         } else {
             launched = yuuka::launch_gemm_f16_wide(
                 out, op_ptr<const void>(op, 1), w, n_in, n_out, batch, dtype,
-                op.flags, op.u[2], op.u[3], stream);
+                op.flags, op.u[2], op.u[3], op.route == YUUKA_ROUTE_GEMM_F16_LEGACY,
+                stream);
         }
         if (!launched) {
             return fail(YUUKA_ERR_UNSUPPORTED,

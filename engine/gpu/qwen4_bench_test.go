@@ -619,6 +619,9 @@ func BenchmarkRealQwen4GPUAttribution(b *testing.B) {
 	// YUUKA_QWEN4_NO_MOE_F16_WIDE=1 is the P4 A/B arm: it keeps the 256-thread
 	// narrow tiled F16 expert kernels instead of the 512-thread wide tile.
 	q4.DisablePrefillDenseF16 = os.Getenv("YUUKA_QWEN4_DISABLE_DENSE_F16") == "1"
+	// YUUKA_QWEN4_NO_DENSE_PREFETCH=1 is the P5.1 A/B arm: it keeps the
+	// pre-P5.1 wide F16 dense loop and launch order without register prefetch.
+	q4.DisablePrefillDensePrefetch = os.Getenv("YUUKA_QWEN4_NO_DENSE_PREFETCH") == "1"
 	if text := os.Getenv("YUUKA_QWEN4_DENSE_TILE"); text != "" {
 		n, err := strconv.Atoi(text)
 		require(err)

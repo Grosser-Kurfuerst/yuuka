@@ -85,9 +85,13 @@ and routed-expert matrices to Q8_0 at load, reports and admits the extra
 `PrefillReencodeBytes`, and leaves decode on the original weights. The `qwen4exp` fast prefill
 route also takes the wide F16 WMMA dense GEMM (256 output channels by 128
 tokens with a 512-thread block, plus a 128-channel reference tile,
-Q8_0/BF16/F16 weights decoded on the fly, an optional cached F16 activation
-copy, and a magic-number Q8_0 decode) for the measured dense
-projection classes, the paired
+Q8_0/BF16/F16/Q4_K/Q5_K/Q6_K/IQ4_XS weights decoded on the fly, an optional
+cached F16 activation copy, and a magic-number Q8_0 decode) for the measured
+dense projection classes; its default kernel prefetches one K64 activation/weight
+stage into registers with a `sched_barrier` and groups four channel blocks per
+token tile on outputs of at least 16 channel blocks, while
+`Options.DisablePrefillDensePrefetch` keeps the pre-P5.1 loop and launch order
+for A/B. The route also takes the paired
 Q8_0 beta/alpha projection, and the Q8_0 hyper-connection fusions
 (`HC_NORM_QUANT_Q8` for norm/inject/Q8_1 and `HC_UP_READ_MIX_Q8` for the
 Q8_0/Q6_K up projection plus read-mix); these are gfx1151-only selections with

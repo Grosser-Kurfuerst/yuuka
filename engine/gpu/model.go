@@ -267,6 +267,11 @@ type Qwen4ExpOptions struct {
 	// 256-thread transpose form. Measurement only.
 	PrefillDenseThreads int
 
+	// DisablePrefillDensePrefetch restores the pre-P5.1 wide F16 dense kernel
+	// (one-stage blocking loads, no register prefetch, weight-fastest launch
+	// order) for A/B measurement. Both forms are bit-identical.
+	DisablePrefillDensePrefetch bool
+
 	// DisablePrefillSSMConv keeps the standalone four-tap convolution before
 	// the gated delta-net recurrence instead of fusing it into the wide F16
 	// input projection's epilogue. It exists so the two routes can be compared

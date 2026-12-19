@@ -12,7 +12,7 @@
 extern "C" {
 #endif
 
-#define YUUKA_HIP_ABI_VERSION 43
+#define YUUKA_HIP_ABI_VERSION 44
 
 #if defined(_WIN32)
 #define YUUKA_API __declspec(dllexport)
@@ -266,7 +266,11 @@ typedef enum yuuka_route {
     YUUKA_ROUTE_MOE_SELECTED = 5,
     /* LM_HEAD routes. */
     YUUKA_ROUTE_LM_HEAD_STREAMING = 0,
-    YUUKA_ROUTE_LM_HEAD_WIDE = 1
+    YUUKA_ROUTE_LM_HEAD_WIDE = 1,
+    /* GEMM F16_128 keeps the pre-P5.1 one-stage staging loop and direct
+     * launch order instead of the register-prefetched kernel. A/B measurement
+     * only; both forms are bit-identical. */
+    YUUKA_ROUTE_GEMM_F16_LEGACY = 1
 } yuuka_route;
 
 /* Op flags, gate modes and dtypes are defined in yuuka_types.h, which the
@@ -436,7 +440,8 @@ static inline int yuuka_moe_padded_rows(uint64_t rows, uint64_t experts,
  * F16 copy of n[2] * n[0] halves instead of FP32. With
  * YUUKA_OP_FLAG_SSM_CONV the epilogue fuses the four-tap depthwise
  * convolution: buf2 is the convolved output, buf3 the raw boundary rows, and
- * buf4 the FP32 taps; u[2] must be 0 or 256 and u[3] 0 or 512. */
+ * buf4 the FP32 taps; u[2] must be 0 or 256 and u[3] 0 or 512. route may be
+ * YUUKA_ROUTE_DEFAULT or YUUKA_ROUTE_GEMM_F16_LEGACY. */
 #define YUUKA_GEMM_PATH_F16_128 5u
 /* The F16_128 path also carries the two QSA attention projection epilogue flags
  * YUUKA_OP_FLAG_ATTN_NORM_ROPE and YUUKA_OP_FLAG_ATTN_KV_STORE. See their

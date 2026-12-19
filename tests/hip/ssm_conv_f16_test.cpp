@@ -74,9 +74,11 @@ bool add_cast(yuuka_plan * plan, yuuka_buffer * src, yuuka_buffer * dst, uint64_
 
 bool add_gemm(yuuka_plan * plan, yuuka_buffer * w, yuuka_buffer * x16,
               yuuka_buffer * out, yuuka_buffer * raw, yuuka_buffer * taps,
-              int64_t n_in, int64_t n_out, int64_t rows, uint32_t dtype, bool fused) {
+              int64_t n_in, int64_t n_out, int64_t rows, uint32_t dtype, bool fused,
+              uint32_t route = YUUKA_ROUTE_DEFAULT) {
     yuuka_op op{};
     op.code = YUUKA_OP_GEMM;
+    op.route = route;
     op.flags = YUUKA_OP_FLAG_F16_ACT;
     op.buf[0] = w;
     op.buf[1] = x16;
@@ -208,7 +210,7 @@ int compare_round(const geometry & g, int64_t rows, int round,
 // run_case submits both arms with identical inputs over two chunks so the
 // second chunk's boundary rows read the first chunk's carry state.
 int run_case(context & ctx, const geometry & g, int64_t rows, uint32_t seed,
-             uint32_t dtype) {
+             uint32_t dtype, uint32_t route = YUUKA_ROUTE_DEFAULT) {
     const int64_t key_dim = g.groups * g.state;
     CHECK(2 * key_dim + g.inner == g.conv_dim);
     CHECK(g.inner == g.heads * g.state);
@@ -289,7 +291,7 @@ int run_case(context & ctx, const geometry & g, int64_t rows, uint32_t seed,
                        g.state, g.conv_dim, g.inner, false);
     ok = ok && add_cast(fused, xb.buf, x16.buf, uint64_t(n_in) * uint64_t(rows)) &&
          add_gemm(fused, w.buf, x16.buf, conv_out.buf, raw.buf, tapsb.buf, g.hidden,
-                  g.conv_dim, rows, dtype, true) &&
+                  g.conv_dim, rows, dtype, true, route) &&
          add_recurrent(fused, conv_state[1].buf, rec_state[1].buf, raw.buf, zb.buf,
                        alphab.buf, betab.buf, convwb.buf, dtb.buf, ab.buf, normb.buf,
                        out_fused.buf, conv_out.buf, prepared[1].buf, rows, g.groups, g.heads,
@@ -334,7 +336,11 @@ int main() {
     if (status == 0) status = run_case(ctx, g, 129, 12, YUUKA_DTYPE_Q8_0);
     if (status == 0) status = run_case(ctx, g, 161, 13, YUUKA_DTYPE_Q8_0);
     if (status == 0) status = run_case(ctx, g, 512, 14, YUUKA_DTYPE_Q8_0);
-    if (status == 0) status = run_case(ctx, g, 129, 15, YUUKA_DTYPE_Q4_K);
+    // The Q4_K case runs the fused epilogue through the pre-P5.1 legacy route;
+    // the other cases use the production prefetched route. Both must match the
+    // split route bit for bit.
+    if (status == 0) status = run_case(ctx, g, 129, 15, YUUKA_DTYPE_Q4_K,
+                                       YUUKA_ROUTE_GEMM_F16_LEGACY);
     if (status == 0) status = run_case(ctx, g, 129, 16, YUUKA_DTYPE_Q5_K);
     if (status == 0) status = run_case(ctx, g, 129, 17, YUUKA_DTYPE_Q6_K);
     if (status == 0) status = run_case(ctx, g, 129, 18, YUUKA_DTYPE_IQ4_XS);

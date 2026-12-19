@@ -29,6 +29,7 @@ func TestModelOptionPartition(t *testing.T) {
 		"Blocks", "BlockSize", "DisableMoEPrefillF16", "DisableMoETiles",
 		"DisableMoEVerifySelected",
 		"DisablePackedHCDown", "DisablePrefillDenseF16", "DisablePrefillDenseMultiRow",
+		"DisablePrefillDensePrefetch",
 		"DisablePrefillAttentionFusion", "DisablePrefillHCCombineNorm", "DisablePrefillHCQ8", "DisablePrefillReduceCombine", "DisablePrefillSSMConv", "DisablePrefillW8A8",
 		"DisablePrefillSharedExpertFusion",
 		"DisableQSAPacked", "DisableRouterTile", "DisableVerifyStreaming", "EnableGraph", "ForceDecodeGemv", "ForceMoEF32Grouped",

@@ -60,6 +60,7 @@ const char * dtype_name(yuuka_dtype dtype) {
     switch (dtype) {
         case YUUKA_DTYPE_F32: return "F32";
         case YUUKA_DTYPE_F16: return "F16";
+        case YUUKA_DTYPE_BF16: return "BF16";
         case YUUKA_DTYPE_Q8_0: return "Q8_0";
         case YUUKA_DTYPE_Q4_K: return "Q4_K";
         case YUUKA_DTYPE_Q5_K: return "Q5_K";
@@ -586,6 +587,14 @@ std::vector<uint8_t> pack_dense_weights(yuuka_dtype dtype, int64_t n_in,
                 for (int i = 0; i < 12; ++i) block[4 + i] = uint8_t(rng() & 0xff);
                 for (int i = 0; i < 160; ++i) block[16 + i] = uint8_t(rng() & 0xff);
             }
+        } else if (dtype == YUUKA_DTYPE_Q4_K) {
+            for (int64_t b = 0; b < n_in / 256; ++b) {
+                uint8_t * block = dst + b * 144;
+                put_half(block, 0.002f);
+                put_half(block + 2, 0.001f);
+                for (int i = 0; i < 12; ++i) block[4 + i] = uint8_t(rng() & 0xff);
+                for (int i = 0; i < 128; ++i) block[16 + i] = uint8_t(rng() & 0xff);
+            }
         } else if (dtype == YUUKA_DTYPE_Q6_K) {
             for (int64_t b = 0; b < n_in / 256; ++b) {
                 uint8_t * block = dst + b * 210;
@@ -596,9 +605,135 @@ std::vector<uint8_t> pack_dense_weights(yuuka_dtype dtype, int64_t n_in,
                 }
                 put_half(block + 208, 0.002f);
             }
+        } else if (dtype == YUUKA_DTYPE_IQ4_XS) {
+            for (int64_t b = 0; b < n_in / 256; ++b) {
+                uint8_t * block = dst + b * 136;
+                put_half(block, 0.002f);
+                block[2] = block[3] = 0;
+                for (int i = 4; i < 8; ++i) block[i] = uint8_t(rng() & 0xff);
+                for (int i = 8; i < 136; ++i) block[i] = uint8_t(rng() & 0xff);
+            }
+        } else if (dtype == YUUKA_DTYPE_Q8_0) {
+            for (int64_t b = 0; b < n_in / 32; ++b) {
+                uint8_t * block = dst + b * 34;
+                put_half(block, 0.002f);
+                for (int i = 2; i < 34; ++i) block[i] = uint8_t(rng() & 0xff);
+            }
+        } else if (dtype == YUUKA_DTYPE_BF16) {
+            for (int64_t i = 0; i < n_in; ++i) {
+                const uint16_t bits = uint16_t(0x3D00u | (rng() & 0x7Fu));
+                std::memcpy(dst + i * 2, &bits, 2);
+            }
+        } else if (dtype == YUUKA_DTYPE_F16) {
+            for (int64_t i = 0; i < n_in; ++i) put_half(dst + i * 2, dist(rng));
         }
     }
     return packed;
+}
+
+// run_wide_f16_sweep measures the wide F16 dense route across the GSQ-RCO
+// projection shapes and the P5.1 A/B arms: the production register-prefetched
+// kernel, the pre-P5.1 legacy loop and launch order, and the 256-thread
+// transpose epilogue.
+int run_wide_f16_sweep(yuuka_device * device, yuuka_stream * stream,
+                       yuuka_event * event) {
+    constexpr int64_t rows = 2048;
+    const struct {
+        yuuka_dtype dtype;
+        int64_t n_in;
+        int64_t n_out;
+        const char * name;
+    } cells[] = {
+        {YUUKA_DTYPE_Q5_K, 2048, 8192, "attn q/qkv"},
+        {YUUKA_DTYPE_Q4_K, 2048, 8192, "attn q/qkv"},
+        {YUUKA_DTYPE_IQ4_XS, 2048, 8192, "attn q/qkv"},
+        {YUUKA_DTYPE_Q5_K, 2048, 4096, "recurrent gate"},
+        {YUUKA_DTYPE_IQ4_XS, 4096, 2048, "attention out"},
+        {YUUKA_DTYPE_Q5_K, 4096, 2048, "ssm out"},
+        {YUUKA_DTYPE_Q6_K, 4096, 2048, "ssm out"},
+        {YUUKA_DTYPE_BF16, 2048, 8192, "ple key"},
+        {YUUKA_DTYPE_BF16, 2048, 512, "attention k/v"},
+    };
+    const struct {
+        const char * name;
+        uint32_t route;
+        uint32_t threads;
+    } arms[] = {
+        {"default", YUUKA_ROUTE_DEFAULT, 0},
+        {"legacy", YUUKA_ROUTE_GEMM_F16_LEGACY, 0},
+        {"transpose", YUUKA_ROUTE_DEFAULT, 256},
+    };
+    std::mt19937 rng(24680);
+    bool ok = true;
+    for (const auto & cell : cells) {
+        if (!ok) break;
+        std::vector<uint8_t> weights =
+            pack_dense_weights(cell.dtype, cell.n_in, cell.n_out, rng);
+        std::vector<uint8_t> x16(size_t(cell.n_in * rows) * 2);
+        for (int64_t r = 0; r < rows; ++r) {
+            for (int64_t k = 0; k < cell.n_in; ++k) {
+                const float v = float(int((r * 37 + k * 13) % 97) - 48) / 256.0f;
+                put_half(x16.data() + (size_t(r) * size_t(cell.n_in) + size_t(k)) * 2, v);
+            }
+        }
+        Buffer wb, xb, ob;
+        ok = alloc(device, wb, weights.size()) &&
+             alloc(device, xb, x16.size()) &&
+             alloc(device, ob, size_t(cell.n_out * rows) * 4) &&
+             check_status(yuuka_memcpy_h2d(wb.buf, weights.data(), weights.size()),
+                          "wide sweep h2d w") &&
+             check_status(yuuka_memcpy_h2d(xb.buf, x16.data(), x16.size()),
+                          "wide sweep h2d x");
+        for (const auto & arm : arms) {
+            if (!ok) break;
+            yuuka_plan * plan = nullptr;
+            ok = check_status(yuuka_plan_create(device, &plan), "wide sweep plan");
+            yuuka_op op{};
+            op.code = YUUKA_OP_GEMM;
+            op.flags = YUUKA_OP_FLAG_F16_ACT;
+            op.route = arm.route;
+            op.buf[0] = wb.buf;
+            op.buf[1] = xb.buf;
+            op.buf[2] = ob.buf;
+            op.n[0] = uint64_t(cell.n_in);
+            op.n[1] = uint64_t(cell.n_out);
+            op.n[2] = uint64_t(rows);
+            op.u[0] = uint32_t(cell.dtype);
+            op.u[1] = YUUKA_GEMM_PATH_F16_128;
+            op.u[2] = 0;
+            op.u[3] = arm.threads;
+            if (ok) ok = check_status(yuuka_plan_add(plan, &op), "wide sweep plan add");
+            std::vector<double> samples;
+            for (int i = 0; ok && i < 7; ++i) {
+                const auto start = Clock::now();
+                ok = check_status(yuuka_plan_execute(plan, stream, 0, 0, 1, event),
+                                  "wide sweep execute") &&
+                     check_status(yuuka_event_wait(event), "wide sweep wait");
+                const double ms = elapsed_ms(start, Clock::now());
+                if (ok && i >= 2) samples.push_back(ms);
+            }
+            if (ok && samples.size() == 5) {
+                std::sort(samples.begin(), samples.end());
+                const double flops = 2.0 * double(cell.n_in) * double(cell.n_out) *
+                                     double(rows);
+                std::printf("WIDEF16 %-6s K=%lld N=%lld M=%lld %-15s %-9s "
+                            "median=%.3fms %.1fTF/s samples=",
+                            dtype_name(cell.dtype), static_cast<long long>(cell.n_in),
+                            static_cast<long long>(cell.n_out),
+                            static_cast<long long>(rows), cell.name, arm.name,
+                            samples[2], flops / (samples[2] / 1000.0) / 1e12);
+                for (size_t i = 0; i < samples.size(); ++i) {
+                    std::printf("%s%.3f", i == 0 ? "" : ",", samples[i]);
+                }
+                std::printf("\n");
+            }
+            if (plan != nullptr) yuuka_plan_destroy(plan);
+        }
+        release(ob);
+        release(xb);
+        release(wb);
+    }
+    return ok ? 0 : 1;
 }
 
 int run_moe_dense_cells(yuuka_device * device, yuuka_stream * stream,
@@ -697,9 +832,12 @@ int run_moe_dense_cells(yuuka_device * device, yuuka_stream * stream,
 
 int main(int argc, char ** argv) {
     bool dense = false, direct = false, qwen4_direct = false, sub128 = false;
+    bool wide_f16 = false;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--moe-dense") == 0) {
             dense = true;
+        } else if (std::strcmp(argv[i], "--wide-f16") == 0) {
+            wide_f16 = true;
         } else if (std::strcmp(argv[i], "--direct-mmq") == 0) {
             direct = true;
         } else if (std::strcmp(argv[i], "--qwen4-direct-mmq") == 0) {
@@ -707,8 +845,8 @@ int main(int argc, char ** argv) {
         } else if (std::strcmp(argv[i], "--sub128") == 0) {
             sub128 = true;
         } else {
-            std::fprintf(stderr, "usage: %s [--moe-dense] [--direct-mmq] "
-                                 "[--qwen4-direct-mmq] [--sub128]\n",
+            std::fprintf(stderr, "usage: %s [--moe-dense] [--wide-f16] "
+                                 "[--direct-mmq] [--qwen4-direct-mmq] [--sub128]\n",
                          argc == 0 ? "prefill_sweep" : argv[0]);
             return 2;
         }
@@ -726,6 +864,13 @@ int main(int argc, char ** argv) {
     }
     if (dense) {
         const int status = run_moe_dense_cells(device, stream, event);
+        yuuka_event_destroy(event);
+        yuuka_stream_destroy(stream);
+        yuuka_device_close(device);
+        return status;
+    }
+    if (wide_f16) {
+        const int status = run_wide_f16_sweep(device, stream, event);
         yuuka_event_destroy(event);
         yuuka_stream_destroy(stream);
         yuuka_device_close(device);

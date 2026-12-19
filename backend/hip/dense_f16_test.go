@@ -97,6 +97,7 @@ func TestGemmF16ActRoute(t *testing.T) {
 	x16 := testBuffer(t, dev, rows*nIn*2)
 	outRef := testBuffer(t, dev, rows*nOut*4)
 	outAct := testBuffer(t, dev, rows*nOut*4)
+	outLegacy := testBuffer(t, dev, rows*nOut*4)
 
 	planRef, err := dev.NewPlan()
 	mustHIP(t, err)
@@ -109,14 +110,24 @@ func TestGemmF16ActRoute(t *testing.T) {
 	mustHIP(t, err)
 	defer planAct.Close()
 	mustHIP(t, planAct.AddCastF16At(xb, 0, x16, 0, rows*nIn))
-	mustHIP(t, planAct.AddGemmF16ActAt(w, 0, x16, 0, outAct, 0, nIn, nOut, rows, tensor.Q8_0, 256, 512))
+	mustHIP(t, planAct.AddGemmF16ActAt(w, 0, x16, 0, outAct, 0, nIn, nOut, rows, tensor.Q8_0, 256, 512, GemmF16Default))
 	mustHIP(t, planAct.Execute(stream, 0, 0, true, nil))
+	mustHIP(t, stream.Synchronize())
+
+	planLegacy, err := dev.NewPlan()
+	mustHIP(t, err)
+	defer planLegacy.Close()
+	mustHIP(t, planLegacy.AddCastF16At(xb, 0, x16, 0, rows*nIn))
+	mustHIP(t, planLegacy.AddGemmF16ActAt(w, 0, x16, 0, outLegacy, 0, nIn, nOut, rows, tensor.Q8_0, 256, 512, GemmF16Legacy))
+	mustHIP(t, planLegacy.Execute(stream, 0, 0, true, nil))
 	mustHIP(t, stream.Synchronize())
 
 	got := make([]float32, len(ref))
 	mustHIP(t, dev.DownloadFloats(got, outRef))
 	act := make([]float32, len(ref))
 	mustHIP(t, dev.DownloadFloats(act, outAct))
+	legacy := make([]float32, len(ref))
+	mustHIP(t, dev.DownloadFloats(legacy, outLegacy))
 	tolerance := math.Max(1e-5, 2e-3*peak)
 	for i := range got {
 		if delta := math.Abs(float64(got[i] - ref[i])); !(delta <= tolerance) {
@@ -125,6 +136,15 @@ func TestGemmF16ActRoute(t *testing.T) {
 		if math.Float32bits(act[i]) != math.Float32bits(got[i]) {
 			t.Fatalf("element %d: F16-activation route %g, FP32 route %g", i, act[i], got[i])
 		}
+		if math.Float32bits(legacy[i]) != math.Float32bits(got[i]) {
+			t.Fatalf("element %d: legacy wide route %g, default route %g", i, legacy[i], got[i])
+		}
+	}
+	if ops := planAct.Ops(); len(ops) != 2 || ops[1].Route != 0 {
+		t.Fatalf("default wide plan route = %+v, want route 0", ops)
+	}
+	if ops := planLegacy.Ops(); len(ops) != 2 || ops[1].Route != RouteGemmF16Legacy {
+		t.Fatalf("legacy wide plan route = %+v, want legacy route", ops)
 	}
 }
 
@@ -139,14 +159,17 @@ func TestGemmF16ActRouteRejects(t *testing.T) {
 	w := testBuffer(t, dev, 64*1024)
 	x16 := testBuffer(t, dev, 128*512*2)
 	out := testBuffer(t, dev, 128*256*4)
-	if err := plan.AddGemmF16ActAt(w, 0, x16, 0, out, 0, 512, 128, 128, tensor.Q8_0, 256, 512); err == nil {
+	if err := plan.AddGemmF16ActAt(w, 0, x16, 0, out, 0, 512, 128, 128, tensor.Q8_0, 256, 512, GemmF16Default); err == nil {
 		t.Fatal("256-channel tile with a 128-wide output was accepted")
 	}
-	if err := plan.AddGemmF16ActAt(w, 0, x16, 0, out, 0, 512, 256, 128, tensor.Q8_0, 256, 1024); err == nil {
+	if err := plan.AddGemmF16ActAt(w, 0, x16, 0, out, 0, 512, 256, 128, tensor.Q8_0, 256, 1024, GemmF16Default); err == nil {
 		t.Fatal("unknown wave layout was accepted")
 	}
-	if err := plan.AddGemmF16ActAt(w, 0, x16, 0, out, 0, 512, 256, 128, tensor.Q8_0, 0, 512); err == nil {
+	if err := plan.AddGemmF16ActAt(w, 0, x16, 0, out, 0, 512, 256, 128, tensor.Q8_0, 0, 512, GemmF16Default); err == nil {
 		t.Fatal("undersized F16 activation was accepted")
+	}
+	if err := plan.AddGemmF16ActAt(w, 0, x16, 0, out, 0, 512, 256, 128, tensor.Q8_0, 256, 512, GemmF16Variant(7)); err == nil {
+		t.Fatal("unknown wide F16 variant was accepted")
 	}
 }
 

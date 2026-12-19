@@ -61,11 +61,12 @@ std::vector<uint8_t> make_weights(uint32_t dtype, int64_t n_in, int64_t n_out,
 int run_arm(context & ctx, yuuka_buffer * w, yuuka_buffer * x, yuuka_buffer * x16,
             yuuka_buffer * out, int64_t n_in, int64_t n_out, int64_t rows,
             uint32_t dtype, bool act_f16, uint32_t channel_tile, uint32_t threads,
-            std::vector<float> & result) {
+            uint32_t route, std::vector<float> & result) {
     yuuka_plan * plan = nullptr;
     CHECK_STATUS(yuuka_plan_create(ctx.device, &plan));
     yuuka_op op{};
     op.code = YUUKA_OP_GEMM;
+    op.route = route;
     op.flags = act_f16 ? YUUKA_OP_FLAG_F16_ACT : 0;
     op.buf[0] = w;
     op.buf[1] = act_f16 ? x16 : x;
@@ -129,29 +130,35 @@ int run_case(context & ctx, uint32_t dtype, int64_t n_in, int64_t n_out, int64_t
     yuuka_buffer * out_128 = upload(ctx, nullptr, size_t(n_out * rows) * 4);
     yuuka_buffer * out_256 = upload(ctx, nullptr, size_t(n_out * rows) * 4);
     yuuka_buffer * out_512 = upload(ctx, nullptr, size_t(n_out * rows) * 4);
+    yuuka_buffer * out_legacy = upload(ctx, nullptr, size_t(n_out * rows) * 4);
     CHECK(w != nullptr && xb != nullptr && x16 != nullptr && out_ref != nullptr &&
-          out_128 != nullptr && out_256 != nullptr && out_512 != nullptr);
+          out_128 != nullptr && out_256 != nullptr && out_512 != nullptr &&
+          out_legacy != nullptr);
     if (cast_activation(ctx, xb, x16, n_in * rows) != 0) {
         return 1;
     }
 
-    std::vector<float> reference, arm128, arm256, arm512;
+    std::vector<float> reference, arm128, arm256, arm512, legacy;
     int status = 0;
     if (status == 0) {
         status = run_arm(ctx, w, xb, x16, out_ref, n_in, n_out, rows, dtype, false,
-                         128, 256, reference);
+                         128, 256, YUUKA_ROUTE_DEFAULT, reference);
     }
     if (status == 0) {
         status = run_arm(ctx, w, xb, x16, out_128, n_in, n_out, rows, dtype, true,
-                         128, 256, arm128);
+                         128, 256, YUUKA_ROUTE_DEFAULT, arm128);
     }
     if (status == 0) {
         status = run_arm(ctx, w, xb, x16, out_256, n_in, n_out, rows, dtype, true,
-                         256, 256, arm256);
+                         256, 256, YUUKA_ROUTE_DEFAULT, arm256);
     }
     if (status == 0) {
         status = run_arm(ctx, w, xb, x16, out_512, n_in, n_out, rows, dtype, true,
-                         256, 512, arm512);
+                         256, 512, YUUKA_ROUTE_DEFAULT, arm512);
+    }
+    if (status == 0) {
+        status = run_arm(ctx, w, xb, x16, out_legacy, n_in, n_out, rows, dtype, true,
+                         256, 512, YUUKA_ROUTE_GEMM_F16_LEGACY, legacy);
     }
     if (status != 0) {
         return status;
@@ -161,14 +168,17 @@ int run_case(context & ctx, uint32_t dtype, int64_t n_in, int64_t n_out, int64_t
     const bool same_128 = std::memcmp(reference.data(), arm128.data(), bytes) == 0;
     const bool same_256 = std::memcmp(reference.data(), arm256.data(), bytes) == 0;
     const bool same_512 = std::memcmp(reference.data(), arm512.data(), bytes) == 0;
-    std::printf("dense tile %s K=%lld N=%lld rows=%lld f16act=%d tile256=%d/%d\n",
+    const bool same_legacy = std::memcmp(reference.data(), legacy.data(), bytes) == 0;
+    std::printf("dense tile %s K=%lld N=%lld rows=%lld f16act=%d tile256=%d/%d legacy=%d\n",
                 name, static_cast<long long>(n_in), static_cast<long long>(n_out),
                 static_cast<long long>(rows), int(same_128), int(same_256),
-                int(same_512));
+                int(same_512), int(same_legacy));
     CHECK(same_128);
     CHECK(same_256);
     CHECK(same_512);
+    CHECK(same_legacy);
 
+    yuuka_buffer_free(out_legacy);
     yuuka_buffer_free(out_512);
     yuuka_buffer_free(out_256);
     yuuka_buffer_free(out_128);
@@ -205,6 +215,9 @@ int main() {
     if (status == 0) status = run_case(ctx, YUUKA_DTYPE_Q5_K, 256, 256, 128, 10);
     if (status == 0) status = run_case(ctx, YUUKA_DTYPE_Q6_K, 2048, 512, 129, 11);
     if (status == 0) status = run_case(ctx, YUUKA_DTYPE_IQ4_XS, 2048, 512, 128, 12);
+    // A 4096-wide output exercises the grouped four-channel raster order and a
+    // partial row tile at the same time.
+    if (status == 0) status = run_case(ctx, YUUKA_DTYPE_Q5_K, 2048, 4096, 257, 13);
 
     teardown(ctx);
     if (status == 0) {

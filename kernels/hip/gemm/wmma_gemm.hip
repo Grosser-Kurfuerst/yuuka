@@ -790,6 +790,124 @@ __device__ __forceinline__ void stage_direct_fp16_weights(
         }
     }
 }
+
+// DirectF16InputPrefetch holds one K stage of the activation tile in registers
+// so the next stage's global loads overlap the current stage's WMMA chain. The
+// staged values and the LDS slot map are identical to stage_direct_f16_inputs;
+// only the issue point moves one stage earlier.
+template <int TileM, int StepK, int Threads, bool ActF16>
+struct DirectF16InputPrefetch {
+    static constexpr int kSpans = StepK / 8;
+    static constexpr int kTotal = TileM * kSpans;
+    static constexpr int kPer = (kTotal + Threads - 1) / Threads;
+    uint4 data[kPer];
+
+    __device__ __forceinline__ void load(const void * src, int64_t m0, int64_t k0,
+                                         int64_t rows, int64_t n_in) {
+        #pragma unroll
+        for (int p = 0; p < kPer; ++p) {
+            const int idx = p * Threads + threadIdx.x;
+            uint4 packed{};
+            if (idx < kTotal) {
+                const int r = idx / kSpans;
+                const int k8 = idx % kSpans;
+                if (m0 + r < rows) {
+                    if constexpr (ActF16) {
+                        packed = *reinterpret_cast<const uint4 *>(
+                            static_cast<const __half *>(src) + (m0 + r) * n_in +
+                            k0 + 8 * k8);
+                    } else {
+                        const auto * xf = static_cast<const float *>(src);
+                        const auto * vec = reinterpret_cast<const float4 *>(
+                            xf + (m0 + r) * n_in + k0 + 8 * k8);
+                        const float4 first = vec[0];
+                        const float4 second = vec[1];
+                        const __half2 pair0 = __floats2half2_rn(first.x, first.y);
+                        const __half2 pair1 = __floats2half2_rn(first.z, first.w);
+                        const __half2 pair2 = __floats2half2_rn(second.x, second.y);
+                        const __half2 pair3 = __floats2half2_rn(second.z, second.w);
+                        packed = make_uint4(__builtin_bit_cast(uint32_t, pair0),
+                                            __builtin_bit_cast(uint32_t, pair1),
+                                            __builtin_bit_cast(uint32_t, pair2),
+                                            __builtin_bit_cast(uint32_t, pair3));
+                    }
+                }
+            }
+            data[p] = packed;
+        }
+    }
+
+    __device__ __forceinline__ void store(uint4 * tile) const {
+        #pragma unroll
+        for (int p = 0; p < kPer; ++p) {
+            const int idx = p * Threads + threadIdx.x;
+            if (idx < kTotal) {
+                const int r = idx / kSpans;
+                const int k8 = idx % kSpans;
+                tile[direct_half8_offset<TileM>(r, k8)] = data[p];
+            }
+        }
+    }
+};
+
+// DirectF16WeightPrefetch is the weight counterpart of DirectF16InputPrefetch.
+// It decodes one K stage into register-resident uint4 fragments and commits
+// them to LDS at the stage boundary; the decoded values, span order, and slot
+// map match stage_direct_fp16_weights bit for bit.
+template <uint32_t DType, int TileN, int StepK, int Threads, bool MagicQ8>
+struct DirectF16WeightPrefetch {
+    static constexpr int kSpanSize = DType == YUUKA_DTYPE_Q6_K ? 16 : 32;
+    static constexpr int kSpans = StepK / kSpanSize;
+    static constexpr int kTotal = TileN * kSpans;
+    static constexpr int kPer = (kTotal + Threads - 1) / Threads;
+    static constexpr int kHalfVectors = kSpanSize / 8;
+    uint4 data[kPer][kHalfVectors];
+
+    __device__ __forceinline__ void load(const uint8_t * w, int64_t n0, int64_t k0,
+                                         uint64_t row_bytes) {
+        #pragma unroll
+        for (int p = 0; p < kPer; ++p) {
+            const int idx = p * Threads + threadIdx.x;
+            if (idx >= kTotal) {
+                continue;
+            }
+            const int col = idx / kSpans;
+            const int slot = idx % kSpans;
+            const int64_t k = k0 + kSpanSize * slot;
+            const uint8_t * row = w + (n0 + col) * row_bytes;
+            alignas(16) __half values[kSpanSize];
+            if constexpr (DType == YUUKA_DTYPE_Q8_0 && MagicQ8) {
+                decode_q8_0_magic_span<kSpanSize>(row, k, kSpanSize, values);
+            } else if constexpr (DType == YUUKA_DTYPE_Q6_K) {
+                decode_q6k_span<kSpanSize>(row + (k / 256) * 210,
+                                           static_cast<int>(k % 256), values);
+            } else {
+                decode_span<DType, kSpanSize>(row, k, kSpanSize, values);
+            }
+            #pragma unroll
+            for (int block = 0; block < kHalfVectors; ++block) {
+                __builtin_memcpy(&data[p][block], values + 8 * block, sizeof(uint4));
+            }
+        }
+    }
+
+    __device__ __forceinline__ void store(uint4 * tile) const {
+        #pragma unroll
+        for (int p = 0; p < kPer; ++p) {
+            const int idx = p * Threads + threadIdx.x;
+            if (idx >= kTotal) {
+                continue;
+            }
+            const int col = idx / kSpans;
+            const int slot = idx % kSpans;
+            #pragma unroll
+            for (int block = 0; block < kHalfVectors; ++block) {
+                tile[direct_half8_offset<TileN>(col, slot * kHalfVectors + block)] =
+                    data[p][block];
+            }
+        }
+    }
+};
 #endif
 
 #if defined(YUUKA_DIRECT_FP16_WMMA)
@@ -951,7 +1069,7 @@ __global__ void gemm_wmma_direct_kernel(
 // with HeadNormRope, is the key projection's norm + RoPE + store epilogue).
 template <uint32_t DType, int TileN, int ChanFrags, int Threads, int StepK,
           bool ActF16, bool Transpose, bool Conv = false, int TileM = 128,
-          bool HeadNormRope = false, bool KVStore = false>
+          bool HeadNormRope = false, bool KVStore = false, bool Prefetch = false>
 __global__ __launch_bounds__(Threads) void gemm_wmma_wide_kernel(
     float * out, const void * x, const uint8_t * w, int64_t n_in, int64_t n_out,
     int64_t rows, uint64_t row_bytes, const float * conv_w, float * raw_out,
@@ -973,47 +1091,108 @@ __global__ __launch_bounds__(Threads) void gemm_wmma_wide_kernel(
     const int lane = threadIdx.x % 32;
     const int m_wave = (wave / kChannelWaves) * 16 * kTokenFrags;
     const int n_wave = (wave % kChannelWaves) * 16 * ChanFrags;
-    // Row tiles run first in launch order, so every channel block's weight
-    // stage is reused across the whole row sweep while it is still resident.
-    const int64_t m0 = static_cast<int64_t>(blockIdx.x) * kTileM;
-    const int64_t n0 = static_cast<int64_t>(blockIdx.y) * TileN;
+    // The legacy route keeps row tiles fastest in launch order, so every
+    // channel block's weight stage is reused across the whole row sweep. The
+    // prefetched route groups four channel blocks per token tile on wide
+    // outputs (at least 16 channel blocks) so those blocks share the activation
+    // stage while the weight group stays resident across the row sweep; the
+    // narrower outputs keep the weight-fastest order, which measured faster.
+    unsigned row_block = blockIdx.x;
+    unsigned channel_block = blockIdx.y;
+    if constexpr (Prefetch) {
+        const unsigned grid_rows = gridDim.x;
+        const unsigned grid_channels = gridDim.y;
+        const unsigned group = (grid_channels >= 16 && grid_channels % 4 == 0)
+                                   ? 4u : 1u;
+        if (group > 1) {
+            const unsigned linear = blockIdx.y * grid_rows + blockIdx.x;
+            const unsigned per_group = grid_rows * group;
+            const unsigned group_index = linear / per_group;
+            const unsigned within = linear - group_index * per_group;
+            row_block = within / group;
+            channel_block = group_index * group + within % group;
+        }
+    }
+    const int64_t m0 = static_cast<int64_t>(row_block) * kTileM;
+    const int64_t n0 = static_cast<int64_t>(channel_block) * TileN;
 
     __shared__ __align__(16) unsigned char storage[kStageBytes];
     uint4 * weights = reinterpret_cast<uint4 *>(storage);
     uint4 * inputs = weights + kWeightVectors;
 
     DirectAccum accum[kTokenFrags][ChanFrags]{};
-    for (int64_t k = 0; k < n_in; k += StepK) {
-        if constexpr (ActF16) {
-            stage_direct_f16_inputs<kTileM, StepK, Threads>(
-                inputs, static_cast<const __half *>(x), m0, k, rows, n_in);
-        } else {
-            stage_direct_fp16_inputs<kTileM, StepK, Threads>(
-                inputs, static_cast<const float *>(x), m0, k, rows, n_in);
-        }
-        stage_direct_fp16_weights<DType, TileN, StepK, false, Threads, true>(
-            weights, nullptr, w, nullptr, n0, k, row_bytes);
-        __syncthreads();
-        #pragma unroll
-        for (int k16 = 0; k16 < StepK / 16; ++k16) {
-            DirectOperand b[ChanFrags];
-            #pragma unroll
-            for (int f = 0; f < ChanFrags; ++f) {
-                b[f] = direct_operand<TileN>(
-                    weights, n_wave + f * 16 + (lane & 15), k16, lane >> 4);
+    if constexpr (Prefetch) {
+        DirectF16InputPrefetch<kTileM, StepK, Threads, ActF16> input_stage;
+        DirectF16WeightPrefetch<DType, TileN, StepK, Threads, true> weight_stage;
+        input_stage.load(x, m0, 0, rows, n_in);
+        weight_stage.load(w, n0, 0, row_bytes);
+        for (int64_t k = 0; k < n_in; k += StepK) {
+            input_stage.store(inputs);
+            weight_stage.store(weights);
+            __syncthreads();
+            if (k + StepK < n_in) {
+                input_stage.load(x, m0, k + StepK, rows, n_in);
+                weight_stage.load(w, n0, k + StepK, row_bytes);
             }
+            // Keep the next stage's loads and decode ahead of the current
+            // stage's WMMA work; scheduled freely, the compiler sinks them
+            // below the matrix chain and the next commit waits on full memory
+            // latency.
+            __builtin_amdgcn_sched_barrier(0);
             #pragma unroll
-            for (int t = 0; t < kTokenFrags; ++t) {
-                const auto a = direct_operand<kTileM>(
-                    inputs, m_wave + t * 16 + (lane & 15), k16, lane >> 4);
+            for (int k16 = 0; k16 < StepK / 16; ++k16) {
+                DirectOperand b[ChanFrags];
                 #pragma unroll
                 for (int f = 0; f < ChanFrags; ++f) {
-                    accum[t][f] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(
-                        a, b[f], accum[t][f]);
+                    b[f] = direct_operand<TileN>(
+                        weights, n_wave + f * 16 + (lane & 15), k16, lane >> 4);
+                }
+                #pragma unroll
+                for (int t = 0; t < kTokenFrags; ++t) {
+                    const auto a = direct_operand<kTileM>(
+                        inputs, m_wave + t * 16 + (lane & 15), k16, lane >> 4);
+                    #pragma unroll
+                    for (int f = 0; f < ChanFrags; ++f) {
+                        accum[t][f] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(
+                            a, b[f], accum[t][f]);
+                    }
                 }
             }
+            __syncthreads();
         }
-        __syncthreads();
+    } else {
+        for (int64_t k = 0; k < n_in; k += StepK) {
+            if constexpr (ActF16) {
+                stage_direct_f16_inputs<kTileM, StepK, Threads>(
+                    inputs, static_cast<const __half *>(x), m0, k, rows, n_in);
+            } else {
+                stage_direct_fp16_inputs<kTileM, StepK, Threads>(
+                    inputs, static_cast<const float *>(x), m0, k, rows, n_in);
+            }
+            stage_direct_fp16_weights<DType, TileN, StepK, false, Threads, true>(
+                weights, nullptr, w, nullptr, n0, k, row_bytes);
+            __syncthreads();
+            #pragma unroll
+            for (int k16 = 0; k16 < StepK / 16; ++k16) {
+                DirectOperand b[ChanFrags];
+                #pragma unroll
+                for (int f = 0; f < ChanFrags; ++f) {
+                    b[f] = direct_operand<TileN>(
+                        weights, n_wave + f * 16 + (lane & 15), k16, lane >> 4);
+                }
+                #pragma unroll
+                for (int t = 0; t < kTokenFrags; ++t) {
+                    const auto a = direct_operand<kTileM>(
+                        inputs, m_wave + t * 16 + (lane & 15), k16, lane >> 4);
+                    #pragma unroll
+                    for (int f = 0; f < ChanFrags; ++f) {
+                        accum[t][f] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(
+                            a, b[f], accum[t][f]);
+                    }
+                }
+            }
+            __syncthreads();
+        }
     }
 
     if constexpr (Conv) {
@@ -1397,7 +1576,8 @@ __global__ __launch_bounds__(Threads) void gemm_wmma_wide_kernel(
 }
 
 template <uint32_t DType, int TileN, int ChanFrags, int Threads, int StepK,
-          bool ActF16, bool Transpose, bool Conv = false, int TileM = 128>
+          bool ActF16, bool Transpose, bool Conv = false, int TileM = 128,
+          bool Prefetch = true>
 void launch_wmma_wide_tile(float * out, const void * x, const uint8_t * w,
                            int64_t n_in, int64_t n_out, int64_t rows,
                            uint64_t row_bytes, hipStream_t stream,
@@ -1405,13 +1585,13 @@ void launch_wmma_wide_tile(float * out, const void * x, const uint8_t * w,
     const dim3 grid(static_cast<unsigned>((rows + TileM - 1) / TileM),
                     static_cast<unsigned>(n_out / TileN));
     gemm_wmma_wide_kernel<DType, TileN, ChanFrags, Threads, StepK, ActF16, Transpose, Conv,
-                          TileM>
+                          TileM, false, false, Prefetch>
         <<<grid, Threads, 0, stream>>>(out, x, w, n_in, n_out, rows, row_bytes, conv_w,
                                        raw_out, nullptr, nullptr, 0, 0, 0, 0.0f, 0.0f, 0, 0,
                                        0);
 }
 
-template <uint32_t DType, bool HeadNormRope, bool KVStore>
+template <uint32_t DType, bool HeadNormRope, bool KVStore, bool Prefetch = true>
 void launch_wmma_wide_attn_tile(float * out, const void * x, const uint8_t * w,
                                 int64_t n_in, int64_t n_out, int64_t rows,
                                 uint64_t row_bytes, const float * attn_norm,
@@ -1423,7 +1603,7 @@ void launch_wmma_wide_attn_tile(float * out, const void * x, const uint8_t * w,
     const dim3 grid(static_cast<unsigned>((rows + 127) / 128),
                     static_cast<unsigned>(n_out / 256));
     gemm_wmma_wide_kernel<DType, 256, 2, 512, 64, true, false, false, 128, HeadNormRope,
-                          KVStore>
+                          KVStore, Prefetch>
         <<<grid, 512, 0, stream>>>(out, x, w, n_in, n_out, rows, row_bytes, nullptr, nullptr,
                                    attn_norm, attn_table, attn_head_dim, attn_head_stride,
                                    attn_rot_dim, attn_eps, attn_rope_base, attn_block_size,
@@ -1438,7 +1618,8 @@ void launch_wmma_wide_attn_tile(float * out, const void * x, const uint8_t * w,
 template <uint32_t DType, bool ActF16>
 bool launch_wmma_wide(float * out, const void * x, const uint8_t * w, int64_t n_in,
                       int64_t n_out, int64_t rows, uint64_t row_bytes,
-                      uint32_t channel_tile, uint32_t threads, hipStream_t stream) {
+                      uint32_t channel_tile, uint32_t threads, bool legacy,
+                      hipStream_t stream) {
     if (rows < 128 || n_in <= 0 || n_in % 64 != 0 || n_out <= 0 || n_out % 128 != 0 ||
         reinterpret_cast<uintptr_t>(w) % 2 != 0) {
         return false;
@@ -1458,15 +1639,24 @@ bool launch_wmma_wide(float * out, const void * x, const uint8_t * w, int64_t n_
         }
         if constexpr (ActF16) {
             if (threads == 0 || threads == 512) {
-                launch_wmma_wide_tile<DType, 256, 2, 512, 64, ActF16, false>(
-                    out, x, w, n_in, n_out, rows, row_bytes, stream);
+                if (legacy) {
+                    launch_wmma_wide_tile<DType, 256, 2, 512, 64, ActF16, false, false,
+                                          128, false>(
+                        out, x, w, n_in, n_out, rows, row_bytes, stream);
+                } else {
+                    launch_wmma_wide_tile<DType, 256, 2, 512, 64, ActF16, false, false,
+                                          128, true>(
+                        out, x, w, n_in, n_out, rows, row_bytes, stream);
+                }
                 return true;
             }
             if (threads == 256) {
                 // The 256-thread form keeps all eight token fragments in one
                 // wave and writes through the LDS transpose epilogue. It is the
-                // A/B arm for the 512-thread direct-store form.
-                launch_wmma_wide_tile<DType, 256, 2, 256, 64, ActF16, true>(
+                // A/B arm for the 512-thread direct-store form and keeps the
+                // legacy staging loop for its resource-limited register budget.
+                launch_wmma_wide_tile<DType, 256, 2, 256, 64, ActF16, true, false,
+                                      128, false>(
                     out, x, w, n_in, n_out, rows, row_bytes, stream);
                 return true;
             }
@@ -1475,8 +1665,15 @@ bool launch_wmma_wide(float * out, const void * x, const uint8_t * w, int64_t n_
     }
     if constexpr (ActF16) {
         if (threads == 512) {
-            launch_wmma_wide_tile<DType, 128, 1, 512, 64, ActF16, false>(
-                out, x, w, n_in, n_out, rows, row_bytes, stream);
+            if (legacy) {
+                launch_wmma_wide_tile<DType, 128, 1, 512, 64, ActF16, false, false,
+                                      128, false>(
+                    out, x, w, n_in, n_out, rows, row_bytes, stream);
+            } else {
+                launch_wmma_wide_tile<DType, 128, 1, 512, 64, ActF16, false, false,
+                                      128, true>(
+                    out, x, w, n_in, n_out, rows, row_bytes, stream);
+            }
             return true;
         }
     }
@@ -1484,8 +1681,15 @@ bool launch_wmma_wide(float * out, const void * x, const uint8_t * w, int64_t n_
         return false;
     }
     if constexpr (ActF16) {
-        launch_wmma_wide_tile<DType, 128, 1, 256, 64, ActF16, false>(
-            out, x, w, n_in, n_out, rows, row_bytes, stream);
+        if (legacy) {
+            launch_wmma_wide_tile<DType, 128, 1, 256, 64, ActF16, false, false, 128,
+                                  false>(
+                out, x, w, n_in, n_out, rows, row_bytes, stream);
+        } else {
+            launch_wmma_wide_tile<DType, 128, 1, 256, 64, ActF16, false, false, 128,
+                                  true>(
+                out, x, w, n_in, n_out, rows, row_bytes, stream);
+        }
         return true;
     }
     return false;
@@ -1997,7 +2201,7 @@ void launch_prefill_narrow_pair(float * out0, float * out1, const float * x,
 bool launch_gemm_f16_wide(float * out, const void * x, const void * w,
                           uint64_t n_in, uint64_t n_out, uint64_t batch,
                           uint32_t dtype, uint32_t flags, uint32_t channel_tile,
-                          uint32_t threads, hipStream_t stream) {
+                          uint32_t threads, bool legacy, hipStream_t stream) {
 #if defined(YUUKA_DIRECT_FP16_WMMA)
     const uint64_t row_bytes = yuuka_packed_row_bytes(dtype, n_in);
     if (row_bytes == 0) {
@@ -2059,37 +2263,37 @@ bool launch_gemm_f16_wide(float * out, const void * x, const void * w,
             return launch_wmma_wide<YUUKA_DTYPE_Q8_0, true>(
                 out, x, weights, static_cast<int64_t>(n_in),
                 static_cast<int64_t>(n_out), static_cast<int64_t>(batch),
-                row_bytes, channel_tile, threads, stream);
+                row_bytes, channel_tile, threads, legacy, stream);
         case YUUKA_DTYPE_BF16:
             return launch_wmma_wide<YUUKA_DTYPE_BF16, true>(
                 out, x, weights, static_cast<int64_t>(n_in),
                 static_cast<int64_t>(n_out), static_cast<int64_t>(batch),
-                row_bytes, channel_tile, threads, stream);
+                row_bytes, channel_tile, threads, legacy, stream);
         case YUUKA_DTYPE_F16:
             return launch_wmma_wide<YUUKA_DTYPE_F16, true>(
                 out, x, weights, static_cast<int64_t>(n_in),
                 static_cast<int64_t>(n_out), static_cast<int64_t>(batch),
-                row_bytes, channel_tile, threads, stream);
+                row_bytes, channel_tile, threads, legacy, stream);
         case YUUKA_DTYPE_Q4_K:
             return launch_wmma_wide<YUUKA_DTYPE_Q4_K, true>(
                 out, x, weights, static_cast<int64_t>(n_in),
                 static_cast<int64_t>(n_out), static_cast<int64_t>(batch),
-                row_bytes, channel_tile, threads, stream);
+                row_bytes, channel_tile, threads, legacy, stream);
         case YUUKA_DTYPE_Q5_K:
             return launch_wmma_wide<YUUKA_DTYPE_Q5_K, true>(
                 out, x, weights, static_cast<int64_t>(n_in),
                 static_cast<int64_t>(n_out), static_cast<int64_t>(batch),
-                row_bytes, channel_tile, threads, stream);
+                row_bytes, channel_tile, threads, legacy, stream);
         case YUUKA_DTYPE_Q6_K:
             return launch_wmma_wide<YUUKA_DTYPE_Q6_K, true>(
                 out, x, weights, static_cast<int64_t>(n_in),
                 static_cast<int64_t>(n_out), static_cast<int64_t>(batch),
-                row_bytes, channel_tile, threads, stream);
+                row_bytes, channel_tile, threads, legacy, stream);
         case YUUKA_DTYPE_IQ4_XS:
             return launch_wmma_wide<YUUKA_DTYPE_IQ4_XS, true>(
                 out, x, weights, static_cast<int64_t>(n_in),
                 static_cast<int64_t>(n_out), static_cast<int64_t>(batch),
-                row_bytes, channel_tile, threads, stream);
+                row_bytes, channel_tile, threads, legacy, stream);
         default:
             return false;
     }
@@ -2104,6 +2308,7 @@ bool launch_gemm_f16_wide(float * out, const void * x, const void * w,
     (void)flags;
     (void)channel_tile;
     (void)threads;
+    (void)legacy;
     (void)stream;
     return false;
 #endif
@@ -2121,7 +2326,8 @@ bool launch_gemm_f16_attn(
     const int32_t * block_table, uint64_t n_in, uint64_t n_out, uint64_t batch,
     uint32_t dtype, bool norm_rope, bool kv_store, int head_dim, int head_stride,
     int rot_dim, float eps, float rope_base, int block_size, uint64_t capacity,
-    uint32_t pool_dtype, uint32_t displacement, uint32_t position, hipStream_t stream) {
+    uint32_t pool_dtype, uint32_t displacement, uint32_t position, bool legacy,
+    hipStream_t stream) {
 #if defined(YUUKA_DIRECT_FP16_WMMA)
     if (!norm_rope && !kv_store) return false;
     const uint64_t row_bytes = yuuka_packed_row_bytes(dtype, n_in);
@@ -2176,20 +2382,41 @@ bool launch_gemm_f16_attn(
     auto launch = [&](auto dtype_tag) {
         constexpr uint32_t D = decltype(dtype_tag)::value;
         if (norm_rope && kv_store) {
-            launch_wmma_wide_attn_tile<D, true, true>(
-                fp_out, x, weights, in, width, rows, row_bytes, norm_weight, block_table,
-                head_dim, head_stride, rot_dim, eps, rope_base, block_size, pool_dtype, pos,
-                stream);
+            if (legacy) {
+                launch_wmma_wide_attn_tile<D, true, true, false>(
+                    fp_out, x, weights, in, width, rows, row_bytes, norm_weight,
+                    block_table, head_dim, head_stride, rot_dim, eps, rope_base,
+                    block_size, pool_dtype, pos, stream);
+            } else {
+                launch_wmma_wide_attn_tile<D, true, true, true>(
+                    fp_out, x, weights, in, width, rows, row_bytes, norm_weight,
+                    block_table, head_dim, head_stride, rot_dim, eps, rope_base,
+                    block_size, pool_dtype, pos, stream);
+            }
         } else if (norm_rope) {
-            launch_wmma_wide_attn_tile<D, true, false>(
-                fp_out, x, weights, in, width, rows, row_bytes, norm_weight, block_table,
-                head_dim, head_stride, rot_dim, eps, rope_base, block_size, pool_dtype, pos,
-                stream);
+            if (legacy) {
+                launch_wmma_wide_attn_tile<D, true, false, false>(
+                    fp_out, x, weights, in, width, rows, row_bytes, norm_weight,
+                    block_table, head_dim, head_stride, rot_dim, eps, rope_base,
+                    block_size, pool_dtype, pos, stream);
+            } else {
+                launch_wmma_wide_attn_tile<D, true, false, true>(
+                    fp_out, x, weights, in, width, rows, row_bytes, norm_weight,
+                    block_table, head_dim, head_stride, rot_dim, eps, rope_base,
+                    block_size, pool_dtype, pos, stream);
+            }
         } else {
-            launch_wmma_wide_attn_tile<D, false, true>(
-                fp_out, x, weights, in, width, rows, row_bytes, norm_weight, block_table,
-                head_dim, head_stride, rot_dim, eps, rope_base, block_size, pool_dtype, pos,
-                stream);
+            if (legacy) {
+                launch_wmma_wide_attn_tile<D, false, true, false>(
+                    fp_out, x, weights, in, width, rows, row_bytes, norm_weight,
+                    block_table, head_dim, head_stride, rot_dim, eps, rope_base,
+                    block_size, pool_dtype, pos, stream);
+            } else {
+                launch_wmma_wide_attn_tile<D, false, true, true>(
+                    fp_out, x, weights, in, width, rows, row_bytes, norm_weight,
+                    block_table, head_dim, head_stride, rot_dim, eps, rope_base,
+                    block_size, pool_dtype, pos, stream);
+            }
         }
     };
     switch (dtype) {
@@ -2224,6 +2451,7 @@ bool launch_gemm_f16_attn(
     (void)pool_dtype;
     (void)displacement;
     (void)position;
+    (void)legacy;
     (void)stream;
     return false;
 #endif
@@ -2240,7 +2468,7 @@ bool launch_gemm_f16_attn(
 bool launch_gemm_f16_ssm_conv(float * conv_out, float * raw_out, const void * x,
                               const void * w, const float * conv_w, uint64_t n_in,
                               uint64_t n_out, uint64_t batch, uint32_t dtype,
-                              hipStream_t stream) {
+                              bool legacy, hipStream_t stream) {
 #if defined(YUUKA_DIRECT_FP16_WMMA)
     const uint64_t row_bytes = yuuka_packed_row_bytes(dtype, n_in);
     if (row_bytes == 0 || conv_out == nullptr || raw_out == nullptr || conv_w == nullptr ||
@@ -2260,39 +2488,95 @@ bool launch_gemm_f16_ssm_conv(float * conv_out, float * raw_out, const void * x,
     const int64_t rows = static_cast<int64_t>(batch);
     switch (dtype) {
         case YUUKA_DTYPE_Q8_0:
-            launch_wmma_wide_tile<YUUKA_DTYPE_Q8_0, 256, 2, 512, 64, true, false, true>(
-                conv_out, input, weights, in, out, rows, row_bytes, stream, conv_w,
-                raw_out);
+            if (legacy) {
+                launch_wmma_wide_tile<YUUKA_DTYPE_Q8_0, 256, 2, 512, 64, true, false,
+                                      true, 128, false>(
+                    conv_out, input, weights, in, out, rows, row_bytes, stream,
+                    conv_w, raw_out);
+            } else {
+                launch_wmma_wide_tile<YUUKA_DTYPE_Q8_0, 256, 2, 512, 64, true, false,
+                                      true, 128, true>(
+                    conv_out, input, weights, in, out, rows, row_bytes, stream,
+                    conv_w, raw_out);
+            }
             return true;
         case YUUKA_DTYPE_BF16:
-            launch_wmma_wide_tile<YUUKA_DTYPE_BF16, 256, 2, 512, 64, true, false, true>(
-                conv_out, input, weights, in, out, rows, row_bytes, stream, conv_w,
-                raw_out);
+            if (legacy) {
+                launch_wmma_wide_tile<YUUKA_DTYPE_BF16, 256, 2, 512, 64, true, false,
+                                      true, 128, false>(
+                    conv_out, input, weights, in, out, rows, row_bytes, stream,
+                    conv_w, raw_out);
+            } else {
+                launch_wmma_wide_tile<YUUKA_DTYPE_BF16, 256, 2, 512, 64, true, false,
+                                      true, 128, true>(
+                    conv_out, input, weights, in, out, rows, row_bytes, stream,
+                    conv_w, raw_out);
+            }
             return true;
         case YUUKA_DTYPE_F16:
-            launch_wmma_wide_tile<YUUKA_DTYPE_F16, 256, 2, 512, 64, true, false, true>(
-                conv_out, input, weights, in, out, rows, row_bytes, stream, conv_w,
-                raw_out);
+            if (legacy) {
+                launch_wmma_wide_tile<YUUKA_DTYPE_F16, 256, 2, 512, 64, true, false,
+                                      true, 128, false>(
+                    conv_out, input, weights, in, out, rows, row_bytes, stream,
+                    conv_w, raw_out);
+            } else {
+                launch_wmma_wide_tile<YUUKA_DTYPE_F16, 256, 2, 512, 64, true, false,
+                                      true, 128, true>(
+                    conv_out, input, weights, in, out, rows, row_bytes, stream,
+                    conv_w, raw_out);
+            }
             return true;
         case YUUKA_DTYPE_Q4_K:
-            launch_wmma_wide_tile<YUUKA_DTYPE_Q4_K, 256, 2, 512, 64, true, false, true>(
-                conv_out, input, weights, in, out, rows, row_bytes, stream, conv_w,
-                raw_out);
+            if (legacy) {
+                launch_wmma_wide_tile<YUUKA_DTYPE_Q4_K, 256, 2, 512, 64, true, false,
+                                      true, 128, false>(
+                    conv_out, input, weights, in, out, rows, row_bytes, stream,
+                    conv_w, raw_out);
+            } else {
+                launch_wmma_wide_tile<YUUKA_DTYPE_Q4_K, 256, 2, 512, 64, true, false,
+                                      true, 128, true>(
+                    conv_out, input, weights, in, out, rows, row_bytes, stream,
+                    conv_w, raw_out);
+            }
             return true;
         case YUUKA_DTYPE_Q5_K:
-            launch_wmma_wide_tile<YUUKA_DTYPE_Q5_K, 256, 2, 512, 64, true, false, true>(
-                conv_out, input, weights, in, out, rows, row_bytes, stream, conv_w,
-                raw_out);
+            if (legacy) {
+                launch_wmma_wide_tile<YUUKA_DTYPE_Q5_K, 256, 2, 512, 64, true, false,
+                                      true, 128, false>(
+                    conv_out, input, weights, in, out, rows, row_bytes, stream,
+                    conv_w, raw_out);
+            } else {
+                launch_wmma_wide_tile<YUUKA_DTYPE_Q5_K, 256, 2, 512, 64, true, false,
+                                      true, 128, true>(
+                    conv_out, input, weights, in, out, rows, row_bytes, stream,
+                    conv_w, raw_out);
+            }
             return true;
         case YUUKA_DTYPE_Q6_K:
-            launch_wmma_wide_tile<YUUKA_DTYPE_Q6_K, 256, 2, 512, 64, true, false, true>(
-                conv_out, input, weights, in, out, rows, row_bytes, stream, conv_w,
-                raw_out);
+            if (legacy) {
+                launch_wmma_wide_tile<YUUKA_DTYPE_Q6_K, 256, 2, 512, 64, true, false,
+                                      true, 128, false>(
+                    conv_out, input, weights, in, out, rows, row_bytes, stream,
+                    conv_w, raw_out);
+            } else {
+                launch_wmma_wide_tile<YUUKA_DTYPE_Q6_K, 256, 2, 512, 64, true, false,
+                                      true, 128, true>(
+                    conv_out, input, weights, in, out, rows, row_bytes, stream,
+                    conv_w, raw_out);
+            }
             return true;
         case YUUKA_DTYPE_IQ4_XS:
-            launch_wmma_wide_tile<YUUKA_DTYPE_IQ4_XS, 256, 2, 512, 64, true, false, true>(
-                conv_out, input, weights, in, out, rows, row_bytes, stream, conv_w,
-                raw_out);
+            if (legacy) {
+                launch_wmma_wide_tile<YUUKA_DTYPE_IQ4_XS, 256, 2, 512, 64, true, false,
+                                      true, 128, false>(
+                    conv_out, input, weights, in, out, rows, row_bytes, stream,
+                    conv_w, raw_out);
+            } else {
+                launch_wmma_wide_tile<YUUKA_DTYPE_IQ4_XS, 256, 2, 512, 64, true, false,
+                                      true, 128, true>(
+                    conv_out, input, weights, in, out, rows, row_bytes, stream,
+                    conv_w, raw_out);
+            }
             return true;
         default:
             return false;
@@ -2307,6 +2591,7 @@ bool launch_gemm_f16_ssm_conv(float * conv_out, float * raw_out, const void * x,
     (void)n_out;
     (void)batch;
     (void)dtype;
+    (void)legacy;
     (void)stream;
     return false;
 #endif

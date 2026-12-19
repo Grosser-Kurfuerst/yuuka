@@ -1455,10 +1455,45 @@ func TestQwen4PrefillSSMConvPlan(t *testing.T) {
 			if op.U[0] != uint32(tensor.Q8_0) || op.U[2] != 256 || op.U[3] != 512 {
 				t.Fatalf("fused GEMM selectors = %v, want Q8_0 and the 256/512 tile", op.U)
 			}
+			if op.Route != 0 {
+				t.Fatalf("default fused GEMM route = %d, want 0", op.Route)
+			}
 		}
 	}
 	if gemms != 1 {
 		t.Fatalf("gemm ops = %d, want 1", gemms)
+	}
+
+	legacyModel := &Qwen4Model{
+		device: device,
+		config: &qwen4exp.Config{SSMStateSize: 128, SSMConvKernel: 4, HiddenSize: 2048},
+		opts: qwen4ModelOpts(Options{}, Qwen4ExpOptions{
+			PrefillFastNumerics:         true,
+			DisablePrefillDensePrefetch: true,
+		}),
+		weights: map[string]weight{
+			"w": {buf: alloc(uint64(rowBytes) * nOut), dtype: tensor.Q8_0},
+		},
+	}
+	legacyModel.prefill.xF16 = x16
+	legacyPlan, err := device.NewPlan()
+	qwen4OK(t, err)
+	t.Cleanup(func() { qwen4OK(t, legacyPlan.Close()) })
+	qwen4OK(t, legacyModel.addQwen4ProjectionsQ8(legacyPlan, x, 0, nIn, rows,
+		alloc(uint64(rows*nIn)), alloc(uint64(rows*(nIn/32))*8), false,
+		qwen4Projection{name: "w", out: out, width: nOut, ssmConv: conv}))
+	var legacyGEMMs int
+	for _, op := range legacyPlan.Ops() {
+		if op.Code != hip.OpGemm {
+			continue
+		}
+		legacyGEMMs++
+		if op.Route != hip.RouteGemmF16Legacy {
+			t.Fatalf("legacy fused GEMM route = %d, want %d", op.Route, hip.RouteGemmF16Legacy)
+		}
+	}
+	if legacyGEMMs != 1 {
+		t.Fatalf("legacy gemm ops = %d, want 1", legacyGEMMs)
 	}
 }
 

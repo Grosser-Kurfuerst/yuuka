@@ -380,15 +380,27 @@ The wide F16 dense route is a prefill-only GEMM. Its production tile covers 256
 output channels by 128 tokens with a 512-thread block: sixteen waves split into
 eight channel waves and two token waves, each wave holding two 16-channel
 fragments by four 16-token fragments. One decoded weight stage (32 KiB) and one
-activation stage (16 KiB) fill the 48 KiB workgroup LDS, so the CTA runs at one
-workgroup per CU; the Q8_0, BF16, F16, Q4_K, Q5_K, Q6_K, and IQ4_XS weights and the F16 activation are staged
-with a 64-value K step and consumed as four dependent K16 WMMA steps. Direct
-fragment stores write the FP32 output. A 128-channel by 128-token reference tile
-with a 256-thread block and 32 KiB of LDS stays available through
-`u[2] = 128` for the tile-invariance test and the A/B measurement, and a
-256-thread form of the 256-channel tile uses an LDS transpose epilogue with a
-48-float stride (two 32-channel slabs per pass) for the same measurement; the
-direct-store form measured equal or faster, so it is the production selection.
+activation stage (16 KiB) fill the 48 KiB workgroup LDS; the Q8_0, BF16, F16,
+Q4_K, Q5_K, Q6_K, and IQ4_XS weights and the F16 activation use a 64-value K
+step and are consumed as four dependent K16 WMMA steps. The default kernel
+prefetches the next K64 stage's activation tile and decoded weight spans into
+registers while the current stage's WMMA chain runs, with a `sched_barrier`
+before the matrix work and a commit to LDS at the stage boundary; the decoded
+values, per-wave accumulator tile, and ascending-K order are unchanged, so the
+prefetched and legacy forms are bit-identical. For outputs with at least 16
+256-channel blocks (4096 channels) the launch maps four channel blocks per
+token tile in block order so they share the activation stage while the group's
+weight stage stays resident across the row sweep; narrower outputs keep the
+original weight-fastest order. `YUUKA_ROUTE_GEMM_F16_LEGACY` on the F16_128 op
+and `Options.DisablePrefillDensePrefetch` / `YUUKA_QWEN4_NO_DENSE_PREFETCH=1`
+select the pre-P5.1 one-stage blocking kernel and order for A/B measurement.
+Direct fragment stores write the FP32 output. A 128-channel by 128-token
+reference tile with a 256-thread block and 32 KiB of LDS stays available
+through `u[2] = 128` for the tile-invariance test and the A/B measurement, and
+a 256-thread form of the 256-channel tile uses an LDS transpose epilogue with
+a 48-float stride (two 32-channel slabs per pass) for the same measurement; the
+direct-store form measured faster (the transpose form measured about 1.4-1.8x
+slower on the checked-in sweep cells), so it is the production selection.
 With `YUUKA_OP_FLAG_SSM_CONV` the same production tile stages each 32-token
 window of the full 256-channel row block through the stage LDS after the K loop
 and applies the four-tap depthwise convolution in the epilogue; the gated
@@ -1003,7 +1015,17 @@ faster on F16 rows and the flag moves the fast-route cosine. The op requires
 four streams, `hidden % 4 == 0`, `(hidden * streams) % 128 == 0`, and a row that
 fits the 56 KiB LDS stage.
 
-ABI 43 is the current version. It adds `YUUKA_OP_FLAG_MOE_F16_WIDE` (0x80000000)
+ABI 44 is the current version. It adds `YUUKA_ROUTE_GEMM_F16_LEGACY` (route 1)
+to the F16_128 GEMM path; route 0 is the register-prefetched kernel with the
+adaptive wide-output raster order, and the legacy route keeps the pre-P5.1
+one-stage loop and weight-fastest launch order for A/B measurement. Unknown
+GEMM routes are rejected at plan-add time. The two forms are bit-identical;
+`hip_gemm_f16_tile_invariance`, `hip_ssm_conv_f16_exact`, and
+`hip_qsa_correctness` exercise both routes, `hip_plan_validation` pins the
+route rejections, and `TestRealQwen4ExpPrefillDensePrefetchBitwise` requires
+zero differing logits at 128/512/2048 rows and repeated-prefill determinism.
+
+ABI 43 adds `YUUKA_OP_FLAG_MOE_F16_WIDE` (0x80000000)
 for the 512-thread wide-output F16 MoE tile on the tiled route. The gate/up
 workgroup covers 128 gate plus 128 up channels and the down workgroup covers
 256 hidden channels, sharing one 128-token activation stage across twice the
@@ -1429,8 +1451,9 @@ declaration. The per-shape cells and the achieved rate of each route are in
 | --- | --- | --- | ---: | ---: | --- |
 | Routed expert gate/up, register codes | Q4_K/Q5_K (Q6_K/Q8_0 variants) | `MOE_GATE_UP` route `MOE_F16` (+ `MOE_F16_REFERENCE`, `MOE_F16_TILES`, `MOE_F16_WIDE`) | 183-192 | 18,688 narrow / 20,736-30,976 wide static | Bit-identical to the LDS reference route; wide 512-thread tile has 8 waves/SIMD and 0-12 VGPR spills |
 | Routed expert down, register codes | Q4_K/Q5_K (Q6_K/Q8_0 variants) | `MOE_DOWN` route `MOE_F16` (+ `MOE_F16_REFERENCE`, `MOE_F16_TILES`, `MOE_F16_WIDE`, `MOE_OUT_F16`) | 182-192 | 24,832 narrow / 24,832-43,264 wide static | Bit-identical to the LDS reference route; wide 512-thread tile has 8 waves/SIMD and 0-16 VGPR spills |
-| Wide F16 dense, 256ch x 128tok, 512 threads | Q8_0/BF16/F16/Q4_K/Q5_K/Q6_K/IQ4_XS | `GEMM` path `F16_128` (+ `F16_ACT`) | 158-159 | 49,152 static | Bit-identical across tile widths and to the in-tile F16 conversion |
-| Fused SSM convolution epilogue | Q8_0/BF16/F16/Q4_K/Q5_K/Q6_K/IQ4_XS, N%256 == 0 | `GEMM` path `F16_128` + `SSM_CONV` | 158-159 | 49,152 static | Bit-identical to the split projection plus standalone convolution |
+| Wide F16 dense, 256ch x 128tok, 512 threads | Q8_0/BF16/F16/Q4_K/Q5_K/Q6_K/IQ4_XS | `GEMM` path `F16_128` (+ `F16_ACT`, route `YUUKA_ROUTE_GEMM_F16_LEGACY`) | 184-191 prefetched (F16 239) / 158-179 legacy | 49,152 static | Bit-identical across tile widths, launch routes, and to the in-tile F16 conversion; prefetched K-quant/Q8/BF16/IQ4 forms stay at 8 waves/SIMD and the F16 form drops to 6 |
+| Fused SSM convolution epilogue | Q8_0/BF16/F16/Q4_K/Q5_K/Q6_K/IQ4_XS, N%256 == 0 | `GEMM` path `F16_128` + `SSM_CONV` | 186-190 prefetched (F16 241) / 158-179 legacy | 49,152 static | Bit-identical to the split projection plus standalone convolution; prefetched K-quant/Q8/BF16/IQ4 forms stay at 8 waves/SIMD and the F16 form drops to 5 |
+| Fused attention projection epilogues | Q8_0/BF16/F16/Q4_K/Q5_K/Q6_K/IQ4_XS, N%256 == 0 | `GEMM` path `F16_128` + `F16_ACT` + `ATTN_NORM_ROPE` / `ATTN_KV_STORE` | 243-248 query/key, 187-192 value | 49,152 static | Bit-identical to the split norm/RoPE/KV sequence; the query/key epilogue runs at 5 waves/SIMD and the value epilogue at 8 |
 | SSM convolution boundary pass | FP32, four taps | `RECURRENT_CHUNK` + `SSM_CONV_APPLIED` | 66 | 0 | Same `ssm_conv4_value` order as every convolution route |
 | Packed four-query QSA tile, 8:1 | F16 KV, 256-wide heads | `QSA_ATTENTION` (+ `QSA_SINGLE_ROW`) | 198 | 30,152 static | 0 at one row, 7.45e-9 at 64/65; 2.93e-6 sparse vs host |
 | Fused MoE reduce + HC combine | FP32 or F16 expert rows, four streams | `MOE_REDUCE_HC_COMBINE_Q8` | 42 (LDS stage) / 46 (re-read) | 5,264 static + 32,768 dynamic | Bit-identical to reduce + write-combine + norm/quant |
@@ -1440,10 +1463,11 @@ All selected routes have zero scratch except the two register-expert kernels,
 whose Q5_K forms use 44 B (gate/up) and 60 B (down) and whose Q4_K forms use
 none.
 
-The SSM convolution's 159 VGPRs are the production wide tile's own count: the
-32-token staging window and the convolution reuse the stage LDS and add no
-registers to the live accumulator set. The boundary pass has no LDS because it
-reads the raw rows and the channel-major carry state directly.
+The SSM convolution's 186-190 prefetched VGPRs are the production wide tile's
+own count: the 32-token staging window and the convolution reuse the stage LDS
+and add little above the register-prefetched accumulator set, while the legacy
+form spans 158-179 VGPR. The boundary pass has no LDS because it reads the raw
+rows and the channel-major carry state directly.
 
 ## 6. Fusion
 

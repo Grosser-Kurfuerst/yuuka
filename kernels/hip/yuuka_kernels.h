@@ -97,25 +97,30 @@ void launch_gemm_wmma_f32out(float * out, const float * x, const void * w,
  * 256- or 512-thread wave layout (0 picks the measured 512-thread form). With
  * flags & YUUKA_OP_FLAG_F16_ACT the activation operand is an F16 copy of
  * batch * n_in halves; otherwise it is FP32 and the route keeps the measured
- * 128-channel reference kernel. It returns false when the dtype or shape is
- * outside the tile; the caller must not launch then. */
+ * 128-channel reference kernel. legacy selects the pre-P5.1 one-stage loop and
+ * weight-fastest launch order instead of the register-prefetched kernel with
+ * the adaptive wide-output raster order; both are bit-identical. It returns
+ * false when the dtype or shape is outside the tile; the caller must not launch
+ * then. */
 bool launch_gemm_f16_wide(float * out, const void * x, const void * w,
                           uint64_t n_in, uint64_t n_out, uint64_t batch,
                           uint32_t dtype, uint32_t flags, uint32_t channel_tile,
-                          uint32_t threads, hipStream_t stream);
+                          uint32_t threads, bool legacy, hipStream_t stream);
 
 /* Fused attention projection epilogues on the wide F16 dense tile. With
  * norm_rope the epilogue applies per-head RMSNorm and RoPE to the active head
  * segments of the 256-column output tile; with kv_store it writes the finished
  * rows directly into the paged KV pool through block_table (norm_rope plus
- * kv_store is the key projection, kv_store alone the value projection). It
- * returns false for shapes or modes outside the production tile. */
+ * kv_store is the key projection, kv_store alone the value projection). legacy
+ * selects the pre-P5.1 dense kernel form for A/B measurement. It returns false
+ * for shapes or modes outside the production tile. */
 bool launch_gemm_f16_attn(
     void * out, const void * x, const void * w, const float * norm_weight,
     const int32_t * block_table, uint64_t n_in, uint64_t n_out, uint64_t batch,
     uint32_t dtype, bool norm_rope, bool kv_store, int head_dim, int head_stride,
     int rot_dim, float eps, float rope_base, int block_size, uint64_t capacity,
-    uint32_t pool_dtype, uint32_t displacement, uint32_t position, hipStream_t stream);
+    uint32_t pool_dtype, uint32_t displacement, uint32_t position, bool legacy,
+    hipStream_t stream);
 
 /* Fused gated delta-net input projection. The wide F16 GEMM's epilogue applies
  * the four-tap depthwise convolution to every row except the first three of
@@ -123,12 +128,13 @@ bool launch_gemm_f16_attn(
  * convolved rows and raw_out the raw rows the boundary pass and the carry
  * state consume. conv_w holds n_out*4 FP32 taps in [channel][tap] order. The
  * convolution uses the standalone kernel's arithmetic, so the outputs are bit
- * identical. Needs 128-token-aligned shapes (batch >= 128, K%64 == 0,
+ * identical. legacy selects the pre-P5.1 dense kernel form for A/B
+ * measurement. Needs 128-token-aligned shapes (batch >= 128, K%64 == 0,
  * N%256 == 0) and returns false otherwise. */
 bool launch_gemm_f16_ssm_conv(float * conv_out, float * raw_out, const void * x,
                               const void * w, const float * conv_w, uint64_t n_in,
                               uint64_t n_out, uint64_t batch, uint32_t dtype,
-                              hipStream_t stream);
+                              bool legacy, hipStream_t stream);
 
 /* Fused gate/up WMMA GEMM. Both weights have the same shape and dtype and the
  * kernel computes out = silu(W_gate * x) * (W_up * x) without writing the two

@@ -76,7 +76,8 @@ func (m *Qwen4Model) addQwen4PrefillSharedExpert(p *hip.Plan, prefix string, row
 			shared, h, rows, shDown.dtype)
 	case sharedF16Ready:
 		err = p.AddGemmF16ActAt(shDown.buf, 0, pf.xF16, 0, pf.sharedOut, 0,
-			shared, h, rows, shDown.dtype, m.qwen4DenseChannelTile(), m.qwen4DenseThreads())
+			shared, h, rows, shDown.dtype, m.qwen4DenseChannelTile(), m.qwen4DenseThreads(),
+			m.qwen4DenseVariant())
 	default:
 		err = m.addQwen4ProjectionsQ8(p, pf.sharedGate, 0, shared, rows, pf.sharedQ8, pf.sharedDS, false,
 			qwen4Projection{name: prefix + "ffn_down_shexp.weight", out: pf.sharedOut, width: h})

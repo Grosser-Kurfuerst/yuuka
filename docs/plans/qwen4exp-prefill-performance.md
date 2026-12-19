@@ -478,7 +478,31 @@ saved; first milestone 15–25%).
   tile-invariance validation.
 - Apply grouped row-tile raster order to the wide projections, matching the
   measured locality win from gufo's HC-up launch order.
-
+- Landed 2026-12-19: ABI 44 adds `YUUKA_ROUTE_GEMM_F16_LEGACY` on the F16_128
+  path; the default wide kernel prefetches the next K64 activation stage and
+  decoded weight spans into registers while the current WMMA chain runs, with
+  a `sched_barrier` before the matrix work and a commit at the stage boundary.
+  Wide outputs of at least 16 channel blocks (4096 channels) group four channel
+  blocks per token tile in launch order, while narrower outputs keep the
+  weight-fastest order. `Options.DisablePrefillDensePrefetch` /
+  `YUUKA_QWEN4_NO_DENSE_PREFETCH=1` select the pre-P5.1 kernel for A/B, and
+  both forms are bit-identical. The per-wave accumulator tile, K order,
+  F16 activation cache, fused SSM convolution, and attention epilogues are
+  unchanged. Three alternating 2048-row attribution pairs moved `dense_gemm`
+  308.84 -> 258.33 ms (-50.51 ms, -16.4%) and the whole prefill event median
+  844.71 -> 796.76 ms (median pairwise delta -46.57 ms), wall median
+  850.97 -> 802.73 ms (median pairwise delta -47.33 ms). Real prompt-2048
+  wall p50 measured 0.797-0.799 s (2562.92-2569.45 tok/s), prompt 512
+  0.234 s (2187.25 tok/s), and prompt 128 0.107 s (1196.04 tok/s); decode
+  stayed 0.146 s. The focused probe rejected the 256x256 StepK32 512-thread
+  tile (240 VGPR, 32768 B LDS, 6 waves/SIMD; slower on every measured shape),
+  the LDS-transpose epilogue (4.36 vs 2.47 ms on Q5_K 2048->8192), the
+  register-resident half-weight SSM prototype (StepK32 2.81 vs 2.24 ms Q5_K
+  2048->8192 despite 9 waves/SIMD, and StepK64 slower still), and raster
+  groups of 8 or all channel blocks (270.5 and 301.5 ms dense vs 259.9 ms for
+  group 4). The LDS weight form stays the A/B arm and exactness oracle.
+  Details are recorded in the
+  [GSQ-RCO benchmark](../benchmarks/qwen4_35b_a3b_gsq_rco_iq3_xxs.md#prefill-p51-wide-f16-dense-prefetch-and-grouped-raster-2026-12-19).
 **P5.2 HC up/read-mix retile**
 
 - Evaluate 32 row tiles per token-tile launch order (the current grid is
@@ -646,6 +670,11 @@ Rejected or do not repeat:
   forced `__launch_bounds__(512)` (199 VGPR, 7 waves/SIMD), and half-wave
   metadata shuffle sharing are rejected: each measured slower than the
   512-thread 192-VGPR tiled wide route (see the P4 note above).
+- The P5.1 256x256 StepK32 512-thread dense tile, LDS-transpose dense epilogue,
+  register-resident half-weight SSM kernel, and raster groups of 2, 8, or all
+  channel blocks are rejected: each measured slower than the prefetched
+  direct-store 256x128 tile with adaptive four-block wide-output raster order
+  (see the P5.1 note above).
 
 ## 7. Reproduction references
 

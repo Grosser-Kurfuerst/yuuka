@@ -290,7 +290,28 @@ gate `TestRealQwen4ExpPrefillW8A8Bitwise` compares the default fast route with
 to match bit for bit. The P4 bit-exactness gate
 `TestRealQwen4ExpPrefillMoEWideBitwise` compares the default fast route with
 `DisableMoEF16Wide` at the same three prompt rows, requires zero differing
-logits, and requires a repeated default prefill to reproduce every logit.
+logits, and requires a repeated default prefill to reproduce every logit. The
+P5.1 bit-exactness gate `TestRealQwen4ExpPrefillDensePrefetchBitwise` compares
+the default wide F16 dense route with `DisablePrefillDensePrefetch` at the same
+three prompt rows, requires zero differing logits, and requires a repeated
+default prefill to reproduce every logit.
+
+The P5.1 wide F16 dense kernel is covered by the native
+`hip_gemm_f16_tile_invariance` test, which now runs both the production
+register-prefetched route with the grouped wide-output raster order and the
+ABI 44 `YUUKA_ROUTE_GEMM_F16_LEGACY` route against its 128-channel
+FP32-activation oracle bit for bit across Q8_0/BF16/F16/Q4_K/Q5_K/Q6_K/IQ4_XS,
+128/256/2048/4096 output widths, and full and partial row tiles; the 4096-wide
+case covers the four-channel-block raster at a partial row tile.
+`hip_ssm_conv_f16_exact` runs one fused-convolution case through the legacy
+route and the others through the default route, `hip_qsa_correctness` exercises
+the legacy indexer-query and F16-pool KV epilogue cases, and `hip_plan_validation`
+pins route acceptance on the F16_128 path together with unknown-route and
+non-wide-route rejections. `hip.TestGemmF16ActRoute` checks default vs legacy
+FP32 output bytes, Go plan route recording, and variant rejection;
+`gpu.TestQwen4PrefillSSMConvPlan` checks that `DisablePrefillDensePrefetch`
+records the legacy route. `yuuka_prefill_sweep --wide-f16` compares the
+default, legacy, and 256-thread transpose arms on the GSQ shape table.
 
 The P3 W8A8 route is covered natively by three suites. `hip_prefill_mmq_test`
 compares every tiled `QUANT_Q8_1` digit, token scale, and untouched scale
@@ -396,7 +417,7 @@ The Phase 7 plan's bit-exactness gates and the tests that enforce them:
 | --- | --- | --- |
 | Router tile invariance | `hip_gemm_correctness` | wide 104x256 and legacy 64x64 FP32 router tiles are byte-identical to the scalar kernel at full and partial row counts through 2048 rows, with top-8 sets identical |
 | Expert tile invariance | `hip_moe_f16_tile_invariance`, `hip_plan_validation`, `hip.TestMoEF16TileLayout`, `TestRealQwen4ExpPrefillMoEWideBitwise` | production register route, the narrow and wide tiled 16-row-padded routes, and the LDS reference route at 1/7/9/16/17/33/48/95/96/127/128/129/512 assignments, empty and hot buckets, and every decoded dtype pair including every IQ codebook; the F16 down output is the RNE image of FP32; ABI 43 wide flag rejections, Go plan marshalling, and real 128/512/2048 logits bit-identical to the narrow arm and repeated prefill |
-| Dense tile invariance | `hip_gemm_f16_tile_invariance` | 128- and 256-channel tiles, the 256- and 512-thread layouts, the F16 activation copy, and the magic Q8_0 decode are byte-identical to the 128-channel FP32-activation kernel |
+| Dense tile invariance | `hip_gemm_f16_tile_invariance`, `hip_ssm_conv_f16_exact`, `hip_qsa_correctness`, `hip_plan_validation`, `hip.TestGemmF16ActRoute`, `gpu.TestQwen4PrefillSSMConvPlan`, `TestRealQwen4ExpPrefillDensePrefetchBitwise` | 128- and 256-channel tiles, the 256- and 512-thread layouts, the F16 activation copy, and the magic Q8_0 decode are byte-identical to the 128-channel FP32-activation kernel; the ABI 44 prefetched/grouped-raster default and legacy routes are byte-identical across all dtypes, 128/256/2048/4096 widths and partial tiles, including fused SSM convolution and attention epilogues; ABI 44 route rejections and Go plan route recording; real 128/512/2048 logits bit-identical to the legacy arm and repeated prefill |
 | QSA tile invariance | `hip_qsa_sparse_f16_exact` | packed four-query tile vs single-row tile at 1/64/65 query rows, dense and truncated sparse |
 | Fused SSM convolution | `hip_ssm_conv_f16_exact` | fused projection + recurrent chunk vs split projection + convolution over two chunks at 128/129/161/512 rows |
 | Fused reduce/combine | `hip_hc_correctness` | fused op vs the three-op sequence at 1/7/64/129/512 rows and row offsets 0/7/512/1024 |
@@ -408,6 +429,11 @@ The Phase 7 plan's bit-exactness gates and the tests that enforce them:
 | Dense, QSA, expert, HC, SSM plan admission | `hip_plan_validation` | the Phase 7 flags and their rejected combinations |
 | Quantization descriptor and routes | `tensor.TestQuantTraits*`, `opbindings.TestQuantTraitsMatchNative`, `hip.TestRouteCandidateCoverage` | one descriptor across Go/HIP, every supported `(dtype, class)` has a candidate with fallback, measured tables pin their cells |
 | Load-time Q8 prefill copy | `tensor.TestQuantizeQ8_0Row`, `gpu.TestQwen4PrefillReencode*` | encoder round-trip and rejections, eligibility, admission cost, prefill/decode buffer separation and correctness |
+
+For the P5.1 A/B measurement, `YUUKA_QWEN4_NO_DENSE_PREFETCH=1` selects the
+legacy wide F16 dense route in the attribution benchmark and real-model gates;
+`YUUKA_QWEN4_DENSE_THREADS=256` keeps the 256-thread transpose epilogue for
+the comparison sweep.
 
 The Phase 5 chunk policy adds these gates.
 `hip_gemm_correctness` runs both the wide 104x256 and legacy 64x64 FP32 router

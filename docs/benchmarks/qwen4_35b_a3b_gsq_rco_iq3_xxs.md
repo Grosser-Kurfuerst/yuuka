@@ -1685,8 +1685,173 @@ Targets and rejected routes:
 - **Rejected:** the earlier multi-format HC epilogue, block-per-token top-k,
   and W8A8 shared-expert arms stay rejected as recorded in their sections.
 
+## Prefill P5.1: wide F16 dense prefetch and grouped raster (2026-12-19)
+
+First package of the P5 dense/HC/attention/GDN workstream in the
+[Qwen4exp prefill performance plan](../plans/qwen4exp-prefill-performance.md),
+on the same checkpoint, PLE shard, host, and protocol (F16 KV, greedy, single
+GPU process, one warmup and three timed repetitions, p50). Power and clocks
+were not pinned; `rocm-smi` after the runs reported 49.0 °C and 1000 MHz sclk.
+
+Changes on this tree:
+
+- ABI 44 adds `YUUKA_ROUTE_GEMM_F16_LEGACY` (route 1) to the `GEMM` path
+  `F16_128`. Route 0 runs the register-prefetched kernel with the adaptive
+  grouped raster order; the legacy route keeps the pre-P5.1 one-stage blocking
+  loop and weight-fastest launch order. Unknown GEMM routes are rejected at
+  plan-add time. `Options.DisablePrefillDensePrefetch` and
+  `YUUKA_QWEN4_NO_DENSE_PREFETCH=1` select the legacy route for A/B.
+- The default kernel loads and decodes the next K64 activation tile and weight
+  spans into registers while the current stage's WMMA chain executes, puts a
+  `sched_barrier` before the matrix work, and commits the staged registers to
+  LDS at the stage boundary. The per-wave accumulator tile, ascending-K WMMA
+  order, F16 activation cache, fused SSM convolution epilogue, and attention
+  epilogues are unchanged, so the prefetched and legacy routes are bit
+  identical.
+- On outputs with at least 16 256-channel blocks (4096 output channels), the
+  launch remaps blocks so four channel blocks for one token tile run adjacent
+  and the group's weight stage stays resident across the row sweep; narrower
+  outputs keep the weight-fastest block order. The mapping only changes
+  block-to-tile assignment, never operand or accumulation order.
+- The production 256-channel/512-thread prefetched kernel uses 184-191 VGPR
+  (F16 weights 239), 49,152 B static LDS, and 8 waves/SIMD for the measured
+  Q8_0/BF16/Q4_K/Q5_K/Q6_K/IQ4_XS cells (F16 weights 6 waves/SIMD); the legacy
+  form uses 158-179 VGPR at 8 waves/SIMD. The fused SSM convolution epilogue
+  spans 186-190 prefetched VGPR (F16 241) versus 158-179 legacy, and the
+  attention query/key epilogues span 243-248 prefetched VGPR at 5 waves/SIMD
+  while the value epilogue spans 187-192 at 8 waves/SIMD. All forms have zero
+  VGPR spills and the same 49,152 B LDS.
+
+The new `yuuka_prefill_sweep --wide-f16` cells compare the production default,
+the legacy route, and the 256-thread LDS transpose epilogue on synthetic GSQ
+shapes at 2048 rows (median of five samples after two warmups; diagnostic
+cell timings, not release results):
+
+| Dtype / shape | Default (ms) | Legacy (ms) | Transpose (ms) |
+| --- | ---: | ---: | ---: |
+| Q5_K 2048->8192 | 2.477 | 3.237 | 4.344 |
+| Q4_K 2048->8192 | 2.288 | 2.921 | 3.765 |
+| IQ4_XS 2048->8192 | 2.360 | 3.405 | 3.909 |
+| Q5_K 2048->4096 | 1.313 | 1.678 | 2.292 |
+| Q5_K 4096->2048 | 1.421 | 1.597 | 2.326 |
+| Q6_K 4096->2048 | 1.360 | 1.563 | 2.190 |
+| BF16 2048->8192 | 3.433 | 4.030 | 4.751 |
+| BF16 2048->512 | 0.167 | 0.177 | 0.261 |
+
+Correctness evidence on this tree:
+
+- `ctest --test-dir build --output-on-failure`: 30/30 pass.
+  `hip_gemm_f16_tile_invariance` now compares both the production prefetched
+  adaptive-raster route and the ABI 44 legacy route against the 128-channel
+  FP32-activation oracle bit for bit across every supported dtype, 128/256/
+  2048/4096 output widths, and full and partial row tiles (the 4096-wide
+  257-row case exercises the grouped raster). `hip_ssm_conv_f16_exact` runs
+  its Q4_K case through the legacy route and the other dtypes through the
+  default route, and `hip_qsa_correctness` runs the legacy indexer-query and
+  F16-pool key/value epilogue cases; all match their split references bit for
+  bit. `hip_plan_validation` pins legacy-route acceptance, unknown-route
+  rejection on the wide path, and rejection of a legacy route on a non-wide
+  GEMM path.
+- `go build ./...`, `go build -tags hip ./...`, `go vet ./...`,
+  `go vet -tags hip ./...`, `go test ./...`, `go test -race ./...`, and
+  `go test -tags hip -short ./engine/gpu ./backend/hip` pass.
+  `hip.TestGemmF16ActRoute` checks default vs legacy byte equality, recorded
+  plan routes, and variant rejection; `gpu.TestQwen4PrefillSSMConvPlan` checks
+  that `DisablePrefillDensePrefetch` records route 1.
+- `TestRealQwen4ExpGSQCPUPrefill`: unchanged maxima (max logit abs
+  1.32561e-4, logit relative RMS 1.06967e-5, layer relative RMS 2.323e-5) and
+  identical greedy continuations.
+- `TestRealQwen4ExpGPUPrefillFastNumerics`: top-10 overlap 10/10, identical
+  64-token greedy continuations on every cell, teacher-forced PPL 1.852894 vs
+  1.852894 (0.0000% drift), and the same recorded unmet 0.999 logit-cosine
+  range 0.988940-0.997433.
+- New `TestRealQwen4ExpPrefillDensePrefetchBitwise`: zero differing logits
+  between the default prefetched/raster route and `DisablePrefillDensePrefetch`
+  at 128, 512, and 2048 prompt rows, and zero differing logits on a repeated
+  default prefill.
+- `TestRealQwen4MTPMatchesGreedy`: repetitive depths 2/3/adaptive and diverse
+  depths 2/3/4/adaptive match plain greedy 32/32 tokens.
+
+2048-row attribution (`BenchmarkRealQwen4GPUAttribution`, three alternating
+legacy/default pairs; event ms, medians):
+
+| Bucket | Legacy A/B arm (ms) | Default (ms) | Change (ms) |
+| --- | ---: | ---: | ---: |
+| `dense_gemm` | 308.8348 | 258.3299 | -50.5049 (-16.4%) |
+| Wide F16 projection sum (route 5) | 248.3248 | 198.6642 | -49.6606 (-20.0%) |
+| Whole prefill event sum | 844.7066 | 796.7612 | -47.9454 |
+| Whole prefill wall | 850.9684 | 802.7330 | -48.2354 |
+
+Legacy runs measured 842.8312 / 845.0983 / 844.7066 ms event time and
+849.4252 / 851.4499 / 850.9684 ms wall; default runs measured 796.2621 /
+796.7612 / 800.7099 ms event time and 802.0985 / 802.7330 / 806.5231 ms wall.
+Pairwise `dense_gemm` deltas are -51.0319 / -50.9941 / -49.3213 ms (median
+-50.9941 ms), whole-plan event deltas -46.5691 / -48.3371 / -43.9967 ms
+(median -46.5691 ms), and wall deltas -47.3267 / -48.7169 / -44.4453 ms
+(median -47.3267 ms). Plan op counts stay at 1617. Median per-projection
+movement is largest on the fused-convolution `attn_qkv` cells (Q5_K 43.79 ->
+32.95 ms, IQ4_XS 32.26 -> 22.76 ms, Q4_K 17.42 -> 13.01 ms), then
+`attn_gate` (Q5_K 22.59 -> 17.50 ms, IQ4_XS 18.05 -> 12.08 ms), `attn_q`
+(IQ4_XS 14.49 -> 12.09 ms), `ssm_out` (Q5_K 25.25 -> 23.39 ms), and `ple_key`
+(BF16 4.35 -> 3.61 ms).
+
+Real wall cells (prompt 2048, chunk 2048, context 2176 unless noted):
+
+| Cell | P4 tree (2026-12-19) | P5.1 tree |
+| --- | ---: | ---: |
+| Prompt 2048 prefill p50 | 0.848-0.849 s (2413.06-2415.99 tok/s) | 0.797-0.799 s (2562.92-2569.45 tok/s; three runs, p95 0.798-0.804 s) |
+| Prompt 512 prefill p50 | 0.239 s (2138.32 tok/s) | 0.234 s (2187.25 tok/s) |
+| Prompt 128 prefill p50 | 0.110 s (1163.78 tok/s) | 0.107 s (1196.04 tok/s) |
+| Prompt 2048 decode p50 | 0.146 s (47.92-47.99 tok/s) | 0.146 s (47.94-48.00 tok/s) |
+
+Isolation and rejected routes:
+
+- A single-run prefetch-only probe moved `dense_gemm` 307.24 -> 276.65 ms and
+  the whole-plan event sum 841.44 -> 813.95 ms before the raster order was
+  added. With the prefetched kernel, single-run raster probes measured
+  `dense_gemm` 276.6 ms for weight-fastest order, 265.8 ms for group 2,
+  259.9 ms for group 4 on all outputs, 270.5 ms for group 8, 301.5 ms for all
+  channel blocks, and 257.7 ms for the adaptive group-4 wide-output order.
+- **Rejected:** the 256-channel x 256-token, StepK32, 512-thread tile. Its
+  instantiation used 240 VGPR, 32,768 B LDS, 6 waves/SIMD, and no spills,
+  against 185 VGPR / 49,152 B / 8 waves/SIMD for the production tile; an
+  isolated probe measured it slower on every shape (for example Q5_K
+  2048->8192 2.432 vs 2.250 ms, Q5_K 2048->4096 1.243 vs 1.175 ms, Q6_K
+  4096->2048 1.500 vs 1.265 ms, and IQ4_XS 2048->8192 6.209 vs 2.127 ms).
+- **Rejected:** the LDS-transpose dense epilogue with 256 threads and 128-byte
+  contiguous stores. It used 256 VGPRs with spills and drops to 4 waves/SIMD
+  and measured 1.4-2.3x slower than the direct fragment store on the sweep
+  cells above (the 512-thread direct-store form remains the production and A/B
+  default).
+- **Rejected:** the register-resident half-weight SSM prototype (each lane
+  holds one W8 chunk of its output row, decodes only that half span, and gets
+  the partner chunk with `__shfl_xor(..., 16)` so only activations stage in
+  LDS). The StepK32 form used 138-168 VGPR, 8,192 B LDS, and 9-10 waves/SIMD;
+  the StepK64 form used 204-246 VGPR, 16,384 B LDS, and 5-7 waves/SIMD. Both
+  measured slower than the prefetched LDS-weight kernel on the probe shapes
+  (Q5_K 2048->8192 2.81 / 3.33 ms vs 2.24 ms, Q4_K 2.67 / 3.13 vs 2.04 ms,
+  Q6_K 4096->2048 1.41 / 1.54 vs 1.26 ms, IQ4_XS 2.82 / 3.64 vs 2.13 ms,
+  BF16 4.24 / 4.44 vs 3.34 ms): repeated eight-value block-header decode,
+  shuffles, and doubled stage barriers cost more than removing the weight LDS
+  stage saves. The LDS form stays the A/B arm and bit-exactness oracle.
+- **Rejected:** raster groups of 2, 8, or all channel blocks; each measured
+  slower than the adaptive group-4 rule (see the single-run probes above).
+
 ## Decisions and rejected routes
 
+- **Selected:** the ABI 44 register-prefetched wide F16 dense kernel with
+  adaptive four-channel-block raster order for outputs of at least 16 channel
+  blocks (P5.1 of the prefill plan) moved the three-pair 2048-row attribution
+  median `dense_gemm` 308.83 -> 258.33 ms (-50.50 ms, -16.4%), whole-plan
+  event 844.71 -> 796.76 ms (median pairwise delta -46.57 ms), and wall
+  850.97 -> 802.73 ms (-47.33 ms median pairwise delta), with real
+  prompt-2048 wall p50 0.797-0.799 s (2562.92-2569.45 tok/s), prompt 512
+  0.234 s, and prompt 128 0.107 s. The default and legacy routes are
+  bit-identical at 128/512/2048 rows and repeated prefill;
+  `Options.DisablePrefillDensePrefetch` / `YUUKA_QWEN4_NO_DENSE_PREFETCH=1`
+  restore the legacy route for A/B. The rejected 256x256 StepK32 tile,
+  transpose epilogue, register-resident half-weight prototype, and non-adaptive
+  raster groups are recorded in the P5.1 section above.
 - **Selected (targets partially met):** the ABI 43 wide 512-thread F16
   routed-expert tile with one-stage activation/weight prefetch, LDS IQ
   codebook/sign tables, 16-value signed IQ decode, and hoisted block scales
@@ -1838,6 +2003,8 @@ sha256sum "$MODEL" "$PLE"  # must match the hashes above
 # Opt-in load-time Q8_0 prefill copy (off by default):
 /tmp/yuuka-hip bench --model "$MODEL" --shard "$PLE" --backend hip --prefill-reencode-q8 \
   --prompt-tokens 128 --decode-tokens 128 --warmup 1 --reps 3 --chunk-size 512 --ctx 512
+# P5.1 wide F16 dense default/legacy/transpose sweep:
+./build/yuuka_prefill_sweep --wide-f16
 ```
 
 Attribution reproduction:
@@ -1845,6 +2012,12 @@ Attribution reproduction:
 ```bash
 YUUKA_TEST_QWEN4_MODEL="$MODEL" YUUKA_TEST_QWEN4_SHARD="$PLE" \
 YUUKA_QWEN4_FAST_NUMERICS=1 YUUKA_QWEN4_PROFILE_ROWS=512 \
+go test -tags hip,profile -run '^$' -bench BenchmarkRealQwen4GPUAttribution \
+  -benchtime=1x -v ./engine/gpu
+
+# P5.1 A/B arm: add YUUKA_QWEN4_NO_DENSE_PREFETCH=1 to attribute the legacy route.
+YUUKA_TEST_QWEN4_MODEL="$MODEL" YUUKA_TEST_QWEN4_SHARD="$PLE" \
+YUUKA_QWEN4_FAST_NUMERICS=1 YUUKA_QWEN4_PROFILE_ROWS=2048 \
 go test -tags hip,profile -run '^$' -bench BenchmarkRealQwen4GPUAttribution \
   -benchtime=1x -v ./engine/gpu
 
@@ -1883,3 +2056,8 @@ go test -tags 'hip profile' -run '^$' -bench BenchmarkRealQwen4GPUMTP \
   128/512/2048 rows and repeated prefill; its gate/up target is met while the
   down target remains unmet at 70.34 ms because of FP32 output and activation
   traffic, as recorded in the P4 section.
+- The P5.1 wide F16 dense route is bit-identical to its legacy arm at
+  128/512/2048 rows and repeated prefill; dense GEMM moved -16.4% at 2048 rows
+  and prompt-2048 wall p50 is 0.797-0.799 s, while the P5.2-P5.6 items (HC
+  up/read-mix retile, packed attention, GDN comparison, chunk cap, and
+  shared-expert overlap) remain open.

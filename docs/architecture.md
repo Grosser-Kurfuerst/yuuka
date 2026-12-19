@@ -458,6 +458,16 @@ Event -> Go completion -> sampling/streaming
   input and output may share a buffer range; every other writable overlap is
   rejected. `Options.DisablePrefillHCCombineNorm` selects the split pair for
   A/B measurement.
+- ABI 44 adds `YUUKA_ROUTE_GEMM_F16_LEGACY` on the wide F16 dense GEMM
+  path. The default route runs the register-prefetched wide kernel: the next
+  K64 activation tile and decoded weight spans are loaded/decoded into
+  registers while the current stage's WMMA chain runs, with a `sched_barrier`
+  before the matrix work and a commit at the stage boundary. Wide outputs with
+  at least 16 256-channel blocks group four channel blocks per token tile in
+  block order, while narrower outputs keep the weight-fastest order. The legacy
+  route keeps the pre-P5.1 loop and launch order; both are bit-identical.
+  `Options.DisablePrefillDensePrefetch` / `YUUKA_QWEN4_NO_DENSE_PREFETCH=1`
+  selects the legacy route for A/B.
 - ABI 43 adds `YUUKA_OP_FLAG_MOE_F16_WIDE` for the 512-thread wide-output
   F16 routed-expert tile on the tiled route: gate/up covers 128 gate plus 128
   up channels and down covers 256 hidden channels, sharing one activation

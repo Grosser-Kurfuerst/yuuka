@@ -168,6 +168,16 @@ func (m *Qwen4Model) qwen4DenseThreads() uint32 {
 	return uint32(m.opts.PrefillDenseThreads)
 }
 
+// qwen4DenseVariant returns the wide F16 dense kernel variant. The production
+// route uses the register-prefetched kernel; DisablePrefillDensePrefetch keeps
+// the pre-P5.1 form for A/B measurement.
+func (m *Qwen4Model) qwen4DenseVariant() hip.GemmF16Variant {
+	if m.opts.DisablePrefillDensePrefetch {
+		return hip.GemmF16Legacy
+	}
+	return hip.GemmF16Default
+}
+
 // qwen4DenseF16Eligible reports whether a dense projection takes the wide F16
 // WMMA route. A model without an open device (the plan-selection unit tests)
 // never selects it.
@@ -272,13 +282,15 @@ func (m *Qwen4Model) addQwen4ProjectionsQ8(p *hip.Plan, x *hip.Buffer, off uint6
 					HeadDim: a.headDim, HeadStride: a.headStride, RotDim: a.rotDim,
 					Epsilon: a.eps, RoPEBase: a.ropeBase,
 					BlockSize: a.blockSize, Capacity: a.capacity, PoolDType: a.poolDType,
+					Variant: m.qwen4DenseVariant(),
 				})
 			} else if proj.ssmConv != nil {
 				err = p.AddGemmF16ActSSMConvAt(w.buf, 0, pf.xF16, 0, proj.out, 0,
-					proj.ssmConv.raw, 0, proj.ssmConv.weights, 0, nIn, nOut, rows, w.dtype)
+					proj.ssmConv.raw, 0, proj.ssmConv.weights, 0, nIn, nOut, rows, w.dtype,
+					m.qwen4DenseVariant())
 			} else {
 				err = p.AddGemmF16ActAt(w.buf, 0, pf.xF16, 0, proj.out, 0, nIn, nOut, rows, w.dtype,
-					m.qwen4DenseChannelTile(), m.qwen4DenseThreads())
+					m.qwen4DenseChannelTile(), m.qwen4DenseThreads(), m.qwen4DenseVariant())
 			}
 		case hip.PrefillBLAS:
 			if castDType != w.dtype {

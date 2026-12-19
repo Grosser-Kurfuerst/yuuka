@@ -105,6 +105,18 @@ func (p *Plan) check(buffers ...*Buffer) error {
 // GemmPath selects the prefill GEMM implementation recorded in the plan.
 type GemmPath uint32
 
+// GemmF16Variant selects the wide F16 dense kernel form. The default runs the
+// register-prefetched kernel; GemmF16Legacy keeps the pre-P5.1 one-stage loop
+// and launch order for A/B measurement. Both forms are bit-identical.
+type GemmF16Variant uint32
+
+const (
+	// GemmF16Default selects the production register-prefetched kernel.
+	GemmF16Default GemmF16Variant = 0
+	// GemmF16Legacy selects the pre-P5.1 kernel for A/B measurement.
+	GemmF16Legacy GemmF16Variant = GemmF16Variant(RouteGemmF16Legacy)
+)
+
 const (
 	// GemmAuto uses the compiled default for the dtype.
 	GemmAuto GemmPath = 0

@@ -828,6 +828,10 @@ void attention_projection_epilogues(Fixture & f) {
         auto * fused_plan = f.plan();
         yuuka_op op{};
         op.code = YUUKA_OP_GEMM;
+        // The indexer query case runs through the pre-P5.1 legacy route and
+        // the query case through the production prefetched route; both must
+        // match the split epilogue bit for bit.
+        op.route = tc.size == 128 ? YUUKA_ROUTE_GEMM_F16_LEGACY : YUUKA_ROUTE_DEFAULT;
         op.flags = YUUKA_OP_FLAG_F16_ACT | YUUKA_OP_FLAG_ATTN_NORM_ROPE;
         op.buf[0] = w;
         op.buf[1] = x;
@@ -898,6 +902,8 @@ void attention_projection_epilogues(Fixture & f) {
         for (int kind = 0; kind < 2; ++kind) {
             yuuka_op op{};
             op.code = YUUKA_OP_GEMM;
+            op.route = pool_dtype == YUUKA_DTYPE_F16 ? YUUKA_ROUTE_GEMM_F16_LEGACY
+                                                     : YUUKA_ROUTE_DEFAULT;
             op.flags = YUUKA_OP_FLAG_F16_ACT | YUUKA_OP_FLAG_ATTN_KV_STORE |
                        (kind == 0 ? YUUKA_OP_FLAG_ATTN_NORM_ROPE : 0);
             op.buf[0] = kind == 0 ? wk : wv;

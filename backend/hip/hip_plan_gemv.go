@@ -312,12 +312,14 @@ func (p *Plan) AddGemmPathFlagsAt(w *Buffer, wOff uint64, x *Buffer, xOff uint64
 // copy. x16 holds batch*nIn halves. channelTile and threads override the
 // measured tile for A/B measurement: zero selects the production default
 // (256 channels, 512 threads), 128 keeps the 128-channel reference tile, and
-// threads 256 selects the 256-thread transpose form. The F16 activation must be
-// the round-to-nearest image of the FP32 input, which AddCastF16At produces, so
+// threads 256 selects the 256-thread transpose form. variant selects the
+// production register-prefetched kernel and adaptive raster order or the
+// pre-P5.1 legacy form for A/B measurement. The F16 activation must be the
+// round-to-nearest image of the FP32 input, which AddCastF16At produces, so
 // the route is bit-identical to GemmF16.
 func (p *Plan) AddGemmF16ActAt(w *Buffer, wOff uint64, x16 *Buffer, x16Off uint64,
 	out *Buffer, outOff uint64, nIn, nOut, batch int64, dtype tensor.DType,
-	channelTile, threads uint32) error {
+	channelTile, threads uint32, variant GemmF16Variant) error {
 	if nIn <= 0 || nOut <= 0 || batch <= 0 {
 		return errors.New("hip: GEMM dimensions must be positive")
 	}
@@ -339,6 +341,11 @@ func (p *Plan) AddGemmF16ActAt(w *Buffer, wOff uint64, x16 *Buffer, x16Off uint6
 	case 0, 256, 512:
 	default:
 		return fmt.Errorf("hip: wide F16 GEMM thread count must be 0, 256, or 512, got %d", threads)
+	}
+	switch variant {
+	case GemmF16Default, GemmF16Legacy:
+	default:
+		return fmt.Errorf("hip: unknown wide F16 GEMM variant %d", variant)
 	}
 	if channelTile == 256 && nOut%256 != 0 {
 		return fmt.Errorf("hip: the 256-channel F16 tile needs N%%256 == 0, got %d", nOut)
@@ -364,6 +371,7 @@ func (p *Plan) AddGemmF16ActAt(w *Buffer, wOff uint64, x16 *Buffer, x16Off uint6
 	op.u[1] = C.uint32_t(GemmF16)
 	op.u[2] = C.uint32_t(channelTile)
 	op.u[3] = C.uint32_t(threads)
+	op.route = C.uint32_t(variant)
 	return p.add(op)
 }
 
@@ -375,11 +383,13 @@ func (p *Plan) AddGemmF16ActAt(w *Buffer, wOff uint64, x16 *Buffer, x16Off uint6
 // calls the same convolution arithmetic as the standalone kernel, so the fused
 // route is bit-identical to the split projection plus convolution. The route
 // needs the production 256-channel, 512-thread tile: nOut must be 256-aligned,
-// nIn 64-aligned, and batch at least 128 rows. The output spans and the taps
-// must start at 16-byte aligned offsets.
+// nIn 64-aligned, and batch at least 128 rows. variant selects the production
+// register-prefetched kernel or the pre-P5.1 legacy form for A/B measurement.
+// The output spans and the taps must start at 16-byte aligned offsets.
 func (p *Plan) AddGemmF16ActSSMConvAt(w *Buffer, wOff uint64, x16 *Buffer, x16Off uint64,
 	convOut *Buffer, convOutOff uint64, rawOut *Buffer, rawOutOff uint64,
-	convWeights *Buffer, convOff uint64, nIn, nOut, batch int64, dtype tensor.DType) error {
+	convWeights *Buffer, convOff uint64, nIn, nOut, batch int64, dtype tensor.DType,
+	variant GemmF16Variant) error {
 	if nIn <= 0 || nOut <= 0 || batch <= 0 {
 		return errors.New("hip: GEMM dimensions must be positive")
 	}
@@ -394,6 +404,11 @@ func (p *Plan) AddGemmF16ActSSMConvAt(w *Buffer, wOff uint64, x16 *Buffer, x16Of
 	}
 	if convOutOff%16 != 0 || rawOutOff%16 != 0 || convOff%16 != 0 || x16Off%16 != 0 {
 		return errors.New("hip: fused SSM convolution spans must be 16-byte aligned")
+	}
+	switch variant {
+	case GemmF16Default, GemmF16Legacy:
+	default:
+		return fmt.Errorf("hip: unknown wide F16 GEMM variant %d", variant)
 	}
 	if err := p.check(w, x16, convOut, rawOut, convWeights); err != nil {
 		return err
@@ -427,6 +442,7 @@ func (p *Plan) AddGemmF16ActSSMConvAt(w *Buffer, wOff uint64, x16 *Buffer, x16Of
 	op.u[1] = C.uint32_t(GemmF16)
 	op.u[2] = C.uint32_t(256)
 	op.u[3] = C.uint32_t(512)
+	op.route = C.uint32_t(variant)
 	return p.add(op)
 }
 
@@ -467,6 +483,9 @@ type AttentionProjectionArgs struct {
 	BlockSize                           int
 	Capacity                            int64
 	PoolDType                           tensor.DType
+	// Variant selects the production prefetched kernel or the pre-P5.1
+	// legacy form for A/B measurement.
+	Variant GemmF16Variant
 }
 
 // AddGemmF16AttnAt appends the wide F16 WMMA GEMM with a QSA attention
@@ -518,6 +537,11 @@ func (p *Plan) AddGemmF16AttnAt(a AttentionProjectionArgs) error {
 		a.Mode != AttentionProjectionValue {
 		return fmt.Errorf("hip: unknown attention projection mode %d", a.Mode)
 	}
+	switch a.Variant {
+	case GemmF16Default, GemmF16Legacy:
+	default:
+		return fmt.Errorf("hip: unknown wide F16 GEMM variant %d", a.Variant)
+	}
 	var flags uint32
 	op := C.yuuka_op{code: C.YUUKA_OP_GEMM}
 	op.flags = C.YUUKA_OP_FLAG_F16_ACT
@@ -526,6 +550,7 @@ func (p *Plan) AddGemmF16AttnAt(a AttentionProjectionArgs) error {
 	op.buf[2], op.off[2] = a.Output.ptr, C.uint64_t(a.OutputOff)
 	op.n[0], op.n[1], op.n[2] = C.uint64_t(a.NIn), C.uint64_t(a.NOut), C.uint64_t(a.Rows)
 	op.u[0], op.u[1] = C.uint32_t(a.DType), C.uint32_t(GemmF16)
+	op.route = C.uint32_t(a.Variant)
 	op.f[2] = C.float(float32(a.Displacement))
 
 	switch a.Mode {
