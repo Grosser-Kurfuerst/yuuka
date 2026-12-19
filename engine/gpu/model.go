@@ -382,6 +382,13 @@ type Qwen4ExpOptions struct {
 	// bit-identical to the split route on the fast prefill route.
 	DisablePrefillSharedExpertFusion bool
 
+	// DisablePrefillSharedExpertOverlap keeps the Q8_0 shared-expert gate/up
+	// and down projections on the main prefill stream instead of overlapping
+	// them with the routed experts of the same layer on the model side stream.
+	// Both schedules are bit-identical; the overlapped form is the measured
+	// default on the gfx1151 fast prefill route.
+	DisablePrefillSharedExpertOverlap bool
+
 	// DisablePrefillW8A8 keeps the P2.4 row-major Q8_1 activation path and the
 	// legacy direct Q8_0 MMQ tiles instead of the P3 W8A8 blocked kernel,
 	// tiled Q8 HC producers, and fused HC F16 output. It exists so the P3

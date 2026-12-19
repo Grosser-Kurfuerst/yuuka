@@ -2517,7 +2517,174 @@ Isolation and rejected routes:
   dense kernel guarded by `YUUKA_QWEN4_NO_DENSE_LARGE_RASTER=1`, not a Go plan
   route.
 
+## Prefill P5.6: shared-expert side-stream overlap (2026-12-19)
+
+Next package of the P5 dense/HC/attention/GDN workstream in the
+[Qwen4exp prefill performance plan](../plans/qwen4exp-prefill-performance.md),
+on the same checkpoint, PLE shard, host, and protocol (F16 KV, greedy, single
+GPU process, one warmup and three timed repetitions, p50). Power and clocks
+were not pinned; `rocm-smi --showtemp` reported 53.0 °C after the prompt-2048
+wall pairs and 60.0-61.0 °C during the long-context and attribution runs.
+
+Changes on this tree:
+
+- ABI 49 adds optional side-stream plan ranges. `yuuka_plan_add_parallel(plan,
+  begin, end, join)` registers ordered, non-overlapping `[begin, end)` ranges
+  that execute on a caller-owned side stream between plan-owned per-range fork
+  and join events; the main stream waits for the join event before operation
+  `join`. Ranges and the join operation must not be tail operations, join must
+  index an existing plan operation, and both streams must belong to the plan's
+  device. `yuuka_plan_execute_parallel`,
+  `yuuka_plan_execute_profiled_parallel`, and `yuuka_graph_create_parallel`
+  execute or capture the parallel schedule; the existing
+  `yuuka_plan_execute`, `yuuka_plan_execute_profiled`, and
+  `yuuka_graph_create` entries keep executing/capturing every operation
+  serially in plan order as a bit-identical fallback. No Go pointers or buffer
+  lifetimes change: the plan owns only its internal events and the model owns
+  the streams. Profiled parallel execution records each operation on its own
+  stream and synchronizes both streams before returning.
+- The Go wrapper adds `Plan.AddParallel`, `Plan.ParallelRanges`,
+  `Plan.HasParallel`, `Plan.ExecuteParallel`, `Plan.ExecuteProfiledParallel`,
+  and `Plan.CaptureGraphParallel`; the native `hip_plan_parallel` test and
+  `hip.TestPlanParallelSchedule` pin two ranges plus a tail, serial/parallel
+  bitwise equality, profiled plan order, serial and parallel graph
+  capture/replay, rejection of empty/inverted/overlapping/out-of-range/tail
+  ranges, and null, shared, or mismatched streams.
+- The qwen4exp fast gfx1151 route overlaps each layer's Q8_0 shared-expert
+  gate/up pair and down projection with the routed experts. The planner hoists
+  the `QUANT_Q8_1` of subIn onto the main stream before the range so routed MMQ
+  plans can still reuse that staging without a cross-stream write hazard, marks
+  the gate/up and down operations as the side range, and uses the fused
+  reduce/combine operation (or the split reduce-shared-add when the fused path
+  is not selected) as the join point. The shared range writes only
+  sharedQ8/sharedDS/sharedOut, disjoint from the routed xF16/moe buffers; the
+  plan operation sequence is identical to the serial arm.
+  `Options.DisablePrefillSharedExpertOverlap` and
+  `YUUKA_QWEN4_NO_SHARED_EXPERT_OVERLAP=1` (read by the CLI and server HIP
+  backends) keep the serial schedule for A/B. Only the Q8_0 shared pair
+  overlaps; F16 shared routes, split shared routes, tier-1/short plans, and
+  verify rows remain serial.
+- `Qwen4Model` creates a side stream on gfx1151 unless the opt-out is set,
+  session prefill and profiling submissions use the parallel variants when a
+  plan has ranges, failure paths and model/session release synchronize both
+  streams, and decode/MTP graphs contain no side ranges so graph capture stays
+  unchanged.
+
+Correctness evidence on this tree:
+
+- `ctest --test-dir build --output-on-failure`: 31/31 pass.
+  `hip_plan_parallel` runs two side ranges plus a trailing tail operation and
+  requires serial and parallel execution to match bit for bit with the tail
+  run and skipped, repeated parallel execution to match, profiled parallel
+  timings to stay in plan order with both tail lengths, serial and parallel
+  graph capture/replay to reproduce the serial values, and all range, tail,
+  null/shared-stream rejections to fail; the other 30 suites are unchanged.
+- `go build ./...`, `go build -tags hip ./...`, `go vet ./...`,
+  `go vet -tags hip ./...`, `go test ./...`, `go test -race ./...`, and
+  `go test -tags hip -short ./engine/gpu ./backend/hip` pass.
+  `hip.TestPlanParallelSchedule` pins the Go wrapper and rejections;
+  `gpu.TestQwen4PrefillSharedOverlapEligibleAndPlan` pins Q8_0-pair eligibility
+  (opt-out, missing side stream, shared-fusion opt-out, non-Q8 gate/down), the
+  hoisted quantize plus `[1,3)` side range, identical serial/overlap op
+  sequence, and the explicit error for a non-Q8 pair requested as overlapped;
+  `cmd/yuuka.TestQwen4SharedExpertOverlapEnv` and the server counterpart pin
+  the opt-out env parser.
+- `TestRealQwen4ExpPrefillSharedOverlapBitwise`: at prompt 128/512/2048 the
+  overlap and serial arms produce zero differing logits and repeated overlap
+  prefills reproduce every logit; the plan op sequence is identical (886/924/
+  1617 ops), the overlap arm registers 39 side ranges (39 full-FFN layers; the
+  cropped final layer runs its FFN on one row), each range begins with
+  `GEMM_SWIGLU_Q8_TILED` and ends with the shared down `GEMM`, and the serial
+  arm registers zero ranges.
+- `TestRealQwen4ExpGSQCPUPrefill`: unchanged maxima (max logit abs 1.32561e-4,
+  logit relative RMS 1.06967e-5, layer relative RMS 2.323e-5) and identical
+  greedy continuations.
+- `TestRealQwen4ExpGPUPrefillFastNumerics` with
+  `YUUKA_TEST_QWEN4_FAST_NUMERICS=1`: top-10 overlap 10/10 on every cell,
+  identical 64-token greedy continuations, teacher-forced PPL 1.852894 vs
+  1.852894 (0.0000% drift), and the recorded unmet 0.999 logit-cosine range
+  0.989629-0.996879 (unchanged from P5.5). The non-zero exit is solely the
+  existing recorded cosine criterion.
+- `TestRealQwen4MTPMatchesGreedy`: repetitive depths 2/3/adaptive and diverse
+  depths 2/3/4/adaptive match plain greedy 32/32 tokens.
+- `TestRealQwen4ExpPrefillQSAVariantNumerics`, the P5.1-P5.4 bitwise gates
+  (`DensePrefetch`, `HCMixRetile`, `GDNRowSplit`, `W8A8`, `MoEWide`), and the
+  P5.5 large-chunk gate all pass with the overlap default enabled, confirming
+  the side-stream schedule leaves the existing arithmetic and gates unchanged.
+
+Wall A/B (`yuuka bench`, chunk 2048, one warmup and three timed repetitions,
+p50; default overlap vs `YUUKA_QWEN4_NO_SHARED_EXPERT_OVERLAP=1`, three
+alternating pairs; contexts 512/640/2176/8256 for prompts 128/512/2048/8192):
+
+| Prompt | Overlap p50 range (median) | Serial p50 range (median) | Median pairwise delta | Overlap tok/s | Serial tok/s |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 128 | 0.102-0.103 s (0.103) | 0.104-0.105 s (0.105) | -2 ms | 1244.98-1251.85 | 1222.79-1232.87 |
+| 512 | 0.221-0.223 s (0.223) | 0.222-0.225 s (0.225) | -2 ms | 2293.91-2312.42 | 2274.27-2311.23 |
+| 2048 | 0.734-0.740 s (0.739) | 0.739-0.741 s (0.740) | -1 ms | 2768.75-2791.37 | 2765.50-2770.97 |
+| 8192 | 3.239-3.245 s (3.239) | 3.253-3.259 s (3.259) | -14 ms | 2524.72-2529.47 | 2513.67-2518.42 |
+
+Pairwise deltas are -2/-2/-2 ms at 128, -2/-4/+1 ms at 512, -5/-1/-1 ms at
+2048, and -14/-20/-14 ms at 8192. Prompt-2048 decode stays at 0.145-0.146 s
+(47.99-48.20 tok/s) against the serial 0.146 s (48.00-48.11 tok/s).
+
+Attribution A/B (`BenchmarkRealQwen4GPUAttribution`,
+`YUUKA_QWEN4_FAST_NUMERICS=1`, `PROFILE_ROWS=2048` and `8192`, three
+alternating default/serial pairs; event ms and wall, medians, with median
+pairwise deltas):
+
+| Bucket | 2048 serial | 2048 overlap | 2048 delta | 8192 serial | 8192 overlap | 8192 delta |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Shared gate/up (`gemm_swiglu_q8_tiled`) | 13.1837 | 18.1184 | +4.8455 | 46.4411 | 79.6133 | +33.1418 |
+| Shared down (`ffn_down_shexp 512->2048 route=3`) | 7.1845 | 12.0811 | +4.8948 | 24.4966 | 45.3933 | +20.8165 |
+| Routed gate/up (`moe_gate_up_f16`) | 101.7817 | 119.1460 | +17.6703 | 392.0527 | 458.4180 | +64.4374 |
+| Routed down (`moe_down_f16`) | 70.6447 | 71.2011 | +0.5564 | 250.9073 | 250.5207 | -0.7226 |
+| Reduce/combine (`moe_reduce_hc_combine_q8`) | 63.6640 | 63.6668 | +0.0185 | 254.1405 | 254.2168 | +0.0763 |
+| Whole prefill event sum | 749.2775 | 776.4527 | +27.7866 | 3340.2231 | 3461.6601 | +121.4370 |
+| Whole prefill wall | 755.3225 | 752.5765 | -1.7733 | 3358.2458 | 3355.8016 | -2.4442 |
+
+The serial shared-expert cell is 20.3682 ms at 2048 rows (13.1837 gate/up +
+7.1845 down) and 70.9377 ms at 8192 rows (46.4411 + 24.4966). Overlap expands
+the shared cells to 30.1995 ms and 125.0066 ms and slows the concurrent routed
+gate/up by 17.6703 ms at 2048 and 64.4374 ms at 8192 as both streams contend
+for UMA bandwidth; the routed down and reduce/combine cells stay within noise.
+The profiled event sum is larger than wall for the overlap arm because side
+operations execute concurrently and their durations are recorded on the side
+stream, so the sum double-counts overlapping wall; the whole-wall and CLI wall
+cells remain authoritative. Wall pairwise deltas at 2048 are -5.4864 / -0.8088
+/ -1.7733 ms and at 8192 -2.4442 / +7.0784 / -17.3713 ms, consistent with the
+CLI median gains (-1 ms at 2048, -14 ms at 8192). The overlap realizes only a
+small part of the serial shared-expert cell because the routed experts and
+shared expert both saturate the same UMA bandwidth; the net effect is still
+neutral-to-positive at every prompt cell, so the overlap is the gfx1151 fast
+route default with `DisablePrefillSharedExpertOverlap` as the opt-out.
+
+Isolation notes:
+
+- Only the Q8_0 shared pair (fused or split shared gate/up plus down) overlaps;
+  the F16 shared-output route, split shared-expert fallback, tier-1 plans, and
+  small verify row blocks keep the serial schedule.
+- Decode and MTP draft graphs do not contain side ranges and continue to use
+  the plain graph path; `hip_plan_parallel` verifies that plans with ranges
+  also capture and replay through both the serial and parallel graph entry
+  points.
+- No Go pointer or buffer lifetime changes are introduced: the model owns the
+  side stream and prefill buffers, the plan owns per-range fork/join events,
+  and session/model release synchronizes both streams before closing plans and
+  streams.
+
 ## Decisions and rejected routes
+- **Selected (modest, contention-limited gain):** the ABI 49 side-stream plan
+  schedule and the P5.6 Q8_0 shared-expert overlap. The serial and overlap
+  schedules are bit-identical at prompt 128/512/2048 and repeated prefill with
+  identical plan op sequences and 39 side ranges on the overlap arm; the routed
+  gate/up and shared cells slow under UMA contention (+17.67 / +9.69 ms at
+  2048; +64.44 / +53.96 ms at 8192) while CLI p50 improves 2 ms at 128 and 512,
+  1 ms at 2048, and 14 ms at 8192, and the prompt-2048 decode cell is
+  unchanged. The overlap is the gfx1151 fast-route default with
+  `Options.DisablePrefillSharedExpertOverlap` /
+  `YUUKA_QWEN4_NO_SHARED_EXPERT_OVERLAP=1` as the A/B opt-out; the plan-owned
+  fork/join events and serial fallback keep graph capture and plan reuse
+  compatible.
 - **Selected (target evaluated):** the P5.5 long-context package (long-context
   chunk evaluation, ABI 48 QSA pre-budget dense split, and large-activation
   all-channel dense raster) kept the default prefill cap at 2048 after the
@@ -2768,6 +2935,17 @@ for chunk in 2048 4096 8192 14208; do
     --backend hip --prompt-tokens 32768 --decode-tokens 4 --warmup 1 --reps 1 \
     --chunk-size $chunk --ctx 32832
 done
+# P5.6 shared-expert side-stream overlap wall A/B (compare default with the
+# serial opt-out arm, alternating pairs):
+for prompt_ctx in "128:512" "512:640" "2048:2176" "8192:8256"; do
+  prompt=${prompt_ctx%%:*}; ctx=${prompt_ctx##*:}
+  for arm in default serial; do
+    opts=""; [ "$arm" = serial ] && opts="YUUKA_QWEN4_NO_SHARED_EXPERT_OVERLAP=1"
+    env $opts /tmp/yuuka-hip bench --model "$MODEL" --shard "$PLE" \
+      --backend hip --prompt-tokens $prompt --decode-tokens 8 --warmup 1 --reps 3 \
+      --chunk-size 2048 --ctx $ctx
+  done
+done
 ```
 
 Attribution reproduction:
@@ -2839,9 +3017,15 @@ go test -tags hip,profile -run '^$' -bench BenchmarkRealQwen4GPUAttribution \
 # P5.5 A/B arms at 8192 rows: add YUUKA_QWEN4_NO_QSA_DENSE_SPLIT=1 for the
 # unsplit QSA route or YUUKA_QWEN4_NO_DENSE_LARGE_RASTER=1 for the four-block
 # raster to the 8192-row attribution command above.
+# P5.6 serial A/B arm: add YUUKA_QWEN4_NO_SHARED_EXPERT_OVERLAP=1 to the
+# 2048- or 8192-row attribution command; the profiled parallel plan records
+# side-range op times on the side stream, so event sums can exceed wall.
 
 YUUKA_TEST_QWEN4_MODEL="$MODEL" YUUKA_TEST_QWEN4_SHARD="$PLE" \
 go test -tags hip -run 'TestRealQwen4ExpPrefillLargeChunk' -v -count=1 ./engine/gpu
+
+YUUKA_TEST_QWEN4_MODEL="$MODEL" YUUKA_TEST_QWEN4_SHARD="$PLE" \
+go test -tags hip -run 'TestRealQwen4ExpPrefillSharedOverlapBitwise' -v -count=1 ./engine/gpu
 
 YUUKA_TEST_QWEN4_MODEL="$MODEL" YUUKA_TEST_QWEN4_SHARD="$PLE" \
 go test -tags hip -run 'TestRealQwen4ExpPrefillQSAVariantNumerics' -v -count=1 ./engine/gpu
@@ -2908,8 +3092,19 @@ go test -tags 'hip profile' -run '^$' -bench BenchmarkRealQwen4GPUMTP \
   all-channel large-activation dense raster (-19.0% `dense_gemm` and -273.22 ms
   wall at 8192 rows). Prompt-2048 wall stays 0.745-0.750 s (no regression), and
   prompt 8192/32768 chunk 2048 measure 3.261/14.008 s (2512.10/2339.20 tok/s),
-  so the long-context 3000-class target remains open. The P5.6 item
-  (shared-expert overlap) remains open.
+  so the long-context 3000-class target remains open. The P5.6 side-stream
+  shared-expert overlap is bit-identical to the serial plan order at 128/512/
+  2048 rows and repeated prefill (39 side ranges; identical 886/924/1617-op
+  sequences); UMA contention slows the routed gate/up (+17.7 ms at 2048,
+  +64.4 ms at 8192) and shared cells, so the net wall gain is 1-14 ms depending
+  on row count (CLI p50 0.103 vs 0.105 s at 128, 0.223 vs 0.225 s at 512,
+  0.739 vs 0.740 s at 2048, 3.239 vs 3.259 s at 8192). The P6 minor
+  projections remain open.
+- The P5.6 profiled parallel attribution records side-range operations on the
+  side stream, so their event times overlap in wall time and the event sum can
+  exceed the whole wall; wall and CLI p50 remain the performance metrics. Only
+  the Q8_0 shared-expert pair overlaps; F16 shared routes, split shared routes,
+  tier-1/short plans, and verify row blocks stay serial.
 - The P5.5 chunk-size comparison shows the existing fast F16 expert route is
   chunk-size sensitive (4096-token prompt: chunk 2048 vs chunk 4096 cosine
   0.996806, equal argmax and 16-token greedy continuation; same-chunk repeats

@@ -482,6 +482,24 @@ and `YUUKA_QWEN4_NO_SHARED_EXPERT_FUSION=1` keep the split shared-expert
 gate/up, SwiGLU, and downstream-format passes for A/B measurement;
 `Options.NoPairFusion` additionally keeps the split Q8 pair/projection pair.
 
+Shared-expert side-stream overlap (ABI 49, P5.6). On the gfx1151 fast qwen4exp
+route, the Q8_0 shared expert's gate/up and down operations run as one
+side-stream plan range per layer while the routed experts run on the main
+stream. The subIn quantization stays on the main stream before the fork so the
+shared gate/up reads the same staging the routed MMQ plans may reuse, and the
+fused or split reduce is the join operation, so it waits for the shared output
+before reading it; sharedQ8/sharedDS/sharedOut are disjoint from the routed
+xQ8/xF16/moe buffers. The plan owns one fork event and one join event per
+range, the model owns the side stream, and no Go pointer or buffer lifetime
+changes. The serial execution order is unchanged, so the overlapped and serial
+logits are bit-identical at every measured prompt and repeated prefill. The
+serial shared-expert cell (`GEMM_SWIGLU_Q8_TILED` plus the shared down Q8_0
+MMQ) is 20.4 ms at 2048 rows and 70.9 ms at 8192 rows; overlap slows the
+concurrent routed gate/up (+17.7 ms at 2048, +64.4 ms at 8192) and the shared
+cells under UMA contention, leaving measured wall gains of about 1-14 ms
+depending on row count. `Options.DisablePrefillSharedExpertOverlap` /
+`YUUKA_QWEN4_NO_SHARED_EXPERT_OVERLAP=1` keep the serial schedule for A/B.
+
 Q8_0 weights are decoded with the 1024 magic construction instead of per-code
 conversion: the sign-bit flip carries `q + 128` as an unsigned byte, the 1024
 magic makes it the mantissa of a `1024 + code` F16, subtracting 1152 recovers
@@ -1067,7 +1085,30 @@ faster on F16 rows and the flag moves the fast-route cosine. The op requires
 four streams, `hidden % 4 == 0`, `(hidden * streams) % 128 == 0`, and a row that
 fits the 56 KiB LDS stage.
 
-ABI 48 is the current version. It adds `YUUKA_ROUTE_QSA_PIPE_UNSPLIT` (route 2)
+ABI 49 is the current version. It adds optional side-stream plan ranges:
+`yuuka_plan_add_parallel(plan, begin, end, join)` registers ordered,
+non-overlapping `[begin, end)` ranges that execute on a caller-owned side
+stream between plan-owned fork/join events, with the main stream waiting for
+the join event before operation `join`. Ranges and the join operation must not
+be tail operations, and the join must index an existing plan operation. The
+plain `yuuka_plan_execute`, `yuuka_plan_execute_profiled`, and
+`yuuka_graph_create` entries keep running every operation serially in plan
+order, while `yuuka_plan_execute_parallel`,
+`yuuka_plan_execute_profiled_parallel`, and `yuuka_graph_create_parallel`
+schedule or capture the ranges; profiled timings are recorded on each
+operation's own stream, so concurrent side operations overlap in wall time
+while remaining in plan order. `hip_plan_parallel` covers two ranges plus a
+tail op, serial and parallel bitwise equality, profiled plan order, serial
+and parallel graph capture/replay, range rejection, tail rejection, and shared
+or null side streams; `hip.TestPlanParallelSchedule` pins the Go wrapper. On
+the qwen4exp fast gfx1151 route, one side range per layer overlaps the Q8_0
+shared-expert gate/up and down projections with the routed experts; the subIn
+quantization stays on the main stream so routed int8 plans reuse its staging,
+and the reduce waits on the join. `Options.DisablePrefillSharedExpertOverlap` /
+`YUUKA_QWEN4_NO_SHARED_EXPERT_OVERLAP=1` restore the serial schedule for A/B;
+both schedules are bit-identical.
+
+ABI 48 adds `YUUKA_ROUTE_QSA_PIPE_UNSPLIT` (route 2)
 on `QSA_ATTENTION`; route 2 keeps the P5.3 software-pipelined tiles but runs a
 window that crosses the selection budget through one whole-window dense or
 sparse choice. Route 0 splits the pre-budget rows of such a window, when both
@@ -1614,6 +1655,7 @@ declaration. The per-shape cells and the achieved rate of each route are in
 | Fused SSM convolution epilogue | Q8_0/BF16/F16/Q4_K/Q5_K/Q6_K/IQ4_XS, N%256 == 0 | `GEMM` path `F16_128` + `SSM_CONV` | 186-190 prefetched (F16 241) / 158-179 legacy | 49,152 static | Bit-identical to the split projection plus standalone convolution; prefetched K-quant/Q8/BF16/IQ4 forms stay at 8 waves/SIMD and the F16 form drops to 5 |
 | Fused attention projection epilogues | Q8_0/BF16/F16/Q4_K/Q5_K/Q6_K/IQ4_XS, N%256 == 0 | `GEMM` path `F16_128` + `F16_ACT` + `ATTN_NORM_ROPE` / `ATTN_KV_STORE` | 243-248 query/key, 187-192 value | 49,152 static | Bit-identical to the split norm/RoPE/KV sequence; the query/key epilogue runs at 5 waves/SIMD and the value epilogue at 8 |
 | GDN fused row-split recurrence | FP32, 128-wide state, sigmoid/SiLU gate | `RECURRENT_CHUNK` route `YUUKA_ROUTE_GDN_ROWSPLIT` | 172 (54 SGPR) | 24,128 static | Bit-identical to the prepared route on output, convolution scratch, and carried states at rows 1/2/3/4/5/7/13/37/128, 32/48 heads, both gates, and repeated prefill; 0 spills |
+| Shared-expert side-stream overlap | Q8_0 shared expert, fast route 128+ rows | ABI 49 plan side range | existing kernels | existing kernels | Bit-identical to the serial plan order; quantize stays on the main stream, side range covers gate/up plus down, join before reduce; 39 ranges per 128/512/2048-row plan |
 | SSM convolution boundary pass | FP32, four taps | `RECURRENT_CHUNK` + `SSM_CONV_APPLIED` | 66 | 0 | Same `ssm_conv4_value` order as every convolution route |
 | HC up/read-mix Q8 | Q8_0/Q4_K/Q5_K/Q6_K, rank 256, hidden 2048 | `HC_UP_READ_MIX_Q8` (+ `YUUKA_ROUTE_HC_MIX_LEGACY`, `YUUKA_HC_MIX_INPUT_SCALED_SILU`) | 179-191 staged (Q8_0 181-184) / 178-192 legacy with 1-8 spills on some modes | 32,768 static | Bit-identical across routes, F16/FP32 and scaled-SiLU inputs, and partial row tiles; both routes run at 8 waves/SIMD; staged uses zero spills |
 | Packed QSA pipeline, 8:1 | F16 KV, 256-wide heads | `QSA_ATTENTION` route 0 (+ `QSA_SINGLE_ROW`) | 182 dense / 187 sparse | 26,368 dense / 34,612 sparse static | Dense within 6.9e-6 of host and 1.8e-8 of legacy at 64/79/128 rows and positions 0/1920/1985; sparse within 4.0e-6 of host and 1.0e-8 of legacy at 2/3/4/5/64 rows; pre-budget dense split bit-identical to separate launches at 64/64 and 128/64 rows |

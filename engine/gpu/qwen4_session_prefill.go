@@ -224,7 +224,15 @@ func (s *Qwen4Session) submitChunk(n int, mode prefillOutput, final, profile boo
 		return nil, err
 	}
 	if profile {
+		if p.HasParallel() && m.sideStream != nil {
+			return p.ExecuteProfiledParallel(m.stream, m.sideStream, 0,
+				uint32(s.position), final, m.prefillEvents[slot])
+		}
 		return p.ExecuteProfiled(m.stream, 0, uint32(s.position), final, m.prefillEvents[slot])
+	}
+	if p.HasParallel() && m.sideStream != nil {
+		return nil, p.ExecuteParallel(m.stream, m.sideStream, 0,
+			uint32(s.position), final, m.prefillEvents[slot])
 	}
 	return nil, p.Execute(m.stream, 0, uint32(s.position), final, m.prefillEvents[slot])
 }
@@ -235,7 +243,7 @@ func (s *Qwen4Session) submitChunk(n int, mode prefillOutput, final, profile boo
 func (s *Qwen4Session) finishChunk(slot, n int, prev []int32) error {
 	m := s.model
 	if err := m.prefillEvents[slot].Wait(); err != nil {
-		s.failed = errors.Join(err, m.stream.Synchronize())
+		s.failed = errors.Join(err, m.synchronizeStreams())
 		return s.failed
 	}
 	s.position += n
@@ -259,7 +267,7 @@ func (s *Qwen4Session) runChunk(tokens []int32, mode prefillOutput, final, profi
 		err = s.finishChunk(slot, len(tokens), prev)
 	}
 	if err != nil {
-		s.failed = errors.Join(err, s.model.stream.Synchronize())
+		s.failed = errors.Join(err, s.model.synchronizeStreams())
 		return nil, s.failed
 	}
 	return times, nil
@@ -301,7 +309,7 @@ func (s *Qwen4Session) Prefill(tokens []int32, final bool) ([]float32, error) {
 			}
 		}
 		if _, err := s.submitChunk(n, prefillLastLogit, last, false, slot); err != nil {
-			s.failed = errors.Join(err, m.stream.Synchronize())
+			s.failed = errors.Join(err, m.synchronizeStreams())
 			return nil, s.failed
 		}
 		tokens = tokens[n:]

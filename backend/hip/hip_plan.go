@@ -19,10 +19,21 @@ import (
 // Plan batches generic device operations into one submission. It keeps a
 // Go-side shadow of the operations it added so diagnostics can name them.
 type Plan struct {
-	ptr    *C.yuuka_plan
-	device *Device
-	tail   bool
-	ops    []OpInfo
+	ptr      *C.yuuka_plan
+	device   *Device
+	tail     bool
+	ops      []OpInfo
+	parallel []ParallelRange
+}
+
+// ParallelRange is one side-stream schedule range registered on a Plan. Ops
+// [Begin, End) execute on the side stream; Join is the operation index before
+// which the main stream waits for the range's completion. Begin, End, and Join
+// are plan operation indices.
+type ParallelRange struct {
+	Begin int
+	End   int
+	Join  int
 }
 
 func (d *Device) NewPlan() (*Plan, error) {
@@ -152,8 +163,46 @@ const (
 	gemmPathBLAS GemmPath = 1
 )
 
+// AddParallel registers one side-stream schedule range [begin, end) whose
+// completion the main stream waits for before operation join. Ranges must be
+// ordered, non-overlapping (begin is greater than the previous range's join),
+// within the current plan operations, and contain no tail operations; the join
+// operation must also not be tail. The plan owns the per-range fork and join
+// events, while streams stay caller-owned. A plan with ranges executes and
+// captures serially in plan order through Execute, ExecuteProfiled, and
+// CaptureGraph; the parallel forms use a caller-supplied side stream.
+func (p *Plan) AddParallel(begin, end, join int) error {
+	if p == nil || p.ptr == nil {
+		return errors.New("hip: plan is closed")
+	}
+	if begin < 0 || end < 0 || join < 0 {
+		return errors.New("hip: parallel range indices must be non-negative")
+	}
+	if err := status(C.yuuka_plan_add_parallel(p.ptr, C.uint64_t(begin), C.uint64_t(end),
+		C.uint64_t(join)), "plan_add_parallel"); err != nil {
+		return err
+	}
+	p.parallel = append(p.parallel, ParallelRange{Begin: begin, End: end, Join: join})
+	return nil
+}
+
+// HasParallel reports whether the plan has registered side-stream ranges.
+func (p *Plan) HasParallel() bool { return p != nil && len(p.parallel) > 0 }
+
+// ParallelRanges returns a copy of the registered side-stream ranges.
+func (p *Plan) ParallelRanges() []ParallelRange {
+	if p == nil {
+		return nil
+	}
+	out := make([]ParallelRange, len(p.parallel))
+	copy(out, p.parallel)
+	return out
+}
+
 // Execute submits the plan. token and position are dynamic values consumed by
 // embedding and position-dependent kernels. runTail selects output-tail ops.
+// Plans with side-stream ranges run serially on stream in plan order; use
+// ExecuteParallel to schedule the ranges on a second stream.
 func (p *Plan) Execute(stream *Stream, token int32, position uint32, runTail bool, event *Event) error {
 	if p == nil || p.ptr == nil {
 		return errors.New("hip: plan is closed")
@@ -172,6 +221,31 @@ func (p *Plan) Execute(stream *Stream, token int32, position uint32, runTail boo
 	return status(C.yuuka_plan_execute(p.ptr, stream.ptr, C.int32_t(token), C.uint32_t(position), tail, ev), "plan_execute")
 }
 
+// ExecuteParallel submits the plan with registered side-stream ranges scheduled
+// on side. The main stream waits for each range before its join operation.
+// side must be open, distinct from stream, and on the same device.
+func (p *Plan) ExecuteParallel(stream, side *Stream, token int32, position uint32, runTail bool, event *Event) error {
+	if p == nil || p.ptr == nil {
+		return errors.New("hip: plan is closed")
+	}
+	if stream == nil || stream.closed {
+		return errors.New("hip: main stream is closed")
+	}
+	if side == nil || side.closed {
+		return errors.New("hip: side stream is closed")
+	}
+	tail := C.int(0)
+	if runTail {
+		tail = 1
+	}
+	var ev *C.yuuka_event
+	if event != nil {
+		ev = event.ptr
+	}
+	return status(C.yuuka_plan_execute_parallel(p.ptr, stream.ptr, side.ptr,
+		C.int32_t(token), C.uint32_t(position), tail, ev), "plan_execute_parallel")
+}
+
 // OpTime is one profiled operation in plan order.
 type OpTime struct {
 	Code  uint32
@@ -180,8 +254,24 @@ type OpTime struct {
 
 // ExecuteProfiled runs the plan with HIP events around every operation and
 // leaks no events. It synchronizes once before returning, so it is a
-// diagnostic path rather than a hot-path submission.
+// diagnostic path rather than a hot-path submission. Plans with side-stream
+// ranges run serially on stream; use ExecuteProfiledParallel to profile the
+// side-stream schedule.
 func (p *Plan) ExecuteProfiled(stream *Stream, token int32, position uint32, runTail bool, event *Event) ([]OpTime, error) {
+	return p.executeProfiled(stream, nil, token, position, runTail, event)
+}
+
+// ExecuteProfiledParallel profiles the side-stream schedule. Each operation's
+// timing is measured on the stream that executes it; both streams are
+// synchronized before returning. It is a diagnostic path.
+func (p *Plan) ExecuteProfiledParallel(stream, side *Stream, token int32, position uint32, runTail bool, event *Event) ([]OpTime, error) {
+	if side == nil || side.closed {
+		return nil, errors.New("hip: side stream is closed")
+	}
+	return p.executeProfiled(stream, side, token, position, runTail, event)
+}
+
+func (p *Plan) executeProfiled(stream, side *Stream, token int32, position uint32, runTail bool, event *Event) ([]OpTime, error) {
 	if p == nil || p.ptr == nil {
 		return nil, errors.New("hip: plan is closed")
 	}
@@ -205,9 +295,17 @@ func (p *Plan) ExecuteProfiled(stream *Stream, token int32, position uint32, run
 		timesPtr = &times[0]
 	}
 	count := C.uint64_t(0)
-	err := status(C.yuuka_plan_execute_profiled(
-		p.ptr, stream.ptr, C.int32_t(token), C.uint32_t(position), tail,
-		codesPtr, timesPtr, C.uint64_t(len(codes)), &count, ev), "plan_execute_profiled")
+	var err error
+	if side == nil {
+		err = status(C.yuuka_plan_execute_profiled(
+			p.ptr, stream.ptr, C.int32_t(token), C.uint32_t(position), tail,
+			codesPtr, timesPtr, C.uint64_t(len(codes)), &count, ev), "plan_execute_profiled")
+	} else {
+		err = status(C.yuuka_plan_execute_profiled_parallel(
+			p.ptr, stream.ptr, side.ptr, C.int32_t(token), C.uint32_t(position), tail,
+			codesPtr, timesPtr, C.uint64_t(len(codes)), &count, ev),
+			"plan_execute_profiled_parallel")
+	}
 	runtime.KeepAlive(codes)
 	runtime.KeepAlive(times)
 	if err != nil {
@@ -227,6 +325,7 @@ func (p *Plan) Close() error {
 	}
 	C.yuuka_plan_destroy(p.ptr)
 	p.ptr = nil
+	p.parallel = nil
 	return nil
 }
 
@@ -240,6 +339,8 @@ type Graph struct {
 
 // CaptureGraph captures and instantiates the plan's non-tail or tail ops. Ops
 // without dynamic-parameter kernels make capture fail with ErrUnsupported.
+// Plans with side-stream ranges capture serially on stream; use
+// CaptureGraphParallel to capture the fork/join schedule on a side stream.
 func (p *Plan) CaptureGraph(stream *Stream, dynamic *Buffer, runTail bool) (*Graph, error) {
 	if p == nil || p.ptr == nil {
 		return nil, errors.New("hip: plan is closed")
@@ -257,6 +358,34 @@ func (p *Plan) CaptureGraph(stream *Stream, dynamic *Buffer, runTail bool) (*Gra
 	var ptr *C.yuuka_graph
 	if err := status(C.yuuka_graph_create(p.ptr, stream.ptr, dynamic.ptr, tail, &ptr),
 		"graph_create"); err != nil {
+		return nil, err
+	}
+	return &Graph{ptr: ptr}, nil
+}
+
+// CaptureGraphParallel captures the side-stream fork/join schedule. side must
+// be open, distinct from stream, and on the same device. The returned graph
+// replays all ops and the cross-stream dependencies through Graph.Replay.
+func (p *Plan) CaptureGraphParallel(stream, side *Stream, dynamic *Buffer, runTail bool) (*Graph, error) {
+	if p == nil || p.ptr == nil {
+		return nil, errors.New("hip: plan is closed")
+	}
+	if stream == nil || stream.closed {
+		return nil, errors.New("hip: main stream is closed")
+	}
+	if side == nil || side.closed {
+		return nil, errors.New("hip: side stream is closed")
+	}
+	if dynamic == nil || dynamic.closed {
+		return nil, errors.New("hip: dynamic buffer is closed")
+	}
+	tail := C.int(0)
+	if runTail {
+		tail = 1
+	}
+	var ptr *C.yuuka_graph
+	if err := status(C.yuuka_graph_create_parallel(p.ptr, stream.ptr, side.ptr,
+		dynamic.ptr, tail, &ptr), "graph_create_parallel"); err != nil {
 		return nil, err
 	}
 	return &Graph{ptr: ptr}, nil

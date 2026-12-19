@@ -91,12 +91,13 @@ type Qwen4Model struct {
 	width  qwen4Widths
 	usage  Qwen4MemoryUsage
 
-	device *hip.Device
-	stream *hip.Stream
-	event  *hip.Event
-	stepMu sync.Mutex
-	closed bool
-	active int
+	device     *hip.Device
+	stream     *hip.Stream
+	sideStream *hip.Stream
+	event      *hip.Event
+	stepMu     sync.Mutex
+	closed     bool
+	active     int
 
 	alloc             *memory.Allocator
 	blocks, blockSize int
@@ -356,6 +357,14 @@ func OpenQwen4(reader *gguf.Reader, model *qwen4exp.Model, opts Options, q4 Qwen
 	m.stream, err = m.device.NewStream()
 	if err != nil {
 		return nil, err
+	}
+	if !q4.DisablePrefillSharedExpertOverlap {
+		arch, _, _ := strings.Cut(m.DeviceArchitecture(), ":")
+		if arch == "gfx1151" {
+			if m.sideStream, err = m.device.NewStream(); err != nil {
+				return nil, err
+			}
+		}
 	}
 	m.event, err = m.device.NewEvent()
 	if err != nil {
@@ -932,6 +941,18 @@ func (m *Qwen4Model) CopyBlock(dst, src int) error {
 	return m.stream.Synchronize()
 }
 
+// synchronizeStreams waits for the main stream and the optional side stream.
+func (m *Qwen4Model) synchronizeStreams() error {
+	var err error
+	if m.stream != nil {
+		err = m.stream.Synchronize()
+	}
+	if m.sideStream != nil {
+		err = errors.Join(err, m.sideStream.Synchronize())
+	}
+	return err
+}
+
 // Close releases model resources after all sessions have closed.
 func (m *Qwen4Model) Close() error {
 	if m == nil {
@@ -947,8 +968,8 @@ func (m *Qwen4Model) Close() error {
 	}
 	m.closed = true
 	var err error
-	if m.stream != nil {
-		err = m.stream.Synchronize()
+	if m.stream != nil || m.sideStream != nil {
+		err = m.synchronizeStreams()
 	}
 	err = errors.Join(err, m.releasePrefill(false))
 	for i := len(m.all) - 1; i >= 0; i-- {
@@ -967,6 +988,11 @@ func (m *Qwen4Model) Close() error {
 	}
 	if m.stream != nil {
 		err = errors.Join(err, m.stream.Close())
+		m.stream = nil
+	}
+	if m.sideStream != nil {
+		err = errors.Join(err, m.sideStream.Close())
+		m.sideStream = nil
 	}
 	if m.device != nil {
 		err = errors.Join(err, m.device.Close())

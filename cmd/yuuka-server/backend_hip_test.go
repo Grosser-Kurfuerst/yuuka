@@ -20,3 +20,14 @@ func TestQwen4ServerPrefillRowLimitEnv(t *testing.T) {
 		}
 	}
 }
+
+func TestQwen4ServerSharedExpertOverlapEnv(t *testing.T) {
+	t.Setenv("YUUKA_QWEN4_NO_SHARED_EXPERT_OVERLAP", "")
+	if qwen4DisableSharedExpertOverlapEnv() {
+		t.Fatal("overlap disabled with empty env")
+	}
+	t.Setenv("YUUKA_QWEN4_NO_SHARED_EXPERT_OVERLAP", "1")
+	if !qwen4DisableSharedExpertOverlapEnv() {
+		t.Fatal("overlap not disabled with env 1")
+	}
+}

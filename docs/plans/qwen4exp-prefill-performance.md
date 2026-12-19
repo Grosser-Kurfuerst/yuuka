@@ -667,6 +667,32 @@ saved; first milestone 15–25%).
   lifetime changes), as gufo's `DefaultMoeFfn` does. Expected hidden time is at
   most the shared-expert cell (~15–20 ms) and may be lower under memory
   contention.
+- Landed 2026-12-19: ABI 49 adds optional plan side-stream ranges
+  (`yuuka_plan_add_parallel`, `yuuka_plan_execute_parallel`,
+  `yuuka_plan_execute_profiled_parallel`, `yuuka_graph_create_parallel`): a
+  plan owns ordered, non-overlapping `[begin, end)` fork/join ranges that
+  execute on a caller-owned side stream, and plain execute/capture remains a
+  serial bit-identical fallback. The Go wrapper exposes `Plan.AddParallel`,
+  `ExecuteParallel`, `ExecuteProfiledParallel`, `CaptureGraphParallel`, and
+  `ParallelRanges`. On the gfx1151 fast qwen4exp route one range per layer runs
+  the Q8_0 shared-expert gate/up and down projections on the model side stream
+  while the routed experts run on the main stream; the subIn quantization stays
+  on the main stream, the fused or split reduce is the join operation, and no
+  Go pointer or buffer lifetime changes. `Options.DisablePrefillSharedExpertOverlap`
+  / `YUUKA_QWEN4_NO_SHARED_EXPERT_OVERLAP=1` select the serial arm for A/B;
+  both schedules are bit-identical natively and on the real model at
+  128/512/2048 rows and repeated prefill. The serial shared-expert cell is
+  20.37 ms at 2048 rows (13.18 gate/up + 7.18 down) and 70.94 ms at 8192 rows
+  (46.44 + 24.50); UMA contention slowed the routed gate/up by 17.67 ms and the
+  shared cells by 9.69 ms at 2048, and by 64.44 ms and 53.96 ms at 8192, so
+  the measured wall gains are modest: CLI p50 default vs serial 0.103 vs
+  0.105 s at prompt 128, 0.223 vs 0.225 s at 512, 0.739 vs 0.740 s at 2048
+  (decode unchanged at 0.145-0.146 s), and 3.239 vs 3.259 s at 8192
+  (-14 ms median pairwise). Attribution wall medians moved -1.77 ms at 2048
+  and -2.44 ms at 8192, with the profiled event sums rising because side ops
+  overlap in wall time. The overlap remains the gfx1151 fast-route default
+  with the opt-out. Details are recorded in the
+  [GSQ-RCO benchmark](../benchmarks/qwen4_35b_a3b_gsq_rco_iq3_xxs.md#prefill-p56-shared-expert-side-stream-overlap-2026-12-19).
 
 Estimated P5 total: **35–75 ms** (dense/HC 25–50, attention 5–15, GDN 5–15,
 overlap 0–15; alternatives are not additive unless each passes its gate).
@@ -765,7 +791,10 @@ Open decisions to resolve before or during implementation:
   before keeping a tile. LDS is capped at 48 KiB static for the selected wide
   forms; use dynamic opt-in only with measured occupancy.
 - Multi-stream overlap in P5.6 must fit the existing explicit stream/event/lifetime
-  contract and graph capture; it is opt-in until measured.
+  contract and graph capture; it is opt-in until measured. P5.6 measured the
+  gfx1151 Q8_0 shared-expert overlap as bit-identical and selected it as the
+  fast-route default with `DisablePrefillSharedExpertOverlap` as the opt-out;
+  the measured gains are contention-limited (about 1-14 ms per prefill).
 - A full GSQ Q8 prefill re-encode adds large resident memory and conversion
   time; it stays off unless a bounded per-shape A/B proves a gain that pays for
   the admission cost.

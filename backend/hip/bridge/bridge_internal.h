@@ -34,6 +34,7 @@ struct yuuka_buffer {
 
 struct yuuka_stream {
     hipStream_t stream;
+    int device_index = -1;
     // Pinned staging for the two-int32 dynamic parameter update. Reused after
     // the previous replay has completed; calls are serialized per stream.
     int32_t * dynamic_staging;
@@ -45,9 +46,23 @@ struct yuuka_event {
     hipEvent_t event;
 };
 
+// One side-stream schedule range. [begin, end) executes on the side stream
+// between the fork event recorded on the main stream and the join event
+// recorded on the side stream; the main stream waits for the join event before
+// operation join. The plan owns both events.
+struct parallel_range {
+    size_t begin = 0;
+    size_t end = 0;
+    size_t join = 0;
+    hipEvent_t fork_event = nullptr;
+    hipEvent_t join_event = nullptr;
+};
+
 struct yuuka_plan {
     std::vector<yuuka_op> ops;
-    bool gfx1151;
+    bool gfx1151 = false;
+    int device_index = -1;
+    std::vector<parallel_range> parallel;
 };
 
 struct yuuka_graph {

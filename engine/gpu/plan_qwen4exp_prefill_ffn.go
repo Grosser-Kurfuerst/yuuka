@@ -11,13 +11,31 @@ import (
 	"github.com/yuuka-ai/yuuka/tensor"
 )
 
+type qwen4SharedExpertPlan struct {
+	subInQ8Ready bool
+	parallel     bool
+	begin, end   int
+}
+
 // addQwen4PrefillSharedExpert submits the shared-expert gate/up pair and its
 // down projection. It returns whether the gate/up pair quantized subIn into the
 // default xQ8 staging the routed experts reuse, and skips the layer when the
 // diagnostic MoE dump owns this layer.
 func (m *Qwen4Model) addQwen4PrefillSharedExpert(p *hip.Plan, prefix string, rows int64, dumpThis bool) (bool, error) {
+	plan, err := m.addQwen4PrefillSharedExpertPlan(p, prefix, rows, dumpThis, false)
+	return plan.subInQ8Ready, err
+}
+
+// addQwen4PrefillSharedExpertPlan is addQwen4PrefillSharedExpert with an
+// optional side-stream range over the Q8_0 pair's gate/up and down operations.
+// The subIn quantization stays on the main stream so routed-expert plans can
+// reuse the staging without a cross-stream write hazard, and the range covers
+// only the shared gate/up and down operations between begin and end.
+func (m *Qwen4Model) addQwen4PrefillSharedExpertPlan(p *hip.Plan, prefix string, rows int64,
+	dumpThis, overlap bool) (qwen4SharedExpertPlan, error) {
+	var result qwen4SharedExpertPlan
 	if dumpThis {
-		return false, nil
+		return result, nil
 	}
 	pf, c, h := &m.prefill, m.config, m.config.HiddenSize
 	var err error
@@ -27,13 +45,19 @@ func (m *Qwen4Model) addQwen4PrefillSharedExpert(p *hip.Plan, prefix string, row
 	shUp := m.prefillWeight(prefix + "ffn_up_shexp.weight")
 	shDown := m.prefillWeight(prefix + "ffn_down_shexp.weight")
 	sharedQ8Pair := m.qwen4PrefillSharedQ8PairEligible(rows, h, shared, shGate.dtype, shUp.dtype, shDown.dtype)
+	if overlap && !sharedQ8Pair {
+		return result, fmt.Errorf("gpu: %s shared expert overlap requires the Q8_0 shared pair", prefix)
+	}
 	sharedF16Out := !sharedQ8Pair && m.qwen4PrefillSharedF16Eligible(rows, h, shared, shDown.dtype)
 	sharedF16Ready := false
 	if sharedQ8Pair {
 		if err = p.AddQuantizeQ8_1At(pf.subIn, 0, pf.xQ8, pf.xDS, h, rows); err != nil {
-			return false, err
+			return result, err
 		}
 		subInQ8Ready = true
+		if overlap {
+			result.begin = p.OpCount()
+		}
 		err = p.AddGemmSwigluQ8TiledAt(shGate.buf, 0, shUp.buf, 0,
 			pf.xQ8, 0, pf.xDS, 0, pf.sharedQ8, 0, h, shared, rows, shGate.dtype)
 	} else if m.fastPrefill(rows) && !m.opts.NoPairFusion && shGate.dtype == shUp.dtype &&
@@ -55,7 +79,7 @@ func (m *Qwen4Model) addQwen4PrefillSharedExpert(p *hip.Plan, prefix string, row
 		if err = m.addQwen4Projections(p, pf.subIn, 0, h, rows, false,
 			qwen4Projection{name: prefix + "ffn_gate_shexp.weight", out: pf.sharedGate, width: shared},
 			qwen4Projection{name: prefix + "ffn_up_shexp.weight", out: pf.sharedUp, width: shared}); err != nil {
-			return false, err
+			return result, err
 		}
 		if sharedF16Out {
 			err = p.AddSiluMulF16At(pf.sharedGate, 0, pf.sharedUp, 0, pf.xF16, 0, rows*shared)
@@ -65,7 +89,7 @@ func (m *Qwen4Model) addQwen4PrefillSharedExpert(p *hip.Plan, prefix string, row
 		}
 	}
 	if err != nil {
-		return false, err
+		return result, err
 	}
 	switch {
 	case sharedQ8Pair:
@@ -83,10 +107,14 @@ func (m *Qwen4Model) addQwen4PrefillSharedExpert(p *hip.Plan, prefix string, row
 			qwen4Projection{name: prefix + "ffn_down_shexp.weight", out: pf.sharedOut, width: h})
 	}
 	if err != nil {
-		return false, err
+		return result, err
 	}
-
-	return subInQ8Ready, nil
+	result.subInQ8Ready = subInQ8Ready
+	if overlap {
+		result.parallel = true
+		result.end = p.OpCount()
+	}
+	return result, nil
 }
 
 func (m *Qwen4Model) addQwen4PrefillFFN(p *hip.Plan, layer int, prefix string, rows int64,
@@ -130,7 +158,8 @@ func (m *Qwen4Model) addQwen4PrefillFFN(p *hip.Plan, layer int, prefix string, r
 	// the residual, so the reduce is not submitted on its own.
 	fused := nextNorm == "" && !m.moeDiag.isDumpLayer(layer) && rows > 1 &&
 		m.usePrefillReduceCombine(ffnPrefix, nextAttn, rows)
-	expertF16, err := m.addQwen4PrefillMoE(p, &a, layer, prefix, rows, mode, fused)
+	var side qwen4MoESideSpan
+	expertF16, err := m.addQwen4PrefillMoE(p, &a, layer, prefix, rows, mode, fused, &side)
 	if err != nil {
 		return nil, nil, fmt.Errorf("gpu: %sMoE: %w", prefix, err)
 	}
@@ -144,8 +173,13 @@ func (m *Qwen4Model) addQwen4PrefillFFN(p *hip.Plan, layer int, prefix string, r
 	if fused {
 		// The reduce, the residual update, the next mixer's norm/quantize, and
 		// the mix that consumes them run as one block loop, so the next layer
-		// only adopts the new injection gates.
+		// only adopts the new injection gates. The first reduce operation is the
+		// join point for the shared-expert side range.
+		join := p.OpCount()
 		next, err := m.addQwen4PrefillReduceCombine(p, prefix, nextAttn, rows, activeInject, expertF16)
+		if err == nil && side.active {
+			err = p.AddParallel(side.begin, side.end, join)
+		}
 		if err != nil {
 			return nil, nil, err
 		}
@@ -222,6 +256,27 @@ func (m *Qwen4Model) qwen4PrefillSharedQ8PairEligible(rows, hidden, shared int64
 		m.selectQwen4PrefillPath(down, rows, shared, hidden) == hip.PrefillMMQ
 }
 
+// qwen4PrefillSharedOverlapEligible reports whether the shared Q8_0 expert may
+// run on the model side stream alongside the routed experts of the same layer.
+// The range writes only sharedQ8/sharedDS/sharedOut and reads the hoisted xQ8
+// staging, so the routed F16 cast or int8-reusing kernels touch disjoint
+// buffers. The route is gfx1151-only and needs an open side stream.
+func (m *Qwen4Model) qwen4PrefillSharedOverlapEligible(rows, hidden, shared int64,
+	gate, up, down tensor.DType) bool {
+	if m.opts.DisablePrefillSharedExpertOverlap || m.sideStream == nil || m.device == nil ||
+		!m.fastPrefill(rows) || rows < qwen4FastPrefillMinRows {
+		return false
+	}
+	return m.qwen4PrefillSharedQ8PairEligible(rows, hidden, shared, gate, up, down)
+}
+
+// qwen4MoESideSpan carries one layer's shared-expert side range to a fused
+// reduce/combine consumer that is appended after the routed experts.
+type qwen4MoESideSpan struct {
+	active     bool
+	begin, end int
+}
+
 // qwen4PrefillSharedF16Eligible reports whether the shared-expert down
 // projection takes the wide F16 route, so the SwiGLU producer can write the
 // down projection's F16 activation directly instead of the FP32 intermediate
@@ -295,8 +350,10 @@ func (m *Qwen4Model) selectQwen4MoEPaths(gate, down tensor.DType, rows, used, ex
 // addQwen4PrefillMoE submits one layer's routed and shared experts. fusedCombine
 // reports that the caller fuses the weighted reduce into the hyper-connection
 // combine, so this function leaves the expert rows in pf.moeOut and returns
-// whether they were written as F16.
-func (m *Qwen4Model) addQwen4PrefillMoE(p *hip.Plan, a *qwen4Activations, layer int, prefix string, rows int64, mode prefillOutput, fusedCombine bool) (bool, error) {
+// whether they were written as F16; when pending is non-nil and the shared
+// expert runs as a side range, the fused caller receives the range to register
+// at its reduce/combine join.
+func (m *Qwen4Model) addQwen4PrefillMoE(p *hip.Plan, a *qwen4Activations, layer int, prefix string, rows int64, mode prefillOutput, fusedCombine bool, pending *qwen4MoESideSpan) (bool, error) {
 	pf, c := &m.prefill, m.config
 	verifySelected := mode == prefillAllLogits && m.verifyMoESelected(rows)
 	// The fused route replaces this function's reduce, so every early return
@@ -424,10 +481,17 @@ func (m *Qwen4Model) addQwen4PrefillMoE(p *hip.Plan, a *qwen4Activations, layer 
 	// The shared gate/up pair quantizes subIn for its own MMQ. The shared down
 	// projection uses a separate Q8 scratch, so that staging survives for the
 	// routed experts and the second quantization pass can be skipped.
-	subInQ8Ready, err := m.addQwen4PrefillSharedExpert(p, prefix, rows, dumpThis)
+	shared := c.SharedFFNSize
+	shGate := m.prefillWeight(prefix + "ffn_gate_shexp.weight")
+	shUp := m.prefillWeight(prefix + "ffn_up_shexp.weight")
+	shDown := m.prefillWeight(prefix + "ffn_down_shexp.weight")
+	overlap := !dumpThis && m.qwen4PrefillSharedOverlapEligible(rows, h, shared,
+		shGate.dtype, shUp.dtype, shDown.dtype)
+	sharedPlan, err := m.addQwen4PrefillSharedExpertPlan(p, prefix, rows, dumpThis, overlap)
 	if err != nil {
 		return false, fmt.Errorf("gpu: %s shared expert: %w", prefix, err)
 	}
+	subInQ8Ready := sharedPlan.subInQ8Ready
 	if gatePath == hip.MoEPrefillF16 && downPath == hip.MoEPrefillF16 {
 		// The gate/up kernel consumes an F16 copy of subIn and writes the F16
 		// SwiGLU tile the down kernel reads, so the layer skips the standalone
@@ -603,11 +667,23 @@ func (m *Qwen4Model) addQwen4PrefillMoE(p *hip.Plan, a *qwen4Activations, layer 
 		return false, err
 	}
 	if fusedCombine {
+		if sharedPlan.parallel && pending != nil {
+			*pending = qwen4MoESideSpan{active: true, begin: sharedPlan.begin, end: sharedPlan.end}
+		}
 		return expertF16, nil
 	}
 	gateVec := m.weights[prefix+"ffn_gate_inp_shexp.weight"]
-	return false, p.AddMoEReduceSharedAddMode(pf.subOut, pf.moeOut, pf.moeWeights, pf.sharedOut,
-		gateVec.buf, pf.subIn, h, rows, u, true, gateVec.dtype, 0)
+	join := p.OpCount()
+	if err := p.AddMoEReduceSharedAddMode(pf.subOut, pf.moeOut, pf.moeWeights, pf.sharedOut,
+		gateVec.buf, pf.subIn, h, rows, u, true, gateVec.dtype, 0); err != nil {
+		return false, err
+	}
+	if sharedPlan.parallel {
+		if err := p.AddParallel(sharedPlan.begin, sharedPlan.end, join); err != nil {
+			return false, err
+		}
+	}
+	return false, nil
 }
 
 // addQwen4VerifyMoESelected builds one speculative-verify routed-expert layer

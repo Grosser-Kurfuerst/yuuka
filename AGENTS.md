@@ -153,6 +153,25 @@ four-block rule), the mixed-quant wide dense table covers up to 16384 rows, and
 the router tile, GDN row-pair convolution, and packed BF16 HC GEMM admit up to
 16384 rows. Both P5.5 routes are bit-identical natively and on the real model
 and reduce long-context wall time at depth 8192.
+The P5.6 shared-expert overlap adds ABI 49 plan side-stream ranges:
+`yuuka_plan_add_parallel` registers ordered, non-overlapping `[begin, end)`
+operation ranges that run on a caller-owned side stream between plan-owned
+fork/join events, and the main stream waits for the join before the join
+operation; plain execute/capture remains a serial fallback, while
+`yuuka_plan_execute_parallel`, `yuuka_plan_execute_profiled_parallel`, and
+`yuuka_graph_create_parallel` schedule or capture the ranges. The Go wrapper
+exposes `Plan.AddParallel`, `ExecuteParallel`, `ExecuteProfiledParallel`,
+`CaptureGraphParallel`, and `ParallelRanges`. On the gfx1151 fast qwen4exp route
+the Q8_0 shared expert's gate/up and down operations run as one side range per
+layer while the routed experts run on the main stream; the subIn quantization
+stays on the main stream so routed int8 plans reuse its staging without a
+cross-stream write hazard, and the reduction waits on the join. The schedule is
+bit-identical to the serial plan order and is the default with
+`Options.DisablePrefillSharedExpertOverlap` /
+`YUUKA_QWEN4_NO_SHARED_EXPERT_OVERLAP=1` as the A/B opt-out; UMA contention
+limits the measured wall gain to roughly 1-14 ms per prefill depending on row
+count even though the serial shared-expert cell is 20.4 ms at 2048 rows and
+70.9 ms at 8192 rows.
 The `qwen4exp` fast prefill route also fuses the routed-expert reduce, the gated
 shared expert, the hyper-connection residual update, and the next mixer's
 norm/Q8_1/injection into one pass (`MOE_REDUCE_HC_COMBINE_Q8`, ABI 28), which is

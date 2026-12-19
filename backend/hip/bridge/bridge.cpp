@@ -226,15 +226,52 @@ yuuka_status submit_direct(const yuuka_op & op, yuuka_stream * stream,
 }
 
 
-// run_plan_ops walks the plan in order, skipping tail operations when run_tail
-// is zero, rejecting an operation whose buffer was already released, and
-// dispatching the rest. before/after bracket one operation and both return a
-// status; the profiled entry point records HIP events there and the plain one
-// passes no-ops, so the two paths share the skip, check, and dispatch rules.
+// run_plan_ops_schedule walks the plan in order, skipping tail operations when
+// run_tail is zero, rejecting an operation whose buffer was already released,
+// and dispatching the rest. With parallel set, each registered range runs on
+// side_stream between a fork event recorded on the main stream and a join
+// event on the side stream; the main stream waits for the join event before
+// operation join. before/after bracket one operation on the stream that owns
+// it and both return a status; the profiled entry point records HIP events
+// there and the plain one passes no-ops, so the paths share the skip, check,
+// and dispatch rules.
 template <typename Before, typename After>
-yuuka_status run_plan_ops(yuuka_plan * plan, yuuka_stream * stream, int32_t token,
-                          uint32_t position, int run_tail, Before before, After after) {
-    for (const yuuka_op & op : plan->ops) {
+yuuka_status run_plan_ops_impl(yuuka_plan * plan, yuuka_stream * stream,
+                               yuuka_stream * side_stream, int32_t token,
+                               uint32_t position, int run_tail, bool parallel,
+                               Before before, After after) {
+    size_t range_index = 0;
+    for (size_t index = 0; index < plan->ops.size(); ++index) {
+        const yuuka_op & op = plan->ops[index];
+        const parallel_range * range = nullptr;
+        if (parallel) {
+            while (range_index < plan->parallel.size() &&
+                   index > plan->parallel[range_index].join) {
+                ++range_index;
+            }
+            if (range_index < plan->parallel.size()) {
+                const parallel_range & candidate = plan->parallel[range_index];
+                if (index >= candidate.begin && index <= candidate.join) {
+                    range = &candidate;
+                }
+            }
+            if (range != nullptr && index == range->begin) {
+                hipError_t err = hipEventRecord(range->fork_event, stream->stream);
+                if (err != hipSuccess) {
+                    return fail(YUUKA_ERR_DEVICE, "parallel fork record: %s", hip_error(err));
+                }
+                err = hipStreamWaitEvent(side_stream->stream, range->fork_event, 0);
+                if (err != hipSuccess) {
+                    return fail(YUUKA_ERR_DEVICE, "parallel fork wait: %s", hip_error(err));
+                }
+            }
+            if (range != nullptr && index == range->join) {
+                hipError_t err = hipStreamWaitEvent(stream->stream, range->join_event, 0);
+                if (err != hipSuccess) {
+                    return fail(YUUKA_ERR_DEVICE, "parallel join wait: %s", hip_error(err));
+                }
+            }
+        }
         if ((op.flags & YUUKA_OP_FLAG_TAIL) != 0 && run_tail == 0) {
             continue;
         }
@@ -243,19 +280,317 @@ yuuka_status run_plan_ops(yuuka_plan * plan, yuuka_stream * stream, int32_t toke
                 return fail(YUUKA_ERR_INVALID_ARGUMENT, "plan op %u has a null buffer", op.code);
             }
         }
-        const yuuka_status before_status = before(op);
+        yuuka_stream * owner = stream;
+        if (range != nullptr && index >= range->begin && index < range->end) {
+            owner = side_stream;
+        }
+        const yuuka_status before_status = before(op, owner);
         if (before_status != YUUKA_OK) {
             return before_status;
         }
-        const yuuka_status executed = execute_op(op, token, position, stream);
+        const yuuka_status executed = execute_op(op, token, position, owner);
         if (executed != YUUKA_OK) {
             return executed;
         }
-        const yuuka_status after_status = after(op);
+        const yuuka_status after_status = after(op, owner);
         if (after_status != YUUKA_OK) {
             return after_status;
         }
+        if (parallel && range != nullptr && index + 1 == range->end) {
+            hipError_t err = hipEventRecord(range->join_event, side_stream->stream);
+            if (err != hipSuccess) {
+                return fail(YUUKA_ERR_DEVICE, "parallel join record: %s", hip_error(err));
+            }
+        }
     }
+    return YUUKA_OK;
+}
+
+template <typename Before, typename After>
+yuuka_status run_plan_ops(yuuka_plan * plan, yuuka_stream * stream, int32_t token,
+                          uint32_t position, int run_tail, Before before, After after) {
+    auto serial_before = [&](const yuuka_op & op, yuuka_stream *) { return before(op); };
+    auto serial_after = [&](const yuuka_op & op, yuuka_stream *) { return after(op); };
+    return run_plan_ops_impl(plan, stream, nullptr, token, position, run_tail, false,
+                             serial_before, serial_after);
+}
+
+bool same_device(const yuuka_stream * left, const yuuka_stream * right) {
+    return left->device_index < 0 || right->device_index < 0 ||
+           left->device_index == right->device_index;
+}
+
+yuuka_status check_plan_streams(const yuuka_plan * plan, const yuuka_stream * stream,
+                                const yuuka_stream * side_stream) {
+    if (plan->device_index >= 0 && stream->device_index >= 0 &&
+        plan->device_index != stream->device_index) {
+        return fail(YUUKA_ERR_INVALID_ARGUMENT, "plan and stream belong to different devices");
+    }
+    if (side_stream != nullptr) {
+        if (!same_device(stream, side_stream) ||
+            (plan->device_index >= 0 && side_stream->device_index >= 0 &&
+             plan->device_index != side_stream->device_index)) {
+            return fail(YUUKA_ERR_INVALID_ARGUMENT,
+                        "side stream belongs to a different device");
+        }
+    }
+    return YUUKA_OK;
+}
+
+yuuka_status execute_profiled_impl(
+    yuuka_plan * plan, yuuka_stream * stream, yuuka_stream * side_stream,
+    int32_t token, uint32_t position, int run_tail, bool parallel,
+    uint32_t * op_codes, uint64_t * op_times_ns, uint64_t capacity,
+    uint64_t * op_count, yuuka_event * completion) {
+    if (plan == nullptr || stream == nullptr || op_count == nullptr) {
+        return fail(YUUKA_ERR_INVALID_ARGUMENT, "plan, stream, or op_count is null");
+    }
+    if (parallel && (side_stream == nullptr || side_stream == stream)) {
+        return fail(YUUKA_ERR_INVALID_ARGUMENT, "parallel profiling needs a distinct side stream");
+    }
+    uint64_t executed = 0;
+    for (const yuuka_op & op : plan->ops) {
+        if ((op.flags & YUUKA_OP_FLAG_TAIL) != 0 && run_tail == 0) {
+            continue;
+        }
+        executed++;
+    }
+    if (capacity < executed || (executed != 0 && (op_codes == nullptr || op_times_ns == nullptr))) {
+        return fail(YUUKA_ERR_INVALID_ARGUMENT, "profile output capacity %llu is too small for %llu ops",
+                    static_cast<unsigned long long>(capacity),
+                    static_cast<unsigned long long>(executed));
+    }
+    std::vector<hipEvent_t> starts;
+    std::vector<hipEvent_t> stops;
+    std::vector<const yuuka_op *> ops;
+    starts.reserve(executed);
+    stops.reserve(executed);
+    ops.reserve(executed);
+    auto cleanup = [&]() {
+        for (hipEvent_t ev : starts) {
+            hipError_t cleanup_err = hipEventDestroy(ev);
+            (void)cleanup_err;
+        }
+        for (hipEvent_t ev : stops) {
+            hipError_t cleanup_err = hipEventDestroy(ev);
+            (void)cleanup_err;
+        }
+    };
+    auto before = [&](const yuuka_op & op, yuuka_stream * owner) -> yuuka_status {
+        hipEvent_t start_event = nullptr;
+        hipEvent_t stop_event = nullptr;
+        hipError_t err = hipEventCreate(&start_event);
+        if (err != hipSuccess) {
+            return fail(YUUKA_ERR_DEVICE, "profile event create: %s", hip_error(err));
+        }
+        starts.push_back(start_event);
+        err = hipEventCreate(&stop_event);
+        if (err != hipSuccess) {
+            return fail(YUUKA_ERR_DEVICE, "profile event create: %s", hip_error(err));
+        }
+        stops.push_back(stop_event);
+        ops.push_back(&op);
+        err = hipEventRecord(start_event, owner->stream);
+        if (err != hipSuccess) {
+            return fail(YUUKA_ERR_DEVICE, "profile event record: %s", hip_error(err));
+        }
+        return YUUKA_OK;
+    };
+    auto after = [&](const yuuka_op &, yuuka_stream * owner) -> yuuka_status {
+        const hipError_t err = hipEventRecord(stops.back(), owner->stream);
+        if (err != hipSuccess) {
+            return fail(YUUKA_ERR_DEVICE, "profile event record: %s", hip_error(err));
+        }
+        return YUUKA_OK;
+    };
+    const yuuka_status loop_status =
+        run_plan_ops_impl(plan, stream, side_stream, token, position, run_tail,
+                          parallel, before, after);
+    if (loop_status != YUUKA_OK) {
+        cleanup();
+        return loop_status;
+    }
+    // The plain path reports a launch-configuration error here; do the same
+    // before waiting on the events so both entry points fail identically.
+    hipError_t err = hipGetLastError();
+    if (err != hipSuccess) {
+        cleanup();
+        return fail(YUUKA_ERR_DEVICE, "plan execute: %s", hip_error(err));
+    }
+    err = hipStreamSynchronize(stream->stream);
+    if (err != hipSuccess) {
+        cleanup();
+        return fail(YUUKA_ERR_DEVICE, "profile synchronize: %s", hip_error(err));
+    }
+    if (parallel && side_stream != nullptr) {
+        err = hipStreamSynchronize(side_stream->stream);
+        if (err != hipSuccess) {
+            cleanup();
+            return fail(YUUKA_ERR_DEVICE, "profile side synchronize: %s", hip_error(err));
+        }
+    }
+    for (size_t i = 0; i < ops.size(); ++i) {
+        float milliseconds = 0.0f;
+        err = hipEventElapsedTime(&milliseconds, starts[i], stops[i]);
+        if (err != hipSuccess) {
+            cleanup();
+            return fail(YUUKA_ERR_DEVICE, "profile elapsed time: %s", hip_error(err));
+        }
+        op_codes[i] = ops[i]->code;
+        op_times_ns[i] = static_cast<uint64_t>(milliseconds * 1000000.0f);
+    }
+    *op_count = executed;
+    cleanup();
+    if (completion != nullptr) {
+        err = hipEventRecord(completion->event, stream->stream);
+        if (err != hipSuccess) {
+            return fail(YUUKA_ERR_DEVICE, "hipEventRecord: %s", hip_error(err));
+        }
+    }
+    return YUUKA_OK;
+}
+
+yuuka_status graph_create_impl(yuuka_plan * plan, yuuka_stream * stream,
+                               yuuka_stream * side_stream, yuuka_buffer * dynamic,
+                               int run_tail, bool parallel, yuuka_graph ** out) {
+    if (plan == nullptr || stream == nullptr || dynamic == nullptr || out == nullptr) {
+        return fail(YUUKA_ERR_INVALID_ARGUMENT, "graph arguments are null");
+    }
+    if (parallel && (side_stream == nullptr || side_stream == stream)) {
+        return fail(YUUKA_ERR_INVALID_ARGUMENT, "parallel graph capture needs a distinct side stream");
+    }
+    if (dynamic->bytes < 2 * sizeof(int32_t)) {
+        return fail(YUUKA_ERR_INVALID_ARGUMENT, "dynamic buffer must hold two int32 values");
+    }
+    yuuka_status stream_status = check_plan_streams(plan, stream, parallel ? side_stream : nullptr);
+    if (stream_status != YUUKA_OK) {
+        return stream_status;
+    }
+    *out = nullptr;
+    for (const yuuka_op & op : plan->ops) {
+        if ((op.flags & YUUKA_OP_FLAG_TAIL) != 0 && run_tail == 0) {
+            continue;
+        }
+        if (op.code == YUUKA_OP_GEMM && op.u[0] == YUUKA_DTYPE_BF16 &&
+            op.u[1] == YUUKA_GEMM_PATH_BLAS) {
+            return fail(YUUKA_ERR_UNSUPPORTED, "BF16 rocBLAS workspace is stream-owned");
+        }
+        if (!op_is_graph_capturable(op)) {
+            return fail(YUUKA_ERR_UNSUPPORTED,
+                        "plan op %u is position-dependent and has no "
+                        "dynamic-parameter kernel", op.code);
+        }
+        for (int i = 0; i < YUUKA_OP_BUF_SLOTS; ++i) {
+            if (op.buf[i] != nullptr && op.buf[i]->ptr == nullptr) {
+                return fail(YUUKA_ERR_INVALID_ARGUMENT,
+                            "graph op %u has a null buffer", op.code);
+            }
+        }
+    }
+    hipError_t err = hipStreamSynchronize(stream->stream);
+    if (err != hipSuccess) {
+        return fail(YUUKA_ERR_DEVICE, "graph capture synchronize: %s", hip_error(err));
+    }
+    if (parallel) {
+        err = hipStreamSynchronize(side_stream->stream);
+        if (err != hipSuccess) {
+            return fail(YUUKA_ERR_DEVICE, "graph capture side synchronize: %s", hip_error(err));
+        }
+    }
+    err = hipStreamBeginCapture(stream->stream, hipStreamCaptureModeThreadLocal);
+    if (err != hipSuccess) {
+        return fail(YUUKA_ERR_UNSUPPORTED, "graph capture begin: %s", hip_error(err));
+    }
+    auto abandon = [&]() {
+        hipGraph_t abandoned = nullptr;
+        (void)hipStreamEndCapture(stream->stream, &abandoned);
+        if (abandoned != nullptr) {
+            (void)hipGraphDestroy(abandoned);
+        }
+        (void)hipGetLastError();
+    };
+    size_t range_index = 0;
+    bool side_capturing = false;
+    const int32_t * dynamic_ptr = reinterpret_cast<const int32_t *>(dynamic->ptr);
+    for (size_t index = 0; index < plan->ops.size(); ++index) {
+        const yuuka_op & op = plan->ops[index];
+        const parallel_range * range = nullptr;
+        if (parallel) {
+            while (range_index < plan->parallel.size() &&
+                   index > plan->parallel[range_index].join) {
+                ++range_index;
+            }
+            if (range_index < plan->parallel.size()) {
+                const parallel_range & candidate = plan->parallel[range_index];
+                if (index >= candidate.begin && index <= candidate.join) {
+                    range = &candidate;
+                }
+            }
+            if (range != nullptr && index == range->begin) {
+                err = hipEventRecord(range->fork_event, stream->stream);
+                if (err != hipSuccess) {
+                    abandon();
+                    return fail(YUUKA_ERR_DEVICE, "parallel capture fork record: %s",
+                                hip_error(err));
+                }
+                err = hipStreamWaitEvent(side_stream->stream, range->fork_event, 0);
+                if (err != hipSuccess) {
+                    abandon();
+                    return fail(YUUKA_ERR_DEVICE, "parallel capture fork wait: %s",
+                                hip_error(err));
+                }
+                side_capturing = true;
+            }
+            if (range != nullptr && index == range->join) {
+                err = hipStreamWaitEvent(stream->stream, range->join_event, 0);
+                if (err != hipSuccess) {
+                    abandon();
+                    return fail(YUUKA_ERR_DEVICE, "parallel capture join wait: %s",
+                                hip_error(err));
+                }
+                side_capturing = false;
+            }
+        }
+        if ((op.flags & YUUKA_OP_FLAG_TAIL) != 0 && run_tail == 0) {
+            continue;
+        }
+        yuuka_stream * owner = stream;
+        if (range != nullptr && index >= range->begin && index < range->end) {
+            owner = side_stream;
+        }
+        const yuuka_status status = execute_op(op, 0, 0, owner, dynamic_ptr);
+        if (status != YUUKA_OK) {
+            abandon();
+            return status;
+        }
+        if (parallel && range != nullptr && index + 1 == range->end) {
+            err = hipEventRecord(range->join_event, side_stream->stream);
+            if (err != hipSuccess) {
+                abandon();
+                return fail(YUUKA_ERR_DEVICE, "parallel capture join record: %s",
+                            hip_error(err));
+            }
+        }
+    }
+    (void)side_capturing;
+    hipGraph_t captured = nullptr;
+    err = hipStreamEndCapture(stream->stream, &captured);
+    if (err != hipSuccess) {
+        if (captured != nullptr) {
+            (void)hipGraphDestroy(captured);
+        }
+        return fail(YUUKA_ERR_UNSUPPORTED, "graph capture end: %s", hip_error(err));
+    }
+    hipGraphExec_t executable = nullptr;
+    err = hipGraphInstantiate(&executable, captured, nullptr, nullptr, 0);
+    if (err != hipSuccess) {
+        (void)hipGraphDestroy(captured);
+        return fail(YUUKA_ERR_UNSUPPORTED, "graph instantiate: %s", hip_error(err));
+    }
+    yuuka_graph * graph = new yuuka_graph();
+    graph->graph = captured;
+    graph->exec = executable;
+    *out = graph;
     return YUUKA_OK;
 }
 
@@ -396,7 +731,11 @@ YUUKA_API yuuka_status yuuka_stream_create(yuuka_device * dev, yuuka_stream ** o
             return fail(YUUKA_ERR_ALLOCATION, "hipHostMalloc dynamic staging: %s",
                         hip_error(err));
         }
-        *out = new yuuka_stream{stream, dynamic_staging};
+        yuuka_stream * created = new yuuka_stream{};
+        created->stream = stream;
+        created->device_index = dev->index;
+        created->dynamic_staging = dynamic_staging;
+        *out = created;
         return YUUKA_OK;
     });
 }
@@ -955,80 +1294,15 @@ YUUKA_API yuuka_status yuuka_graph_create(yuuka_plan * plan, yuuka_stream * stre
                                           yuuka_buffer * dynamic, int run_tail,
                                           yuuka_graph ** out) {
     return guard([&]() -> yuuka_status {
-        if (plan == nullptr || stream == nullptr || dynamic == nullptr || out == nullptr) {
-            return fail(YUUKA_ERR_INVALID_ARGUMENT, "graph arguments are null");
-        }
-        if (dynamic->bytes < 2 * sizeof(int32_t)) {
-            return fail(YUUKA_ERR_INVALID_ARGUMENT, "dynamic buffer must hold two int32 values");
-        }
-        *out = nullptr;
-        for (const yuuka_op & op : plan->ops) {
-            if ((op.flags & YUUKA_OP_FLAG_TAIL) != 0 && run_tail == 0) {
-                continue;
-            }
-            if (op.code == YUUKA_OP_GEMM && op.u[0] == YUUKA_DTYPE_BF16 &&
-                op.u[1] == YUUKA_GEMM_PATH_BLAS) {
-                return fail(YUUKA_ERR_UNSUPPORTED, "BF16 rocBLAS workspace is stream-owned");
-            }
-            if (!op_is_graph_capturable(op)) {
-                return fail(YUUKA_ERR_UNSUPPORTED,
-                            "plan op %u is position-dependent and has no "
-                            "dynamic-parameter kernel", op.code);
-            }
-        }
-        hipError_t err = hipStreamSynchronize(stream->stream);
-        if (err != hipSuccess) {
-            return fail(YUUKA_ERR_DEVICE, "graph capture synchronize: %s", hip_error(err));
-        }
-        err = hipStreamBeginCapture(stream->stream, hipStreamCaptureModeThreadLocal);
-        if (err != hipSuccess) {
-            return fail(YUUKA_ERR_UNSUPPORTED, "graph capture begin: %s", hip_error(err));
-        }
-        for (const yuuka_op & op : plan->ops) {
-            if ((op.flags & YUUKA_OP_FLAG_TAIL) != 0 && run_tail == 0) {
-                continue;
-            }
-            for (int i = 0; i < YUUKA_OP_BUF_SLOTS; ++i) {
-                if (op.buf[i] != nullptr && op.buf[i]->ptr == nullptr) {
-                    hipGraph_t abandoned = nullptr;
-                    (void)hipStreamEndCapture(stream->stream, &abandoned);
-                    if (abandoned != nullptr) {
-                        (void)hipGraphDestroy(abandoned);
-                    }
-                    return fail(YUUKA_ERR_INVALID_ARGUMENT,
-                                "graph op %u has a null buffer", op.code);
-                }
-            }
-            const int32_t * dynamic_ptr = reinterpret_cast<const int32_t *>(dynamic->ptr);
-            yuuka_status status = execute_op(op, 0, 0, stream, dynamic_ptr);
-            if (status != YUUKA_OK) {
-                hipGraph_t abandoned = nullptr;
-                (void)hipStreamEndCapture(stream->stream, &abandoned);
-                if (abandoned != nullptr) {
-                    (void)hipGraphDestroy(abandoned);
-                }
-                return status;
-            }
-        }
-        hipGraph_t captured = nullptr;
-        err = hipStreamEndCapture(stream->stream, &captured);
-        if (err != hipSuccess) {
-            if (captured != nullptr) {
-                (void)hipGraphDestroy(captured);
-            }
-            return fail(YUUKA_ERR_UNSUPPORTED, "graph capture end: %s", hip_error(err));
-        }
-        hipGraphExec_t executable = nullptr;
-        err = hipGraphInstantiate(&executable, captured, nullptr, nullptr, 0);
-        if (err != hipSuccess) {
-            (void)hipGraphDestroy(captured);
-            return fail(YUUKA_ERR_UNSUPPORTED, "graph instantiate: %s", hip_error(err));
-        }
-        yuuka_graph * graph = new yuuka_graph();
-        graph->graph = captured;
-        graph->exec = executable;
-        *out = graph;
-        return YUUKA_OK;
+        return graph_create_impl(plan, stream, nullptr, dynamic, run_tail, false, out);
+    });
+}
+
+YUUKA_API yuuka_status yuuka_graph_create_parallel(
+    yuuka_plan * plan, yuuka_stream * stream, yuuka_stream * side_stream,
+    yuuka_buffer * dynamic, int run_tail, yuuka_graph ** out) {
+    return guard([&]() -> yuuka_status {
+        return graph_create_impl(plan, stream, side_stream, dynamic, run_tail, true, out);
     });
 }
 
@@ -1070,13 +1344,89 @@ YUUKA_API yuuka_status yuuka_plan_create(yuuka_device * dev, yuuka_plan ** out) 
         if (dev == nullptr || out == nullptr) {
             return fail(YUUKA_ERR_INVALID_ARGUMENT, "device or plan handle is null");
         }
-        *out = new yuuka_plan{{}, is_gfx1151(dev->prop.gcnArchName)};
+        yuuka_plan * plan = new yuuka_plan{};
+        plan->gfx1151 = is_gfx1151(dev->prop.gcnArchName);
+        plan->device_index = dev->index;
+        *out = plan;
         return YUUKA_OK;
     });
 }
 
 YUUKA_API void yuuka_plan_destroy(yuuka_plan * plan) {
+    if (plan == nullptr) {
+        return;
+    }
+    if (plan->device_index >= 0) {
+        (void)hipSetDevice(plan->device_index);
+    }
+    for (const parallel_range & range : plan->parallel) {
+        if (range.fork_event != nullptr) {
+            const hipError_t err = hipEventDestroy(range.fork_event);
+            if (err != hipSuccess) {
+                set_error("parallel fork event destroy: %s", hip_error(err));
+            }
+        }
+        if (range.join_event != nullptr) {
+            const hipError_t err = hipEventDestroy(range.join_event);
+            if (err != hipSuccess) {
+                set_error("parallel join event destroy: %s", hip_error(err));
+            }
+        }
+    }
     delete plan;
+}
+
+YUUKA_API yuuka_status yuuka_plan_add_parallel(yuuka_plan * plan, uint64_t begin,
+                                               uint64_t end, uint64_t join) {
+    return guard([&]() -> yuuka_status {
+        if (plan == nullptr) {
+            return fail(YUUKA_ERR_INVALID_ARGUMENT, "plan is null");
+        }
+        const uint64_t count = plan->ops.size();
+        if (begin >= end || end > join || join >= count) {
+            return fail(YUUKA_ERR_INVALID_ARGUMENT,
+                        "parallel range %llu..%llu..%llu is out of range for %llu ops",
+                        static_cast<unsigned long long>(begin),
+                        static_cast<unsigned long long>(end),
+                        static_cast<unsigned long long>(join),
+                        static_cast<unsigned long long>(count));
+        }
+        if (!plan->parallel.empty() && begin <= plan->parallel.back().join) {
+            return fail(YUUKA_ERR_INVALID_ARGUMENT,
+                        "parallel ranges must be ordered after the previous join");
+        }
+        for (uint64_t i = begin; i < end; ++i) {
+            if ((plan->ops[i].flags & YUUKA_OP_FLAG_TAIL) != 0) {
+                return fail(YUUKA_ERR_INVALID_ARGUMENT,
+                            "parallel range cannot contain a tail operation");
+            }
+        }
+        if ((plan->ops[join].flags & YUUKA_OP_FLAG_TAIL) != 0) {
+            return fail(YUUKA_ERR_INVALID_ARGUMENT, "parallel join operation cannot be tail");
+        }
+        if (plan->device_index >= 0) {
+            const hipError_t err = hipSetDevice(plan->device_index);
+            if (err != hipSuccess) {
+                return fail(YUUKA_ERR_DEVICE, "hipSetDevice(%d): %s",
+                            plan->device_index, hip_error(err));
+            }
+        }
+        parallel_range range{};
+        range.begin = size_t(begin);
+        range.end = size_t(end);
+        range.join = size_t(join);
+        hipError_t err = hipEventCreateWithFlags(&range.fork_event, hipEventDisableTiming);
+        if (err != hipSuccess) {
+            return fail(YUUKA_ERR_DEVICE, "parallel fork event create: %s", hip_error(err));
+        }
+        err = hipEventCreateWithFlags(&range.join_event, hipEventDisableTiming);
+        if (err != hipSuccess) {
+            (void)hipEventDestroy(range.fork_event);
+            return fail(YUUKA_ERR_DEVICE, "parallel join event create: %s", hip_error(err));
+        }
+        plan->parallel.push_back(range);
+        return YUUKA_OK;
+    });
 }
 
 YUUKA_API yuuka_status yuuka_plan_add(yuuka_plan * plan, const yuuka_op * op) {
@@ -1123,101 +1473,33 @@ YUUKA_API yuuka_status yuuka_plan_execute_profiled(
     int run_tail, uint32_t * op_codes, uint64_t * op_times_ns,
     uint64_t capacity, uint64_t * op_count, yuuka_event * completion) {
     return guard([&]() -> yuuka_status {
-        if (plan == nullptr || stream == nullptr || op_count == nullptr) {
-            return fail(YUUKA_ERR_INVALID_ARGUMENT, "plan, stream, or op_count is null");
+        return execute_profiled_impl(plan, stream, nullptr, token, position, run_tail,
+                                     false, op_codes, op_times_ns, capacity, op_count,
+                                     completion);
+    });
+}
+
+YUUKA_API yuuka_status yuuka_plan_execute_profiled_parallel(
+    yuuka_plan * plan, yuuka_stream * stream, yuuka_stream * side_stream,
+    int32_t token, uint32_t position, int run_tail, uint32_t * op_codes,
+    uint64_t * op_times_ns, uint64_t capacity, uint64_t * op_count,
+    yuuka_event * completion) {
+    return guard([&]() -> yuuka_status {
+        if (plan == nullptr || stream == nullptr || side_stream == nullptr) {
+            return fail(YUUKA_ERR_INVALID_ARGUMENT,
+                        "plan, stream, or side stream is null");
         }
-        uint64_t executed = 0;
-        for (const yuuka_op & op : plan->ops) {
-            if ((op.flags & YUUKA_OP_FLAG_TAIL) != 0 && run_tail == 0) {
-                continue;
-            }
-            executed++;
+        if (side_stream == stream) {
+            return fail(YUUKA_ERR_INVALID_ARGUMENT,
+                        "side stream must differ from the main stream");
         }
-        if (capacity < executed || (executed != 0 && (op_codes == nullptr || op_times_ns == nullptr))) {
-            return fail(YUUKA_ERR_INVALID_ARGUMENT, "profile output capacity %llu is too small for %llu ops",
-                        static_cast<unsigned long long>(capacity),
-                        static_cast<unsigned long long>(executed));
+        const yuuka_status stream_status = check_plan_streams(plan, stream, side_stream);
+        if (stream_status != YUUKA_OK) {
+            return stream_status;
         }
-        std::vector<hipEvent_t> starts;
-        std::vector<hipEvent_t> stops;
-        std::vector<const yuuka_op *> ops;
-        starts.reserve(executed);
-        stops.reserve(executed);
-        ops.reserve(executed);
-        auto cleanup = [&]() {
-            for (hipEvent_t ev : starts) {
-                hipError_t cleanup_err = hipEventDestroy(ev);
-                (void)cleanup_err;
-            }
-            for (hipEvent_t ev : stops) {
-                hipError_t cleanup_err = hipEventDestroy(ev);
-                (void)cleanup_err;
-            }
-        };
-        auto before = [&](const yuuka_op & op) -> yuuka_status {
-            hipEvent_t start_event = nullptr;
-            hipEvent_t stop_event = nullptr;
-            hipError_t err = hipEventCreate(&start_event);
-            if (err != hipSuccess) {
-                return fail(YUUKA_ERR_DEVICE, "profile event create: %s", hip_error(err));
-            }
-            starts.push_back(start_event);
-            err = hipEventCreate(&stop_event);
-            if (err != hipSuccess) {
-                return fail(YUUKA_ERR_DEVICE, "profile event create: %s", hip_error(err));
-            }
-            stops.push_back(stop_event);
-            ops.push_back(&op);
-            err = hipEventRecord(start_event, stream->stream);
-            if (err != hipSuccess) {
-                return fail(YUUKA_ERR_DEVICE, "profile event record: %s", hip_error(err));
-            }
-            return YUUKA_OK;
-        };
-        auto after = [&](const yuuka_op &) -> yuuka_status {
-            const hipError_t err = hipEventRecord(stops.back(), stream->stream);
-            if (err != hipSuccess) {
-                return fail(YUUKA_ERR_DEVICE, "profile event record: %s", hip_error(err));
-            }
-            return YUUKA_OK;
-        };
-        const yuuka_status loop_status =
-            run_plan_ops(plan, stream, token, position, run_tail, before, after);
-        if (loop_status != YUUKA_OK) {
-            cleanup();
-            return loop_status;
-        }
-        // The plain path reports a launch-configuration error here; do the same
-        // before waiting on the events so both entry points fail identically.
-        hipError_t err = hipGetLastError();
-        if (err != hipSuccess) {
-            cleanup();
-            return fail(YUUKA_ERR_DEVICE, "plan execute: %s", hip_error(err));
-        }
-        err = hipStreamSynchronize(stream->stream);
-        if (err != hipSuccess) {
-            cleanup();
-            return fail(YUUKA_ERR_DEVICE, "profile synchronize: %s", hip_error(err));
-        }
-        for (size_t i = 0; i < ops.size(); ++i) {
-            float milliseconds = 0.0f;
-            err = hipEventElapsedTime(&milliseconds, starts[i], stops[i]);
-            if (err != hipSuccess) {
-                cleanup();
-                return fail(YUUKA_ERR_DEVICE, "profile elapsed time: %s", hip_error(err));
-            }
-            op_codes[i] = ops[i]->code;
-            op_times_ns[i] = static_cast<uint64_t>(milliseconds * 1000000.0f);
-        }
-        *op_count = executed;
-        cleanup();
-        if (completion != nullptr) {
-            err = hipEventRecord(completion->event, stream->stream);
-            if (err != hipSuccess) {
-                return fail(YUUKA_ERR_DEVICE, "hipEventRecord: %s", hip_error(err));
-            }
-        }
-        return YUUKA_OK;
+        return execute_profiled_impl(plan, stream, side_stream, token, position, run_tail,
+                                     true, op_codes, op_times_ns, capacity, op_count,
+                                     completion);
     });
 }
 
@@ -1231,6 +1513,43 @@ YUUKA_API yuuka_status yuuka_plan_execute(yuuka_plan * plan, yuuka_stream * stre
         const auto noop = [](const yuuka_op &) { return YUUKA_OK; };
         const yuuka_status loop_status =
             run_plan_ops(plan, stream, token, position, run_tail, noop, noop);
+        if (loop_status != YUUKA_OK) {
+            return loop_status;
+        }
+        hipError_t err = hipGetLastError();
+        if (err != hipSuccess) {
+            return fail(YUUKA_ERR_DEVICE, "plan execute: %s", hip_error(err));
+        }
+        if (completion != nullptr) {
+            err = hipEventRecord(completion->event, stream->stream);
+            if (err != hipSuccess) {
+                return fail(YUUKA_ERR_DEVICE, "hipEventRecord: %s", hip_error(err));
+            }
+        }
+        return YUUKA_OK;
+    });
+}
+
+YUUKA_API yuuka_status yuuka_plan_execute_parallel(
+    yuuka_plan * plan, yuuka_stream * stream, yuuka_stream * side_stream,
+    int32_t token, uint32_t position, int run_tail, yuuka_event * completion) {
+    return guard([&]() -> yuuka_status {
+        if (plan == nullptr || stream == nullptr || side_stream == nullptr) {
+            return fail(YUUKA_ERR_INVALID_ARGUMENT,
+                        "plan, stream, or side stream is null");
+        }
+        if (side_stream == stream) {
+            return fail(YUUKA_ERR_INVALID_ARGUMENT,
+                        "side stream must differ from the main stream");
+        }
+        const yuuka_status stream_status = check_plan_streams(plan, stream, side_stream);
+        if (stream_status != YUUKA_OK) {
+            return stream_status;
+        }
+        const auto noop = [](const yuuka_op &, yuuka_stream *) { return YUUKA_OK; };
+        const yuuka_status loop_status =
+            run_plan_ops_impl(plan, stream, side_stream, token, position, run_tail,
+                              true, noop, noop);
         if (loop_status != YUUKA_OK) {
             return loop_status;
         }

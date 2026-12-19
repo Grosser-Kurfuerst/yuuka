@@ -27,6 +27,12 @@ func qwen4PrefillRowLimitEnv() (int, error) {
 	return rows, nil
 }
 
+// qwen4DisableSharedExpertOverlapEnv reports the measurement-only opt-out of
+// the P5.6 shared-expert side-stream overlap.
+func qwen4DisableSharedExpertOverlapEnv() bool {
+	return os.Getenv("YUUKA_QWEN4_NO_SHARED_EXPERT_OVERLAP") == "1"
+}
+
 func newHIPRuntime(l *loadedModel, capacity int, format qwen35.KVFormat, chunk chunkSizeOption, graph, noPackedHCDown, prefillExact, reencodePrefill bool) (engine.Runtime, error) {
 	if chunk.rows <= 0 {
 		return nil, fmt.Errorf("chunk size must be positive")
@@ -42,7 +48,8 @@ func newHIPRuntime(l *loadedModel, capacity int, format qwen35.KVFormat, chunk c
 		}
 		runtime, err := gpu.NewQwen4RuntimeWithOptions(l.reader, l.qwen4, capacity, opts,
 			gpu.Qwen4ExpOptions{DisablePackedHCDown: noPackedHCDown, PrefillFastNumerics: !prefillExact,
-				ReencodePrefillQ8: reencodePrefill, PrefillRowLimit: rowLimit})
+				ReencodePrefillQ8: reencodePrefill, PrefillRowLimit: rowLimit,
+				DisablePrefillSharedExpertOverlap: qwen4DisableSharedExpertOverlapEnv()})
 		if err != nil {
 			return nil, fmt.Errorf("HIP runtime: %w", err)
 		}

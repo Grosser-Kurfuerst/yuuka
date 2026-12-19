@@ -634,6 +634,10 @@ func BenchmarkRealQwen4GPUAttribution(b *testing.B) {
 	// YUUKA_QWEN4_NO_QSA_DENSE_SPLIT=1 keeps the P5.3 whole-window QSA
 	// pipeline without the P5.5 pre-budget dense split for A/B measurement.
 	q4.DisablePrefillQSADenseSplit = os.Getenv("YUUKA_QWEN4_NO_QSA_DENSE_SPLIT") == "1"
+	// YUUKA_QWEN4_NO_SHARED_EXPERT_OVERLAP=1 keeps the P5.6 Q8_0 shared expert
+	// serial on the main stream instead of overlapping it with the routed
+	// experts on the side stream.
+	q4.DisablePrefillSharedExpertOverlap = os.Getenv("YUUKA_QWEN4_NO_SHARED_EXPERT_OVERLAP") == "1"
 	if text := os.Getenv("YUUKA_QWEN4_DENSE_TILE"); text != "" {
 		n, err := strconv.Atoi(text)
 		require(err)

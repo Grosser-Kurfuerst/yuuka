@@ -326,7 +326,11 @@ func (s *Qwen4Session) runStep(token int32, plan *hip.Plan, tail, profile bool) 
 		s.graphTried = true
 		// Capture does not execute the plan. Direct execution is safe if
 		// capture is unavailable, using the same already-staged PLE rows.
-		s.graph, _ = plan.CaptureGraph(m.stream, s.dyn, true)
+		if plan.HasParallel() && m.sideStream != nil {
+			s.graph, _ = plan.CaptureGraphParallel(m.stream, m.sideStream, s.dyn, true)
+		} else {
+			s.graph, _ = plan.CaptureGraph(m.stream, s.dyn, true)
+		}
 	}
 	var times []hip.OpTime
 	var err error
@@ -335,17 +339,28 @@ func (s *Qwen4Session) runStep(token int32, plan *hip.Plan, tail, profile bool) 
 		replayed, err = s.replayGraph(token)
 	}
 	if !replayed && err == nil {
+		parallel := plan.HasParallel() && m.sideStream != nil
 		if profile {
-			times, err = plan.ExecuteProfiled(m.stream, token, uint32(s.position), tail, m.event)
+			if parallel {
+				times, err = plan.ExecuteProfiledParallel(m.stream, m.sideStream, token,
+					uint32(s.position), tail, m.event)
+			} else {
+				times, err = plan.ExecuteProfiled(m.stream, token, uint32(s.position), tail, m.event)
+			}
 		} else {
-			err = plan.Execute(m.stream, token, uint32(s.position), tail, m.event)
+			if parallel {
+				err = plan.ExecuteParallel(m.stream, m.sideStream, token,
+					uint32(s.position), tail, m.event)
+			} else {
+				err = plan.Execute(m.stream, token, uint32(s.position), tail, m.event)
+			}
 		}
 		if err == nil {
 			err = m.event.Wait()
 		}
 	}
 	if err != nil {
-		s.failed = errors.Join(err, m.stream.Synchronize())
+		s.failed = errors.Join(err, m.synchronizeStreams())
 		return nil, s.failed
 	}
 	s.position++
@@ -722,7 +737,7 @@ func (s *Qwen4Session) Close() error {
 
 func (s *Qwen4Session) release() error {
 	s.closed = true
-	err := errors.Join(s.model.stream.Synchronize(), s.closePrefillPlans())
+	err := errors.Join(s.model.synchronizeStreams(), s.closePrefillPlans())
 	if s.graph != nil {
 		err = errors.Join(err, s.graph.Close())
 		s.graph = nil
@@ -878,12 +893,12 @@ func (s *Qwen4Session) reset() error {
 	for _, p := range s.stateParts {
 		if p.buf != nil {
 			if err := m.device.Memset(m.stream, p.buf, 0, p.buf.Bytes()); err != nil {
-				s.failed = errors.Join(err, m.stream.Synchronize())
+				s.failed = errors.Join(err, m.synchronizeStreams())
 				return s.failed
 			}
 		}
 	}
-	if err := m.stream.Synchronize(); err != nil {
+	if err := m.synchronizeStreams(); err != nil {
 		s.failed = err
 		return err
 	}

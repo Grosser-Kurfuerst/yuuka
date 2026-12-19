@@ -12,7 +12,7 @@
 extern "C" {
 #endif
 
-#define YUUKA_HIP_ABI_VERSION 48
+#define YUUKA_HIP_ABI_VERSION 49
 
 #if defined(_WIN32)
 #define YUUKA_API __declspec(dllexport)
@@ -59,7 +59,9 @@ YUUKA_API void yuuka_buffer_free(yuuka_buffer * buf);
 YUUKA_API uint64_t yuuka_buffer_size(const yuuka_buffer * buf);
 YUUKA_API void * yuuka_buffer_ptr(const yuuka_buffer * buf);
 
-/* Explicit stream and event objects. Events are single-use completion signals. */
+/* Explicit stream and event objects. An event is a completion signal that may
+ * be waited after completion and re-recorded for a new submission; plan-owned
+ * side ranges create their own internal fork and join events. */
 YUUKA_API yuuka_status yuuka_stream_create(yuuka_device * dev, yuuka_stream ** out);
 YUUKA_API void yuuka_stream_destroy(yuuka_stream * stream);
 YUUKA_API yuuka_status yuuka_stream_synchronize(yuuka_stream * stream);
@@ -1172,6 +1174,32 @@ YUUKA_API yuuka_status yuuka_plan_execute(yuuka_plan * plan, yuuka_stream * stre
                                           int32_t token, uint32_t position,
                                           int run_tail, yuuka_event * completion);
 
+/* Plan-level optional side-stream schedule. A plan may register ordered,
+ * disjoint ranges [begin, end) of operations that execute on a caller-supplied
+ * side stream while the remaining operations run on the main stream. begin,
+ * end, and join are plan operation indices; the main stream waits for the side
+ * range completion before executing operation join. Each range must be ordered
+ * after the previous range's join operation and contain no tail operations; the
+ * join operation must also not be tail. The plan owns the per-range fork and
+ * join events; the streams are caller-owned. Passing a plan with ranges to the
+ * plain yuuka_plan_execute or yuuka_graph_create executes or captures every
+ * operation serially on the main stream in plan order. */
+YUUKA_API yuuka_status yuuka_plan_add_parallel(yuuka_plan * plan, uint64_t begin,
+                                               uint64_t end, uint64_t join);
+YUUKA_API yuuka_status yuuka_plan_execute_parallel(
+    yuuka_plan * plan, yuuka_stream * stream, yuuka_stream * side_stream,
+    int32_t token, uint32_t position, int run_tail, yuuka_event * completion);
+
+/* Diagnostic execution path for a side-stream plan. The per-operation timings
+ * are recorded on each operation's own stream, so concurrently executed side
+ * operations overlap in wall time while their individual durations remain
+ * separate. It synchronizes both streams once before returning. */
+YUUKA_API yuuka_status yuuka_plan_execute_profiled_parallel(
+    yuuka_plan * plan, yuuka_stream * stream, yuuka_stream * side_stream,
+    int32_t token, uint32_t position, int run_tail, uint32_t * op_codes,
+    uint64_t * op_times_ns, uint64_t capacity, uint64_t * op_count,
+    yuuka_event * completion);
+
 /* Diagnostic execution path. Records HIP events around every submitted
  * operation, synchronizes once, and returns per-op codes and elapsed
  * nanoseconds. It is intended for offline attribution, not the hot path. */
@@ -1179,6 +1207,13 @@ YUUKA_API yuuka_status yuuka_plan_execute_profiled(
     yuuka_plan * plan, yuuka_stream * stream, int32_t token, uint32_t position,
     int run_tail, uint32_t * op_codes, uint64_t * op_times_ns,
     uint64_t capacity, uint64_t * op_count, yuuka_event * completion);
+
+/* Captures a side-stream plan with fork/join events; side_stream must differ
+ * from stream and both must belong to the plan's device. This is the
+ * graph-capture counterpart of yuuka_plan_execute_parallel. */
+YUUKA_API yuuka_status yuuka_graph_create_parallel(
+    yuuka_plan * plan, yuuka_stream * stream, yuuka_stream * side_stream,
+    yuuka_buffer * dynamic, int run_tail, yuuka_graph ** out);
 
 #ifdef __cplusplus
 }

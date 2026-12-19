@@ -782,6 +782,9 @@ func TestRealQwen4ExpGPUPrefillFastNumerics(t *testing.T) {
 		// YUUKA_QWEN4_NO_QSA_DENSE_SPLIT=1 is the P5.5 A/B arm: it keeps the
 		// P5.3 whole-window QSA pipeline without the pre-budget dense split.
 		q4.DisablePrefillQSADenseSplit = os.Getenv("YUUKA_QWEN4_NO_QSA_DENSE_SPLIT") == "1"
+		// YUUKA_QWEN4_NO_SHARED_EXPERT_OVERLAP=1 is the P5.6 A/B arm: it keeps
+		// the Q8_0 shared expert on the main stream alongside the routed experts.
+		q4.DisablePrefillSharedExpertOverlap = os.Getenv("YUUKA_QWEN4_NO_SHARED_EXPERT_OVERLAP") == "1"
 		if text := os.Getenv("YUUKA_QWEN4_DENSE_TILE"); text != "" {
 			n, err := strconv.Atoi(text)
 			qwen4OK(t, err)
@@ -1737,6 +1740,121 @@ func TestRealQwen4ExpPrefillLargeChunk(t *testing.T) {
 		if route != hip.RouteQSAPipeUnsplit {
 			t.Fatalf("unsplit QSA route = %d, want %d", route, hip.RouteQSAPipeUnsplit)
 		}
+	}
+}
+
+// TestRealQwen4ExpPrefillSharedOverlapBitwise gates the P5.6 side-stream
+// shared-expert overlap at the production 128, 512, and 2048 prompt cells.
+// The overlap moves the shared Q8_0 gate/up and down operations onto the side
+// stream while the routed experts run on the main stream, joining before the
+// reduce. Every logit must match the serial arm bit for bit, repeated overlap
+// prefills must match, the plan op sequence must be identical, and the
+// registered side ranges must cover the shared operations on the overlap arm
+// and none on the serial arm.
+func TestRealQwen4ExpPrefillSharedOverlapBitwise(t *testing.T) {
+	path := os.Getenv("YUUKA_TEST_QWEN4_MODEL")
+	if path == "" {
+		t.Skip("set YUUKA_TEST_QWEN4_MODEL to the first model shard")
+	}
+	if testing.Short() {
+		t.Skip("skipping real-model GPU P5.6 gate in -short mode")
+	}
+	const capacity = 2048 + 64
+	reader := openQwen4TestReader(t, path)
+	defer func() { qwen4OK(t, reader.Close()) }()
+	spec, err := qwen4exp.Load(reader)
+	qwen4OK(t, err)
+	tok, err := tokenizer.NewFromGGUF(reader)
+	qwen4OK(t, err)
+	stream, err := tok.Encode(strings.Repeat(
+		"The quick brown fox jumps over the lazy dog. ", capacity))
+	qwen4OK(t, err)
+	if len(stream) < 2048 {
+		t.Fatalf("tokenized prompt too short: %d < 2048", len(stream))
+	}
+	type opKey struct {
+		code, flags, route uint32
+		n                  [6]int64
+		u                  [4]uint32
+	}
+	type overlapArm struct {
+		logits map[int][]float32
+		keys   map[int][]opKey
+		ranges map[int][]hip.ParallelRange
+	}
+	collect := func(disable bool) overlapArm {
+		r, err := NewQwen4RuntimeWithOptions(reader, spec, capacity,
+			Options{PrefillChunk: qwen4FastPrefillRowCap},
+			Qwen4ExpOptions{
+				PrefillRowLimit: qwen4FastPrefillRowCap, PrefillFastNumerics: true,
+				DisablePrefillSharedExpertOverlap: disable,
+			})
+		qwen4OK(t, err)
+		defer func() { qwen4OK(t, r.Close()) }()
+		if disable && r.model.sideStream != nil {
+			t.Fatal("serial arm opened a side stream")
+		}
+		if !disable && r.model.sideStream == nil {
+			t.Fatal("overlap arm has no side stream")
+		}
+		out := overlapArm{
+			logits: make(map[int][]float32, 3),
+			keys:   make(map[int][]opKey, 3),
+			ranges: make(map[int][]hip.ParallelRange, 3),
+		}
+		for _, n := range []int{128, 512, 2048} {
+			qwen4OK(t, r.session.Reset())
+			logits, err := r.Forward(stream[:n])
+			qwen4OK(t, err)
+			out.logits[n] = slices.Clone(logits)
+			plan := r.session.prefillPlans[n]
+			if plan == nil {
+				t.Fatalf("missing prefill plan for %d rows", n)
+			}
+			ops := plan.Ops()
+			keys := make([]opKey, len(ops))
+			for i, op := range ops {
+				keys[i] = opKey{
+					code: op.Code, flags: op.Flags, route: op.Route,
+					n: op.N, u: op.U,
+				}
+			}
+			out.keys[n] = keys
+			ranges := plan.ParallelRanges()
+			out.ranges[n] = ranges
+			for ri, rg := range ranges {
+				if rg.Begin < 0 || rg.Begin >= rg.End || rg.End > rg.Join ||
+					rg.Join >= plan.OpCount() {
+					t.Fatalf("invalid parallel range %d at %d rows: %+v (ops=%d)",
+						ri, n, rg, plan.OpCount())
+				}
+				if ops[rg.Begin].Code != hip.OpGemmSwigluQ8Tiled ||
+					ops[rg.End-1].Code != hip.OpGemm {
+					t.Fatalf("range %d at %d rows does not cover the shared Q8 pair: begin=%s end=%s",
+						ri, n, ops[rg.Begin].Name(), ops[rg.End-1].Name())
+				}
+			}
+		}
+		return out
+	}
+	current := collect(false)
+	serial := collect(true)
+	currentAgain := collect(false)
+	for _, n := range []int{128, 512, 2048} {
+		qwen4Bitwise(t, current.logits[n], serial.logits[n])
+		qwen4Bitwise(t, current.logits[n], currentAgain.logits[n])
+		if !slices.Equal(current.keys[n], serial.keys[n]) {
+			t.Fatalf("overlap changed the %d-row plan op sequence", n)
+		}
+		if len(current.ranges[n]) == 0 {
+			t.Fatalf("overlap plan has no side ranges at %d rows", n)
+		}
+		if len(serial.ranges[n]) != 0 {
+			t.Fatalf("serial plan has %d side ranges at %d rows",
+				len(serial.ranges[n]), n)
+		}
+		t.Logf("P5.6 overlap prompt=%d ranges=%d ops=%d bitwise=equal",
+			n, len(current.ranges[n]), len(current.keys[n]))
 	}
 }
 

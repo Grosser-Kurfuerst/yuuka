@@ -189,8 +189,10 @@ typedef struct yuuka_op {
 The planner appends validated operations to a cached plan and submits the plan
 or a step of it; Go never sees C++ objects, and a rejected operation is not
 appended. Buffers and events are caller-owned opaque handles with explicit
-release; the Go wrapper maps each status to an error and keeps the ABI version
-check at device open.
+release; a plan's optional side-stream ranges own only their per-range fork and
+join events, and the caller supplies the side stream to the parallel execute
+and graph-capture calls. The Go wrapper maps each status to an error and keeps
+the ABI version check at device open.
 
 **Model and tensor contract.** The model layer exposes typed weight structs
 built from GGUF tensor descriptors;
@@ -205,7 +207,9 @@ These contracts must be explicit in every implementation:
 
 - **Buffer ownership.** Every `Buffer` has one owner. Transfer of ownership and
   the point of release are part of the API, not an implementation detail.
-- **Event lifetime.** An event represents completion of one submission. A
+- **Event lifetime.** An event signals completion of work submitted on a
+  stream; public completion events may be re-recorded for a new submission and
+  plan-owned fork/join events are re-recorded per side-range execution. A
   buffer or scratch region may be reused only after the corresponding event has
   completed. `Wait` is idempotent after completion and may be called more than
   once.
@@ -335,9 +339,16 @@ real-model and attribution tests) keeps the P2.4 row-major/direct route for A/B
 measurement. `Options.PrefillRowLimit` overrides the cap for measurement, with
 `qwen4MaxPrefillChunk` (16384) as the qwen4exp ceiling; the `yuuka` and
 `yuuka-server` HIP backends read the same override from
-`YUUKA_QWEN4_PREFILL_ROW_LIMIT`. The production default stays at 2048 because
-4096, 8192, and 14208-row submissions measured slower per token at depth 8192
-and 32768. Growing a chunk clamps to the ceiling and checks the incremental
+`YUUKA_QWEN4_PREFILL_ROW_LIMIT`. On gfx1151 the fast route also overlaps the
+Q8_0 shared-expert gate/up and down projections with the routed experts of the
+same layer on a model-owned side stream (ABI 49 plan ranges, joined before the
+reduce), while the subIn quantization stays on the main stream; the schedule
+is bit-identical to the serial plan and
+`Options.DisablePrefillSharedExpertOverlap` /
+`YUUKA_QWEN4_NO_SHARED_EXPERT_OVERLAP=1` restore the serial order. The
+production prefill row default stays at 2048 because 4096, 8192, and
+14208-row submissions measured slower per token at depth 8192 and 32768.
+Growing a chunk clamps to the ceiling and checks the incremental
 UMA budget at resize (available memory minus a reserve capped at 2 GiB, and
 device total); shrinking is allowed down to the single-row release, and every
 resize advances the prefill generation so the session rebuilds and reuses its
@@ -466,6 +477,23 @@ Event -> Go completion -> sampling/streaming
   input and output may share a buffer range; every other writable overlap is
   rejected. `Options.DisablePrefillHCCombineNorm` selects the split pair for
   A/B measurement.
+- ABI 49 adds optional side-stream plan ranges. `yuuka_plan_add_parallel(plan,
+  begin, end, join)` registers ordered, non-overlapping operation ranges whose
+  ops run on a caller-owned side stream between plan-owned fork/join events;
+  the main stream waits for the range's join event before operation `join`.
+  Ranges must contain no tail operations and the join operation must not be
+  tail; join and end must be within the current plan. The plan owns the
+  per-range events and the caller owns both streams;
+  `yuuka_plan_execute_parallel`, `yuuka_plan_execute_profiled_parallel`, and
+  `yuuka_graph_create_parallel` execute or capture the schedule, while the
+  plain `yuuka_plan_execute` and `yuuka_graph_create` entries run every op
+  serially in plan order as a bit-identical fallback. The Go wrapper exposes
+  `Plan.AddParallel`, `ExecuteParallel`, `ExecuteProfiledParallel`,
+  `CaptureGraphParallel`, and `ParallelRanges`. The qwen4exp fast route uses
+  one range per layer to overlap the Q8_0 shared expert gate/up and down
+  projections with the routed experts;
+  `Options.DisablePrefillSharedExpertOverlap` /
+  `YUUKA_QWEN4_NO_SHARED_EXPERT_OVERLAP=1` keep the serial schedule for A/B.
 - ABI 48 adds `YUUKA_ROUTE_QSA_PIPE_UNSPLIT` (route 2) on `QSA_ATTENTION`.
   It keeps the P5.3 software-pipelined dense and sparse packed tiles but runs
   a window that crosses the selection budget through one whole-window dense or

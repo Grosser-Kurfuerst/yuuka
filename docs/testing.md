@@ -328,6 +328,32 @@ dense and sparse launches and repeated launches bit for bit at 64/64 and
 `YUUKA_QWEN4_NO_DENSE_LARGE_RASTER=1` bit for bit, and `hip_plan_validation`
 pins ABI 48 route 2 acceptance and unknown-route rejection.
 
+The P5.6 shared-expert side-stream overlap is covered natively by
+`hip_plan_parallel`, which registers two ranges plus a trailing tail operation
+and requires serial and parallel execution to match bit for bit (with the tail
+run and skipped), profiled parallel timings to stay in plan order, serial and
+parallel graph capture/replay to reproduce the same values, and empty, inverted,
+overlapping, out-of-range, tail-containing, and unordered ranges plus null,
+shared, and mismatched streams to be rejected. `hip.TestPlanParallelSchedule`
+pins the Go `AddParallel`/`ExecuteParallel`/`ExecuteProfiledParallel`/
+`CaptureGraphParallel`/`ParallelRanges` wrapper and the same rejections.
+`gpu.TestQwen4PrefillSharedOverlapEligibleAndPlan` pins the Q8_0 pair admission
+(option opt-out, missing side stream, shared-fusion opt-out, non-Q8 gate or
+down), the hoisted quantize plus gate/up-and-down side range `[1,3)`, the
+identical serial/overlap operation sequence, and the explicit error when
+overlap is requested for a non-Q8 pair. `TestRealQwen4ExpPrefillSharedOverlapBitwise`
+requires 128/512/2048 prompt logits identical to the serial arm and to a
+repeated overlap prefill, identical 886/924/1617-operation sequences, 39 side
+ranges on the overlap arm (one per full-FFN layer; the cropped last layer has a
+one-row FFN), and zero ranges on the serial arm; the existing P5.1-P5.5
+bitwise gates and the fast-numerics cells are unchanged with overlap enabled.
+`YUUKA_QWEN4_NO_SHARED_EXPERT_OVERLAP=1` (or
+`Options.DisablePrefillSharedExpertOverlap`) selects the serial arm in the
+attribution benchmark, the real-model gate, and the CLI/server HIP backends;
+the profiled side-stream path times each side operation on its own stream, so
+overlapping side op times sum above the plan wall while the wall measurement
+remains authoritative.
+
 The P5.2 HC up/read-mix route is covered natively by `hip_hc_correctness`, whose
 `check_up_mix_q8_routes` compares staged and legacy routes for FP32, F16, and
 scaled-SiLU inputs, partial row tiles, and a misaligned scales fallback bit for
@@ -465,6 +491,7 @@ The Phase 7 plan's bit-exactness gates and the tests that enforce them:
 | QSA tile invariance | `hip_qsa_sparse_f16_exact`, `hip_plan_validation`, `hip.TestQSAVariantPlan`, `gpu.TestQwen4PrefillQSAVariant`, `TestRealQwen4ExpPrefillQSAVariantNumerics` | P5.3 dense pipeline vs legacy and host at 64/79/128 rows and positions 0/1920/1985, sparse pipeline vs legacy and host at 2/3/4/5/64 rows and budgets 16/32, repeated-prefill equality, legacy packed vs single-row at 1/64/65 rows; ABI 46 route selector/rejections and Go plan fields; real 128/512/2048 and depth-2048 chunk-512 top-10/cosine/argmax/greedy/determinism gates |
 | GDN row-split recurrence | `hip_prefill_attention_recurrent`, `hip_plan_validation`, `hip.TestGDNRowSplitPlan`, `gpu.TestQwen4PrefillGDNRowSplit`, `TestRealQwen4ExpPrefillGDNRowSplitBitwise` | fused per-value-head row-split route bit-identical to prepared on output, convolution scratch, convolution state, and recurrence state at rows 1/2/3/4/5/7/13/37/128, 32/48 heads, sigmoid/SiLU gates, and repeated prefill; ABI 47 route accept/rejections and Go plan fields; planner fast-route admission/opt-out; real 128/512/2048 and depth-2048 chunk-512 bit-identical logits, routes, and repeated prefill |
 | Long-chunk admission, QSA dense split, and large-activation dense raster | `hip_qsa_sparse_f16_exact`, `hip_gemm_f16_tile_invariance`, `hip_plan_validation`, `gpu.TestQwen4PrefillResizeAdmission`, `gpu.TestQwen4PrefillLargeChunkAdmissionAndPlanCache`, `gpu.TestQwen4PrefillQSADenseSplitPlan`, `cmd/yuuka.TestQwen4PrefillRowLimitEnv`, `cmd/yuuka-server.TestQwen4ServerPrefillRowLimitEnv`, `TestRealQwen4ExpPrefillLargeChunk` | incremental UMA resize admission with a capped reserve, shrink and device-total checks, 16384-row workspace charge and clamp, slot/tail plan reuse and resize invalidation, denied-resize retention, and one-row release; QSA pre-budget dense split bit-identical to separate dense and sparse launches and repeated launches at 64/64 and 128/64 rows, budgets 16/32; ABI 48 route 2 acceptance/rejection and planner wiring; large-activation 6200-row Q5_K raster bit-identical to the four-block arm; row-limit env parser accept/reject; real 4096-token chunk-2048 vs chunk-4096 cosine/argmax/greedy gate with repeated, raster, and split/unsplit bitwise arms |
+| Shared-expert side-stream overlap | `hip_plan_parallel`, `hip.TestPlanParallelSchedule`, `gpu.TestQwen4PrefillSharedOverlapEligibleAndPlan`, `TestRealQwen4ExpPrefillSharedOverlapBitwise`, `cmd/yuuka.TestQwen4SharedExpertOverlapEnv`, `cmd/yuuka-server.TestQwen4ServerSharedExpertOverlapEnv` | ABI 49 ordered side ranges and per-range plan-owned fork/join events; serial vs parallel bitwise output with tail run/skipped, profiled plan-order timings, serial and parallel graph capture/replay, range/tail/stream rejections; Go plan wrapper and planner eligibility/hoisted-quantize side range; env parser tests; real 128/512/2048 logits bit-identical to serial and repeated overlap, identical plan op sequence, 39 side ranges on overlap and 0 serial |
 | Fused SSM convolution | `hip_ssm_conv_f16_exact` | fused projection + recurrent chunk vs split projection + convolution over two chunks at 128/129/161/512 rows |
 | Fused reduce/combine | `hip_hc_correctness` | fused op vs the three-op sequence at 1/7/64/129/512 rows and row offsets 0/7/512/1024 |
 | Fused HC write/norm/quant | `hip_hc_correctness` | `HC_WRITE_NORM_QUANT_Q8` vs the split `HC_WRITE_COMBINE` + `HC_NORM_QUANT_Q8` pair at 1/64/129/512 rows, row offsets 7/512, stage and restage modes, aliased injection input/output, and Q8_0/Q4_K/Q5_K/Q6_K injection weights; every output bit-identical |
@@ -495,7 +522,12 @@ gate, `YUUKA_QWEN4_NO_DENSE_LARGE_RASTER=1` restores the four-block wide dense
 raster order in the attribution benchmark and native tile-invariance test, and
 `YUUKA_QWEN4_PREFILL_ROW_LIMIT=<rows>` admits the 16384-row measurement
 ceiling in `yuuka` and `yuuka-server` for the long-context chunk sweeps and
-attribution cells.
+attribution cells. For P5.6,
+`YUUKA_QWEN4_NO_SHARED_EXPERT_OVERLAP=1` (or
+`Options.DisablePrefillSharedExpertOverlap`) keeps the Q8_0 shared expert
+serial on the main stream for the attribution A/B and the bitwise real-model
+gate; the overlap schedule is the gfx1151 fast-route default, and the
+`yuuka`/`yuuka-server` HIP backends read the same opt-out env.
 
 The Phase 5 chunk policy adds these gates.
 `hip_gemm_correctness` runs both the wide 104x256 and legacy 64x64 FP32 router
@@ -703,7 +735,12 @@ A/B, and `yuuka_prefill_sweep --gdn` compares the prepared, fused row-split,
 and chunkwise WY recurrent arms at 128/512/2048 rows.
 `YUUKA_QWEN4_NO_QSA_DENSE_SPLIT=1` (or `Options.DisablePrefillQSADenseSplit`)
 selects ABI 48 route 2 for the P5.5 QSA dense-split attribution A/B (or
-`YUUKA_QWEN4_NO_QSA_PIPELINE=1` for the P5.3 legacy route).
+`YUUKA_QWEN4_NO_QSA_PIPELINE=1` for the P5.3 legacy route), and
+`YUUKA_QWEN4_NO_SHARED_EXPERT_OVERLAP=1` (or
+`Options.DisablePrefillSharedExpertOverlap`) keeps the P5.6 Q8_0 shared expert
+serial on the main stream for the attribution A/B; the profiled parallel path
+records each side operation's duration on its own stream, so side op times
+overlap in wall time.
 
 #### Persistent `-serve` mode and AB/BA round interleaving
 
