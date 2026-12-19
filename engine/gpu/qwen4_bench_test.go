@@ -615,6 +615,9 @@ func BenchmarkRealQwen4GPUAttribution(b *testing.B) {
 	q4.DisableMoEPrefillF16 = os.Getenv("YUUKA_QWEN4_DISABLE_MOE_F16") == "1"
 	q4.DisableQSAPacked = os.Getenv("YUUKA_QWEN4_DISABLE_QSA_PACKED") == "1"
 	q4.MoEF16ReferenceRoute = os.Getenv("YUUKA_QWEN4_MOE_F16_REFERENCE") == "1"
+	q4.DisableMoEF16Wide = os.Getenv("YUUKA_QWEN4_NO_MOE_F16_WIDE") == "1"
+	// YUUKA_QWEN4_NO_MOE_F16_WIDE=1 is the P4 A/B arm: it keeps the 256-thread
+	// narrow tiled F16 expert kernels instead of the 512-thread wide tile.
 	q4.DisablePrefillDenseF16 = os.Getenv("YUUKA_QWEN4_DISABLE_DENSE_F16") == "1"
 	if text := os.Getenv("YUUKA_QWEN4_DENSE_TILE"); text != "" {
 		n, err := strconv.Atoi(text)

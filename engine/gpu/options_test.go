@@ -35,6 +35,7 @@ func TestModelOptionPartition(t *testing.T) {
 		"ForceMoEQ8", "ForceTiledAttention", "GraphMinSteps", "HCNormBF16",
 		"Int8Matvec", "KVType", "KVTypeSet", "LegacyBlasAttention", "LegacyDeltaNet",
 		"MTPAdaptiveDepth", "MoEF16ReferenceRoute", "MoEVerifySelected",
+		"DisableMoEF16Wide",
 		"NoPairFusion", "NoResidualFusion", "PackedHCDown", "PrefillChunk",
 		"PrefillDenseThreads", "PrefillDenseTile", "PrefillExpertRoute",
 		"PrefillFastNumerics", "PrefillMoEOutF16", "PrefillRowLimit",

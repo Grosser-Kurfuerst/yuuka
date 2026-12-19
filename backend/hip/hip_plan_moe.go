@@ -529,11 +529,15 @@ func (p *Plan) addMoEGateUpF16(normF16, gateExps, upExps, counts, assignRows, ou
 			MoEF16MinK(), hidden, ffn)
 	}
 	tiled := flags&MoEFlagF16Tiles != 0
+	wide := flags&MoEF16FlagWide != 0
 	if tiled && tiles == nil {
 		return errors.New("hip: F16 MoE gate/up tiles require a descriptor buffer")
 	}
 	if tiled && flags&MoEF16FlagReference != 0 {
 		return errors.New("hip: F16 MoE gate/up tiles and the LDS reference route are exclusive")
+	}
+	if wide && (!tiled || flags&MoEF16FlagReference != 0) {
+		return errors.New("hip: F16 MoE gate/up wide route requires the tiled non-reference route")
 	}
 	if !tiled && tiles != nil {
 		return errors.New("hip: F16 MoE gate/up descriptor buffer requires MoEFlagF16Tiles")
@@ -604,11 +608,18 @@ func (p *Plan) addMoEDownF16(act, downExps, counts, assignRows, assignSlots, out
 			MoEF16MinK(), ffn, hidden)
 	}
 	tiled := flags&MoEFlagF16Tiles != 0
+	wide := flags&MoEF16FlagWide != 0
 	if tiled && tiles == nil {
 		return errors.New("hip: F16 MoE down tiles require a descriptor buffer")
 	}
 	if tiled && flags&MoEF16FlagReference != 0 {
 		return errors.New("hip: F16 MoE down tiles and the LDS reference route are exclusive")
+	}
+	if wide && (!tiled || flags&MoEF16FlagReference != 0) {
+		return errors.New("hip: F16 MoE down wide route requires the tiled non-reference route")
+	}
+	if wide && hidden%256 != 0 {
+		return errors.New("hip: F16 MoE down wide route requires a 256-aligned hidden width")
 	}
 	if !tiled && tiles != nil {
 		return errors.New("hip: F16 MoE down descriptor buffer requires MoEFlagF16Tiles")

@@ -451,6 +451,11 @@ func (m *Qwen4Model) addQwen4PrefillMoE(p *hip.Plan, a *qwen4Activations, layer 
 		}
 		if useF16Tiles {
 			gateFlags := expertFlags | hip.MoEFlagF16Tiles
+			if !m.opts.DisableMoEF16Wide && h%256 == 0 && f%128 == 0 &&
+				m.fastPrefill(rows) {
+				gateFlags |= hip.MoEF16FlagWide
+				downFlags |= hip.MoEF16FlagWide
+			}
 			if err := errors.Join(
 				p.AddCastF16At(pf.subIn, 0, pf.xF16, 0, rows*h),
 				p.AddMoEGateUpF16Tiles(pf.xF16, gate.buf, up.buf, counts, rr, pf.moeF16,

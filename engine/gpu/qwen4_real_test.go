@@ -765,6 +765,7 @@ func TestRealQwen4ExpGPUPrefillFastNumerics(t *testing.T) {
 		q4.DisableMoEPrefillF16 = os.Getenv("YUUKA_QWEN4_DISABLE_MOE_F16") == "1"
 		q4.DisableQSAPacked = os.Getenv("YUUKA_QWEN4_DISABLE_QSA_PACKED") == "1"
 		q4.MoEF16ReferenceRoute = os.Getenv("YUUKA_QWEN4_MOE_F16_REFERENCE") == "1"
+		q4.DisableMoEF16Wide = os.Getenv("YUUKA_QWEN4_NO_MOE_F16_WIDE") == "1"
 		q4.DisablePrefillDenseF16 = os.Getenv("YUUKA_QWEN4_DISABLE_DENSE_F16") == "1"
 		if text := os.Getenv("YUUKA_QWEN4_DENSE_TILE"); text != "" {
 			n, err := strconv.Atoi(text)
@@ -1082,6 +1083,79 @@ func TestRealQwen4MTPMatchesGreedy(t *testing.T) {
 		float64(gen)/adaptDecode.Seconds())
 	if err := r.SetMTPAdaptiveDepth(false); err != nil {
 		t.Fatalf("disable adaptive depth after diverse prompt: %v", err)
+	}
+}
+
+// TestRealQwen4ExpPrefillMoEWideBitwise gates the P4 fast gfx1151 wide MoE
+// output tile against its 256-thread narrow A/B arm at the production 128, 512,
+// and 2048 prompt cells. The wide route keeps the fast IQ decode, codebook LDS
+// tables, and one-stage activation/weight prefetch; every logit must match the
+// narrow tiled route bit for bit, and a repeated default prefill must reproduce
+// the same logits.
+func TestRealQwen4ExpPrefillMoEWideBitwise(t *testing.T) {
+	path := os.Getenv("YUUKA_TEST_QWEN4_MODEL")
+	if path == "" {
+		t.Skip("set YUUKA_TEST_QWEN4_MODEL to the first model shard")
+	}
+	if testing.Short() {
+		t.Skip("skipping real-model GPU P4 gate in -short mode")
+	}
+	const capacity = 2048 + 64
+	reader := openQwen4TestReader(t, path)
+	defer func() { qwen4OK(t, reader.Close()) }()
+	spec, err := qwen4exp.Load(reader)
+	qwen4OK(t, err)
+	tok, err := tokenizer.NewFromGGUF(reader)
+	qwen4OK(t, err)
+	stream, err := tok.Encode(strings.Repeat(
+		"The quick brown fox jumps over the lazy dog. ", capacity))
+	qwen4OK(t, err)
+	collect := func(disable bool) map[int][]float32 {
+		opts := Options{PrefillChunk: qwen4FastPrefillRowCap}
+		q4 := Qwen4ExpOptions{
+			PrefillRowLimit: qwen4FastPrefillRowCap, PrefillFastNumerics: true,
+			DisableMoEF16Wide: disable,
+		}
+		r, err := NewQwen4RuntimeWithOptions(reader, spec, capacity, opts, q4)
+		qwen4OK(t, err)
+		defer func() { qwen4OK(t, r.Close()) }()
+		out := make(map[int][]float32, 3)
+		for _, n := range []int{128, 512, 2048} {
+			qwen4OK(t, r.session.Reset())
+			logits, err := r.Forward(stream[:n])
+			qwen4OK(t, err)
+			out[n] = slices.Clone(logits)
+		}
+		return out
+	}
+	wide := collect(false)
+	narrow := collect(true)
+	wideAgain := collect(false)
+	for _, n := range []int{128, 512, 2048} {
+		bad := 0
+		repeated := 0
+		var maxDiff float32
+		for i := range wide[n] {
+			if wide[n][i] != narrow[n][i] {
+				bad++
+				d := wide[n][i] - narrow[n][i]
+				if d < 0 {
+					d = -d
+				}
+				if d > maxDiff {
+					maxDiff = d
+				}
+			}
+			if wideAgain[n][i] != wide[n][i] {
+				repeated++
+			}
+		}
+		t.Logf("P4 A/B prompt=%d differing logits=%d repeated_different=%d max_abs=%g",
+			n, bad, repeated, maxDiff)
+		if bad != 0 || repeated != 0 {
+			t.Fatalf("P4 wide logits differ from the narrow arm at prompt %d (%d values, max %g; repeated %d)",
+				n, bad, maxDiff, repeated)
+		}
 	}
 }
 

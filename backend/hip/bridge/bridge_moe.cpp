@@ -567,13 +567,18 @@ yuuka_status validate_moe_gate_up_f16_plan_op(const yuuka_op & op) {
     }
     const bool tiled = (op.flags & YUUKA_OP_FLAG_MOE_F16_TILES) != 0;
     const bool reference = (op.flags & YUUKA_OP_FLAG_MOE_F16_REFERENCE) != 0;
+    const bool wide = (op.flags & YUUKA_OP_FLAG_MOE_F16_WIDE) != 0;
     if ((op.flags & ~(YUUKA_OP_FLAG_TAIL | YUUKA_OP_FLAG_MOE_F16_REFERENCE |
-                      YUUKA_OP_FLAG_MOE_F16_TILES)) != 0) {
+                      YUUKA_OP_FLAG_MOE_F16_TILES | YUUKA_OP_FLAG_MOE_F16_WIDE)) != 0) {
         return fail(YUUKA_ERR_UNSUPPORTED, "unsupported F16 MoE gate/up flags %u", op.flags);
     }
     if (tiled && reference) {
         return fail(YUUKA_ERR_UNSUPPORTED,
                     "F16 MoE gate/up tiles and the LDS reference route are exclusive");
+    }
+    if (wide && (!tiled || reference)) {
+        return fail(YUUKA_ERR_UNSUPPORTED,
+                    "F16 MoE gate/up wide route requires the tiled non-reference route");
     }
     for (int i = 0; i < 7; ++i) {
         if (op.buf[i] == nullptr) {
@@ -666,13 +671,23 @@ yuuka_status validate_moe_down_f16_plan_op(const yuuka_op & op) {
     }
     const bool tiled = (op.flags & YUUKA_OP_FLAG_MOE_F16_TILES) != 0;
     const bool reference = (op.flags & YUUKA_OP_FLAG_MOE_F16_REFERENCE) != 0;
+    const bool wide = (op.flags & YUUKA_OP_FLAG_MOE_F16_WIDE) != 0;
     if ((op.flags & ~(YUUKA_OP_FLAG_TAIL | YUUKA_OP_FLAG_MOE_F16_REFERENCE |
-                      YUUKA_OP_FLAG_MOE_OUT_F16 | YUUKA_OP_FLAG_MOE_F16_TILES)) != 0) {
+                      YUUKA_OP_FLAG_MOE_OUT_F16 | YUUKA_OP_FLAG_MOE_F16_TILES |
+                      YUUKA_OP_FLAG_MOE_F16_WIDE)) != 0) {
         return fail(YUUKA_ERR_UNSUPPORTED, "unsupported F16 MoE down flags %u", op.flags);
     }
     if (tiled && reference) {
         return fail(YUUKA_ERR_UNSUPPORTED,
                     "F16 MoE down tiles and the LDS reference route are exclusive");
+    }
+    if (wide && (!tiled || reference)) {
+        return fail(YUUKA_ERR_UNSUPPORTED,
+                    "F16 MoE down wide route requires the tiled non-reference route");
+    }
+    if (wide && hidden % 256 != 0) {
+        return fail(YUUKA_ERR_UNSUPPORTED,
+                    "F16 MoE down wide route requires a 256-aligned hidden width");
     }
     for (int i = 0; i < 7; ++i) {
         if (op.buf[i] == nullptr) {

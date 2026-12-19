@@ -434,6 +434,33 @@ codebook route is the differentiator and must be optimized directly:
 Targets: gate/up 156.9 -> <= 110 ms and down 82.7 -> <= 60 ms (45–90 ms
 saved; first milestone 15–25%).
 
+- Landed 2026-12-19: ABI 43 adds `YUUKA_OP_FLAG_MOE_F16_WIDE` for the
+  512-thread wide-output tiled route (128 gate + 128 up or 256 down channels
+  per CTA) behind `Options.DisableMoEF16Wide` / `YUUKA_QWEN4_NO_MOE_F16_WIDE=1`.
+  The wide kernel precomputes activation row offsets and swizzled LDS slots
+  once per token tile, prefetches the next K64 activation and packed IQ weight
+  metadata stage into registers, hoists the per-256-value block scale, stages
+  the IQ2/IQ3 codebook grid and sign-mask tables in LDS (up to 10 KiB), and
+  decodes 16 IQ values at a time with word-wise byte negation before one F16
+  pack. IQ1_M/IQ4/Q2_0 and the K-quants keep the existing span decoders; the
+  per-wave accumulator tile and K order are unchanged, so narrow, wide, and
+  reference outputs are bit-identical. Three alternating 2048-row attribution
+  pairs moved gate/up 125.82 -> 100.65 ms (-25.16 ms, -20.0%) and down
+  78.97 -> 70.34 ms (-8.63 ms, -10.9%), with whole-plan event median
+  886.43 -> 853.92 ms (median pairwise delta -31.95 ms) and wall median
+  893.05 -> 859.84 ms (-31.82 ms median pairwise delta); real prompt-2048 wall
+  p50 measured 0.848-0.849 s (2413-2416 tok/s), 512 0.239 s (2138 tok/s), and
+  128 0.110 s (1164 tok/s). The gate/up <=110 ms target is met; the down
+  <=60 ms target is not met because down is bound by its FP32 output writes and
+  activation reads (`MemUnitBusy` 58-62%, L2 hit 64-69% in the isolated sweep),
+  not decode instructions. The focused probe also rejected the 1024-thread
+  CTA (single CTA per CU loses barrier overlap; 114.3/79.1 vs 108.1/71.0 ms),
+  a direct fragment-store down epilogue (74.3 vs 71.0 ms), forcing
+  `__launch_bounds__(512)` (199 VGPR, 7 waves/SIMD; 130.5/87.5 vs 103/70 ms),
+  and half-wave metadata sharing via shuffles (slower than independent loads).
+  Details are recorded in the
+  [GSQ-RCO benchmark](../benchmarks/qwen4_35b_a3b_gsq_rco_iq3_xxs.md#prefill-p4-wide-f16-moe-tile-iq-lds-codebooks-and-prefetch-2026-12-19).
+
 ### P5. Dense wide F16, HC up, attention, and GDN structure
 
 **P5.1 Wide F16 dense kernel structure**
@@ -615,6 +642,10 @@ Rejected or do not repeat:
 - The P1.3 block-per-token top-k is rejected: 52.89 µs versus 20.95 µs per
   2048-row launch for the warp-per-row router; keep the current warp-per-row
   top-k and tie-break.
+- The P4 1024-thread wide F16 MoE CTA, direct fragment-store down epilogue,
+  forced `__launch_bounds__(512)` (199 VGPR, 7 waves/SIMD), and half-wave
+  metadata shuffle sharing are rejected: each measured slower than the
+  512-thread 192-VGPR tiled wide route (see the P4 note above).
 
 ## 7. Reproduction references
 

@@ -1003,7 +1003,25 @@ faster on F16 rows and the flag moves the fast-route cosine. The op requires
 four streams, `hidden % 4 == 0`, `(hidden * streams) % 128 == 0`, and a row that
 fits the 56 KiB LDS stage.
 
-ABI 42 is the current version. It adds the W8A8 blocked Q8_0 GEMM and its
+ABI 43 is the current version. It adds `YUUKA_OP_FLAG_MOE_F16_WIDE` (0x80000000)
+for the 512-thread wide-output F16 MoE tile on the tiled route. The gate/up
+workgroup covers 128 gate plus 128 up channels and the down workgroup covers
+256 hidden channels, sharing one 128-token activation stage across twice the
+output rows; the per-wave accumulator tile, ascending-K WMMA chain, and epilogue
+arithmetic are unchanged, so the wide route is bit-identical to the 256-thread
+tiled route. The wide production path keeps each lane's packed IQ metadata
+prefetched one K64 stage ahead, hoists the 256-value block scale, stages the
+IQ codebook grid and sign-mask tables in LDS for the five IQ2/IQ3 codebooks,
+and decodes 16 values per block with word-wise byte negation before one
+round-to-nearest F16 pack. `Options.DisableMoEF16Wide` /
+`YUUKA_QWEN4_NO_MOE_F16_WIDE=1` restores the 256-thread tiled route for A/B;
+`YUUKA_OP_FLAG_MOE_F16_REFERENCE` remains the unpadded bit-exactness oracle.
+`hip_moe_f16_tile_invariance` now also runs the wide flag over its dtype and
+bucket sweep and `hip_plan_validation` pins the wide flag rejections; the real
+`TestRealQwen4ExpPrefillMoEWideBitwise` gate requires zero differing logits at
+128/512/2048 rows and repeated-prefill determinism.
+
+ABI 42 adds the W8A8 blocked Q8_0 GEMM and its
 short-tail kernel for tiled Q8 activations, the flags
 `YUUKA_OP_FLAG_MMQ_TILED_LEGACY` (0x8000000),
 `YUUKA_OP_FLAG_MMQ_SILU_F16` (0x10000000),
@@ -1180,6 +1198,27 @@ on every dtype and bucket shape covered by `hip_moe_f16_tile_invariance`.
 `Options.DisableMoETiles` (and `YUUKA_QWEN4_NO_MOE_TILES=1` in the attribution
 benchmark) restores the legacy scatter and the unpadded F16 loop for A/B
 measurement; `MoEF16ReferenceRoute` keeps the LDS weight-block reference oracle.
+On the tiled route the 512-thread wide output tile is the measured default:
+`YUUKA_OP_FLAG_MOE_F16_WIDE` (ABI 43) assigns 16 waves to one expert token
+tile, covering 128 gate plus 128 up channels or 256 down channels per CTA. It
+halves the workgroup count and activation gathers of the 256-thread tile while
+keeping the per-wave 8x8 accumulator fragments and K order, so its outputs are
+bit-identical. The activation gather precomputes row offsets and swizzled LDS
+slots once per token tile, prefetches the next K64 activation stage into
+registers one stage ahead, and stores it at the next stage boundary. On the fast
+IQ codebooks the packed weight metadata is likewise loaded one K64 stage ahead
+and the per-256-value block scale is hoisted; IQ2_XXS, IQ2_XS, IQ2_S, IQ3_S,
+and IQ3_XXS stage their grid and sign-mask tables in LDS (at most 10 KiB) and
+decode sixteen values at a time with the int8 route's word-wise byte negation
+before widening the signed bytes to F32, multiplying by the block scale, and
+packing F16 once. This matches the reference per-value decode bit for bit
+because IEEE negation commutes with multiplication; IQ1_M, IQ4, Q2_0, and the
+K-quants keep the existing decoders. `Options.DisableMoEF16Wide` and
+`YUUKA_QWEN4_NO_MOE_F16_WIDE=1` select the 256-thread narrow tiled arm for A/B.
+The wide path was measured with `rocprofv3` counters: its remaining time is
+dominated by memory-unit occupancy (about 58-62% `MemUnitBusy`, 64-69% L2 hit
+in the isolated sweep), so the down-projection output writes and activation
+reads, not decode instructions, bound that bucket.
 On 16- and 32-assignment tiles, the `qwen4exp` int8 WMMA gate/up operation
 stages the input once and quantizes the SwiGLU product directly to Q8_1
 for the down projection. Descriptor launches use 128-value K steps, and
@@ -1388,8 +1427,8 @@ declaration. The per-shape cells and the achieved rate of each route are in
 
 | Route | Dtypes / shapes | ABI | VGPR | LDS | Numerics |
 | --- | --- | --- | ---: | ---: | --- |
-| Routed expert gate/up, register codes | Q4_K/Q5_K (Q6_K/Q8_0 variants) | `MOE_GATE_UP` route `MOE_F16` (+ `MOE_F16_REFERENCE`) | 192 | 18,688 static | Bit-identical to the LDS reference route |
-| Routed expert down, register codes | Q4_K/Q5_K (Q6_K/Q8_0 variants) | `MOE_DOWN` route `MOE_F16` (+ `MOE_F16_REFERENCE`, `MOE_OUT_F16`) | 192 | 24,832 static | Bit-identical to the LDS reference route |
+| Routed expert gate/up, register codes | Q4_K/Q5_K (Q6_K/Q8_0 variants) | `MOE_GATE_UP` route `MOE_F16` (+ `MOE_F16_REFERENCE`, `MOE_F16_TILES`, `MOE_F16_WIDE`) | 183-192 | 18,688 narrow / 20,736-30,976 wide static | Bit-identical to the LDS reference route; wide 512-thread tile has 8 waves/SIMD and 0-12 VGPR spills |
+| Routed expert down, register codes | Q4_K/Q5_K (Q6_K/Q8_0 variants) | `MOE_DOWN` route `MOE_F16` (+ `MOE_F16_REFERENCE`, `MOE_F16_TILES`, `MOE_F16_WIDE`, `MOE_OUT_F16`) | 182-192 | 24,832 narrow / 24,832-43,264 wide static | Bit-identical to the LDS reference route; wide 512-thread tile has 8 waves/SIMD and 0-16 VGPR spills |
 | Wide F16 dense, 256ch x 128tok, 512 threads | Q8_0/BF16/F16/Q4_K/Q5_K/Q6_K/IQ4_XS | `GEMM` path `F16_128` (+ `F16_ACT`) | 158-159 | 49,152 static | Bit-identical across tile widths and to the in-tile F16 conversion |
 | Fused SSM convolution epilogue | Q8_0/BF16/F16/Q4_K/Q5_K/Q6_K/IQ4_XS, N%256 == 0 | `GEMM` path `F16_128` + `SSM_CONV` | 158-159 | 49,152 static | Bit-identical to the split projection plus standalone convolution |
 | SSM convolution boundary pass | FP32, four taps | `RECURRENT_CHUNK` + `SSM_CONV_APPLIED` | 66 | 0 | Same `ssm_conv4_value` order as every convolution route |

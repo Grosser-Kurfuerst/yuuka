@@ -47,7 +47,7 @@ type Device struct {
 }
 
 // RequiredABI is the shared-library ABI this package was compiled against.
-const RequiredABI = 42
+const RequiredABI = 43
 
 // Open opens a HIP device by index after checking the library ABI version.
 func Open(index int) (*Device, error) {
@@ -510,6 +510,10 @@ const (
 	// work-tile descriptors, and makes the F16 expert ops consume them. The
 	// unpadded form remains the bit-exactness oracle and the A/B arm.
 	MoEFlagF16Tiles uint32 = C.YUUKA_OP_FLAG_MOE_F16_TILES
+	// MoEF16FlagWide runs the 512-thread wide-output F16 expert tile on the
+	// tiled route (128 gate plus 128 up channels or 256 down channels per
+	// workgroup). It is bit-identical to the narrow tiled route.
+	MoEF16FlagWide uint32 = C.YUUKA_OP_FLAG_MOE_F16_WIDE
 	// MoEFlagLegacyScatter restores the one-thread-per-expert ordered scatter
 	// on MOE_ROUTE for A/B measurement.
 	MoEFlagLegacyScatter uint32 = C.YUUKA_OP_FLAG_MOE_LEGACY_SCATTER

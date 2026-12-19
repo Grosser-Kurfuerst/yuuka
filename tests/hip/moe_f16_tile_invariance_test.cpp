@@ -206,7 +206,8 @@ int run_tiled_route(context & ctx, buffers & b, const routing & r, int rows,
                     uint32_t gate_dtype, uint32_t down_dtype,
                     std::vector<uint16_t> & act, std::vector<float> & out,
                     std::vector<int32_t> * padded_offsets = nullptr,
-                    std::vector<int32_t> * padded_rows_out = nullptr) {
+                    std::vector<int32_t> * padded_rows_out = nullptr,
+                    uint32_t extra_flags = 0) {
     uint64_t padded_rows = 0;
     yuuka_moe_f16_tiles_layout layout{};
     if (!yuuka_moe_padded_rows(rows, experts, used, &padded_rows) ||
@@ -252,7 +253,7 @@ int run_tiled_route(context & ctx, buffers & b, const routing & r, int rows,
     CHECK_STATUS(yuuka_plan_create(ctx.device, &plan));
     yuuka_op op{};
     op.code = YUUKA_OP_MOE_GATE_UP_F16;
-    op.flags = YUUKA_OP_FLAG_MOE_F16_TILES;
+    op.flags = YUUKA_OP_FLAG_MOE_F16_TILES | extra_flags;
     op.buf[0] = b.norm;
     op.buf[1] = b.gate;
     op.buf[2] = b.up;
@@ -270,7 +271,7 @@ int run_tiled_route(context & ctx, buffers & b, const routing & r, int rows,
     yuuka_status status = yuuka_plan_add(plan, &op);
     op = yuuka_op{};
     op.code = YUUKA_OP_MOE_DOWN_F16;
-    op.flags = YUUKA_OP_FLAG_MOE_F16_TILES;
+    op.flags = YUUKA_OP_FLAG_MOE_F16_TILES | extra_flags;
     op.buf[0] = tb.act;
     op.buf[1] = b.down;
     op.buf[2] = b.counts;
@@ -421,7 +422,6 @@ int check_invariance(context & ctx, const char * label, const std::vector<int> &
         free_buffers(b);
         return rc;
     }
-    free_buffers(b);
     bool tiled_act_equal = true;
     for (int e = 0; e < experts && tiled_act_equal; ++e) {
         const int count = r.counts[size_t(e)];
@@ -445,6 +445,38 @@ int check_invariance(context & ctx, const char * label, const std::vector<int> &
         tiled_out_equal = std::memcmp(ref_out.data() + base, tiled_out.data() + base,
                                       size_t(hidden) * sizeof(float)) == 0;
     }
+    std::vector<uint16_t> wide_act;
+    std::vector<float> wide_out;
+    std::vector<int32_t> wide_offsets;
+    std::vector<int32_t> wide_rows_values;
+    int wide_rc = run_tiled_route(ctx, b, r, rows, experts, used, hidden, ffn,
+                                  gate_dtype, down_dtype, wide_act, wide_out,
+                                  &wide_offsets, &wide_rows_values,
+                                  YUUKA_OP_FLAG_MOE_F16_WIDE);
+    bool wide_act_equal = wide_rc == 0;
+    for (int e = 0; e < experts && wide_act_equal; ++e) {
+        const int count = r.counts[size_t(e)];
+        for (int j = 0; j < count && wide_act_equal; ++j) {
+            const int32_t row = wide_rows_values[size_t(wide_offsets[size_t(e)] + j)];
+            if (row < 0) {
+                wide_act_equal = false;
+                break;
+            }
+            const uint16_t * ref = ref_act.data() +
+                size_t(r.offsets[size_t(e)] + j) * ffn;
+            const uint16_t * got = wide_act.data() +
+                size_t(wide_offsets[size_t(e)] + j) * ffn;
+            wide_act_equal = std::memcmp(ref, got, size_t(ffn) * sizeof(uint16_t)) == 0;
+        }
+    }
+    free_buffers(b);
+    bool wide_out_equal = wide_rc == 0 && ref_out.size() == wide_out.size();
+    for (int slot = 0; slot < slots && wide_out_equal; ++slot) {
+        if (!written[size_t(slot)]) continue;
+        const size_t base = size_t(slot) * hidden;
+        wide_out_equal = std::memcmp(ref_out.data() + base, wide_out.data() + base,
+                                     size_t(hidden) * sizeof(float)) == 0;
+    }
     bool f16_matches = ref_f16.size() == new_f16.size();
 
     for (size_t i = 0; i < ref_f16.size() && f16_matches; ++i) {
@@ -461,14 +493,18 @@ int check_invariance(context & ctx, const char * label, const std::vector<int> &
     }
 
     std::printf("tile invariance %-28s rows=%4d slots=%4d gate=%u down=%u "
-                "act_bitwise=%d out_bitwise=%d f16_rounding=%d tiled_bitwise=%d\n",
+                "act_bitwise=%d out_bitwise=%d f16_rounding=%d tiled_bitwise=%d "
+                "wide_bitwise=%d\n",
                 label, rows, slots, gate_dtype, down_dtype, int(act_equal),
-                int(out_equal), int(f16_matches), int(tiled_act_equal && tiled_out_equal));
+                int(out_equal), int(f16_matches), int(tiled_act_equal && tiled_out_equal),
+                int(wide_act_equal && wide_out_equal));
     CHECK(act_equal);
     CHECK(out_equal);
     CHECK(f16_matches);
     CHECK(tiled_act_equal);
     CHECK(tiled_out_equal);
+    CHECK(wide_act_equal);
+    CHECK(wide_out_equal);
     return 0;
 }
 

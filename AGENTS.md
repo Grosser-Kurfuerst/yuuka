@@ -57,7 +57,10 @@ The repository contains an end-to-end single-node implementation:
   rows' packed codes in registers and stages only the activation tile in LDS
   (`Options.MoEF16ReferenceRoute` keeps the LDS weight-block form for A/B and
   for the native bit-exactness comparison); the two forms are bit-identical on
-  every bucket shape the native tile-invariance test covers.
+  every bucket shape the native tile-invariance test covers. The `qwen4exp`
+  tiled route defaults to the ABI 43 512-thread wide output tile with one-stage
+  activation/weight prefetch and LDS IQ2/IQ3 codebook tables;
+  `Options.DisableMoEF16Wide` keeps the 256-thread tiled arm for A/B.
 - rocWMMA/rocBLAS prefill GEMM, an int8 MMQ prefill GEMM for K-quant weights, a
   streaming prefill LM head over a row block of up to 16 rows, causal GQA Flash
   Attention, and chunked prefill.

@@ -744,6 +744,9 @@ int launch_moe_down_mmq(const int8_t * act_qs, const float2 * act_ds,
  *                                    (bit-exactness oracle and A/B arm);
  *   YUUKA_OP_FLAG_MOE_F16_TILES      consume 16-row-padded buckets and the
  *                                    work-tile descriptors in tiles;
+ *   YUUKA_OP_FLAG_MOE_F16_WIDE       run the 512-thread wide-output tile
+ *                                    (128+128 gate/up channels or 256 down
+ *                                    channels) with the tiled route;
  *   YUUKA_OP_FLAG_MOE_OUT_F16        write the down rows as F16 instead of
  *                                    FP32. Any other flag bit is rejected. */
 int launch_moe_gate_up_f16(const uint16_t * norm, const void * gate_exps,

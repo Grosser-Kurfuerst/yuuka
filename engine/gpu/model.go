@@ -327,6 +327,12 @@ type Qwen4ExpOptions struct {
 	// two routes; production sessions leave it false.
 	MoEF16ReferenceRoute bool
 
+	// DisableMoEF16Wide keeps the 256-thread narrow tiled F16 expert kernels on
+	// plans where the 512-thread wide-output tile would otherwise run. Both
+	// routes are bit-identical; the wide tile is the measured default on
+	// gfx1151 and this option is the A/B arm.
+	DisableMoEF16Wide bool
+
 	// DisablePrefillHCCombineNorm keeps the split HC_WRITE_COMBINE and
 	// HC_NORM_QUANT_Q8 passes for the residual update that precedes the next
 	// hyper-connection mixer instead of the fused pass. It exists so the two

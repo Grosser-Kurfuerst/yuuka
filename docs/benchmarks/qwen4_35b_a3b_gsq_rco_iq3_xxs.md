@@ -1557,8 +1557,150 @@ The 2048-row wall cell moves from the P2.4 range to 0.874-0.876 s with p95
 0.146 s (48.04 tok/s) at prompt 2048, 0.138 s (50.83 tok/s) at 512, and 0.137 s
 (51.17 tok/s) at 128.
 
+## Prefill P4: wide F16 MoE tile, IQ LDS codebooks, and prefetch (2026-12-19)
+
+Fourth package of the
+[Qwen4exp prefill performance plan](../plans/qwen4exp-prefill-performance.md)
+on the same checkpoint, PLE shard, host, and protocol (F16 KV, greedy, single
+GPU process, one warmup and three timed repetitions, p50). Power and clocks
+were not pinned; `rocm-smi` after the runs reported 57.0 °C and idle sclk level
+0 (602 MHz), matching the earlier unpinned protocol.
+
+Changes on this tree:
+
+- ABI 43 adds `YUUKA_OP_FLAG_MOE_F16_WIDE` on the tiled F16 routed-expert
+  route. A 512-thread workgroup (16 waves) covers 128 gate plus 128 up channels
+  or 256 down channels for one expert token tile, halving the workgroup count
+  and activation gathers of the 256-thread tile while keeping the per-wave 8x8
+  accumulator fragments and ascending-K WMMA order. The width check and plan
+  validation require the tiled non-reference route and, for down, a
+  256-aligned hidden width; `Options.DisableMoEF16Wide` /
+  `YUUKA_QWEN4_NO_MOE_F16_WIDE=1` restore the 256-thread tiled arm for A/B.
+- The wide kernel precomputes activation row offsets and swizzled LDS slots
+  once per token tile, prefetches the next K64 activation stage into registers,
+  and commits it at the stage boundary. On the fast IQ codebooks it prefetches
+  the packed weight metadata one K64 stage ahead, hoists the per-256-value
+  block scale, and stages the IQ2/IQ3 codebook grid and sign-mask tables in LDS
+  (up to 10 KiB; static LDS remains below 48 KiB on every instantiation). The
+  sixteen-value IQ decode shares the block header and scale across both
+  half-waves, applies the sign pattern word-wise with the int8 route's byte
+  negation, widens the signed bytes to F32, multiplies by the block scale, and
+  packs F16 once. The arithmetic is bit-identical to the reference per-value
+  decode; IQ1_M, IQ4, Q2_0, and the K-quants keep the existing span decoders.
+- The narrow tiled route remains the A/B and reference arm (`DisableMoEF16Wide`),
+  and the unpadded LDS weight-block route remains the exactness oracle
+  (`MoEF16ReferenceRoute` / `YUUKA_OP_FLAG_MOE_F16_REFERENCE`). Resource usage
+  is 182-192 VGPR, 8 waves/SIMD, 20,736-30,976 B static LDS for wide gate/up and
+  24,832-43,264 B for wide down (24,832-35,072 B with F16 output), with 0-16
+  VGPR spills concentrated on Q5_K and IQ3_S.
+
+The focused IQ decode probe used the extended `yuuka_moe_sweep --route f16
+--f16-tiles --f16-wide` cell and `rocprofv3` counters. On the final wide sweep
+`MemUnitBusy` measured 58-62%, `L2CacheHit` 64-69%, `ALUStalledByLDS` 2-4%,
+and `LDSBankConflict` about 15%; `SQ_WAIT_CNT_VMVS` and `SQ_WAIT_CNT_LGKM`
+dominated the wait counts over `SQ_INSTS_VALU`. Block-header/scale hoisting and
+the 16-value signed decode with LDS tables cut the instruction and wait
+counters; a direct fragment-store down epilogue, the 1024-thread CTA, forced
+`__launch_bounds__(512)`, and half-wave metadata shuffle sharing all measured
+slower and were reverted (see below).
+
+Correctness evidence on this tree:
+
+- `ctest --test-dir build --output-on-failure`: 30/30 pass.
+  `hip_moe_f16_tile_invariance` now runs the narrow tiled route, the wide ABI 43
+  route, and the unpadded LDS reference route over every bucket shape, dtype
+  pair, and IQ codebook; all assigned F16 SwiGLU rows and FP32 down rows are
+  byte-identical. `hip_plan_validation` accepts the valid wide gate/up and down
+  plan and rejects wide without tiles, wide with the reference route, and a
+  128-aligned wide down hidden width.
+- `go build ./...`, `go build -tags hip ./...`, `go vet ./...`,
+  `go vet -tags hip ./...`, `go test ./...`, `go test -race ./...`, and
+  `go test -tags hip -short ./engine/gpu ./backend/hip` pass.
+  `hip.TestMoEF16TileLayout` pins the wide plan flags and client-side
+  rejections.
+- `TestRealQwen4ExpGSQCPUPrefill`: unchanged maxima (max logit abs
+  1.32561e-4, logit relative RMS 1.06967e-5, layer relative RMS 2.323e-5) and
+  identical greedy continuations.
+- `TestRealQwen4ExpGPUPrefillFastNumerics`: top-10 overlap 10/10, identical
+  64-token greedy continuations on every cell, teacher-forced PPL 1.852894 vs
+  1.852894 (0.0000% drift), and the same recorded unmet 0.999 logit-cosine
+  range 0.988940-0.997433.
+- New `TestRealQwen4ExpPrefillMoEWideBitwise`: zero differing logits between
+  the default wide route and `DisableMoEF16Wide` at 128, 512, and 2048 prompt
+  rows, and zero differing logits on a repeated default 128/512/2048 prefill.
+- `TestRealQwen4MTPMatchesGreedy`: repetitive depths 2/3/adaptive and diverse
+  depths 2/3/4/adaptive match plain greedy 32/32 tokens.
+
+2048-row attribution (`BenchmarkRealQwen4GPUAttribution`, three alternating
+default/`YUUKA_QWEN4_NO_MOE_F16_WIDE=1` pairs; event ms, medians):
+
+| Bucket | Narrow A/B arm (ms) | Wide default (ms) | Change (ms) |
+| --- | ---: | ---: | ---: |
+| `moe_gate_up_f16` | 125.8152 | 100.6506 | -25.1646 (-20.0%) |
+| `moe_down_f16` | 78.9740 | 70.3443 | -8.6297 (-10.9%) |
+| Whole prefill event sum | 886.4323 | 853.9243 | -32.5080 |
+| Whole prefill wall | 893.0467 | 859.8437 | -33.2030 |
+
+The narrow runs measured 887.8083 / 885.8711 / 886.4323 ms event time and
+894.4162 / 891.6603 / 893.0467 ms wall; the wide runs measured 856.9468 /
+853.9243 / 853.2639 ms event time and 863.4965 / 859.8437 / 859.1919 ms wall.
+Pairwise gate deltas are -24.5030 / -25.2087 / -24.0984 ms (median -24.5030 ms),
+down deltas -8.0364 / -8.5418 / -9.0340 ms (median -8.5418 ms), whole-plan
+event deltas -30.8615 / -31.9468 / -33.1684 ms (median -31.9468 ms), and wall
+deltas -30.9197 / -31.8166 / -33.8548 ms (median -31.8166 ms). Plan op counts
+stay at 1617.
+
+Real wall cells (prompt 2048, chunk 2048, context 2176 unless noted):
+
+| Cell | P3 tree (2026-12-19) | P4 tree |
+| --- | ---: | ---: |
+| Prompt 2048 prefill p50 | 0.874-0.876 s (2337.14-2343.43 tok/s) | 0.848-0.849 s (2413.06-2415.99 tok/s; three runs, p95 0.849-0.854 s) |
+| Prompt 512 prefill p50 | 0.257 s (1993.18 tok/s) | 0.239 s (2138.32 tok/s) |
+| Prompt 128 prefill p50 | 0.109 s (1173.12 tok/s) | 0.110 s (1163.78 tok/s) |
+| Prompt 2048 decode p50 | 0.146 s (48.04 tok/s) | 0.146 s (47.92-47.99 tok/s) |
+
+Targets and rejected routes:
+
+- The planned P4 target was gate/up 156.9 -> <=110 ms and down 82.7 -> <=60 ms
+  (45-90 ms saved; first milestone 15-25%). Against the P3 A/B arm the gate/up
+  target is met (125.82 -> 100.65 ms, -20.0%), while down remains above its
+  target at 70.34 ms (-10.9%). The total saved is about 32 ms, or 3.6% of the
+  attribution wall, not the 45-90 ms planning range. Down is bound by its FP32
+  output writes and activation reads; the isolated counter probe measured
+  `MemUnitBusy` 58-62% and L2 hit 64-69%, and decode changes only move the
+  down dtype-to-dtype spread by about 5-10%.
+- **Rejected:** the 1024-thread wide CTA (output doubled again) measured
+  114.3 ms gate/up and 79.1 ms down against 108.1/71.0 ms for the 512-thread
+  wide tile. One CTA per CU loses the barrier overlap from two resident CTAs;
+  the 512-thread tile keeps two CTAs and 8 waves/SIMD.
+- **Rejected:** the direct fragment-store down epilogue (no LDS transpose)
+  measured 74.3 ms against 71.0 ms; its 16-lane 64-byte store segments are
+  slower than the coalesced 128-byte LDS-transposed stores.
+- **Rejected:** forcing `__launch_bounds__(512)` let the compiler use 199 VGPRs
+  with zero spills but dropped occupancy to 7 waves/SIMD and measured
+  130.5/87.5 ms against 103/70 ms; the 192-VGPR 8-wave form stays.
+- **Rejected:** sharing the half-wave metadata with `__shfl_xor_sync`
+  broadcasts was slower on the isolated IQ3_S sweep (3.50 ms gate/up against
+  3.29 ms) and kept the extra branching; each lane keeps independent loads.
+- **Rejected:** the earlier multi-format HC epilogue, block-per-token top-k,
+  and W8A8 shared-expert arms stay rejected as recorded in their sections.
+
 ## Decisions and rejected routes
 
+- **Selected (targets partially met):** the ABI 43 wide 512-thread F16
+  routed-expert tile with one-stage activation/weight prefetch, LDS IQ
+  codebook/sign tables, 16-value signed IQ decode, and hoisted block scales
+  (P4 of the prefill plan) moved the alternating 2048-row attribution median
+  gate/up 125.82 -> 100.65 ms (-24.50 ms median pairwise delta), down
+  78.97 -> 70.34 ms (-8.54 ms), whole-plan event 886.43 -> 853.92 ms
+  (-31.95 ms), and wall 893.05 -> 859.84 ms (-31.82 ms), with real
+  prompt-2048 wall p50 0.848-0.849 s (2413-2416 tok/s), 512 0.239 s, and
+  128 0.110 s. The gate/up <=110 ms target is met and down <=60 ms is not;
+  the output/activation-bound down explanation and rejected 1024-thread,
+  direct-epilogue, forced launch-bounds, and shuffle-sharing variants are
+  recorded in the P4 section above. `Options.DisableMoEF16Wide` /
+  `YUUKA_QWEN4_NO_MOE_F16_WIDE=1` restore the narrow arm for A/B; real
+  128/512/2048 fast logits and repeated prefill are bit-identical.
 - **Selected (targets partially met):** the ABI 42 W8A8 blocked Q8_0 WMMA
   kernel and tiled Q8 producers (P3 of the prefill plan) use the 576-byte tiled
   activation layout with register prefetch, swizzled weight-scale LDS slots, a
@@ -1737,3 +1879,7 @@ go test -tags 'hip profile' -run '^$' -bench BenchmarkRealQwen4GPUMTP \
 - The P3 W8A8 route is bit-identical to the P2.4 fast arm at 128/512/2048 rows,
   but its HC down and shared-expert targets remain unmet as recorded in the P3
   section; the Q8 prefill re-encode option stays off.
+- The P4 wide F16 MoE route is bit-identical to the narrow tiled arm at
+  128/512/2048 rows and repeated prefill; its gate/up target is met while the
+  down target remains unmet at 70.34 ms because of FP32 output and activation
+  traffic, as recorded in the P4 section.

@@ -186,6 +186,13 @@ typedef enum yuuka_dtype {
  * F16 values are the round-to-nearest image of the FP32 rows the split route
  * would consume, so the up/read-mix result is bit-identical. */
 #define YUUKA_OP_FLAG_HC_INPUT_F16 0x40000000u
+/* MOE_GATE_UP_F16 / MOE_DOWN_F16 with YUUKA_OP_FLAG_MOE_F16_TILES run the
+ * wide 512-thread output tile: 128 gate plus 128 up channels or 256 down
+ * channels per workgroup. The per-wave accumulator tile and K order are
+ * unchanged, so the wide route is bit-identical to the 256-thread tiled route.
+ * It requires 256-aligned down widths and is the measured gfx1151 default;
+ * Options.DisableMoEF16Wide keeps the narrow route for A/B measurement. */
+#define YUUKA_OP_FLAG_MOE_F16_WIDE 0x80000000u
 
 /* Tiled Q8 activation layout shared by the dense Q8_0 projections. Each
  * (16-token tile, 32-value K block) tile is 576 bytes: 16 tokens x 16 bytes

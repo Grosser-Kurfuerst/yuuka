@@ -90,14 +90,44 @@ func TestMoEF16TileLayout(t *testing.T) {
 		MoEF16FlagReference); err == nil {
 		t.Fatal("F16 gate/up accepted tiles together with the reference route")
 	}
+	if err := plan.AddMoEGateUpF16(norm, gate, up, counts, assignRows, act,
+		offsets, hidden, ffn, rows, experts, used, tensor.Q4_K,
+		MoEF16FlagWide); err == nil {
+		t.Fatal("F16 gate/up accepted the wide route without tiles")
+	}
+	if err := plan.AddMoEDownF16Tiles(act, down, counts, assignRows, assignSlots,
+		out, offsets, tiles, ffn, hidden, rows, experts, used, tensor.Q4_K,
+		MoEF16FlagReference); err == nil {
+		t.Fatal("F16 down accepted tiles together with the reference route")
+	}
+	if err := plan.AddMoEDownF16(act, down, counts, assignRows, assignSlots,
+		out, offsets, ffn, hidden, rows, experts, used, tensor.Q4_K,
+		MoEF16FlagWide); err == nil {
+		t.Fatal("F16 down accepted the wide route without tiles")
+	}
+	if err := plan.AddMoEDownF16Tiles(act, down, counts, assignRows, assignSlots,
+		out, offsets, tiles, ffn, 128, rows, experts, used, tensor.Q4_K,
+		MoEF16FlagWide); err == nil {
+		t.Fatal("F16 down accepted a 128-aligned hidden width for the wide route")
+	}
 	if err := plan.AddMoEDownF16Tiles(shortAct, down, counts, assignRows, assignSlots,
 		out, offsets, tiles, ffn, hidden, rows, experts, used, tensor.Q4_K, 0); err == nil {
 		t.Fatal("F16 down accepted an undersized padded activation tile")
 	}
+	if err := plan.AddMoEGateUpF16Tiles(norm, gate, up, counts, assignRows, act,
+		offsets, tiles, hidden, ffn, rows, experts, used, tensor.Q4_K,
+		MoEF16FlagWide); err != nil {
+		t.Fatal(err)
+	}
+	if err := plan.AddMoEDownF16Tiles(act, down, counts, assignRows, assignSlots,
+		out, offsets, tiles, ffn, hidden, rows, experts, used, tensor.Q4_K,
+		MoEF16FlagWide); err != nil {
+		t.Fatal(err)
+	}
 
 	ops := plan.Ops()
-	if len(ops) != 3 {
-		t.Fatalf("plan holds %d operations, want 3", len(ops))
+	if len(ops) != 5 {
+		t.Fatalf("plan holds %d operations, want 5", len(ops))
 	}
 	if ops[0].Code != OpMoERoute || ops[0].Flags&MoEFlagF16Tiles == 0 ||
 		ops[0].Slots[9] != tiles.ID() {
@@ -110,5 +140,11 @@ func TestMoEF16TileLayout(t *testing.T) {
 	if ops[2].Code != OpMoEDown || ops[2].Route != RouteMoEF16 ||
 		ops[2].Flags&MoEFlagF16Tiles == 0 || ops[2].Slots[7] != tiles.ID() {
 		t.Fatalf("unexpected tiled F16 down op: %+v", ops[2])
+	}
+	if ops[3].Code != OpMoEGateUp || ops[3].Flags&MoEF16FlagWide == 0 {
+		t.Fatalf("unexpected wide F16 gate/up op: %+v", ops[3])
+	}
+	if ops[4].Code != OpMoEDown || ops[4].Flags&MoEF16FlagWide == 0 {
+		t.Fatalf("unexpected wide F16 down op: %+v", ops[4])
 	}
 }

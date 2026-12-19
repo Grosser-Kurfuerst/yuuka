@@ -287,7 +287,10 @@ the cosine/top-10/greedy/PPL gate for the fast route; on the GSQ checkpoint the
 greedy-continuation, and teacher-forced PPL criteria pass. The P3 bit-exactness
 gate `TestRealQwen4ExpPrefillW8A8Bitwise` compares the default fast route with
 `DisablePrefillW8A8` at 128, 512, and 2048 prompt rows and requires every logit
-to match bit for bit.
+to match bit for bit. The P4 bit-exactness gate
+`TestRealQwen4ExpPrefillMoEWideBitwise` compares the default fast route with
+`DisableMoEF16Wide` at the same three prompt rows, requires zero differing
+logits, and requires a repeated default prefill to reproduce every logit.
 
 The P3 W8A8 route is covered natively by three suites. `hip_prefill_mmq_test`
 compares every tiled `QUANT_Q8_1` digit, token scale, and untouched scale
@@ -335,7 +338,8 @@ The Phase 7 register-resident expert route is covered by the native
 `YUUKA_OP_FLAG_MOE_F16_REFERENCE` LDS weight-block route on identical packed
 weights, activation tiles, and compact buckets and requires byte-identical F16
 SwiGLU rows and FP32 down rows. Every case also runs the tiled
-`YUUKA_OP_FLAG_MOE_F16_TILES` production route over the same assignments in
+`YUUKA_OP_FLAG_MOE_F16_TILES` production route and the ABI 43
+`YUUKA_OP_FLAG_MOE_F16_WIDE` 512-thread wide route over the same assignments in
 16-row-padded buckets with the occupied work-tile descriptors and requires the
 assigned rows to match the unpadded reference bit for bit. It covers bucket
 sizes of 1, 7, 9, 16, 17, 33, 48, 95, 96, 127, 128, 129, and 512 assignments,
@@ -343,9 +347,13 @@ empty buckets, a single hot bucket, one assignment per expert, and the qwen4exp
 2048-to-512 shape at 128 and 129 assignments, for every dtype pair the route
 decodes. The same test checks that the `YUUKA_OP_FLAG_MOE_OUT_F16` down output
 is exactly the round-to-nearest-even image of the FP32 rows the same route
-writes without it. `YUUKA_QWEN4_MOE_F16_REFERENCE=1` selects the reference
-route in the model attribution benchmark, and `YUUKA_QWEN4_NO_MOE_TILES=1`
-restores the legacy scatter and unpadded F16 loop for the P1.1 A/B attribution.
+writes without it. `hip_plan_validation` pins the wide flag's requirement for
+the tiled non-reference route and, on the down projection, a 256-aligned hidden
+width; `hip.TestMoEF16TileLayout` pins the Go plan flags and client-side
+rejections. `YUUKA_QWEN4_MOE_F16_REFERENCE=1` selects the reference route in the
+model attribution benchmark, `YUUKA_QWEN4_NO_MOE_F16_WIDE=1` selects the
+256-thread narrow tiled P4 A/B arm, and `YUUKA_QWEN4_NO_MOE_TILES=1` restores
+the legacy scatter and unpadded F16 loop for the P1.1 A/B attribution.
 
 The Phase 7 fused reduce/combine is covered by the native
 `hip_hc_correctness` suite: `MOE_REDUCE_HC_COMBINE_Q8` runs against the
@@ -387,7 +395,7 @@ The Phase 7 plan's bit-exactness gates and the tests that enforce them:
 | Gate | Test | Coverage |
 | --- | --- | --- |
 | Router tile invariance | `hip_gemm_correctness` | wide 104x256 and legacy 64x64 FP32 router tiles are byte-identical to the scalar kernel at full and partial row counts through 2048 rows, with top-8 sets identical |
-| Expert tile invariance | `hip_moe_f16_tile_invariance` | production register route, the tiled 16-row-padded route, and the LDS reference route at 1/7/9/16/17/33/48/95/96/127/128/129/512 assignments, empty and hot buckets, and every decoded dtype pair including every IQ codebook; the F16 down output is the RNE image of FP32 |
+| Expert tile invariance | `hip_moe_f16_tile_invariance`, `hip_plan_validation`, `hip.TestMoEF16TileLayout`, `TestRealQwen4ExpPrefillMoEWideBitwise` | production register route, the narrow and wide tiled 16-row-padded routes, and the LDS reference route at 1/7/9/16/17/33/48/95/96/127/128/129/512 assignments, empty and hot buckets, and every decoded dtype pair including every IQ codebook; the F16 down output is the RNE image of FP32; ABI 43 wide flag rejections, Go plan marshalling, and real 128/512/2048 logits bit-identical to the narrow arm and repeated prefill |
 | Dense tile invariance | `hip_gemm_f16_tile_invariance` | 128- and 256-channel tiles, the 256- and 512-thread layouts, the F16 activation copy, and the magic Q8_0 decode are byte-identical to the 128-channel FP32-activation kernel |
 | QSA tile invariance | `hip_qsa_sparse_f16_exact` | packed four-query tile vs single-row tile at 1/64/65 query rows, dense and truncated sparse |
 | Fused SSM convolution | `hip_ssm_conv_f16_exact` | fused projection + recurrent chunk vs split projection + convolution over two chunks at 128/129/161/512 rows |

@@ -24,7 +24,7 @@
 //     other K8 half;
 //   - the C fragment holds eight F32 values per lane: C[2*i + lane/16][lane%16].
 //
-// Two routes live in this file:
+// Two kernel families live in this file:
 //
 //   * The production route keeps the packed weight codes in registers and
 //     stages only the activations in LDS. Each wave owns 16 output rows; per
@@ -34,9 +34,14 @@
 //     lane n for even K and from lane 16+n for odd K, so each lane only has to
 //     supply the eight values the hardware reads from it and the operand
 //     assembly is a register rename plus a four-dword rotation for the upper
-//     half-wave. The stage is 64 K (two K32 blocks) and the activation tile is
-//     single-buffered, which keeps LDS at 18,688 B (gate/up) and 24,832 B
-//     (down) against the 37-47 KiB of the LDS weight-block form.
+//     half-wave. The 256-thread narrow tiled form keeps LDS at 18,688 B
+//     (gate/up) and 24,832 B (down) against the 37-47 KiB of the LDS
+//     weight-block form. The 512-thread wide tiled form (ABI 43,
+//     `YUUKA_OP_FLAG_MOE_F16_WIDE`) covers twice the output channels per CTA,
+//     prefetches the next activation and packed IQ weight metadata stage,
+//     stages the IQ2/IQ3 codebook and sign-mask tables in LDS, and decodes 16
+//     IQ values at a time while preserving the same per-value arithmetic,
+//     ascending-K WMMA chain, and epilogue.
 //
 //   * The reference route (`YUUKA_OP_FLAG_MOE_F16_REFERENCE`) is the previous
 //     LDS weight-block form. It is the bit-exactness oracle of the native
@@ -220,6 +225,340 @@ __device__ __forceinline__ void decode_iq_span8_words(const uint8_t * row, int64
     for (int i = 0; i < 4; ++i) out[i] = pack_half2(v[2 * i], v[2 * i + 1]);
 }
 
+// Fast IQ span decode for the wide production route. The codebook grid and
+// sign-mask tables live in LDS when kUseLut is set, and the sign pattern is
+// applied word-wise with the same byte negation the int8 route uses. Each
+// signed byte is then widened to F32 and multiplied by the block scale before
+// one round-to-nearest F16 pack, which is bit-identical to the per-value
+// signed multiplication of the reference span decoder because IEEE negation
+// commutes with multiplication.
+template <uint32_t DType>
+constexpr int f16_iq_grid_bytes() {
+    return DType == YUUKA_DTYPE_IQ2_XXS ? 256 * 8 :
+           DType == YUUKA_DTYPE_IQ2_XS ? 512 * 8 :
+           DType == YUUKA_DTYPE_IQ2_S ? 1024 * 8 :
+           DType == YUUKA_DTYPE_IQ3_S ? 512 * 4 :
+           DType == YUUKA_DTYPE_IQ3_XXS ? 256 * 4 : 0;
+}
+
+template <uint32_t DType>
+constexpr int f16_iq_mask_bytes() {
+    return DType == YUUKA_DTYPE_IQ2_XXS || DType == YUUKA_DTYPE_IQ2_XS ||
+                   DType == YUUKA_DTYPE_IQ3_XXS
+               ? 128 * 8
+               : (DType == YUUKA_DTYPE_IQ2_S || DType == YUUKA_DTYPE_IQ3_S ? 256 * 8 : 0);
+}
+
+template <uint32_t DType>
+constexpr int f16_iq_lut_bytes() {
+    return f16_iq_grid_bytes<DType>() + f16_iq_mask_bytes<DType>();
+}
+
+template <uint32_t DType>
+__device__ __forceinline__ void stage_f16_iq_lut(uint8_t * dst) {
+    constexpr int kGridBytes = f16_iq_grid_bytes<DType>();
+    constexpr int kMaskBytes = f16_iq_mask_bytes<DType>();
+    if constexpr (kGridBytes > 0) {
+        if constexpr (DType == YUUKA_DTYPE_IQ2_XXS) {
+            auto * out = reinterpret_cast<uint64_t *>(dst);
+            for (int i = threadIdx.x; i < 256; i += blockDim.x) {
+                out[i] = yuuka_iq::k_iq2xxs_grid[i];
+            }
+            auto * masks = reinterpret_cast<uint2 *>(dst + kGridBytes);
+            for (int i = threadIdx.x; i < 128; i += blockDim.x) {
+                masks[i] = make_uint2(yuuka_iq::k_sign_masks.iq2xxs[i][0],
+                                      yuuka_iq::k_sign_masks.iq2xxs[i][1]);
+            }
+        } else if constexpr (DType == YUUKA_DTYPE_IQ2_XS) {
+            auto * out = reinterpret_cast<uint64_t *>(dst);
+            for (int i = threadIdx.x; i < 512; i += blockDim.x) {
+                out[i] = yuuka_iq::k_iq2xs_grid[i];
+            }
+            auto * masks = reinterpret_cast<uint2 *>(dst + kGridBytes);
+            for (int i = threadIdx.x; i < 128; i += blockDim.x) {
+                masks[i] = make_uint2(yuuka_iq::k_sign_masks.iq2xxs[i][0],
+                                      yuuka_iq::k_sign_masks.iq2xxs[i][1]);
+            }
+        } else if constexpr (DType == YUUKA_DTYPE_IQ2_S) {
+            auto * out = reinterpret_cast<uint64_t *>(dst);
+            for (int i = threadIdx.x; i < 1024; i += blockDim.x) {
+                out[i] = yuuka_iq::k_iq2s_grid[i];
+            }
+            auto * masks = reinterpret_cast<uint2 *>(dst + kGridBytes);
+            for (int i = threadIdx.x; i < 256; i += blockDim.x) {
+                masks[i] = make_uint2(yuuka_iq::k_sign_masks.byte[i][0],
+                                      yuuka_iq::k_sign_masks.byte[i][1]);
+            }
+        } else if constexpr (DType == YUUKA_DTYPE_IQ3_S) {
+            auto * out = reinterpret_cast<uint32_t *>(dst);
+            for (int i = threadIdx.x; i < 512; i += blockDim.x) {
+                out[i] = yuuka_iq::k_iq3s_grid[i];
+            }
+            auto * masks = reinterpret_cast<uint2 *>(dst + kGridBytes);
+            for (int i = threadIdx.x; i < 256; i += blockDim.x) {
+                masks[i] = make_uint2(yuuka_iq::k_sign_masks.byte[i][0],
+                                      yuuka_iq::k_sign_masks.byte[i][1]);
+            }
+        } else if constexpr (DType == YUUKA_DTYPE_IQ3_XXS) {
+            auto * out = reinterpret_cast<uint32_t *>(dst);
+            for (int i = threadIdx.x; i < 256; i += blockDim.x) {
+                out[i] = yuuka_iq::k_iq3xxs_grid[i];
+            }
+            auto * masks = reinterpret_cast<uint2 *>(dst + kGridBytes);
+            for (int i = threadIdx.x; i < 128; i += blockDim.x) {
+                masks[i] = make_uint2(yuuka_iq::k_sign_masks.iq2xxs[i][0],
+                                      yuuka_iq::k_sign_masks.iq2xxs[i][1]);
+            }
+        }
+        (void)kMaskBytes;
+    }
+}
+
+__device__ __forceinline__ void pack_signed8_half2(uint32_t lo, uint32_t hi,
+                                                   float scale,
+                                                   uint32_t out[4]) {
+    float v[8];
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        v[i] = static_cast<float>(static_cast<int8_t>((lo >> (8 * i)) & 0xFFu));
+        v[4 + i] = static_cast<float>(static_cast<int8_t>((hi >> (8 * i)) & 0xFFu));
+    }
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        out[i] = pack_half2(scale * v[2 * i], scale * v[2 * i + 1]);
+    }
+}
+
+template <uint32_t DType>
+constexpr int f16_iq_block_bytes() {
+    return DType == YUUKA_DTYPE_IQ2_XXS ? 66 :
+           DType == YUUKA_DTYPE_IQ2_XS ? 74 :
+           DType == YUUKA_DTYPE_IQ2_S ? 82 :
+           DType == YUUKA_DTYPE_IQ3_S ? 110 :
+           DType == YUUKA_DTYPE_IQ3_XXS ? 98 : 0;
+}
+
+// IqRawStage holds the packed metadata of one K64 stage for one lane's row:
+// two K16 slices of packed codebook/scale bytes plus the block F16 scale. A
+// wide kernel loads it one stage ahead so the global weight loads overlap the
+// current stage's decode and WMMA instead of stalling it.
+template <uint32_t DType>
+struct IqRawStage {
+    uint32_t w0[2];
+    uint32_t w1[2];
+};
+
+template <uint32_t DType>
+__device__ __forceinline__ void load_iq_raw16(const uint8_t * blk, int j,
+                                              uint32_t & w0, uint32_t & w1) {
+    if constexpr (DType == YUUKA_DTYPE_IQ2_XXS) {
+        const int ib32 = j / 32;
+        const uint8_t * p = blk + 2 + 8 * ib32;
+        __builtin_memcpy(&w0, p, 4);
+        __builtin_memcpy(&w1, p + 4, 4);
+    } else if constexpr (DType == YUUKA_DTYPE_IQ2_XS) {
+        const int ib32 = j / 32;
+        const int l = (j % 32) / 8;
+        const uint8_t * qs = blk + 2 + 2 * (4 * ib32 + l);
+        uint16_t q0, q1;
+        __builtin_memcpy(&q0, qs, 2);
+        __builtin_memcpy(&q1, qs + 2, 2);
+        w0 = static_cast<uint32_t>(q0) | (static_cast<uint32_t>(q1) << 16);
+        w1 = blk[66 + ib32];
+    } else if constexpr (DType == YUUKA_DTYPE_IQ2_S) {
+        const int ib32 = j / 32;
+        const int l = (j % 32) / 8;
+        const uint8_t * qs = blk + 2;
+        const uint8_t * signs = qs + 32;
+        w0 = static_cast<uint32_t>(qs[4 * ib32 + l]) |
+             (static_cast<uint32_t>(qs[4 * ib32 + l + 1]) << 8) |
+             (static_cast<uint32_t>(signs[4 * ib32 + l]) << 16) |
+             (static_cast<uint32_t>(signs[4 * ib32 + l + 1]) << 24);
+        w1 = static_cast<uint32_t>(blk[66 + ib32]) |
+             (static_cast<uint32_t>(blk[74 + ib32]) << 8);
+    } else if constexpr (DType == YUUKA_DTYPE_IQ3_S) {
+        const int ib32 = j / 32;
+        const int l = (j % 32) / 8;
+        const uint8_t * qs = blk + 2 + ib32 * 8 + 2 * l;
+        const uint8_t * signs = blk + 74;
+        w0 = static_cast<uint32_t>(qs[0]) |
+             (static_cast<uint32_t>(qs[1]) << 8) |
+             (static_cast<uint32_t>(qs[2]) << 16) |
+             (static_cast<uint32_t>(qs[3]) << 24);
+        w1 = static_cast<uint32_t>(signs[ib32 * 4 + l]) |
+             (static_cast<uint32_t>(signs[ib32 * 4 + l + 1]) << 8) |
+             (static_cast<uint32_t>(blk[66 + ib32]) << 16) |
+             (static_cast<uint32_t>(blk[106 + ib32 / 2]) << 24);
+    } else if constexpr (DType == YUUKA_DTYPE_IQ3_XXS) {
+        const int ib32 = j / 32;
+        w0 = yuuka_iq::iq3xxs_aux(blk, ib32);
+        __builtin_memcpy(&w1, blk + 2 + j / 4, 4);
+    } else {
+        w0 = 0;
+        w1 = 0;
+    }
+}
+
+template <uint32_t DType>
+__device__ __forceinline__ void load_iq_raw_stage(
+    const uint8_t * row, int64_t k0, int half, IqRawStage<DType> & raw) {
+    const uint8_t * blk = row + (k0 / 256) * f16_iq_block_bytes<DType>();
+    const int j0 = static_cast<int>((k0 + 16 * half) & 255);
+    const int j1 = static_cast<int>((k0 + 32 + 16 * half) & 255);
+    load_iq_raw16<DType>(blk, j0, raw.w0[0], raw.w1[0]);
+    load_iq_raw16<DType>(blk, j1, raw.w0[1], raw.w1[1]);
+}
+
+template <uint32_t DType, bool kUseLut>
+__device__ __forceinline__ void decode_fast_iq16_words(
+    uint32_t raw0, uint32_t raw1, int j, float d, const void * lut,
+    uint32_t out[8]) {
+    constexpr int kGridBytes = f16_iq_grid_bytes<DType>();
+    if constexpr (DType == YUUKA_DTYPE_IQ2_XXS) {
+        const int l = (j % 32) / 8;
+        const uint32_t aux0 = raw0, aux1 = raw1;
+        const float db = d * (0.5f + static_cast<float>(aux1 >> 28)) * 0.25f;
+        #pragma unroll
+        for (int w = 0; w < 2; ++w) {
+            const int ls = l + w;
+            const uint64_t grid = kUseLut
+                ? reinterpret_cast<const uint64_t *>(lut)[(aux0 >> (8 * ls)) & 0xFF]
+                : yuuka_iq::k_iq2xxs_grid[(aux0 >> (8 * ls)) & 0xFF];
+            const int sign = (aux1 >> (7 * ls)) & 127;
+            const uint2 mask = kUseLut
+                ? reinterpret_cast<const uint2 *>(
+                      static_cast<const uint8_t *>(lut) + kGridBytes)[sign]
+                : make_uint2(yuuka_iq::k_sign_masks.iq2xxs[sign][0],
+                             yuuka_iq::k_sign_masks.iq2xxs[sign][1]);
+            const uint32_t lo = static_cast<uint32_t>(
+                yuuka_iq::iq_sign_bytes(static_cast<uint32_t>(grid), mask.x));
+            const uint32_t hi = static_cast<uint32_t>(
+                yuuka_iq::iq_sign_bytes(static_cast<uint32_t>(grid >> 32), mask.y));
+            pack_signed8_half2(lo, hi, db, out + 4 * w);
+        }
+    } else if constexpr (DType == YUUKA_DTYPE_IQ2_XS) {
+        const int l = (j % 32) / 8;
+        const uint16_t qs[2] = { static_cast<uint16_t>(raw0 & 0xFFFFu),
+                                 static_cast<uint16_t>(raw0 >> 16) };
+        const uint8_t s = static_cast<uint8_t>(raw1 & 0xFFu);
+        const float db = d * (0.5f +
+            static_cast<float>(l < 2 ? (s & 0xF) : (s >> 4))) * 0.25f;
+        #pragma unroll
+        for (int w = 0; w < 2; ++w) {
+            const uint64_t grid = kUseLut
+                ? reinterpret_cast<const uint64_t *>(lut)[qs[w] & 511u]
+                : yuuka_iq::k_iq2xs_grid[qs[w] & 511u];
+            const int sign = qs[w] >> 9;
+            const uint2 mask = kUseLut
+                ? reinterpret_cast<const uint2 *>(
+                      static_cast<const uint8_t *>(lut) + kGridBytes)[sign]
+                : make_uint2(yuuka_iq::k_sign_masks.iq2xxs[sign][0],
+                             yuuka_iq::k_sign_masks.iq2xxs[sign][1]);
+            const uint32_t lo = static_cast<uint32_t>(
+                yuuka_iq::iq_sign_bytes(static_cast<uint32_t>(grid), mask.x));
+            const uint32_t hi = static_cast<uint32_t>(
+                yuuka_iq::iq_sign_bytes(static_cast<uint32_t>(grid >> 32), mask.y));
+            pack_signed8_half2(lo, hi, db, out + 4 * w);
+        }
+    } else if constexpr (DType == YUUKA_DTYPE_IQ2_S) {
+        const int l = (j % 32) / 8;
+        const uint8_t qs[2] = { static_cast<uint8_t>(raw0 & 0xFFu),
+                                static_cast<uint8_t>((raw0 >> 8) & 0xFFu) };
+        const uint8_t sign_bytes[2] = { static_cast<uint8_t>((raw0 >> 16) & 0xFFu),
+                                        static_cast<uint8_t>(raw0 >> 24) };
+        const uint8_t qh = static_cast<uint8_t>(raw1 & 0xFFu);
+        const uint8_t sc = static_cast<uint8_t>((raw1 >> 8) & 0xFFu);
+        const float db = d * (0.5f +
+            static_cast<float>(l < 2 ? (sc & 0xF) : (sc >> 4))) * 0.25f;
+        #pragma unroll
+        for (int w = 0; w < 2; ++w) {
+            const int lw = l + w;
+            const uint16_t idx = static_cast<uint16_t>(qs[w]) |
+                static_cast<uint16_t>((static_cast<uint16_t>(qh) << (8 - 2 * lw)) & 0x300);
+            const uint64_t grid = kUseLut
+                ? reinterpret_cast<const uint64_t *>(lut)[idx]
+                : yuuka_iq::k_iq2s_grid[idx];
+            const uint2 mask = kUseLut
+                ? reinterpret_cast<const uint2 *>(
+                      static_cast<const uint8_t *>(lut) + kGridBytes)[sign_bytes[w]]
+                : make_uint2(yuuka_iq::k_sign_masks.byte[sign_bytes[w]][0],
+                             yuuka_iq::k_sign_masks.byte[sign_bytes[w]][1]);
+            const uint32_t lo = static_cast<uint32_t>(
+                yuuka_iq::iq_sign_bytes(static_cast<uint32_t>(grid), mask.x));
+            const uint32_t hi = static_cast<uint32_t>(
+                yuuka_iq::iq_sign_bytes(static_cast<uint32_t>(grid >> 32), mask.y));
+            pack_signed8_half2(lo, hi, db, out + 4 * w);
+        }
+    } else if constexpr (DType == YUUKA_DTYPE_IQ3_S) {
+        const int l = (j % 32) / 8;
+        const uint8_t qs[4] = { static_cast<uint8_t>(raw0 & 0xFFu),
+                                static_cast<uint8_t>((raw0 >> 8) & 0xFFu),
+                                static_cast<uint8_t>((raw0 >> 16) & 0xFFu),
+                                static_cast<uint8_t>(raw0 >> 24) };
+        const uint8_t sign_bytes[2] = { static_cast<uint8_t>(raw1 & 0xFFu),
+                                        static_cast<uint8_t>((raw1 >> 8) & 0xFFu) };
+        const uint8_t qh = static_cast<uint8_t>((raw1 >> 16) & 0xFFu);
+        const uint8_t sc = static_cast<uint8_t>(raw1 >> 24);
+        const int ib32 = j / 32;
+        const float db = d * (1.0f + 2.0f *
+            static_cast<float>((ib32 & 1) ? (sc >> 4) : (sc & 0xF)));
+        #pragma unroll
+        for (int w = 0; w < 2; ++w) {
+            const int lw = l + w;
+            const uint16_t idx_lo = static_cast<uint16_t>(qs[2 * w]) |
+                static_cast<uint16_t>((static_cast<uint16_t>(qh) << (8 - 2 * lw)) & 0x100);
+            const uint16_t idx_hi = static_cast<uint16_t>(qs[2 * w + 1]) |
+                static_cast<uint16_t>((static_cast<uint16_t>(qh) << (7 - 2 * lw)) & 0x100);
+            const uint32_t grid_lo = kUseLut
+                ? reinterpret_cast<const uint32_t *>(lut)[idx_lo]
+                : yuuka_iq::k_iq3s_grid[idx_lo];
+            const uint32_t grid_hi = kUseLut
+                ? reinterpret_cast<const uint32_t *>(lut)[idx_hi]
+                : yuuka_iq::k_iq3s_grid[idx_hi];
+            const uint2 mask = kUseLut
+                ? reinterpret_cast<const uint2 *>(
+                      static_cast<const uint8_t *>(lut) + kGridBytes)[sign_bytes[w]]
+                : make_uint2(yuuka_iq::k_sign_masks.byte[sign_bytes[w]][0],
+                             yuuka_iq::k_sign_masks.byte[sign_bytes[w]][1]);
+            const uint32_t lo = static_cast<uint32_t>(
+                yuuka_iq::iq_sign_bytes(grid_lo, mask.x));
+            const uint32_t hi = static_cast<uint32_t>(
+                yuuka_iq::iq_sign_bytes(grid_hi, mask.y));
+            pack_signed8_half2(lo, hi, db, out + 4 * w);
+        }
+    } else if constexpr (DType == YUUKA_DTYPE_IQ3_XXS) {
+        const uint32_t aux = raw0;
+        const float scale = d * (0.5f + static_cast<float>(aux >> 28)) * 0.5f;
+        #pragma unroll
+        for (int w = 0; w < 2; ++w) {
+            const uint32_t grid_lo = kUseLut
+                ? reinterpret_cast<const uint32_t *>(lut)[(raw1 >> (16 * w)) & 0xFF]
+                : yuuka_iq::k_iq3xxs_grid[(raw1 >> (16 * w)) & 0xFF];
+            const uint32_t grid_hi = kUseLut
+                ? reinterpret_cast<const uint32_t *>(lut)[(raw1 >> (16 * w + 8)) & 0xFF]
+                : yuuka_iq::k_iq3xxs_grid[(raw1 >> (16 * w + 8)) & 0xFF];
+            const int sign = (aux >> (7 * (((j / 8) + w) & 3))) & 127;
+            const uint2 mask = kUseLut
+                ? reinterpret_cast<const uint2 *>(
+                      static_cast<const uint8_t *>(lut) + kGridBytes)[sign]
+                : make_uint2(yuuka_iq::k_sign_masks.iq2xxs[sign][0],
+                             yuuka_iq::k_sign_masks.iq2xxs[sign][1]);
+            const uint32_t lo = static_cast<uint32_t>(
+                yuuka_iq::iq_sign_bytes(grid_lo, mask.x));
+            const uint32_t hi = static_cast<uint32_t>(
+                yuuka_iq::iq_sign_bytes(grid_hi, mask.y));
+            pack_signed8_half2(lo, hi, scale, out + 4 * w);
+        }
+    } else {
+        (void)raw0;
+        (void)raw1;
+        (void)j;
+        (void)d;
+        (void)lut;
+        (void)out;
+    }
+}
+
 // decode_span8_words decodes eight consecutive weights of one packed row that
 // start at a multiple of eight inside one quantization block, applies the
 // block scale (and the Q4_K/Q5_K minimum) in F32 once, and returns four packed
@@ -328,12 +667,12 @@ __device__ __forceinline__ void decode_span8_words(const uint8_t * row, int64_t 
 // F16 span layout. Each entry is one 8-value span of one assignment; the row
 // index is indirect for gate/up and the compact slot for down. Tokens past take
 // are zeroed so their WMMA rows contribute nothing.
-template <bool kBySlot, int kStep, bool kPadded = false>
+template <bool kBySlot, int kStep, bool kPadded = false, int kThreadsT = kThreads>
 __device__ __forceinline__ void stage_f16_activations(
     uint4 * tile, const uint16_t * src, const int32_t * assign_rows,
     int64_t bucket, int a0, int take, int64_t n_in, int64_t k0) {
     constexpr int kSpans = kStep / 8;
-    for (int idx = threadIdx.x; idx < kTokenTile * kSpans; idx += kThreads) {
+    for (int idx = threadIdx.x; idx < kTokenTile * kSpans; idx += kThreadsT) {
         const int token = idx / kSpans;
         const int span = idx % kSpans;
         uint4 value = make_uint4(0, 0, 0, 0);
@@ -357,6 +696,62 @@ __device__ __forceinline__ void stage_f16_activations(
             }
         }
         tile[span * kTokenTile + (token ^ span)] = value;
+    }
+}
+
+// fetch_f16_activations gathers one activation stage into registers one stage
+// ahead of the swizzled LDS tile. Splitting the global gather from the LDS
+// commit lets the next stage's loads overlap the current WMMA compute without
+// changing the staged values or their order.
+template <int kFetch, bool kBySlot, int kStep, bool kPadded, int kThreadsT>
+__device__ __forceinline__ void fetch_f16_activations(
+    uint4 (&regs)[kFetch], const uint16_t * src, const int32_t * assign_rows,
+    int64_t bucket, int a0, int take, int64_t n_in, int64_t k0) {
+    constexpr int kSpans = kStep / 8;
+    #pragma unroll
+    for (int i = 0; i < kFetch; ++i) {
+        const int idx = threadIdx.x + i * kThreadsT;
+        regs[i] = make_uint4(0, 0, 0, 0);
+        if (idx < kTokenTile * kSpans) {
+            const int token = idx / kSpans;
+            const int span = idx % kSpans;
+            if (token < take) {
+                int64_t row = 0;
+                bool live = true;
+                if constexpr (kBySlot) {
+                    row = bucket + a0 + token;
+                    if constexpr (kPadded) {
+                        live = assign_rows[row] >= 0;
+                    }
+                } else {
+                    row = int64_t(assign_rows[bucket + a0 + token]);
+                    if constexpr (kPadded) {
+                        live = row >= 0;
+                    }
+                }
+                if (live) {
+                    regs[i] = *reinterpret_cast<const uint4 *>(
+                        src + row * n_in + k0 + 8 * span);
+                }
+            }
+        }
+    }
+}
+
+// commit_f16_activations writes the prefetched activation stage into the
+// swizzled LDS layout used by load_f16_operand.
+template <int kFetch, int kStep, int kThreadsT>
+__device__ __forceinline__ void commit_f16_activations(
+    uint4 * tile, const uint4 (&regs)[kFetch]) {
+    constexpr int kSpans = kStep / 8;
+    #pragma unroll
+    for (int i = 0; i < kFetch; ++i) {
+        const int idx = threadIdx.x + i * kThreadsT;
+        if (idx < kTokenTile * kSpans) {
+            const int token = idx / kSpans;
+            const int span = idx % kSpans;
+            tile[span * kTokenTile + (token ^ span)] = regs[i];
+        }
     }
 }
 
@@ -471,7 +866,8 @@ __device__ __forceinline__ void decode_down_weights(
 // gate lanes stage, and every thread of the block participates in the copy.
 // The caller executes the function for every subtile below the live count, so
 // the barrier below is block-uniform.
-template <bool kPadded = false>
+template <bool kPadded = false, int kThreadsT = kThreads,
+          int kOutChannelsT = kOutChannels, int kOutStrideT = kOutStride>
 __device__ __forceinline__ void write_gate_up_tile(
     uint16_t * out, uint16_t * stage, const F16Accum &acc, int t, int take,
     int64_t bucket, int a0, int n0, int n_out, const int32_t * assign_rows,
@@ -487,15 +883,15 @@ __device__ __forceinline__ void write_gate_up_tile(
         const float v = (gate / (1.0f + expf(-gate))) * up;
         if (col < 8) {
             const int token = 2 * i + half;
-            stage[token * kOutStride + 8 * wave + col] =
+            stage[token * kOutStrideT + 8 * wave + col] =
                 __builtin_bit_cast(uint16_t, __float2half(v));
         }
     }
     __syncthreads();
-    constexpr int kVecs = kTokenFrag * (kOutChannels / 8);
-    for (int idx = threadIdx.x; idx < kVecs; idx += kThreads) {
-        const int token = idx / (kOutChannels / 8);
-        const int col8 = idx % (kOutChannels / 8);
+    constexpr int kVecs = kTokenFrag * (kOutChannelsT / 8);
+    for (int idx = threadIdx.x; idx < kVecs; idx += kThreadsT) {
+        const int token = idx / (kOutChannelsT / 8);
+        const int col8 = idx % (kOutChannelsT / 8);
         const int row = t * kTokenFrag + token;
         bool live = row < take;
         if constexpr (kPadded) {
@@ -504,7 +900,7 @@ __device__ __forceinline__ void write_gate_up_tile(
         if (live) {
             const int64_t dst = int64_t(bucket + a0 + row) * n_out + n0;
             *reinterpret_cast<uint4 *>(out + dst + 8 * col8) =
-                reinterpret_cast<const uint4 *>(stage + token * kOutStride)[col8];
+                reinterpret_cast<const uint4 *>(stage + token * kOutStrideT)[col8];
         }
     }
     __syncthreads();
@@ -513,7 +909,9 @@ __device__ __forceinline__ void write_gate_up_tile(
 // write_down_tile stages the down rows of one 16-row subtile and writes them to
 // (assignment row, slot) order for the existing reduce-add. kF16Out rounds the
 // accumulated row to F16 once; the FP32 form writes the accumulators unchanged.
-template <bool kF16Out, bool kPadded = false>
+template <bool kF16Out, bool kPadded = false, int kThreadsT = kThreads,
+          int kDownChannelsT = kDownChannels, int kDownStrideT = kDownStride,
+          int kDownStrideF16T = kDownStrideF16>
 __device__ __forceinline__ void write_down_tile(
     void * out, void * stage, const F16Accum &acc, int t, int take,
     int64_t bucket, int a0, int n0, int n_out, int used,
@@ -525,15 +923,15 @@ __device__ __forceinline__ void write_down_tile(
         #pragma unroll
         for (int i = 0; i < 8; ++i) {
             const int token = 2 * i + half;
-            st[token * kDownStrideF16 + 16 * wave + col] =
+            st[token * kDownStrideF16T + 16 * wave + col] =
                 __builtin_bit_cast(uint16_t, __float2half(acc[i]));
         }
         __syncthreads();
-        constexpr int kVecs = kTokenFrag * (kDownChannels / 8);
+        constexpr int kVecs = kTokenFrag * (kDownChannelsT / 8);
         uint16_t * dst = static_cast<uint16_t *>(out);
-        for (int idx = threadIdx.x; idx < kVecs; idx += kThreads) {
-            const int token = idx / (kDownChannels / 8);
-            const int col8 = idx % (kDownChannels / 8);
+        for (int idx = threadIdx.x; idx < kVecs; idx += kThreadsT) {
+            const int token = idx / (kDownChannelsT / 8);
+            const int col8 = idx % (kDownChannelsT / 8);
             const int row = t * kTokenFrag + token;
             bool live = row < take;
             if constexpr (kPadded) {
@@ -544,7 +942,7 @@ __device__ __forceinline__ void write_down_tile(
                 const int64_t at =
                     (int64_t(assign_rows[j]) * used + assign_slots[j]) * n_out + n0;
                 *reinterpret_cast<uint4 *>(dst + at + 8 * col8) =
-                    reinterpret_cast<const uint4 *>(st + token * kDownStrideF16)[col8];
+                    reinterpret_cast<const uint4 *>(st + token * kDownStrideF16T)[col8];
             }
         }
         __syncthreads();
@@ -553,14 +951,14 @@ __device__ __forceinline__ void write_down_tile(
         #pragma unroll
         for (int i = 0; i < 8; ++i) {
             const int token = 2 * i + half;
-            st[token * kDownStride + 16 * wave + col] = acc[i];
+            st[token * kDownStrideT + 16 * wave + col] = acc[i];
         }
         __syncthreads();
-        constexpr int kVecs = kTokenFrag * (kDownChannels / 4);
+        constexpr int kVecs = kTokenFrag * (kDownChannelsT / 4);
         float * dst = static_cast<float *>(out);
-        for (int idx = threadIdx.x; idx < kVecs; idx += kThreads) {
-            const int token = idx / (kDownChannels / 4);
-            const int col4 = idx % (kDownChannels / 4);
+        for (int idx = threadIdx.x; idx < kVecs; idx += kThreadsT) {
+            const int token = idx / (kDownChannelsT / 4);
+            const int col4 = idx % (kDownChannelsT / 4);
             const int row = t * kTokenFrag + token;
             bool live = row < take;
             if constexpr (kPadded) {
@@ -571,7 +969,7 @@ __device__ __forceinline__ void write_down_tile(
                 const int64_t at =
                     (int64_t(assign_rows[j]) * used + assign_slots[j]) * n_out + n0;
                 reinterpret_cast<uint4 *>(dst + at)[col4] =
-                    reinterpret_cast<const uint4 *>(st + token * kDownStride)[col4];
+                    reinterpret_cast<const uint4 *>(st + token * kDownStrideT)[col4];
             }
         }
         __syncthreads();
@@ -783,24 +1181,36 @@ __device__ __forceinline__ void scale_min_k4_words(const uint32_t * s, int j,
 // arithmetic is the one of decode_span8_words: the block scale and minimum are
 // applied in F32 and the value is rounded to F16 once. The digit spans are the
 // code words the caller loaded; only the block index arithmetic uses k.
-template <uint32_t DType>
+template <uint32_t DType, bool kFastIq = false, bool kUseLut = false>
 __device__ __forceinline__ void decode16_words(const uint8_t * row, int64_t k,
                                                const block_header<DType> & header,
                                                const uint32_t primary[4],
                                                const uint32_t secondary[4],
-                                               uint32_t out[8]) {
+                                               uint32_t out[8],
+                                               const void * lut = nullptr,
+                                               uint32_t raw0 = 0, uint32_t raw1 = 0,
+                                               float iq_d = 0.0f) {
     if constexpr (is_iq_expert_dtype<DType>()) {
         (void)header;
         (void)primary;
         (void)secondary;
-        uint32_t low[4];
-        uint32_t high[4];
-        decode_iq_span8_words<DType>(row, k, low);
-        decode_iq_span8_words<DType>(row, k + 8, high);
-        #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            out[i] = low[i];
-            out[4 + i] = high[i];
+        if constexpr (kFastIq && f16_iq_grid_bytes<DType>() > 0) {
+            decode_fast_iq16_words<DType, kUseLut>(
+                raw0, raw1, static_cast<int>(k & 255), iq_d, lut, out);
+        } else {
+            (void)lut;
+            (void)raw0;
+            (void)raw1;
+            (void)iq_d;
+            uint32_t low[4];
+            uint32_t high[4];
+            decode_iq_span8_words<DType>(row, k, low);
+            decode_iq_span8_words<DType>(row, k + 8, high);
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                out[i] = low[i];
+                out[4 + i] = high[i];
+            }
         }
     } else if constexpr (DType == YUUKA_DTYPE_Q4_K || DType == YUUKA_DTYPE_Q5_K) {
         const int j = static_cast<int>(k & 255);
@@ -914,10 +1324,12 @@ __device__ __forceinline__ void load_code_spans(const uint8_t * row, int64_t k,
 // for odd r, so half of the wave never touches LDS for the activation operand.
 // The operands of one K32 block stay live together; the next block's decode
 // reuses the same registers.
-template <uint32_t DType>
+template <uint32_t DType, bool kFastIq = false, bool kUseLut = false>
 __device__ __forceinline__ void decode_and_compute(
     F16Accum (&accs)[kTokenTiles], const uint4 * act, const uint8_t * row, int64_t k0,
-    int half, const block_header<DType> & header, int live, int lane) {
+    int half, const block_header<DType> & header, int live, int lane,
+    const void * lut = nullptr, const IqRawStage<DType> * raw = nullptr,
+    float iq_d = 0.0f) {
     const int token_row = lane & 15;
     #pragma unroll
     for (int blk = 0; blk < 2; ++blk) {
@@ -927,7 +1339,13 @@ __device__ __forceinline__ void decode_and_compute(
         load_code_spans<DType>(row, k, primary, secondary);
         uint32_t own[8];
         uint32_t partner[8];
-        decode16_words<DType>(row, k, header, primary, secondary, own);
+        uint32_t raw0 = 0, raw1 = 0;
+        if constexpr (kFastIq && f16_iq_grid_bytes<DType>() > 0) {
+            raw0 = raw->w0[blk];
+            raw1 = raw->w1[blk];
+        }
+        decode16_words<DType, kFastIq, kUseLut>(row, k, header, primary, secondary, own,
+                                                lut, raw0, raw1, iq_d);
         #pragma unroll
         for (int i = 0; i < 8; ++i) partner[i] = __shfl_xor(own[i], 16);
         F16Operand op[2];
@@ -1185,13 +1603,278 @@ __global__ void moe_down_f16_tiles_kernel(
     }
 }
 
+// Wide tiled route: 512 threads (16 waves) cover 128 gate plus 128 up
+// channels (gate/up) or 256 hidden channels (down) per CTA. Each CTA still
+// stages one 128-token activation tile, so the wide output halves the CTA count
+// and the activation gathers. The per-wave accumulator tile, ascending-K WMMA
+// chain, and epilogue arithmetic are unchanged, which keeps the route
+// bit-identical to the 256-thread tiled route.
+constexpr int kWideThreads = 512;
+constexpr int kWideOutChannels = 128;
+constexpr int kWideOutStride = kWideOutChannels + 8;
+constexpr int kWideDownChannels = 256;
+constexpr int kWideDownStride = kWideDownChannels + 4;
+constexpr int kWideDownStrideF16 = kWideDownChannels + 8;
+constexpr int kWideActFetches =
+    (kTokenTile * (kStepK / 8) + kWideThreads - 1) / kWideThreads;
+
+// F16ActivationGather precomputes each thread's activation row offsets and
+// swizzled LDS slots once per token tile, so the K loop performs only the
+// vector gathers and LDS stores.
+template <int kFetch>
+struct F16ActivationGather {
+    int64_t offset[kFetch];
+    int slot[kFetch];
+};
+
+template <int kFetch, bool kBySlot, int kStep, bool kPadded, int kThreadsT>
+__device__ __forceinline__ void init_f16_activation_gather(
+    F16ActivationGather<kFetch> & gather, const int32_t * assign_rows,
+    int64_t bucket, int a0, int take, int64_t n_in) {
+    constexpr int kSpans = kStep / 8;
+    #pragma unroll
+    for (int i = 0; i < kFetch; ++i) {
+        const int idx = threadIdx.x + i * kThreadsT;
+        if (idx < kTokenTile * kSpans) {
+            const int token = idx / kSpans;
+            const int span = idx % kSpans;
+            gather.slot[i] = span * kTokenTile + (token ^ span);
+            gather.offset[i] = -1;
+            if (token < take) {
+                int64_t row = 0;
+                bool live = true;
+                if constexpr (kBySlot) {
+                    row = bucket + a0 + token;
+                    if constexpr (kPadded) {
+                        live = assign_rows[row] >= 0;
+                    }
+                } else {
+                    row = int64_t(assign_rows[bucket + a0 + token]);
+                    if constexpr (kPadded) {
+                        live = row >= 0;
+                    }
+                }
+                if (live) {
+                    gather.offset[i] = row * n_in + 8 * span;
+                }
+            }
+        } else {
+            gather.slot[i] = -1;
+            gather.offset[i] = -1;
+        }
+    }
+}
+
+template <int kFetch, int kThreadsT>
+__device__ __forceinline__ void gather_f16_activations(
+    uint4 (&regs)[kFetch], const F16ActivationGather<kFetch> & gather,
+    const uint16_t * src, int64_t k0) {
+    #pragma unroll
+    for (int i = 0; i < kFetch; ++i) {
+        if (gather.offset[i] >= 0) {
+            regs[i] = *reinterpret_cast<const uint4 *>(src + gather.offset[i] + k0);
+        } else {
+            regs[i] = make_uint4(0, 0, 0, 0);
+        }
+    }
+}
+
+template <int kFetch, int kThreadsT>
+__device__ __forceinline__ void commit_f16_activations(
+    uint4 * tile, const uint4 (&regs)[kFetch],
+    const F16ActivationGather<kFetch> & gather) {
+    #pragma unroll
+    for (int i = 0; i < kFetch; ++i) {
+        if (gather.slot[i] >= 0) {
+            tile[gather.slot[i]] = regs[i];
+        }
+    }
+}
+
+template <uint32_t DType>
+__global__ void moe_gate_up_pair_f16_wide_tiles_kernel(
+    uint16_t * out, const uint16_t * norm, const uint8_t * gate_w,
+    const uint8_t * up_w, uint64_t row_bytes, const void * tiles,
+    const int32_t * assign_rows, const int32_t * offsets, int n_in, int n_out) {
+    int expert = 0, a0 = 0, take = 0;
+    if (!load_f16_tile(tiles, int(blockIdx.y), expert, a0, take)) {
+        return;
+    }
+    if (out == nullptr || norm == nullptr || gate_w == nullptr ||
+        up_w == nullptr || assign_rows == nullptr || offsets == nullptr) {
+        return;
+    }
+    const int64_t bucket = offsets[expert];
+    const int64_t expert_stride = int64_t(expert) * n_out * row_bytes;
+    const int wave = threadIdx.x / 32;
+    const int lane = threadIdx.x % 32;
+    const int row = lane & 15;
+    const int half = lane >> 4;
+    const int n0 = blockIdx.x * kWideOutChannels;
+    const uint8_t * row_ptr = (row >= 8 ? up_w : gate_w) + expert_stride +
+                              int64_t(n0 + 8 * wave + (row & 7)) * row_bytes;
+
+    __shared__ __align__(16) uint4 act[kStageVecs];
+    __shared__ __align__(16) uint16_t stage[kTokenFrag * kWideOutStride];
+    constexpr int kLutBytes = f16_iq_lut_bytes<DType>();
+    __shared__ __align__(16) uint8_t iq_lut[kLutBytes > 0 ? kLutBytes : 16];
+    if constexpr (kLutBytes > 0) {
+        stage_f16_iq_lut<DType>(iq_lut);
+    }
+
+    const int live = (take + kTokenFrag - 1) / kTokenFrag;
+    F16Accum accs[kTokenTiles]{};
+    block_header<DType> header{};
+    F16ActivationGather<kWideActFetches> gather;
+    init_f16_activation_gather<kWideActFetches, false, kStepK, true, kWideThreads>(
+        gather, assign_rows, bucket, a0, take, n_in);
+    uint4 act_data[kWideActFetches];
+    gather_f16_activations<kWideActFetches, kWideThreads>(act_data, gather, norm, 0);
+    IqRawStage<DType> raw_cur;
+    float iq_d = 0.0f;
+    if constexpr (kLutBytes > 0) {
+        load_iq_raw_stage<DType>(row_ptr, 0, half, raw_cur);
+        iq_d = load_f16_device(row_ptr);
+    }
+    for (int64_t k0 = 0; k0 < n_in; k0 += kStepK) {
+        commit_f16_activations<kWideActFetches, kWideThreads>(act, act_data, gather);
+        __syncthreads();
+        if ((k0 & 255) == 0) {
+            header = load_block_header<DType>(row_ptr, k0);
+            if constexpr (kLutBytes > 0) {
+                if (k0 != 0) {
+                    iq_d = load_f16_device(row_ptr +
+                        (k0 / 256) * f16_iq_block_bytes<DType>());
+                }
+            }
+        }
+        if (k0 + kStepK < n_in) {
+            gather_f16_activations<kWideActFetches, kWideThreads>(
+                act_data, gather, norm, k0 + kStepK);
+        }
+        IqRawStage<DType> raw_next;
+        if constexpr (kLutBytes > 0) {
+            if (k0 + kStepK < n_in) {
+                load_iq_raw_stage<DType>(row_ptr, k0 + kStepK, half, raw_next);
+            }
+        }
+        decode_and_compute<DType, true, (kLutBytes > 0)>(
+            accs, act, row_ptr, k0, half, header, live, lane, iq_lut, &raw_cur, iq_d);
+        __syncthreads();
+        if constexpr (kLutBytes > 0) {
+            if (k0 + kStepK < n_in) {
+                raw_cur = raw_next;
+            }
+        }
+    }
+    #pragma unroll
+    for (int t = 0; t < kTokenTiles; ++t) {
+        if (t < live) {
+            write_gate_up_tile<true, kWideThreads, kWideOutChannels, kWideOutStride>(
+                out, stage, accs[t], t, take, bucket, a0, n0, n_out, assign_rows,
+                wave, lane);
+        }
+    }
+}
+
+template <uint32_t DType, bool kF16Out>
+__global__ void moe_down_f16_wide_tiles_kernel(
+    void * out, const uint16_t * act_in, const uint8_t * down_w,
+    uint64_t row_bytes, const void * tiles, const int32_t * assign_rows,
+    const int32_t * assign_slots, const int32_t * offsets, int n_in, int n_out,
+    int used) {
+    int expert = 0, a0 = 0, take = 0;
+    if (!load_f16_tile(tiles, int(blockIdx.y), expert, a0, take)) {
+        return;
+    }
+    if (out == nullptr || act_in == nullptr || down_w == nullptr ||
+        assign_rows == nullptr || assign_slots == nullptr || offsets == nullptr) {
+        return;
+    }
+    const int64_t bucket = offsets[expert];
+    const int64_t expert_stride = int64_t(expert) * n_out * row_bytes;
+    const int wave = threadIdx.x / 32;
+    const int lane = threadIdx.x % 32;
+    const int row = lane & 15;
+    const int half = lane >> 4;
+    const int n0 = blockIdx.x * kWideDownChannels;
+    const uint8_t * row_ptr = down_w + expert_stride +
+                              int64_t(n0 + 16 * wave + row) * row_bytes;
+
+    __shared__ __align__(16) uint4 act[kStageVecs];
+    __shared__ __align__(16) float stage[kTokenFrag * kWideDownStride];
+    __shared__ __align__(16) uint16_t stage_f16[kTokenFrag * kWideDownStrideF16];
+    constexpr int kLutBytes = f16_iq_lut_bytes<DType>();
+    __shared__ __align__(16) uint8_t iq_lut[kLutBytes > 0 ? kLutBytes : 16];
+    if constexpr (kLutBytes > 0) {
+        stage_f16_iq_lut<DType>(iq_lut);
+    }
+
+    const int live = (take + kTokenFrag - 1) / kTokenFrag;
+    F16Accum accs[kTokenTiles]{};
+    block_header<DType> header{};
+    F16ActivationGather<kWideActFetches> gather;
+    init_f16_activation_gather<kWideActFetches, true, kStepK, true, kWideThreads>(
+        gather, assign_rows, bucket, a0, take, n_in);
+    uint4 act_data[kWideActFetches];
+    gather_f16_activations<kWideActFetches, kWideThreads>(act_data, gather, act_in, 0);
+    IqRawStage<DType> raw_cur;
+    float iq_d = 0.0f;
+    if constexpr (kLutBytes > 0) {
+        load_iq_raw_stage<DType>(row_ptr, 0, half, raw_cur);
+        iq_d = load_f16_device(row_ptr);
+    }
+    for (int64_t k0 = 0; k0 < n_in; k0 += kStepK) {
+        commit_f16_activations<kWideActFetches, kWideThreads>(act, act_data, gather);
+        __syncthreads();
+        if ((k0 & 255) == 0) {
+            header = load_block_header<DType>(row_ptr, k0);
+            if constexpr (kLutBytes > 0) {
+                if (k0 != 0) {
+                    iq_d = load_f16_device(row_ptr +
+                        (k0 / 256) * f16_iq_block_bytes<DType>());
+                }
+            }
+        }
+        if (k0 + kStepK < n_in) {
+            gather_f16_activations<kWideActFetches, kWideThreads>(
+                act_data, gather, act_in, k0 + kStepK);
+        }
+        IqRawStage<DType> raw_next;
+        if constexpr (kLutBytes > 0) {
+            if (k0 + kStepK < n_in) {
+                load_iq_raw_stage<DType>(row_ptr, k0 + kStepK, half, raw_next);
+            }
+        }
+        decode_and_compute<DType, true, (kLutBytes > 0)>(
+            accs, act, row_ptr, k0, half, header, live, lane, iq_lut, &raw_cur, iq_d);
+        __syncthreads();
+        if constexpr (kLutBytes > 0) {
+            if (k0 + kStepK < n_in) {
+                raw_cur = raw_next;
+            }
+        }
+    }
+    #pragma unroll
+    for (int t = 0; t < kTokenTiles; ++t) {
+        if (t < live) {
+            write_down_tile<kF16Out, true, kWideThreads, kWideDownChannels,
+                            kWideDownStride, kWideDownStrideF16>(
+                out, kF16Out ? static_cast<void *>(stage_f16)
+                             : static_cast<void *>(stage),
+                accs[t], t, take, bucket, a0, n0, n_out, used, assign_rows,
+                assign_slots, wave, lane);
+        }
+    }
+}
+
 template <uint32_t DType>
 int launch_gate_up(void * out, const uint16_t * norm, const void * gate_exps,
                    const void * up_exps, const int32_t * counts,
                    const int32_t * assign_rows, int rows, int experts, int used,
                    int hidden, int ffn, uint64_t row_bytes,
                    const int32_t * offsets, const void * tiles,
-                   hipStream_t stream, bool reference) {
+                   hipStream_t stream, bool reference, bool wide) {
     if (tiles != nullptr) {
         if (reference) {
             return YUUKA_ERR_INVALID_ARGUMENT;
@@ -1201,13 +1884,23 @@ int launch_gate_up(void * out, const uint16_t * norm, const void * gate_exps,
                                                 uint64_t(used), &layout)) {
             return YUUKA_ERR_INVALID_ARGUMENT;
         }
-        const dim3 grid(static_cast<unsigned>(ffn / kOutChannels),
-                        static_cast<unsigned>(layout.capacity));
-        moe_gate_up_pair_f16_tiles_kernel<DType><<<grid, kThreads, 0, stream>>>(
-            static_cast<uint16_t *>(out), norm,
-            static_cast<const uint8_t *>(gate_exps),
-            static_cast<const uint8_t *>(up_exps), row_bytes, tiles, assign_rows,
-            offsets, hidden, ffn);
+        if (wide) {
+            const dim3 grid(static_cast<unsigned>(ffn / kWideOutChannels),
+                            static_cast<unsigned>(layout.capacity));
+            moe_gate_up_pair_f16_wide_tiles_kernel<DType><<<grid, kWideThreads, 0, stream>>>(
+                static_cast<uint16_t *>(out), norm,
+                static_cast<const uint8_t *>(gate_exps),
+                static_cast<const uint8_t *>(up_exps), row_bytes, tiles, assign_rows,
+                offsets, hidden, ffn);
+        } else {
+            const dim3 grid(static_cast<unsigned>(ffn / kOutChannels),
+                            static_cast<unsigned>(layout.capacity));
+            moe_gate_up_pair_f16_tiles_kernel<DType><<<grid, kThreads, 0, stream>>>(
+                static_cast<uint16_t *>(out), norm,
+                static_cast<const uint8_t *>(gate_exps),
+                static_cast<const uint8_t *>(up_exps), row_bytes, tiles, assign_rows,
+                offsets, hidden, ffn);
+        }
         return hipPeekAtLastError() == hipSuccess ? YUUKA_OK : YUUKA_ERR_DEVICE;
     }
     const dim3 grid(static_cast<unsigned>(ffn / kOutChannels),
@@ -1232,7 +1925,7 @@ int launch_down(void * out, const uint16_t * act, const void * down_exps,
                 const int32_t * assign_slots, int rows, int experts, int used,
                 int hidden, int ffn, uint64_t row_bytes,
                 const int32_t * offsets, const void * tiles, hipStream_t stream,
-                bool reference, bool out_f16) {
+                bool reference, bool out_f16, bool wide) {
     if (tiles != nullptr) {
         if (reference) {
             return YUUKA_ERR_INVALID_ARGUMENT;
@@ -1242,16 +1935,30 @@ int launch_down(void * out, const uint16_t * act, const void * down_exps,
                                                 uint64_t(used), &layout)) {
             return YUUKA_ERR_INVALID_ARGUMENT;
         }
-        const dim3 grid(static_cast<unsigned>(hidden / kDownChannels),
-                        static_cast<unsigned>(layout.capacity));
-        if (out_f16) {
-            moe_down_f16_tiles_kernel<DType, true><<<grid, kThreads, 0, stream>>>(
-                out, act, static_cast<const uint8_t *>(down_exps), row_bytes, tiles,
-                assign_rows, assign_slots, offsets, ffn, hidden, used);
+        if (wide) {
+            const dim3 grid(static_cast<unsigned>(hidden / kWideDownChannels),
+                            static_cast<unsigned>(layout.capacity));
+            if (out_f16) {
+                moe_down_f16_wide_tiles_kernel<DType, true><<<grid, kWideThreads, 0, stream>>>(
+                    out, act, static_cast<const uint8_t *>(down_exps), row_bytes, tiles,
+                    assign_rows, assign_slots, offsets, ffn, hidden, used);
+            } else {
+                moe_down_f16_wide_tiles_kernel<DType, false><<<grid, kWideThreads, 0, stream>>>(
+                    out, act, static_cast<const uint8_t *>(down_exps), row_bytes, tiles,
+                    assign_rows, assign_slots, offsets, ffn, hidden, used);
+            }
         } else {
-            moe_down_f16_tiles_kernel<DType, false><<<grid, kThreads, 0, stream>>>(
-                out, act, static_cast<const uint8_t *>(down_exps), row_bytes, tiles,
-                assign_rows, assign_slots, offsets, ffn, hidden, used);
+            const dim3 grid(static_cast<unsigned>(hidden / kDownChannels),
+                            static_cast<unsigned>(layout.capacity));
+            if (out_f16) {
+                moe_down_f16_tiles_kernel<DType, true><<<grid, kThreads, 0, stream>>>(
+                    out, act, static_cast<const uint8_t *>(down_exps), row_bytes, tiles,
+                    assign_rows, assign_slots, offsets, ffn, hidden, used);
+            } else {
+                moe_down_f16_tiles_kernel<DType, false><<<grid, kThreads, 0, stream>>>(
+                    out, act, static_cast<const uint8_t *>(down_exps), row_bytes, tiles,
+                    assign_rows, assign_slots, offsets, ffn, hidden, used);
+            }
         }
         return hipPeekAtLastError() == hipSuccess ? YUUKA_OK : YUUKA_ERR_DEVICE;
     }
@@ -1293,7 +2000,7 @@ bool f16_expert_dtype(uint32_t dtype) {
 
 constexpr uint32_t kGateUpFlagMask =
     YUUKA_OP_FLAG_TAIL | YUUKA_OP_FLAG_MOE_F16_REFERENCE |
-    YUUKA_OP_FLAG_MOE_F16_TILES;
+    YUUKA_OP_FLAG_MOE_F16_TILES | YUUKA_OP_FLAG_MOE_F16_WIDE;
 constexpr uint32_t kDownFlagMask =
     kGateUpFlagMask | YUUKA_OP_FLAG_MOE_OUT_F16;
 
@@ -1310,6 +2017,7 @@ int launch_moe_gate_up_f16(const uint16_t * norm, const void * gate_exps,
                            hipStream_t stream, uint32_t flags) {
     const bool tiled = (flags & YUUKA_OP_FLAG_MOE_F16_TILES) != 0;
     const bool reference = (flags & YUUKA_OP_FLAG_MOE_F16_REFERENCE) != 0;
+    const bool wide = (flags & YUUKA_OP_FLAG_MOE_F16_WIDE) != 0;
     if (norm == nullptr || gate_exps == nullptr || up_exps == nullptr ||
         counts == nullptr || assign_rows == nullptr || out == nullptr ||
         offsets == nullptr || rows <= 0 || experts <= 0 || used <= 0 ||
@@ -1318,7 +2026,8 @@ int launch_moe_gate_up_f16(const uint16_t * norm, const void * gate_exps,
         hidden_row_bytes != yuuka_packed_row_bytes(dtype, uint64_t(hidden)) ||
         !f16_expert_dtype(dtype) || hidden % 256 != 0 ||
         (flags & ~kGateUpFlagMask) != 0 || tiled != (tiles != nullptr) ||
-        (tiled && reference)) {
+        (tiled && reference) || (wide && (!tiled || reference)) ||
+        (wide && ffn % kWideOutChannels != 0)) {
         return YUUKA_ERR_INVALID_ARGUMENT;
     }
     #define YUUKA_LAUNCH_MOE_F16_GATE_UP(DT)                                        \
@@ -1326,7 +2035,7 @@ int launch_moe_gate_up_f16(const uint16_t * norm, const void * gate_exps,
             return launch_gate_up<DT>(out, norm, gate_exps, up_exps, counts,        \
                                       assign_rows, rows, experts, used, hidden,     \
                                       ffn, hidden_row_bytes, offsets, tiles,        \
-                                      stream, reference)
+                                      stream, reference, wide)
     switch (dtype) {
         YUUKA_LAUNCH_MOE_F16_GATE_UP(YUUKA_DTYPE_Q4_K);
         YUUKA_LAUNCH_MOE_F16_GATE_UP(YUUKA_DTYPE_Q5_K);
@@ -1357,6 +2066,7 @@ int launch_moe_down_f16(const uint16_t * act, const void * down_exps,
     const bool tiled = (flags & YUUKA_OP_FLAG_MOE_F16_TILES) != 0;
     const bool reference = (flags & YUUKA_OP_FLAG_MOE_F16_REFERENCE) != 0;
     const bool out_f16 = (flags & YUUKA_OP_FLAG_MOE_OUT_F16) != 0;
+    const bool wide = (flags & YUUKA_OP_FLAG_MOE_F16_WIDE) != 0;
     if (act == nullptr || down_exps == nullptr || counts == nullptr ||
         assign_rows == nullptr || assign_slots == nullptr || out == nullptr ||
         offsets == nullptr || rows <= 0 || experts <= 0 || used <= 0 ||
@@ -1365,7 +2075,8 @@ int launch_moe_down_f16(const uint16_t * act, const void * down_exps,
         ffn_row_bytes != yuuka_packed_row_bytes(dtype, uint64_t(ffn)) ||
         !f16_expert_dtype(dtype) || ffn % 256 != 0 ||
         (flags & ~kDownFlagMask) != 0 || tiled != (tiles != nullptr) ||
-        (tiled && reference)) {
+        (tiled && reference) || (wide && (!tiled || reference)) ||
+        (wide && hidden % kWideDownChannels != 0)) {
         return YUUKA_ERR_INVALID_ARGUMENT;
     }
     #define YUUKA_LAUNCH_MOE_F16_DOWN(DT)                                           \
@@ -1373,7 +2084,7 @@ int launch_moe_down_f16(const uint16_t * act, const void * down_exps,
             return launch_down<DT>(out, act, down_exps, counts, assign_rows,        \
                                    assign_slots, rows, experts, used, hidden, ffn,  \
                                    ffn_row_bytes, offsets, tiles, stream,           \
-                                   reference, out_f16)
+                                   reference, out_f16, wide)
     switch (dtype) {
         YUUKA_LAUNCH_MOE_F16_DOWN(YUUKA_DTYPE_Q4_K);
         YUUKA_LAUNCH_MOE_F16_DOWN(YUUKA_DTYPE_Q5_K);

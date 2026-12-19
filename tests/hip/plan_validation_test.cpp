@@ -148,6 +148,113 @@ bool test_split_attention_validation(yuuka_device * device, yuuka_buffer * table
     return ok;
 }
 
+// test_moe_f16_wide_validation pins the ABI 43 wide F16 MoE output-tile flag:
+// the wide tile needs the tiled non-reference route, and the down projection
+// needs a 256-aligned hidden width. A valid tiled wide gate/up and down plan is
+// accepted alongside the rejected combinations.
+bool test_moe_f16_wide_validation(yuuka_device * device, yuuka_plan * plan) {
+    constexpr uint64_t hidden = 256, ffn = 256, rows = 16, experts = 1, used = 1;
+    uint64_t padded_rows = 0;
+    yuuka_moe_f16_tiles_layout layout{};
+    if (!yuuka_moe_padded_rows(rows, experts, used, &padded_rows) ||
+        !yuuka_moe_f16_tiles_compute_layout(rows, experts, used, &layout)) {
+        std::fprintf(stderr, "F16 MoE wide validation layout failed\n");
+        return false;
+    }
+    const uint64_t row_bytes = 144; // Q4_K row of 256 values
+    yuuka_buffer * norm = nullptr;
+    yuuka_buffer * gate = nullptr;
+    yuuka_buffer * up = nullptr;
+    yuuka_buffer * down = nullptr;
+    yuuka_buffer * counts = nullptr;
+    yuuka_buffer * assign_rows = nullptr;
+    yuuka_buffer * assign_slots = nullptr;
+    yuuka_buffer * act = nullptr;
+    yuuka_buffer * out = nullptr;
+    yuuka_buffer * offsets = nullptr;
+    yuuka_buffer * tiles = nullptr;
+    bool ok =
+        yuuka_buffer_alloc(device, rows * hidden * 2, &norm) == YUUKA_OK &&
+        yuuka_buffer_alloc(device, experts * ffn * row_bytes, &gate) == YUUKA_OK &&
+        yuuka_buffer_alloc(device, experts * ffn * row_bytes, &up) == YUUKA_OK &&
+        yuuka_buffer_alloc(device, experts * hidden * row_bytes, &down) == YUUKA_OK &&
+        yuuka_buffer_alloc(device, experts * 4, &counts) == YUUKA_OK &&
+        yuuka_buffer_alloc(device, padded_rows * 4, &assign_rows) == YUUKA_OK &&
+        yuuka_buffer_alloc(device, padded_rows * 4, &assign_slots) == YUUKA_OK &&
+        yuuka_buffer_alloc(device, padded_rows * ffn * 2, &act) == YUUKA_OK &&
+        yuuka_buffer_alloc(device, rows * used * hidden * 4, &out) == YUUKA_OK &&
+        yuuka_buffer_alloc(device, experts * 4, &offsets) == YUUKA_OK &&
+        yuuka_buffer_alloc(device, layout.total_bytes + 16, &tiles) == YUUKA_OK;
+    if (!ok) {
+        std::fprintf(stderr, "F16 MoE wide validation setup: %s\n", yuuka_last_error());
+    } else {
+        const auto add = [&](const yuuka_op & desc, yuuka_status status, const char * name) {
+            ok = expect(yuuka_plan_add(plan, &desc), status, name) && ok;
+        };
+        yuuka_op gate_op{};
+        gate_op.code = YUUKA_OP_MOE_GATE_UP_F16;
+        gate_op.buf[0] = norm;
+        gate_op.buf[1] = gate;
+        gate_op.buf[2] = up;
+        gate_op.buf[3] = counts;
+        gate_op.buf[4] = assign_rows;
+        gate_op.buf[5] = act;
+        gate_op.buf[6] = offsets;
+        gate_op.n[0] = hidden;
+        gate_op.n[1] = ffn;
+        gate_op.n[2] = rows;
+        gate_op.n[3] = experts;
+        gate_op.n[4] = used;
+        gate_op.u[0] = YUUKA_DTYPE_Q4_K;
+        yuuka_op wide = gate_op;
+        wide.flags = YUUKA_OP_FLAG_MOE_F16_TILES | YUUKA_OP_FLAG_MOE_F16_WIDE;
+        wide.buf[7] = tiles;
+        add(wide, YUUKA_OK, "F16 MoE wide gate/up");
+        yuuka_op bad = wide;
+        bad.flags = YUUKA_OP_FLAG_MOE_F16_WIDE;
+        bad.buf[7] = nullptr;
+        add(bad, YUUKA_ERR_UNSUPPORTED, "F16 MoE wide gate/up without tiles");
+        bad = wide;
+        bad.flags |= YUUKA_OP_FLAG_MOE_F16_REFERENCE;
+        add(bad, YUUKA_ERR_UNSUPPORTED, "F16 MoE wide gate/up with reference route");
+
+        yuuka_op down_op{};
+        down_op.code = YUUKA_OP_MOE_DOWN_F16;
+        down_op.buf[0] = act;
+        down_op.buf[1] = down;
+        down_op.buf[2] = counts;
+        down_op.buf[3] = assign_rows;
+        down_op.buf[4] = assign_slots;
+        down_op.buf[5] = out;
+        down_op.buf[6] = offsets;
+        down_op.n[0] = ffn;
+        down_op.n[1] = hidden;
+        down_op.n[2] = rows;
+        down_op.n[3] = experts;
+        down_op.n[4] = used;
+        down_op.u[0] = YUUKA_DTYPE_Q4_K;
+        yuuka_op wide_down = down_op;
+        wide_down.flags = YUUKA_OP_FLAG_MOE_F16_TILES | YUUKA_OP_FLAG_MOE_F16_WIDE;
+        wide_down.buf[7] = tiles;
+        add(wide_down, YUUKA_OK, "F16 MoE wide down");
+        bad = wide_down;
+        bad.flags = YUUKA_OP_FLAG_MOE_F16_WIDE;
+        bad.buf[7] = nullptr;
+        add(bad, YUUKA_ERR_UNSUPPORTED, "F16 MoE wide down without tiles");
+        bad = wide_down;
+        bad.flags |= YUUKA_OP_FLAG_MOE_F16_REFERENCE;
+        add(bad, YUUKA_ERR_UNSUPPORTED, "F16 MoE wide down with reference route");
+        bad = wide_down;
+        bad.n[1] = 128;
+        add(bad, YUUKA_ERR_UNSUPPORTED, "F16 MoE wide down with 128-aligned hidden");
+    }
+    for (yuuka_buffer * buf : {norm, gate, up, down, counts, assign_rows, assign_slots,
+                               act, out, offsets, tiles}) {
+        if (buf != nullptr) yuuka_buffer_free(buf);
+    }
+    return ok;
+}
+
 } // namespace
 
 // test_ssm_conv_validation pins the admission of the fused SSM convolution
@@ -1708,6 +1815,7 @@ int main() {
     }
     ok = test_ssm_conv_validation(device, plan) && ok;
     ok = test_attn_projection_validation(device, plan) && ok;
+    ok = test_moe_f16_wide_validation(device, plan) && ok;
     yuuka_plan_destroy(plan);
     yuuka_buffer_free(roomy);
     yuuka_buffer_free(tiny);

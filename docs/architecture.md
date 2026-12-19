@@ -458,6 +458,16 @@ Event -> Go completion -> sampling/streaming
   input and output may share a buffer range; every other writable overlap is
   rejected. `Options.DisablePrefillHCCombineNorm` selects the split pair for
   A/B measurement.
+- ABI 43 adds `YUUKA_OP_FLAG_MOE_F16_WIDE` for the 512-thread wide-output
+  F16 routed-expert tile on the tiled route: gate/up covers 128 gate plus 128
+  up channels and down covers 256 hidden channels, sharing one activation
+  stage across twice the output rows while keeping the per-wave accumulator
+  tile and K order. The wide path prefetches one activation and packed IQ
+  weight stage ahead, hoists the block scale, stages the IQ2/IQ3 codebook and
+  sign-mask tables in LDS, and shares the 16-value IQ span decode between both
+  half-waves; the result is bit-identical to the 256-thread tiled arm.
+  `Options.DisableMoEF16Wide` / `YUUKA_QWEN4_NO_MOE_F16_WIDE=1` restores the
+  narrow tiled route for A/B.
 - ABI 42 adds the W8A8 blocked Q8_0 WMMA GEMM and short-tail kernel for tiled
   Q8 activations, plus `YUUKA_OP_FLAG_MMQ_TILED_LEGACY`,
   `YUUKA_OP_FLAG_MMQ_SILU_F16`, `YUUKA_OP_FLAG_Q8_TILED_OUT`, and

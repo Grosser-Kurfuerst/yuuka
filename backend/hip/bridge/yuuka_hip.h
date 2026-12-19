@@ -12,7 +12,7 @@
 extern "C" {
 #endif
 
-#define YUUKA_HIP_ABI_VERSION 42
+#define YUUKA_HIP_ABI_VERSION 43
 
 #if defined(_WIN32)
 #define YUUKA_API __declspec(dllexport)
@@ -1045,7 +1045,9 @@ YUUKA_API yuuka_status yuuka_gemv_batch(yuuka_stream * stream, yuuka_buffer * ou
  *                    work-tile descriptors when YUUKA_OP_FLAG_MOE_F16_TILES is
  *                    set; n={hidden,ffn,rows,experts,used}; u[0]=dtype; flags
  *                    may include YUUKA_OP_FLAG_MOE_F16_REFERENCE or
- *                    YUUKA_OP_FLAG_MOE_F16_TILES (exclusive).
+ *                    YUUKA_OP_FLAG_MOE_F16_TILES (exclusive), plus
+ *                    YUUKA_OP_FLAG_MOE_F16_WIDE with the tiled route for the
+ *                    512-thread 128+128 channel output tile.
  *   MOE_DOWN_F16: buf0 act uint16[rows*used,ffn] (padded_rows*ffn when tiled),
  *                 buf1 down_exps, buf2 counts, buf3 assign_rows,
  *                 buf4 assign_slots, buf5 out float[rows*used,hidden] (or uint16
@@ -1054,7 +1056,9 @@ YUUKA_API yuuka_status yuuka_gemv_batch(yuuka_stream * stream, yuuka_buffer * ou
  *                 YUUKA_OP_FLAG_MOE_F16_TILES is set; n={ffn,hidden,rows,experts,used};
  *                 u[0]=dtype; flags may include
  *                 YUUKA_OP_FLAG_MOE_F16_REFERENCE, YUUKA_OP_FLAG_MOE_F16_TILES
- *                 (exclusive), and YUUKA_OP_FLAG_MOE_OUT_F16.
+ *                 (exclusive), YUUKA_OP_FLAG_MOE_F16_WIDE with the tiled route
+ *                 for the 512-thread 256-channel output tile, and
+ *                 YUUKA_OP_FLAG_MOE_OUT_F16.
  *
  * Per-layer embedding operations support graph replay at any row count:
  *   PLE_DEQUANT: buf0 packed [rows,cols], buf1 F32 [rows,cols].
